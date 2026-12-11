@@ -1,0 +1,107 @@
+# xboard-rust — host (systemd) service unit
+#
+# Install: deploy/host/install.sh copies this file to
+# /etc/systemd/system/xboard-api.service (rewriting /opt/xboard-rust if
+# --dir points elsewhere), then `systemctl daemon-reload && systemctl
+# enable xboard-api`.
+#
+# Layout contract (must match deploy/host/env.example and install.sh):
+#   install root  /opt/xboard-rust
+#   binaries      /opt/xboard-rust/bin/xboard-api (and xboard-cli)
+#   env file      /opt/xboard-rust/.env  (EnvironmentFile below AND the
+#                 dotenv file the binary reads from its working directory)
+#   pidfile       /run/xboard-rust/xboard-api.pid (RuntimeDirectory below)
+#   themes/updates under /opt/xboard-rust/data/
+#
+# Jobs run IN-PROCESS (JobRunner inside xboard-api, crates/api/src/main.rs),
+# so ONE service is enough — there is no separate worker service.
+#
+# Self-update (docs/self-update.md §2b): the detached updater runs
+# `systemctl restart xboard-api` (UPDATE_RESTART_STRATEGY=systemd,
+# UPDATE_SYSTEMD_UNIT=xboard-api) as the xboard user. That only works with
+# the polkit rule shipped next to this unit
+# (deploy/host/polkit-49-xboard-api-restart.rules for polkit >= 0.106,
+# .pkla for older polkit) — without it, `systemctl restart` as xboard is
+# denied and every self-update apply fails at the restart step.
+# Environment= wins over EnvironmentFile, so the two UPDATE_* lines and
+# XBOARD_PID_FILE below cannot be accidentally overridden by an .env edit;
+# the same values are also in env.example so `xboard-cli` runs from a
+# shell see identical values.
+#
+# PostgreSQL ordering: After=postgresql.service only orders startup (no
+# Requires), so a host that runs Postgres in Docker, or under a
+# differently-named unit, still works — After on an inactive unit is a
+# no-op. The API fails fast without the DB and Restart=always retries.
+# Redis is optional (REDIS_URL empty by default): if Redis runs on this
+# host, uncomment the After line below so the API starts after it.
+#   Debian/Ubuntu service name: redis-server.service
+#   RHEL/Fedora service name:   redis.service
+#   Debian/Ubuntu PG service:   postgresql.service (meta-unit, all versions)
+
+[Unit]
+Description=xboard-rust panel (Rust API + React SPAs)
+After=network-online.target postgresql.service
+Wants=network-online.target
+# After=redis-server.service
+
+[Service]
+Type=simple
+User=xboard
+Group=xboard
+WorkingDirectory=/opt/xboard-rust
+EnvironmentFile=/opt/xboard-rust/.env
+Environment="UPDATE_RESTART_STRATEGY=systemd"
+Environment="UPDATE_SYSTEMD_UNIT=xboard-api"
+Environment="XBOARD_PID_FILE=/run/xboard-rust/xboard-api.pid"
+ExecStart=/opt/xboard-rust/bin/xboard-api
+Restart=always
+RestartSec=5
+KillSignal=SIGTERM
+# KillMode=process is LOAD-BEARING for self-update (re-audit H-HOST-1):
+# the detached updater is spawned via setsid (new session, SAME cgroup).
+# systemd's default KillMode=control-group SIGTERMs every process in the
+# cgroup on stop/restart — including the updater — so every host apply
+# would die at the `systemctl restart` step (before the health gate and
+# the Applied recording) and every --restore-db rollback would die at
+# `systemctl stop` (before pg_restore). With KillMode=process only the
+# main process is signalled and the updater survives. Do NOT use
+# KillMode=mixed here: remaining processes get SIGKILL TimeoutStopSec
+# after the stop begins, which can land mid-health-gate.
+KillMode=process
+# TimeoutStopSec bounds how long systemd waits for the API to exit after
+# SIGTERM before SIGKILLing it; `systemctl stop` blocks for up to this
+# long. (It is NOT in sync with the updater's wait_pid_gone(30s) — the
+# systemd stop/restart arms never call wait_pid_gone; that wait is
+# Docker/Direct only.)
+TimeoutStopSec=30
+# RuntimeDirectory creates /run/xboard-rust owned by xboard:xboard; the API
+# writes its pidfile there on startup (crates/api/src/main.rs).
+RuntimeDirectory=xboard-rust
+UMask=0027
+LimitNOFILE=65535
+
+# Hardening. ProtectSystem=strict mounts everything read-only except the
+# ReadWritePaths below. The API itself only writes data/ (themes, staged
+# updates, update state) and bin/ (the self-update binary swap) — but the
+# detached updater runs as the API's child in the SAME sandbox, and its
+# atomic swap also replaces web-user/dist, web-admin/dist and migrations/,
+# so those three must be writable too: with only data/ + bin/ writable,
+# every host `update apply` fails at the web-dist swap step (binaries
+# already swapped, then automatic rollback). .env, rules/ and the rest of
+# the install root stay read-only: the updater never writes them (.env is
+# only ever restored on rollback, best-effort — and under this sandbox
+# that restore cannot write at all, which is harmless because an apply
+# never modifies .env).
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/xboard-rust/data /opt/xboard-rust/bin /opt/xboard-rust/web-user /opt/xboard-rust/web-admin /opt/xboard-rust/migrations
+PrivateTmp=true
+ProtectHome=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target

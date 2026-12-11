@@ -1,0 +1,12 @@
+-- Persist the plan "force sync" switch on the plan itself.
+--
+-- Previously `force_update` was a one-shot request flag on plan save:
+-- saving a plan with it on synced all current holders once
+-- (group, traffic cap, speed limit, device limit), and the switch always
+-- reopened as off because nothing stored it.
+--
+-- Stored on `v2_plan` now: ON means every save of this plan re-syncs all
+-- current holders (same four fields, nothing else — expiry, balance and
+-- used traffic are never touched); OFF means a save does not touch holders.
+-- Turning it on and saving syncs on that save too, as before.
+ALTER TABLE v2_plan ADD COLUMN IF NOT EXISTS force_update BOOLEAN NOT NULL DEFAULT FALSE;

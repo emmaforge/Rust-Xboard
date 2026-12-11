@@ -1,0 +1,27 @@
+[package]
+name = "xboard-protocols"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+hex.workspace = true
+md-5.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+url.workspace = true
+# Cross-crate regression test (all_11_protocols test_19): the generated
+# vlessenc keypair must pass this crate's own parser. Dev-only; the
+# production graph has no core -> protocols edge.
+xboard-core = { path = "../core" }

@@ -1,0 +1,31 @@
+// polkit rule: let the xboard user manage ONLY the xboard-api unit.
+//
+// Why this exists: the self-update detached updater
+// (crates/api/src/bin/update_apply.rs, RestartStrategy::Systemd) runs bare
+// `systemctl stop <unit>` / `systemctl restart <unit>` as the user that
+// runs the API — xboard. Without authorization, systemd denies it and
+// every self-update apply fails at the restart step. This rule grants
+// exactly that, and nothing else.
+//
+// Install (polkit >= 0.106: Debian 13, Ubuntu 24.04+, Fedora):
+//   install -m 0644 polkit-49-xboard-api-restart.rules \
+//     /etc/polkit-1/rules.d/49-xboard-api-restart.rules
+// polkitd picks up rules.d changes automatically; no daemon reload needed.
+// deploy/host/install.sh does this when `pkaction --version` >= 0.106.
+//
+// On older polkit (< 0.106: Debian 12, Ubuntu 22.04) use the .pkla file
+// shipped next to this one instead — .rules files are ignored there. The
+// .pkla form cannot scope by unit/verb, so it grants manage-units broadly;
+// prefer upgrading polkit over the .pkla fallback where possible.
+
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "xboard") {
+        var unit = action.lookup("unit");
+        var verb = action.lookup("verb");
+        if (unit == "xboard-api.service" &&
+            (verb == "stop" || verb == "restart")) {
+            return polkit.Result.YES;
+        }
+    }
+});

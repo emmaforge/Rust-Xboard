@@ -1,0 +1,186 @@
+import {
+  createContext,
+  type ReactNode,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react';
+
+export type ThemeMode = 'light' | 'dark';
+
+const THEME_STORAGE_KEY = 'xboard_theme';
+
+/**
+ * WS3 Phase 1 — portal theme (CSS-variable skin + config) injected by the
+ * server as `window.__XBOARD_THEME__`. `theme_color` maps to the brand
+ * variables the portal stylesheet reads; `default` means "no override, use
+ * the SPA's built-in brand". `background_url` (http(s) only) becomes the
+ * page background image. `theme.css` is linked server-side; `custom_html`
+ * is injected server-side before `</body>`.
+ */
+interface PortalBrandPalette {
+  brand: string;
+  brandHover: string;
+  brandSoft: string;
+  brandFg: string;
+}
+
+const PORTAL_BRAND_PALETTES: Record<
+  string,
+  { light: PortalBrandPalette; dark: PortalBrandPalette }
+> = {
+  blue: {
+    light: {
+      brand: '#2563eb',
+      brandHover: '#1d4ed8',
+      brandSoft: 'rgba(37, 99, 235, 0.1)',
+      brandFg: '#ffffff',
+    },
+    dark: {
+      brand: '#60a5fa',
+      brandHover: '#93c5fd',
+      brandSoft: 'rgba(96, 165, 250, 0.14)',
+      brandFg: '#0b1526',
+    },
+  },
+  black: {
+    light: {
+      brand: '#0f172a',
+      brandHover: '#1e293b',
+      brandSoft: 'rgba(15, 23, 42, 0.08)',
+      brandFg: '#ffffff',
+    },
+    dark: {
+      brand: '#e2e8f0',
+      brandHover: '#f1f5f9',
+      brandSoft: 'rgba(226, 232, 240, 0.12)',
+      brandFg: '#0f172a',
+    },
+  },
+  darkblue: {
+    light: {
+      brand: '#1e40af',
+      brandHover: '#1e3a8a',
+      brandSoft: 'rgba(30, 64, 175, 0.1)',
+      brandFg: '#ffffff',
+    },
+    dark: {
+      brand: '#818cf8',
+      brandHover: '#a5b4fc',
+      brandSoft: 'rgba(129, 140, 248, 0.14)',
+      brandFg: '#101736',
+    },
+  },
+};
+
+const PORTAL_BRAND_VARS: [string, keyof PortalBrandPalette][] = [
+  ['--brand', 'brand'],
+  ['--brand-hover', 'brandHover'],
+  ['--brand-soft', 'brandSoft'],
+  ['--brand-fg', 'brandFg'],
+];
+
+function applyPortalTheme(mode: ThemeMode): void {
+  const root = document.documentElement;
+  const portal = window.__XBOARD_THEME__;
+  const config = portal?.config ?? {};
+  const color = typeof config.theme_color === 'string' ? config.theme_color : 'default';
+  const palette = PORTAL_BRAND_PALETTES[color];
+  if (palette) {
+    const vars = palette[mode];
+    for (const [cssVar, key] of PORTAL_BRAND_VARS) {
+      root.style.setProperty(cssVar, vars[key]);
+    }
+  } else {
+    for (const [cssVar] of PORTAL_BRAND_VARS) {
+      root.style.removeProperty(cssVar);
+    }
+  }
+
+  const backgroundUrl =
+    typeof config.background_url === 'string' ? config.background_url.trim() : '';
+  let validBackground = '';
+  if (backgroundUrl) {
+    try {
+      const parsed = new URL(backgroundUrl, window.location.origin);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        validBackground = parsed.toString();
+      }
+    } catch {
+      // Invalid URL: leave the background untouched.
+    }
+  }
+  if (validBackground) {
+    document.body.style.backgroundImage = `url("${validBackground.replace(/"/g, '%22')}")`;
+    document.body.style.backgroundSize = 'cover';
+    document.body.style.backgroundPosition = 'center';
+  } else {
+    document.body.style.backgroundImage = '';
+    document.body.style.backgroundSize = '';
+    document.body.style.backgroundPosition = '';
+  }
+}
+
+function readInitialTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark') {
+      return saved;
+    }
+  } catch {
+    // ignore
+  }
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+interface ThemeContextValue {
+  theme: ThemeMode;
+  toggleTheme: () => void;
+  setTheme: (mode: ThemeMode) => void;
+}
+
+const ThemeContext = createContext<ThemeContextValue | null>(null);
+
+export function ThemeProvider({ children }: { children: ReactNode }) {
+  const [theme, setThemeState] = useState<ThemeMode>(readInitialTheme);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    applyPortalTheme(theme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
+
+  const setTheme = useCallback((mode: ThemeMode) => {
+    setThemeState(mode);
+  }, []);
+
+  const toggleTheme = useCallback(() => {
+    setThemeState((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const value = useMemo(
+    () => ({ theme, toggleTheme, setTheme }),
+    [theme, toggleTheme, setTheme],
+  );
+
+  return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
+}
+
+export function useTheme(): ThemeContextValue {
+  const ctx = useContext(ThemeContext);
+  if (!ctx) {
+    throw new Error('useTheme must be used within ThemeProvider');
+  }
+  return ctx;
+}

@@ -1,0 +1,340 @@
+diff --git a/internal/config/standalone.go b/internal/config/standalone.go
+index 69f769f..c5bfc43 100644
+--- a/internal/config/standalone.go
++++ b/internal/config/standalone.go
+@@ -20,6 +20,7 @@ type StandaloneNodeConfig struct {
+ 	Network    string `yaml:"network,omitempty"`
+ 
+ 	NetworkSettings  map[string]any              `yaml:"network_settings,omitempty"`
++	FinalMask        map[string]any              `yaml:"finalmask,omitempty"`
+ 	Routes           []StandaloneRouteRule       `yaml:"routes,omitempty"`
+ 	CustomRouteRules []StandaloneCustomRouteRule `yaml:"custom_route_rules,omitempty"`
+ 
+diff --git a/internal/controlplane/mailbox.go b/internal/controlplane/mailbox.go
+index 3dc4fb4..d81aafe 100644
+--- a/internal/controlplane/mailbox.go
++++ b/internal/controlplane/mailbox.go
+@@ -151,6 +151,12 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
+ 			clone.NetworkSettings[k] = v
+ 		}
+ 	}
++	if spec.FinalMask != nil {
++		clone.FinalMask = make(map[string]interface{}, len(spec.FinalMask))
++		for k, v := range spec.FinalMask {
++			clone.FinalMask[k] = v
++		}
++	}
+ 	if spec.TLSSettings != nil {
+ 		clone.TLSSettings = make(map[string]interface{}, len(spec.TLSSettings))
+ 		for k, v := range spec.TLSSettings {
+@@ -158,10 +164,12 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
+ 		}
+ 	}
+ 	if spec.Routes != nil {
+-		clone.Routes = append([]model.RouteRule(nil), spec.Routes...)
++		clone.Routes = make([]model.RouteRule, len(spec.Routes))
++		copy(clone.Routes, spec.Routes)
+ 	}
+ 	if spec.CustomOutbounds != nil {
+-		clone.CustomOutbounds = append([]model.OutboundConfig(nil), spec.CustomOutbounds...)
++		clone.CustomOutbounds = make([]model.OutboundConfig, len(spec.CustomOutbounds))
++		copy(clone.CustomOutbounds, spec.CustomOutbounds)
+ 	}
+ 	if spec.CustomRoutes != nil {
+ 		clone.CustomRoutes = make([]map[string]any, len(spec.CustomRoutes))
+@@ -177,7 +185,8 @@ func cloneNodeSpec(spec *model.NodeSpec) *model.NodeSpec {
+ 		}
+ 	}
+ 	if spec.CustomRouteRules != nil {
+-		clone.CustomRouteRules = append([]model.CustomRouteRule(nil), spec.CustomRouteRules...)
++		clone.CustomRouteRules = make([]model.CustomRouteRule, len(spec.CustomRouteRules))
++		copy(clone.CustomRouteRules, spec.CustomRouteRules)
+ 	}
+ 	if spec.CertConfig != nil {
+ 		certCopy := *spec.CertConfig
+diff --git a/internal/kernel/singbox/config.go b/internal/kernel/singbox/config.go
+index fe11766..ab411ca 100644
+--- a/internal/kernel/singbox/config.go
++++ b/internal/kernel/singbox/config.go
+@@ -575,8 +575,12 @@ func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
+ 			"name": u.UUID,
+ 			"uuid": u.UUID,
+ 		}
+-		if nc.Flow != "" {
+-			user["flow"] = nc.Flow
++		inboundFlow := strings.TrimSpace(nc.Flow)
++		if inboundFlow == "xtls-rprx-vision-udp443" {
++			inboundFlow = "xtls-rprx-vision"
++		}
++		if inboundFlow != "" {
++			user["flow"] = inboundFlow
+ 		}
+ 		userList = append(userList, user)
+ 	}
+diff --git a/internal/kernel/xray/config.go b/internal/kernel/xray/config.go
+index 1603f7b..b625ebb 100644
+--- a/internal/kernel/xray/config.go
++++ b/internal/kernel/xray/config.go
+@@ -255,15 +255,24 @@ func buildVMess(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TL
+ 	return base
+ }
+ 
++func normalizeVLESSInboundFlow(flow string) string {
++	trimmed := strings.TrimSpace(flow)
++	if trimmed == "xtls-rprx-vision-udp443" {
++		return "xtls-rprx-vision"
++	}
++	return trimmed
++}
++
+ func buildVLESS(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel.TLSCert) M {
++	inboundFlow := normalizeVLESSInboundFlow(nc.Flow)
+ 	clients := make([]M, 0, len(users))
+ 	for _, u := range users {
+ 		client := M{
+ 			"id":    u.UUID,
+ 			"email": userEmail(u.ID),
+ 		}
+-		if nc.Flow != "" {
+-			client["flow"] = nc.Flow
++		if inboundFlow != "" {
++			client["flow"] = inboundFlow
+ 		}
+ 		clients = append(clients, client)
+ 	}
+@@ -424,17 +433,33 @@ func buildHysteria(base M, nc *model.NodeSpec, users []model.UserSpec, tc kernel
+ 		},
+ 	}
+ 
++	var finalMask M
++	if len(nc.FinalMask) > 0 {
++		finalMask = cloneMapShallow(nc.FinalMask)
++		sanitizeEmptyArrays(finalMask)
++	}
+ 	if nc.UpMbps > 0 || nc.DownMbps > 0 {
+-		quicParams := M{}
++		if finalMask == nil {
++			finalMask = M{}
++		}
++		quicParams, _ := finalMask["quicParams"].(M)
++		if quicParams == nil {
++			if existing, ok := finalMask["quicParams"].(map[string]interface{}); ok {
++				quicParams = cloneMapShallow(existing)
++			} else {
++				quicParams = M{}
++			}
++		}
+ 		if nc.UpMbps > 0 {
+ 			quicParams["brutalUp"] = fmt.Sprintf("%d mbps", nc.UpMbps)
+ 		}
+ 		if nc.DownMbps > 0 {
+ 			quicParams["brutalDown"] = fmt.Sprintf("%d mbps", nc.DownMbps)
+ 		}
+-		ss["finalMask"] = M{
+-			"quicParams": quicParams,
+-		}
++		finalMask["quicParams"] = quicParams
++	}
++	if len(finalMask) > 0 {
++		ss["finalmask"] = finalMask
+ 	}
+ 
+ 	if tc.HasCert() {
+@@ -595,9 +620,17 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
+ 		ss["realitySettings"] = buildRealitySettings(nc)
+ 	}
+ 
++	if len(nc.FinalMask) > 0 {
++		fm := cloneMapShallow(nc.FinalMask)
++		sanitizeEmptyArrays(fm)
++		if len(fm) > 0 {
++			ss["finalmask"] = fm
++		}
++	}
++
+ 	// Proxy Protocol
+ 	if nc.GetProxyProtocol() {
+-		sockopt, ok := base["streamSettings"].(M)["sockopt"].(M)
++		sockopt, ok := ss["sockopt"].(M)
+ 		if !ok {
+ 			sockopt = M{}
+ 		}
+@@ -608,6 +641,14 @@ func applyStreamSettings(base M, nc *model.NodeSpec, tc kernel.TLSCert) {
+ 	base["streamSettings"] = ss
+ }
+ 
++func cloneMapShallow(src map[string]interface{}) M {
++	out := make(M, len(src))
++	for k, v := range src {
++		out[k] = v
++	}
++	return out
++}
++
+ func buildRealitySettings(nc *model.NodeSpec) M {
+ 	reality := M{"show": false}
+ 
+@@ -618,6 +659,11 @@ func buildRealitySettings(nc *model.NodeSpec) M {
+ 	if pk, ok := nc.TLSSettings["private_key"]; ok {
+ 		reality["privateKey"] = pk
+ 	}
++	if seed, ok := nc.TLSSettings["mldsa65Seed"]; ok && strings.TrimSpace(fmt.Sprintf("%v", seed)) != "" {
++		reality["mldsa65Seed"] = seed
++	} else if seed, ok := nc.TLSSettings["mldsa65_seed"]; ok && strings.TrimSpace(fmt.Sprintf("%v", seed)) != "" {
++		reality["mldsa65Seed"] = seed
++	}
+ 	if sid, ok := nc.TLSSettings["short_id"]; ok {
+ 		switch v := sid.(type) {
+ 		case string:
+diff --git a/internal/kernel/xray/config_test.go b/internal/kernel/xray/config_test.go
+index cfab5e7..c04da6d 100644
+--- a/internal/kernel/xray/config_test.go
++++ b/internal/kernel/xray/config_test.go
+@@ -572,3 +572,76 @@ func TestExtractECHServerKeys(t *testing.T) {
+ 		})
+ 	}
+ }
++
++func TestBuildVLESS_XrayV26FinalMaskMldsa65AndFlowNormalization(t *testing.T) {
++	rawUniProxy := `{
++		"protocol": "vless",
++		"listen_ip": "0.0.0.0",
++		"server_port": 443,
++		"network": "xhttp",
++		"networkSettings": {
++			"path": "/xhttp-v26",
++			"host": "cdn.example.com",
++			"mode": "packet-up",
++			"extra": {
++				"noGRPCHeader": true,
++				"scMaxEachPostBytes": 1000000
++			}
++		},
++		"finalmask": {
++			"tcp": [{
++				"type": "fragment",
++				"settings": { "packets": "tlshello", "length": "10-20", "interval": "10-20" }
++			}]
++		},
++		"tls": 2,
++		"flow": "xtls-rprx-vision-udp443",
++		"decryption": "none",
++		"tls_settings": {
++			"server_name": "www.microsoft.com",
++			"dest": "www.microsoft.com:443",
++			"private_key": "pk",
++			"short_id": "a1b2c3d4",
++			"mldsa65Seed": "seed_mldsa65_priv"
++		}
++	}`
++
++	var nc panel.NodeConfig
++	if err := json.Unmarshal([]byte(rawUniProxy), &nc); err != nil {
++		t.Fatalf("unmarshal NodeConfig: %v", err)
++	}
++	if len(nc.FinalMask) == 0 {
++		t.Fatalf("expected panel.NodeConfig.FinalMask to be populated")
++	}
++
++	spec := testNodeSpec(&nc)
++	cfg := buildConfig(testKernelCfg, spec, testUsers, kernel.TLSCert{})
++	data, err := json.Marshal(cfg)
++	if err != nil {
++		t.Fatalf("marshal config: %v", err)
++	}
++
++	var parsed map[string]interface{}
++	if err := json.Unmarshal(data, &parsed); err != nil {
++		t.Fatalf("unmarshal config: %v", err)
++	}
++
++	inbounds := parsed["inbounds"].([]interface{})
++	ib := inbounds[0].(map[string]interface{})
++	settings := ib["settings"].(map[string]interface{})
++	clients := settings["clients"].([]interface{})
++	c1 := clients[0].(map[string]interface{})
++	if c1["flow"] != "xtls-rprx-vision" {
++		t.Fatalf("expected normalized inbound flow xtls-rprx-vision, got %v", c1["flow"])
++	}
++
++	ss := ib["streamSettings"].(map[string]interface{})
++	fm, ok := ss["finalmask"].(map[string]interface{})
++	if !ok || fm["tcp"] == nil {
++		t.Fatalf("expected streamSettings.finalmask.tcp to be populated, got %#v", ss["finalmask"])
++	}
++	rs, ok := ss["realitySettings"].(map[string]interface{})
++	if !ok || rs["mldsa65Seed"] != "seed_mldsa65_priv" {
++		t.Fatalf("expected realitySettings.mldsa65Seed = seed_mldsa65_priv, got %#v", rs["mldsa65Seed"])
++	}
++}
+diff --git a/internal/kernel/xray/xray.go b/internal/kernel/xray/xray.go
+index 1a10626..8f02e98 100644
+--- a/internal/kernel/xray/xray.go
++++ b/internal/kernel/xray/xray.go
+@@ -558,8 +558,8 @@ func toMemoryUser(proto string, nc *model.NodeSpec, u model.UserSpec) (*protocol
+ 			ID:         protocol.NewID(id),
+ 			Encryption: "none",
+ 		}
+-		if nc.Flow != "" {
+-			account.Flow = nc.Flow
++		if inboundFlow := normalizeVLESSInboundFlow(nc.Flow); inboundFlow != "" {
++			account.Flow = inboundFlow
+ 		}
+ 		mu.Account = account
+ 
+diff --git a/internal/model/panel.go b/internal/model/panel.go
+index c7d90d3..caa003f 100644
+--- a/internal/model/panel.go
++++ b/internal/model/panel.go
+@@ -92,6 +92,7 @@ func NodeSpecFromPanel(nc *panel.NodeConfig) *NodeSpec {
+ 		ServerPort:          nc.ServerPort,
+ 		Network:             nc.Network,
+ 		NetworkSettings:     cloneAnyMap(nc.NetworkSettings),
++		FinalMask:           cloneAnyMap(nc.FinalMask),
+ 		Routes:              routes,
+ 		KernelType:          nc.KernelType,
+ 		KernelLogLevel:      nc.KernelLogLevel,
+@@ -231,6 +232,7 @@ func (n *NodeSpec) ToPanel() *panel.NodeConfig {
+ 		ServerPort:          n.ServerPort,
+ 		Network:             n.Network,
+ 		NetworkSettings:     cloneAnyMap(n.NetworkSettings),
++		FinalMask:           cloneAnyMap(n.FinalMask),
+ 		Routes:              routes,
+ 		KernelType:          n.KernelType,
+ 		KernelLogLevel:      n.KernelLogLevel,
+diff --git a/internal/model/standalone.go b/internal/model/standalone.go
+index c9d42ff..ad39dc1 100644
+--- a/internal/model/standalone.go
++++ b/internal/model/standalone.go
+@@ -61,6 +61,7 @@ func NodeSpecFromStandalone(cfg *config.Config) *NodeSpec {
+ 		ServerPort:          sc.Node.ServerPort,
+ 		Network:             sc.Node.Network,
+ 		NetworkSettings:     cloneAnyMap(sc.Node.NetworkSettings),
++		FinalMask:           cloneAnyMap(sc.Node.FinalMask),
+ 		Routes:              routes,
+ 		CustomRouteRules:    customRouteRules,
+ 		KernelType:          cfg.Kernel.Type,
+diff --git a/internal/model/types.go b/internal/model/types.go
+index 6b6b9ee..4dba638 100644
+--- a/internal/model/types.go
++++ b/internal/model/types.go
+@@ -8,6 +8,7 @@ type NodeSpec struct {
+ 	ServerPort      int
+ 	Network         string
+ 	NetworkSettings map[string]any
++	FinalMask       map[string]any
+ 	Routes          []RouteRule
+ 
+ 	KernelType       string
+diff --git a/internal/panel/types.go b/internal/panel/types.go
+index 14a5cfd..0f05105 100644
+--- a/internal/panel/types.go
++++ b/internal/panel/types.go
+@@ -90,6 +90,7 @@ type NodeConfig struct {
+ 	ServerPort      int                    `json:"server_port"`
+ 	Network         string                 `json:"network"`
+ 	NetworkSettings map[string]interface{} `json:"networkSettings"`
++	FinalMask       map[string]interface{} `json:"finalmask,omitempty"`
+ 	BaseConfig      BaseConfig             `json:"base_config"`
+ 	Routes          []RouteRule            `json:"routes"`
+ 

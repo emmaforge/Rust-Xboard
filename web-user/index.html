@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Xboard</title>
+    <!-- Login background photo, served as one tiny stylesheet from the
+         backend so the browser starts downloading the image while
+         parsing this HTML — before any JS runs and before the guest
+         config API returns. Render-blocking by design: the endpoint is
+         same-origin, a few dozen bytes, and answered from the settings
+         cache, so the extra wait is one quick round trip; a failed
+         fetch (backend down) fails fast and rendering proceeds. The
+         stylesheet only sets the image — the layout below is inline so
+         the layer is a full-viewport photo from first paint, before
+         any JS/CSS chunk loads. -->
+    <link rel="stylesheet" href="/api/v1/guest/login-background.css" />
+    <style>
+      .login-background { position: fixed; inset: 0; z-index: -1; background-size: cover; background-position: center; background-repeat: no-repeat; }
+    </style>
+  </head>
+  <body class="bg-background text-foreground antialiased selection:bg-brand/20">
+    <!-- Static pre-React login background layer. Exists only so the
+         stylesheet above has an element to match during HTML parse
+         (which is what starts the image download early). The app
+         removes it once React has mounted; LoginShell then owns the
+         background (or the gradient). -->
+    <div id="login-bg-static" class="login-background" aria-hidden="true"></div>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

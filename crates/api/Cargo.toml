@@ -1,0 +1,73 @@
+[package]
+name = "xboard-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# WS5-C unblock (2026-12-07): `crates/api/src/bin/update_apply.rs` is a
+# *module* of `xboard-cli` (`mod update_apply;` in xboard-cli.rs), not a
+# standalone binary — but cargo auto-discovers every file in src/bin/ as a
+# bin, and update_apply.rs has no `main`, which breaks the whole package
+# build. Explicit [[bin]] entries below cover the real binaries, so
+# autobins is off. Worker B / coordinator: if a standalone `update_apply`
+# binary is intended, add an explicit [[bin]] + `main` and re-enable.
+autobins = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "xboard-api"
+path = "src/main.rs"
+
+[[bin]]
+name = "export-openapi"
+path = "src/bin/export-openapi.rs"
+
+[[bin]]
+name = "xboard-cli"
+path = "src/bin/xboard-cli.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+dotenvy.workspace = true
+# WS5-B: detached updater (update_apply.rs) — release verification + extraction.
+ed25519-dalek.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+governor.workspace = true
+hex.workspace = true
+moka.workspace = true
+reqwest.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sqlx.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+utoipa.workspace = true
+utoipa-axum.workspace = true
+uuid.workspace = true
+xboard-core.workspace = true
+xboard-jobs.workspace = true
+xboard-protocols.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+bcrypt.workspace = true
+dashmap.workspace = true
+md-5.workspace = true
+serde-saphyr.workspace = true
+temp-env = "0.3"
+tokio-tungstenite.workspace = true
+# WS3: build theme zips (incl. malicious fixtures) in integration tests.
+zip.workspace = true

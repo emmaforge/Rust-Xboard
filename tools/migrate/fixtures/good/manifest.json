@@ -1,0 +1,686 @@
+{
+  "bundle_format_version": 2,
+  "exported_at": 1799000000,
+  "source_db": "xboard (synthetic fixture)",
+  "exporter": "make_fixtures.py (synthetic)",
+  "panel_tz": "Asia/Shanghai",
+  "kinds": {
+    "settings": {
+      "file": "bundle.json",
+      "count": 4,
+      "sha256": "0541b423fd40f2b8ce5f91a01585ef8e0241c93fbeb7c502af97390835666710",
+      "min_id": null,
+      "max_id": null,
+      "hash_fields": [
+        [
+          "name",
+          "str"
+        ],
+        [
+          "value",
+          "str"
+        ]
+      ],
+      "money_columns": [],
+      "chunk_size": 5000,
+      "chunk_hashes": [
+        {
+          "chunk": 0,
+          "first_id": null,
+          "last_id": null,
+          "rows": 4,
+          "sha256": "e02303ac8626f58d929cc798b060889ad953d88d813f339fc6fdb21f6ad73308"
+        }
+      ]
+    },
+    "server_groups": {
+      "file": "bundle.json",
+      "count": 1,
+      "sha256": "0541b423fd40f2b8ce5f91a01585ef8e0241c93fbeb7c502af97390835666710",
+      "min_id": 1,
+      "max_id": 1,
+      "hash_fields": [
+        [
+          "id",
+          "int"
+        ],
+        [
+          "name",
+          "str"
+        ],
+        [
+          "created_at",
+          "ts"
+        ],
+        [
+          "updated_at",
+          "ts"
+        ]
+      ],
+      "money_columns": [],
+      "chunk_size": 5000,
+      "chunk_hashes": [
+        {
+          "chunk": 0,
+          "first_id": 1,
+          "last_id": 1,
+          "rows": 1,
+          "sha256": "f7d9b04d5a451dbe1cef57445b4c917b03c7f31f3247283ccb54b77c1360addb"
+        }
+      ]
+    },
+    "plans": {
+      "file": "bundle.json",
+      "count": 3,
+      "sha256": "0541b423fd40f2b8ce5f91a01585ef8e0241c93fbeb7c502af97390835666710",
+      "min_id": 0,
+      "max_id": 11,
+      "hash_fields": [
+        [
+          "id",
+          "int"
+        ],
+        [
+          "group_id",
+          "int"
+        ],
+        [
+          "transfer_enable",
+          "int"
+        ],
+        [
+          "name",
+          "str"
+        ],
+        [
+          "prices",
+          "json"
+        ],
+        [
+          "sell",
+          "bool"
+        ],
+        [
+          "speed_limit",
+          "int"
+        ],
+        [
+          "device_limit",
+          "int"
+        ],
+        [
+          "show",
+          "bool"
+        ],
+        [
+          "sort",
+          "int"
+        ],
+        [
+          "renew",
+          "bool"
+        ],
+        [
+          "content",
+          "str"
+        ],
+        [
+          "tags",
+          "json"
+        ],
+        [
+          "reset_traffic_method",
+          "int"
+        ],
+        [
+          "capacity_limit",
+          "int"
+        ],
+        [
+          "created_at",
+          "ts"
+        ],
+        [
+          "updated_at",
+          "ts"
+        ]
+      ],
+      "money_columns": [
+        "prices.monthly",
+        "prices.quarterly",
+        "prices.half_yearly",
+        "prices.yearly",
+        "prices.two_yearly",
+        "prices.three_yearly",
+        "prices.onetime",
+        "prices.reset_traffic"
+      ],
+      "chunk_size": 5000,
+      "chunk_hashes": [
+        {
+          "chunk": 0,
+          "first_id": 0,
+          "last_id": 11,
+          "rows": 3,
+          "sha256": "846f14266027e0e766a82ecf6c7bc9c04aaedec2e36d8ff99acf52a2d8fb3acd"
+        }
+      ]
+    },
+    "servers": {
+      "file": "bundle.json",
+      "count": 2,
+      "sha256": "0541b423fd40f2b8ce5f91a01585ef8e0241c93fbeb7c502af97390835666710",
+      "min_id": 20,
+      "max_id": 21,
+      "hash_fields": [
+        [
+          "id",
+          "int"
+        ],
+        [
+          "type",
+          "str"
+        ],
+        [
+          "code",
+          "str"
+        ],
+        [
+          "parent_id",
+          "int"
+        ],
+        [
+          "machine_id",
+          "int"
+        ],
+        [
+          "group_ids",
+          "json"
+        ],
+        [
+          "route_ids",
+          "json"
+        ],
+        [
+          "name",
+          "str"
+        ],
+        [
+          "rate_bps",
+          "int"
+        ],
+        [
+          "rate_time_enable",
+          "bool"
+        ],
+        [
+          "rate_time_ranges",
+          "json"
+        ],
+        [
+          "transfer_enable",
+          "int"
+        ],
+        [
+          "u",
+          "int"
+        ],
+        [
+          "d",
+          "int"
+        ],
+        [
+          "tags",
+          "json"
+        ],
+        [
+          "excludes",
+          "json"
+        ],
+        [
+          "ips",
+          "json"
+        ],
+        [
+          "host",
+          "str"
+        ],
+        [
+          "port",
+          "str"
+        ],
+        [
+          "server_port",
+          "int"
+        ],
+        [
+          "protocol_settings",
+          "json"
+        ],
+        [
+          "custom_outbounds",
+          "json"
+        ],
+        [
+          "custom_routes",
+          "json"
+        ],
+        [
+          "cert_config",
+          "json"
+        ],
+        [
+          "show",
+          "bool"
+        ],
+        [
+          "enabled",
+          "bool"
+        ],
+        [
+          "sort",
+          "int"
+        ],
+        [
+          "created_at",
+          "ts"
+        ],
+        [
+          "updated_at",
+          "ts"
+        ]
+      ],
+      "money_columns": [],
+      "chunk_size": 5000,
+      "chunk_hashes": [
+        {
+          "chunk": 0,
+          "first_id": 20,
+          "last_id": 21,
+          "rows": 2,
+          "sha256": "e1056cd638aec8d9bc403a77f6fa304ecb7ef59eacae54d3d6057010949931ee"
+        }
+      ]
+    },
+    "users": {
+      "file": "users.jsonl",
+      "count": 3,
+      "sha256": "621b967c674272eec4ddcff9ec4f1d36dc2899ebc2b8f1538d40f924465180a2",
+      "min_id": 100,
+      "max_id": 102,
+      "hash_fields": [
+        [
+          "id",
+          "int"
+        ],
+        [
+          "invite_user_id",
+          "int"
+        ],
+        [
+          "parent_id",
+          "int"
+        ],
+        [
+          "telegram_id",
+          "int"
+        ],
+        [
+          "email",
+          "str"
+        ],
+        [
+          "balance",
+          "int"
+        ],
+        [
+          "commission_balance",
+          "int"
+        ],
+        [
+          "discount",
+          "int"
+        ],
+        [
+          "commission_type",
+          "int"
+        ],
+        [
+          "commission_rate",
+          "int"
+        ],
+        [
+          "commission_auto_check",
+          "bool"
+        ],
+        [
+          "t",
+          "ts"
+        ],
+        [
+          "u",
+          "int"
+        ],
+        [
+          "d",
+          "int"
+        ],
+        [
+          "transfer_enable",
+          "int"
+        ],
+        [
+          "banned",
+          "bool"
+        ],
+        [
+          "is_admin",
+          "bool"
+        ],
+        [
+          "is_staff",
+          "bool"
+        ],
+        [
+          "last_login_ip",
+          "str"
+        ],
+        [
+          "group_id",
+          "int"
+        ],
+        [
+          "plan_id",
+          "int"
+        ],
+        [
+          "speed_limit",
+          "int"
+        ],
+        [
+          "device_limit",
+          "int"
+        ],
+        [
+          "online_count",
+          "int"
+        ],
+        [
+          "last_login_at",
+          "ts"
+        ],
+        [
+          "remind_expire",
+          "bool"
+        ],
+        [
+          "remind_traffic",
+          "bool"
+        ],
+        [
+          "expired_at",
+          "ts"
+        ],
+        [
+          "next_reset_at",
+          "ts"
+        ],
+        [
+          "last_reset_at",
+          "ts"
+        ],
+        [
+          "reset_count",
+          "int"
+        ],
+        [
+          "remarks",
+          "str"
+        ],
+        [
+          "created_at",
+          "ts"
+        ],
+        [
+          "updated_at",
+          "ts"
+        ]
+      ],
+      "money_columns": [
+        "balance",
+        "commission_balance"
+      ],
+      "chunk_size": 5000,
+      "chunk_hashes": [
+        {
+          "chunk": 0,
+          "first_id": 100,
+          "last_id": 102,
+          "rows": 3,
+          "sha256": "a97983bc8abfbf5d5bf29425a63b95c80aa93a948283c74887b6652211db0395"
+        }
+      ]
+    },
+    "orders": {
+      "file": "orders.jsonl",
+      "count": 4,
+      "sha256": "af1f73f401a69e26822d315b7f13cc80b0d1fad6d34c8ae0bb434cd4ad7a25f4",
+      "min_id": 1000,
+      "max_id": 1003,
+      "hash_fields": [
+        [
+          "id",
+          "int"
+        ],
+        [
+          "invite_user_id",
+          "int"
+        ],
+        [
+          "user_id",
+          "int"
+        ],
+        [
+          "plan_id",
+          "int"
+        ],
+        [
+          "coupon_id",
+          "int"
+        ],
+        [
+          "payment_id",
+          "int"
+        ],
+        [
+          "type",
+          "int"
+        ],
+        [
+          "period",
+          "str"
+        ],
+        [
+          "trade_no",
+          "str"
+        ],
+        [
+          "callback_no",
+          "str"
+        ],
+        [
+          "total_amount",
+          "int"
+        ],
+        [
+          "handling_amount",
+          "int"
+        ],
+        [
+          "discount_amount",
+          "int"
+        ],
+        [
+          "surplus_amount",
+          "int"
+        ],
+        [
+          "surplus_credit",
+          "int"
+        ],
+        [
+          "balance_amount",
+          "int"
+        ],
+        [
+          "surplus_order_ids",
+          "json"
+        ],
+        [
+          "status",
+          "int"
+        ],
+        [
+          "commission_status",
+          "int"
+        ],
+        [
+          "commission_balance",
+          "int"
+        ],
+        [
+          "actual_commission_balance",
+          "int"
+        ],
+        [
+          "paid_at",
+          "ts"
+        ],
+        [
+          "created_at",
+          "ts"
+        ],
+        [
+          "updated_at",
+          "ts"
+        ]
+      ],
+      "money_columns": [
+        "total_amount",
+        "handling_amount",
+        "discount_amount",
+        "surplus_amount",
+        "surplus_credit",
+        "balance_amount",
+        "commission_balance",
+        "actual_commission_balance"
+      ],
+      "chunk_size": 5000,
+      "chunk_hashes": [
+        {
+          "chunk": 0,
+          "first_id": 1000,
+          "last_id": 1003,
+          "rows": 4,
+          "sha256": "234cc01a8f8df487ca89a5c378a775253be658f2ca130250ba9365524f5ecad1"
+        }
+      ]
+    },
+    "stat_users": {
+      "file": "stat_users.jsonl",
+      "count": 2,
+      "sha256": "7318a6a30dcc72027287eba29b0fa76877583dd79efc9c4213ece514d21e4d9b",
+      "min_id": 5000,
+      "max_id": 5001,
+      "hash_fields": [
+        [
+          "id",
+          "int"
+        ],
+        [
+          "user_id",
+          "int"
+        ],
+        [
+          "server_rate_bps",
+          "int"
+        ],
+        [
+          "u",
+          "int"
+        ],
+        [
+          "d",
+          "int"
+        ],
+        [
+          "record_type",
+          "str"
+        ],
+        [
+          "record_at",
+          "ts"
+        ],
+        [
+          "created_at",
+          "ts"
+        ],
+        [
+          "updated_at",
+          "ts"
+        ]
+      ],
+      "money_columns": [],
+      "chunk_size": 5000,
+      "chunk_hashes": [
+        {
+          "chunk": 0,
+          "first_id": 5000,
+          "last_id": 5001,
+          "rows": 2,
+          "sha256": "b6095e0c7fed891f09d4024c08c3fae5ddfdbd9615c6bfe197ac9d54217f985c"
+        }
+      ]
+    }
+  },
+  "sentinel_plan": {
+    "id": 0,
+    "name": "已删除套餐"
+  },
+  "orphan_plan_orders": [
+    {
+      "order_id": 1003,
+      "old_plan_id": 7
+    }
+  ],
+  "hidden_plans": [
+    {
+      "id": 11,
+      "name": "Old Unused Plan",
+      "reason": "no active users; hidden, not deleted"
+    }
+  ],
+  "dropped": [
+    {
+      "kind": "plugins",
+      "source_count": 9,
+      "reason": "user decision: plugin rows dropped entirely",
+      "target_expected_count": 0
+    }
+  ],
+  "retention": {
+    "stat_users": "2 months (original reset:log)",
+    "stat_servers": "2 months (original reset:log)",
+    "admin_audit_logs": "3 months (original reset:log)",
+    "mail_logs": "full (original does not prune mail logs)",
+    "server_machine_load_history": "full (original does not prune load history)"
+  },
+  "retention_cutoffs": {
+    "stat_users": 1793816000
+  },
+  "quarantine": {
+    "file": null,
+    "count": 0,
+    "sha256": null
+  }
+}

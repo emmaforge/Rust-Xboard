@@ -1,0 +1,25 @@
+[package]
+name = "xboard-jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+futures-util.workspace = true
+redis.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tokio-cron-scheduler.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+xboard-core.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

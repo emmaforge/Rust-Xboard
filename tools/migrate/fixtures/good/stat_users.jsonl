@@ -1,0 +1,2 @@
+{"id": 5000, "user_id": 100, "server_rate_bps": 10000, "u": 111, "d": 222, "record_type": "d", "record_at": 1799000000, "created_at": 1700000000, "updated_at": 1700000000}
+{"id": 5001, "user_id": 101, "server_rate_bps": 15000, "u": 333, "d": 444, "record_type": "d", "record_at": 1799000000, "created_at": 1700000000, "updated_at": 1700000000}

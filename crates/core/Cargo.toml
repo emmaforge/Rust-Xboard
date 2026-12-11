@@ -1,0 +1,62 @@
+[package]
+name = "xboard-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+argon2.workspace = true
+base64.workspace = true
+bcrypt.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+dashmap.workspace = true
+dotenvy.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+jsonwebtoken.workspace = true
+lettre.workspace = true
+md-5.workspace = true
+moka.workspace = true
+rand.workspace = true
+redis.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+image.workspace = true
+qrcode.workspace = true
+ring.workspace = true
+data-encoding.workspace = true
+rsa.workspace = true
+xdb-parse.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+semver.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+x25519-dalek.workspace = true
+ml-kem.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+# WS5 host path: temp_env serializes env mutation in tests (set_var is
+# unsafe fn in edition 2024 and the workspace forbids unsafe_code).
+# Same crate/version as crates/api (already in Cargo.lock).
+temp-env = "0.3"
+# Audit #25: capture tracing output in the expired-outbox test.
+# Same crate/version as crates/api (already in Cargo.lock).
+tracing-subscriber = { workspace = true }

@@ -1,0 +1,51 @@
+/* Admin login page: clean gradient stage + centered white card.
+   Same structure as the user login pages (LoginShell): brand top-left,
+   controls top-right, centered card, footer at the bottom. The old
+   50/50 split — dark showcase panel, orbit-line SVG art, headline and
+   description — is gone. No photo, no decoration, nothing extra; the
+   gradients are the same clean ones the user login page shows when no
+   background photo is configured (light blue-grey / dark navy). */
+.admin-login-stage {
+  position: relative; isolation: isolate; overflow: hidden; min-height: 100dvh;
+  display: flex; flex-direction: column;
+  color: var(--fg);
+  background: radial-gradient(ellipse at 90% 80%, #08416e 0%, transparent 39%),
+    radial-gradient(ellipse at 32% 65%, #10385b, transparent 58%), #041322;
+}
+:root:not(.dark) .admin-login-stage {
+  background: radial-gradient(ellipse at 25% 64%, #c2e8fa, transparent 63%),
+    linear-gradient(120deg, #f6fbff, #e4f3fc 62%, #d1e8fa);
+}
+
+.admin-login-header { display: flex; align-items: center; justify-content: space-between; padding: clamp(20px, 4vh, 42px) 6.4% 0; }
+.admin-login-brand { display: flex; gap: .55em; align-items: center; font-family: var(--font-display); font-size: clamp(22px, 2.1vw, 36px); font-weight: 720; letter-spacing: -0.025em; }
+.admin-login-brand img { width: 1.5em; height: 1.4em; object-fit: contain; }
+.admin-login-controls { display: flex; align-items: center; gap: .5rem; }
+
+.admin-login-layout { flex: 1; display: flex; justify-content: center; align-items: center; padding: 3vh 6.4%; }
+.admin-login-card { width: 100%; max-width: 26rem; border-radius: 20px; border: 1px solid var(--border); padding: 2rem; background: var(--surface); box-shadow: var(--shadow-elevated); }
+
+/* Footer: extra room below so it never collides with the latency
+   monitor pill the user injects at the bottom center of the page
+   (the pill itself is untouched — it is not page code). */
+.admin-login-footer { text-align: center; color: var(--muted); font-size: .85rem; padding: 2vh 6.4% 3.75rem; flex-shrink: 0; }
+
+/* Icon inputs, same pattern as the user login page: the icon is pinned
+   to the leading edge, the password reveal button to the trailing
+   edge. The wrapper+element selectors beat the Input component's own
+   height/padding classes, so the fields are a uniform 3rem tall. */
+.admin-login-field { position: relative; display: flex; align-items: center; }
+.admin-login-field > svg { position: absolute; inset-inline-start: .9rem; width: 1.15rem; height: 1.15rem; color: var(--muted); pointer-events: none; }
+.admin-login-field input { height: 3rem; padding-inline: 2.7rem; }
+.admin-login-reveal { position: absolute; inset-inline-end: 0; height: 100%; width: 2.7rem; display: grid; place-items: center; color: var(--muted); cursor: pointer; background: none; border: 0; padding: 0; }
+.admin-login-reveal:hover { color: var(--fg); }
+.admin-login-reveal svg { width: 1.1rem; height: 1.1rem; }
+
+.admin-login-stage :focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+
+@media (max-width: 900px) {
+  .admin-login-header { padding: 1.25rem; }
+  .admin-login-layout { padding: 2rem 1rem; }
+  .admin-login-card { padding: 1.5rem; }
+  .admin-login-footer { padding: 2vh 3% 3.75rem; }
+}

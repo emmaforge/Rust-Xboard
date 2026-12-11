@@ -1,0 +1,119 @@
+{
+  "settings": {
+    "site_name": "Test Panel",
+    "server_token": "test-token-123",
+    "enable_registration": true,
+    "max_users": 100
+  },
+  "server_groups": [
+    {
+      "id": 1,
+      "name": "Default",
+      "created_at": 1700000000,
+      "updated_at": 1700000100
+    }
+  ],
+  "plans": [
+    {
+      "id": 10,
+      "group_id": 1,
+      "transfer_enable": 100,
+      "name": "Monthly 100G",
+      "month_price": 1000,
+      "quarter_price": 2800,
+      "year_price": 10000,
+      "show": true,
+      "sell": true,
+      "renew": true,
+      "sort": 1,
+      "content": "Test plan",
+      "tags": [
+        "test"
+      ],
+      "reset_traffic_method": 1,
+      "capacity_limit": null,
+      "created_at": 1700000000,
+      "updated_at": 1700000000
+    },
+    {
+      "id": 11,
+      "group_id": 1,
+      "transfer_enable": 500,
+      "name": "Old Unused Plan",
+      "month_price": 500,
+      "show": false,
+      "sell": false,
+      "renew": true,
+      "sort": 2,
+      "tags": [],
+      "reset_traffic_method": null,
+      "capacity_limit": null,
+      "created_at": 1700000000,
+      "updated_at": 1700000000
+    },
+    {
+      "id": 0,
+      "group_id": 1,
+      "transfer_enable": 10,
+      "name": "已删除套餐",
+      "month_price": 0,
+      "show": false,
+      "sell": false,
+      "renew": false,
+      "sort": 99,
+      "tags": [],
+      "reset_traffic_method": null,
+      "capacity_limit": 0,
+      "created_at": 1700000000,
+      "updated_at": 1700000000
+    }
+  ],
+  "servers": [
+    {
+      "id": 20,
+      "type": "shadowsocks",
+      "code": "ss-01",
+      "parent_id": null,
+      "machine_id": null,
+      "group_ids": [
+        1
+      ],
+      "route_ids": [],
+      "name": "Test Node",
+      "rate": "1.5",
+      "host": "1.2.3.4",
+      "port": "443",
+      "server_port": 443,
+      "protocol_settings": {
+        "method": "aes-256-gcm"
+      },
+      "show": true,
+      "enabled": true,
+      "sort": 1,
+      "created_at": 1700000000,
+      "updated_at": 1700000000
+    },
+    {
+      "id": 21,
+      "type": "vless",
+      "code": "vless-01",
+      "parent_id": null,
+      "machine_id": null,
+      "group_ids": [
+        1
+      ],
+      "route_ids": [],
+      "name": "Disabled Node",
+      "rate_bps": 10000,
+      "host": "5.6.7.8",
+      "port": 443,
+      "server_port": 443,
+      "protocol_settings": {},
+      "show": true,
+      "enabled": false,
+      "sort": 2,
+      "created_at": 1700000000,
+      "updated_at": 1700000000
+    }
+  ]
+}

@@ -1,0 +1,62 @@
+# xboard-rust — Caddy reverse-proxy example (host deployment).
+#
+# Copy to /etc/caddy/Caddyfile (or `import` it) and replace
+# panel.example.com with your domain, then `systemctl reload caddy`.
+#
+# NO path splitting is needed: the API serves everything on one port —
+# /api/* (JSON API), /{secure_path}/* (admin SPA), /theme/* (theme
+# assets), /{subscribe_path}/{token} (short subscriptions), /ws and
+# /api/v2/server/ws (node WebSockets), and / (user SPA) — all from the
+# single Axum fallback handler (crates/api/src/spa.rs). A plain
+# reverse_proxy passing the full path through is exactly right; do NOT
+# add handle_path for /api or strip any prefix.
+#
+# Caddy handles WebSocket upgrades automatically and sets
+# X-Forwarded-For / X-Forwarded-Proto for the backend. The API only
+# trusts those headers from TRUSTED_PROXIES in /opt/xboard-rust/.env —
+# a same-host Caddy is trusted by default (loopback, `127.0.0.0/8` +
+# `::1/128`, since R-M1); the explicit `127.0.0.1/32` in
+# deploy/host/env.example states the same thing and may be omitted.
+#
+# Cloudflare in front (SubscriptionGuard real-IP): `CF-Connecting-IP`
+# is honoured ONLY when the TCP peer is in `CLOUDFLARE_TRUSTED_PROXIES`
+# (default empty = never honoured, R2-M1) — a loopback-trusted Caddy
+# passes the header through untouched, so trusting it from any
+# `TRUSTED_PROXIES` peer would let any client forge its own "real IP"
+# and bypass every per-IP rate limit. R3-M1: in this deployment the TCP
+# peer is Caddy itself (loopback), NEVER a Cloudflare edge node, so the
+# CF header is unreachable here by design — do NOT fill
+# `CLOUDFLARE_TRUSTED_PROXIES` and do NOT remove the strip below.
+# Instead, list Cloudflare's published edge ranges in
+# `TRUSTED_PROXIES`: Cloudflare writes the real client IP into
+# X-Forwarded-For and Caddy appends the edge IP, so the API's
+# right-to-left XFF walk skips the trusted edge hop and returns the
+# real client. `CLOUDFLARE_TRUSTED_PROXIES` only applies when the API
+# directly faces Cloudflare with no reverse proxy (and the ranges must
+# then be in `TRUSTED_PROXIES` too).
+#
+# No request-body limit is set: Caddy imposes no default max body size on
+# reverse_proxy, so the 10 MiB theme-upload cap (MAX_THEME_ARCHIVE_BYTES
+# in crates/core/src/services/theme.rs) is enforced by the app itself.
+
+panel.example.com {
+	# Automatic HTTPS (Caddy manages the certificate). If TLS is
+	# terminated elsewhere, use `http://panel.example.com` instead.
+	reverse_proxy 127.0.0.1:7001 {
+		# R2-M1 / R3-M1: strip any client-supplied `CF-Connecting-IP`
+		# before it reaches the API. Caddy passes request headers
+		# through untouched, so without this strip any client could
+		# forge its own "real IP". Keep this strip in the standard
+		# deployment: the API's peer here is Caddy (loopback), never a
+		# Cloudflare edge node, so the header is unreachable anyway —
+		# real-IP attribution behind Cloudflare comes from the XFF
+		# walk with the edge ranges in `TRUSTED_PROXIES` (see the
+		# header comment), not from this header.
+		header_up -CF-Connecting-IP
+	}
+
+	# Optional: access log for the panel vhost.
+	# log {
+	# 	output file /var/log/caddy/xboard-rust.log
+	# }
+}

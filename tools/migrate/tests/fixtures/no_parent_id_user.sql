@@ -1,0 +1,47 @@
+-- Synthetic fixture: v2_user WITHOUT parent_id / commission_auto_check
+-- columns (schema drift: an older live panel). Standalone dump.
+
+CREATE TABLE `v2_user` (
+  `id` int NOT NULL AUTO_INCREMENT,
+  `invite_user_id` int DEFAULT NULL,
+  `telegram_id` bigint DEFAULT NULL,
+  `email` varchar(64) NOT NULL,
+  `password` varchar(64) NOT NULL,
+  `password_algo` char(10) DEFAULT NULL,
+  `password_salt` char(10) DEFAULT NULL,
+  `balance` int NOT NULL DEFAULT '0',
+  `discount` int DEFAULT NULL,
+  `commission_type` tinyint NOT NULL DEFAULT '0',
+  `commission_rate` int DEFAULT NULL,
+  `commission_balance` int NOT NULL DEFAULT '0',
+  `t` int NOT NULL DEFAULT '0',
+  `u` bigint NOT NULL DEFAULT '0',
+  `d` bigint NOT NULL DEFAULT '0',
+  `transfer_enable` bigint NOT NULL DEFAULT '0',
+  `banned` tinyint(1) NOT NULL DEFAULT '0',
+  `is_admin` tinyint(1) NOT NULL DEFAULT '0',
+  `is_staff` tinyint(1) NOT NULL DEFAULT '0',
+  `last_login_at` int DEFAULT NULL,
+  `last_login_ip` int DEFAULT NULL,
+  `uuid` varchar(36) NOT NULL,
+  `group_id` int DEFAULT NULL,
+  `plan_id` int DEFAULT NULL,
+  `speed_limit` int DEFAULT NULL,
+  `device_limit` int DEFAULT NULL,
+  `online_count` int DEFAULT NULL,
+  `last_online_at` timestamp NULL DEFAULT NULL,
+  `remind_expire` tinyint(1) DEFAULT '1',
+  `remind_traffic` tinyint(1) DEFAULT '1',
+  `token` char(32) NOT NULL,
+  `expired_at` bigint DEFAULT '0',
+  `next_reset_at` int DEFAULT NULL,
+  `last_reset_at` int DEFAULT NULL,
+  `reset_count` int NOT NULL DEFAULT '0',
+  `remarks` text,
+  `created_at` int NOT NULL,
+  `updated_at` int NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO `v2_user` (`id`, `invite_user_id`, `telegram_id`, `email`, `password`, `password_algo`, `password_salt`, `balance`, `discount`, `commission_type`, `commission_rate`, `commission_balance`, `t`, `u`, `d`, `transfer_enable`, `banned`, `is_admin`, `is_staff`, `last_login_at`, `last_login_ip`, `uuid`, `group_id`, `plan_id`, `speed_limit`, `device_limit`, `online_count`, `last_online_at`, `remind_expire`, `remind_traffic`, `token`, `expired_at`, `next_reset_at`, `last_reset_at`, `reset_count`, `remarks`, `created_at`, `updated_at`) VALUES
+(10,NULL,NULL,'solo@example.com','5d41402abc4b2a76b9719d911017c592','md5',NULL,0,NULL,0,0,0,0,0,0,0,0,0,0,NULL,NULL,'11111111-1111-4111-8111-111111111111',NULL,NULL,NULL,NULL,NULL,NULL,1,1,'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4',0,NULL,NULL,0,NULL,1700000000,1700000000);

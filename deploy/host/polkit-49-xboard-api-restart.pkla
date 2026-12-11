@@ -1,0 +1,28 @@
+# polkit local authority file: let the xboard user manage systemd units.
+#
+# Fallback for polkit < 0.106 (Debian 12, Ubuntu 22.04), where .rules files
+# are ignored. Prefer the .rules file shipped next to this one on polkit
+# >= 0.106: the .pkla format CANNOT scope by unit or verb, so this grants
+# org.freedesktop.systemd1.manage-units broadly (any unit, any verb).
+# That is wider than intended — it is the price of old polkit. Upgrade
+# polkit, or accept the scope consciously; do not install this file on a
+# host that already supports .rules.
+#
+# Why this exists: the self-update detached updater
+# (crates/api/src/bin/update_apply.rs, RestartStrategy::Systemd) runs bare
+# `systemctl stop <unit>` / `systemctl restart <unit>` as the xboard user.
+# Without authorization, systemd denies it and every self-update apply
+# fails at the restart step.
+#
+# Install:
+#   install -m 0644 polkit-49-xboard-api-restart.pkla \
+#     /etc/polkit-1/localauthority/50-local.d/49-xboard-api-restart.pkla
+# No daemon reload needed. deploy/host/install.sh does this only when
+# `pkaction --version` < 0.106 and the localauthority dir exists.
+
+[xboard-api restart]
+Identity=unix-user:xboard
+Action=org.freedesktop.systemd1.manage-units
+ResultAny=yes
+ResultInactive=yes
+ResultActive=yes

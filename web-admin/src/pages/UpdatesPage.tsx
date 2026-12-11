@@ -1,0 +1,394 @@
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  AlertTriangle,
+  Download,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+} from 'lucide-react';
+import { useState } from 'react';
+import {
+  ApiRequestError,
+  adminPathParams,
+  apiClient,
+  unwrapEnvelope,
+  type Schemas,
+} from '@/api/client';
+import { Button } from '@/components/ui/button';
+import { useToast } from '@/providers/toast';
+import { t } from '@/i18n';
+
+type UpdateInfo = Schemas['UpdateInfo'];
+type UpdateStatus = Schemas['UpdateStatusResponse'];
+
+const ACTIVE_STATES: ReadonlySet<string> = new Set([
+  'checking',
+  'downloading',
+  'verifying',
+  'staged',
+  'applying',
+]);
+
+// States where something is actually in flight and the status can change.
+// R-L28: 'staged' is NOT here — a staged release sits idle until the admin
+// applies or rolls it back, so polling every 2 s while merely staged burns
+// requests forever for a status that cannot change on its own.
+const POLLING_STATES: ReadonlySet<string> = new Set([
+  'checking',
+  'downloading',
+  'verifying',
+  'applying',
+]);
+
+function stateLabel(state: string): string {
+  switch (state) {
+    case 'idle':
+      return t('updates.k001');
+    case 'checking':
+      return t('updates.k002');
+    case 'downloading':
+      return t('updates.k003');
+    case 'verifying':
+      return t('updates.k004');
+    case 'staged':
+      return t('updates.k005');
+    case 'applying':
+      return t('updates.k006');
+    case 'applied':
+      return t('orders.k004');
+    case 'failed':
+      return t('updates.k007');
+    case 'rolled_back':
+      return t('updates.k008');
+    default:
+      return state;
+  }
+}
+
+function errorMessage(err: unknown, fallback: string): string {
+  return err instanceof ApiRequestError ? err.message : fallback;
+}
+
+export function UpdatesPage() {
+  const toast = useToast();
+  const queryClient = useQueryClient();
+  const [confirmUpdate, setConfirmUpdate] = useState(false);
+  const [confirmRollback, setConfirmRollback] = useState(false);
+
+  const checkQuery = useQuery({
+    queryKey: ['admin', 'updates', 'check'],
+    queryFn: async () =>
+      unwrapEnvelope(
+        await apiClient.GET('/api/v2/{secure_path}/update/check', {
+          params: { path: adminPathParams() },
+        }),
+      ),
+  });
+
+  const statusQuery = useQuery({
+    queryKey: ['admin', 'updates', 'status'],
+    queryFn: async () =>
+      unwrapEnvelope(
+        await apiClient.GET('/api/v2/{secure_path}/update/status', {
+          params: { path: adminPathParams() },
+        }),
+      ),
+    // Live polling while an update (or rollback) is running. Stops once
+    // the release is merely staged — nothing changes until the admin acts.
+    refetchInterval: (query) => {
+      const state = query.state.data?.state;
+      return state !== undefined && POLLING_STATES.has(state) ? 2000 : false;
+    },
+  });
+
+  const invalidate = () => {
+    void queryClient.invalidateQueries({ queryKey: ['admin', 'updates'] });
+  };
+
+  const executeMutation = useMutation({
+    mutationFn: async (tag?: string) =>
+      unwrapEnvelope(
+        await apiClient.POST('/api/v2/{secure_path}/update/execute', {
+          params: { path: adminPathParams() },
+          body: tag ? { tag } : {},
+        }),
+      ),
+    onSuccess: (result) => {
+      toast.success(t('updates.k022', { v0: result.tag ?? t('updates.k009') }));
+      setConfirmUpdate(false);
+      invalidate();
+    },
+    onError: (err) => {
+      toast.error(errorMessage(err, t('updates.k010')));
+      setConfirmUpdate(false);
+    },
+  });
+
+  const rollbackMutation = useMutation({
+    mutationFn: async () =>
+      unwrapEnvelope(
+        await apiClient.POST('/api/v2/{secure_path}/update/rollback', {
+          params: { path: adminPathParams() },
+        }),
+      ),
+    onSuccess: (result) => {
+      toast.success(t('updates.k023', { v0: result.tag ?? t('updates.k011') }));
+      setConfirmRollback(false);
+      invalidate();
+    },
+    onError: (err) => {
+      toast.error(errorMessage(err, t('updates.k012')));
+      setConfirmRollback(false);
+    },
+  });
+
+  const info: UpdateInfo | undefined = checkQuery.data;
+  const status: UpdateStatus | undefined = statusQuery.data;
+  const isActive =
+    status !== undefined && ACTIVE_STATES.has(status.state as string);
+  const canUpdate =
+    info?.configured === true &&
+    info.update_available === true &&
+    !isActive &&
+    !executeMutation.isPending;
+  const canRollback =
+    (status?.backup_path !== null &&
+      status?.backup_path !== undefined &&
+      status.backup_path !== '') ||
+    status?.state === 'applied' ||
+    status?.state === 'failed';
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold">{t('updates.k013')}</h1>
+          <p className="mt-1 text-sm text-muted">
+            {t('updates.k049')}
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={checkQuery.isFetching}
+          onClick={() => void checkQuery.refetch()}
+        >
+          <RefreshCw className="h-4 w-4" />
+          {checkQuery.isFetching ? t('updates.k014') : t('updates.k015')}
+        </Button>
+      </div>
+
+      {checkQuery.isPending ? (
+        <p className="text-sm text-muted">{t('themes.k011')}</p>
+      ) : checkQuery.isError ? (
+        <p className="text-sm text-danger">
+          {t('updates.k048', { v0: errorMessage(checkQuery.error, t('updates.k016')) })}
+        </p>
+      ) : info ? (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-border bg-surface p-4">
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
+              <span>
+                {t('updates.k047')}<span className="font-medium">{info.current_version}</span>
+              </span>
+              {info.configured ? (
+                <span>
+                  {t('updates.k046')}
+                  <span className="font-medium">{info.channel ?? '—'}</span>
+                </span>
+              ) : (
+                <span className="text-warning">
+                  {t('updates.k045')}
+                </span>
+              )}
+              {info.signing_configured ? (
+                <span className="inline-flex items-center gap-1 text-success">
+                  <ShieldCheck className="h-4 w-4" />
+                  {t('updates.k044')}
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-warning">
+                  <AlertTriangle className="h-4 w-4" />
+                  {t('updates.k043')}
+                </span>
+              )}
+              {info.from_cache && (
+                <span className="text-muted">{t('updates.k017')}</span>
+              )}
+              {info.check_error && (
+                <span className="text-warning">{t('updates.k042', { v0: info.check_error })}</span>
+              )}
+            </div>
+
+            {info.latest_version ? (
+              <div className="mt-4 space-y-2 border-t border-border pt-4">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm">
+                    {t('updates.k041')}
+                    <span className="font-medium">{info.latest_version}</span>
+                  </span>
+                  {info.prerelease && (
+                    <span className="rounded bg-warning/10 px-2 py-0.5 text-xs text-warning">
+                      {t('updates.k040')}
+                    </span>
+                  )}
+                  {info.update_available ? (
+                    <span className="rounded bg-success/10 px-2 py-0.5 text-xs text-success">
+                      {t('updates.k039')}
+                    </span>
+                  ) : (
+                    <span className="rounded bg-subtle px-2 py-0.5 text-xs text-secondary">
+                      {t('updates.k038')}
+                    </span>
+                  )}
+                  {info.release_url && (
+                    <a
+                      className="text-xs text-brand underline"
+                      href={info.release_url}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      {t('updates.k037')}
+                    </a>
+                  )}
+                </div>
+                {info.asset_name && (
+                  <p className="text-xs text-muted">
+                    {t('updates.k036', { v0: info.asset_name })}
+                  </p>
+                )}
+                {info.release_notes && (
+                  <p className="whitespace-pre-wrap break-words text-sm text-secondary">
+                    {info.release_notes}
+                  </p>
+                )}
+                {info.published_at && (
+                  <p className="text-xs text-muted">
+                    {t('updates.k035', { v0: info.published_at })}
+                  </p>
+                )}
+              </div>
+            ) : (
+              <p className="mt-4 border-t border-border pt-4 text-sm text-muted">
+                {t('updates.k034')}
+              </p>
+            )}
+
+            <div className="mt-4 flex flex-wrap gap-2">
+              {confirmUpdate ? (
+                <>
+                  <Button
+                    type="button"
+                    disabled={!canUpdate}
+                    onClick={() =>
+                      executeMutation.mutate(info.latest_version ?? undefined)
+                    }
+                  >
+                    <Download className="h-4 w-4" />
+                    {executeMutation.isPending
+                      ? t('updates.k018')
+                      : t('updates.k019')}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setConfirmUpdate(false)}
+                  >
+                    {t('users.k091')}
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  type="button"
+                  disabled={!canUpdate}
+                  onClick={() => setConfirmUpdate(true)}
+                >
+                  <Download className="h-4 w-4" />
+                  {t('updates.k033', { v0: info.latest_version ?? t('updates.k009') })}
+                </Button>
+              )}
+              {confirmRollback ? (
+                <>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={!canRollback || rollbackMutation.isPending || isActive}
+                    onClick={() => rollbackMutation.mutate()}
+                  >
+                    <RotateCcw className="h-4 w-4" />
+                    {rollbackMutation.isPending ? t('updates.k018') : t('updates.k020')}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setConfirmRollback(false)}
+                  >
+                    {t('users.k091')}
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={!canRollback || rollbackMutation.isPending || isActive}
+                  onClick={() => setConfirmRollback(true)}
+                >
+                  <RotateCcw className="h-4 w-4" />
+                  {t('updates.k032')}
+                </Button>
+              )}
+            </div>
+            {!info.configured && (
+              <p className="mt-3 text-xs text-muted">
+                {t('updates.k031')}
+              </p>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-border bg-surface p-4">
+            <h2 className="font-medium">
+              {t('updates.k050')}
+              {isActive && (
+                <span className="ml-2 text-xs text-muted">{t('updates.k021')}</span>
+              )}
+            </h2>
+            {statusQuery.isPending ? (
+              <p className="mt-2 text-sm text-muted">{t('themes.k011')}</p>
+            ) : statusQuery.isError ? (
+              <p className="mt-2 text-sm text-danger">
+                {t('updates.k030', { v0: errorMessage(statusQuery.error, t('updates.k016')) })}
+              </p>
+            ) : status ? (
+              <div className="mt-2 space-y-1.5 text-sm">
+                <p>
+                  {t('updates.k029')}<span className="font-medium">{stateLabel(status.state)}</span>
+                  {status.target_version && (
+                    <span className="text-secondary">
+                      {t('updates.k028', { v0: status.target_version })}
+                    </span>
+                  )}
+                </p>
+                {status.progress && <p>{t('updates.k027', { v0: status.progress })}</p>}
+                {status.backup_path && (
+                  <p className="break-all">{t('updates.k026', { v0: status.backup_path })}</p>
+                )}
+                {status.updated_at && <p>{t('updates.k025', { v0: status.updated_at })}</p>}
+                {status.error && (
+                  <div className="mt-3 rounded-lg border border-danger/40 bg-danger/5 p-3">
+                    <p className="flex items-center gap-1.5 font-medium text-danger">
+                      <AlertTriangle className="h-4 w-4" />
+                      {t('updates.k024')}
+                    </p>
+                    <p className="mt-1 whitespace-pre-wrap break-words text-sm text-secondary">
+                      {status.error}
+                    </p>
+                  </div>
+                )}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

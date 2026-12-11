@@ -1,0 +1,1101 @@
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use tokio::net::lookup_host;
+use url::Url;
+
+use crate::error::{AppError, AppResult};
+
+// =============================================================================
+// 1. JWT Secret Validation (`C1`)
+// =============================================================================
+
+const FORBIDDEN_JWT_SECRETS: &[&str] = &[
+    "please-change-this-32-byte-jwt-secret-key",
+    "replace-with-random-secret-at-least-32-chars",
+    "change-me-please-at-least-32-bytes-long",
+    "0123456789abcdef0123456789abcdef",
+    "secret",
+    "changeme",
+    "xboard_secure_password",
+];
+
+/// Validates that `JWT_SECRET` is at least 32 bytes long, not a known placeholder,
+/// and contains sufficient byte diversity (`>= 8` distinct byte values).
+pub fn validate_jwt_secret_strength(secret: &str) -> Result<(), String> {
+    let trimmed = secret.trim();
+    if trimmed.len() < 32 {
+        return Err("JWT_SECRET must be at least 32 bytes long".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if FORBIDDEN_JWT_SECRETS.contains(&lower.as_str())
+        || lower.starts_with("please-change")
+        || lower.starts_with("please_change")
+        || lower.starts_with("replace-with")
+        || lower.starts_with("replace_with")
+        || lower.contains("change-me")
+        || lower.contains("change_me")
+        || lower.contains("changeme")
+        || lower.contains("replace-me")
+        || lower.contains("replace_me")
+    {
+        return Err("JWT_SECRET uses an insecure placeholder value; generate a random secret (e.g. `openssl rand -hex 32`)".to_string());
+    }
+    let distinct: HashSet<u8> = trimmed.bytes().collect();
+    if distinct.len() < 8 {
+        return Err(
+            "JWT_SECRET has insufficient entropy (fewer than 8 distinct byte values)".to_string(),
+        );
+    }
+    Ok(())
+}
+
+// =============================================================================
+// 2. Trusted Proxy CIDR & Real Client IP Extraction (`H3`)
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpCidr {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl IpCidr {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (ip_str, prefix_opt) = match trimmed.split_once('/') {
+            Some((ip_part, pfx_part)) => {
+                (ip_part.trim(), Some(pfx_part.trim().parse::<u8>().ok()?))
+            }
+            None => (trimmed, None),
+        };
+        match ip_str.parse::<IpAddr>().ok()? {
+            IpAddr::V4(v4) => {
+                let prefix = prefix_opt.unwrap_or(32);
+                if prefix > 32 {
+                    return None;
+                }
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                Some(Self::V4 {
+                    network: u32::from(v4) & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let prefix = prefix_opt.unwrap_or(128);
+                if prefix > 128 {
+                    return None;
+                }
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                Some(Self::V6 {
+                    network: u128::from(v6) & mask,
+                    mask,
+                })
+            }
+        }
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let canonical = match ip {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => IpAddr::V4(v4),
+                None => IpAddr::V6(v6),
+            },
+            other => other,
+        };
+        match (*self, canonical) {
+            (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
+            (Self::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
+            _ => false,
+        }
+    }
+}
+
+pub fn parse_trusted_proxy_cidrs(raw_csv: &str) -> Vec<IpCidr> {
+    raw_csv.split(',').filter_map(IpCidr::parse).collect()
+}
+
+pub fn is_trusted_proxy(ip: IpAddr, trusted_proxies: &[IpCidr]) -> bool {
+    trusted_proxies.iter().any(|cidr| cidr.contains(ip))
+}
+
+/// Resolves the authentic client IP:
+/// - If `peer_ip` is NOT in `trusted_proxies` (including when `trusted_proxies` is empty),
+///   `X-Forwarded-For` and `X-Real-IP` are strictly ignored!
+/// - When `peer_ip` IS a trusted proxy, walks `X-Forwarded-For` right-to-left and returns
+///   the rightmost valid IP that is NOT in `trusted_proxies`, falling back to `X-Real-IP` or `peer_ip`.
+pub fn resolve_trusted_client_ip(
+    peer_ip: Option<IpAddr>,
+    xff_header: Option<&str>,
+    x_real_ip_header: Option<&str>,
+    trusted_proxies: &[IpCidr],
+) -> Option<String> {
+    let peer = peer_ip?;
+    if !is_trusted_proxy(peer, trusted_proxies) {
+        return Some(peer.to_string());
+    }
+
+    if let Some(xff) = xff_header {
+        let hops: Vec<IpAddr> = xff
+            .split(',')
+            .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+            .collect();
+        for hop in hops.iter().rev() {
+            if !is_trusted_proxy(*hop, trusted_proxies) {
+                return Some(hop.to_string());
+            }
+        }
+        if let Some(first) = hops.first() {
+            return Some(first.to_string());
+        }
+    }
+
+    if let Some(real_ip) = x_real_ip_header
+        .map(str::trim)
+        .and_then(|s| s.parse::<IpAddr>().ok())
+    {
+        return Some(real_ip.to_string());
+    }
+
+    Some(peer.to_string())
+}
+
+/// Resolves the real client IP for subscription fetches behind Cloudflare
+/// (SubscriptionGuard port).
+///
+/// Priority: `CF-Connecting-IP` -> `X-Forwarded-For` -> `X-Real-IP` ->
+/// direct peer.
+///
+/// Trust is split in two on purpose (R2-M1):
+/// - `CF-Connecting-IP` is honoured ONLY when the TCP peer is in
+///   `cloudflare_proxies` — the operator's explicit Cloudflare edge
+///   ranges (`CLOUDFLARE_TRUSTED_PROXIES`, default empty = never
+///   honoured). A same-host reverse proxy (loopback, trusted by default
+///   for XFF/XFP) passes this header through untouched, so a trusted
+///   loopback peer is NOT proof the request came through Cloudflare —
+///   honouring it from any `trusted_proxies` peer let any client forge
+///   an arbitrary client IP and bypass every per-IP rate limit.
+/// - `X-Forwarded-For` / `X-Real-IP` are honoured only when the TCP peer
+///   is in `trusted_proxies`, as before: Caddy overwrites `X-Real-IP`
+///   and appends the real peer to `X-Forwarded-For`, so a forged value
+///   there is walked past by the right-to-left walk in
+///   [`resolve_trusted_client_ip`].
+///
+/// R3-M1 — which variable to fill depends on the topology, because the
+/// API only ever sees its TCP peer:
+/// - Standard deployment (`client -> Cloudflare -> Caddy/nginx on this
+///   host -> API`): the peer is loopback, NEVER a Cloudflare edge node,
+///   so `CLOUDFLARE_TRUSTED_PROXIES` can never match and the CF header
+///   is unreachable here by design. The correct setup is to list the
+///   Cloudflare edge ranges in `TRUSTED_PROXIES` (alongside loopback)
+///   and KEEP the proxy's `CF-Connecting-IP` strip: Cloudflare writes
+///   the real client IP into `X-Forwarded-For` and the proxy appends
+///   the edge IP, so the right-to-left walk skips the trusted edge hop
+///   and returns the real client. Filling only
+///   `CLOUDFLARE_TRUSTED_PROXIES` (and removing the strip) does NOT
+///   work in this topology — the walk then stops at the untrusted edge
+///   hop and every Cloudflare user is attributed to one edge IP.
+/// - API directly facing Cloudflare (no reverse proxy, the TCP peer IS
+///   an edge node): only here does `CLOUDFLARE_TRUSTED_PROXIES` apply,
+///   and the edge ranges must be listed in `TRUSTED_PROXIES` too —
+///   the function returns the peer itself before looking at any header
+///   when the peer is not in `trusted_proxies`.
+///
+/// A direct client can send any header it likes, so an untrusted peer
+/// always resolves to itself. Deployments behind Cloudflare must list
+/// the Cloudflare edge ranges in `CLOUDFLARE_TRUSTED_PROXIES` (env,
+/// comma-separated CIDRs); on the staging host the only trusted proxy
+/// is the local Caddy (`127.0.0.1/32`), so a `CF-Connecting-IP` header
+/// arriving from anywhere else is ignored.
+///
+/// Deviation from the literal "XFF first" wording: the `X-Forwarded-For`
+/// leg reuses the audited right-to-left walk in
+/// [`resolve_trusted_client_ip`] instead of blindly taking the first entry.
+/// Taking the first entry is spoofable by any client that prepends a fake
+/// address; the right-to-left walk returns the same real client whenever
+/// the proxy chain is trusted (every hop after the client is a trusted
+/// proxy), and falls back to the first entry when the whole chain is
+/// trusted. A proxy in front of the user (the user's own words: "显示代理
+/// IP 就可以") is reported as-is — no attempt is made to see past it.
+pub fn resolve_subscribe_client_ip(
+    peer_ip: Option<IpAddr>,
+    cf_connecting_ip: Option<&str>,
+    xff_header: Option<&str>,
+    x_real_ip_header: Option<&str>,
+    trusted_proxies: &[IpCidr],
+    cloudflare_proxies: &[IpCidr],
+) -> Option<String> {
+    let peer = peer_ip?;
+    if !is_trusted_proxy(peer, trusted_proxies) {
+        return Some(peer.to_string());
+    }
+    // R2-M1: `CF-Connecting-IP` is a Cloudflare-set header, not a
+    // generic proxy header — it is only meaningful when the TCP peer
+    // is a Cloudflare edge node. A loopback-trusted Caddy passes the
+    // header through verbatim, so trusting it here would let any
+    // client dictate its own "real IP".
+    if is_trusted_proxy(peer, cloudflare_proxies)
+        && let Some(cf) = cf_connecting_ip
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<IpAddr>().ok())
+    {
+        return Some(cf.to_string());
+    }
+    resolve_trusted_client_ip(peer_ip, xff_header, x_real_ip_header, trusted_proxies)
+}
+
+/// Resolves `"http"` or `"https"` scheme, trusting `X-Forwarded-Proto` ONLY when `peer_ip` is in `trusted_proxies`.
+pub fn resolve_trusted_scheme(
+    peer_ip: Option<IpAddr>,
+    xfp_header: Option<&str>,
+    trusted_proxies: &[IpCidr],
+) -> &'static str {
+    if let Some(peer) = peer_ip
+        && is_trusted_proxy(peer, trusted_proxies)
+        && let Some(raw_proto) = xfp_header
+        && let Some(first) = raw_proto.split(',').next()
+    {
+        match first.trim().to_ascii_lowercase().as_str() {
+            "https" => return "https",
+            "http" => return "http",
+            _ => {}
+        }
+    }
+    "http"
+}
+
+// =============================================================================
+// 3. Outbound SSRF & Public URL Validation (`H10`)
+// =============================================================================
+
+pub fn is_forbidden_ssrf_v4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    v4.is_unspecified()          // 0.0.0.0/8
+        || octets[0] == 0
+        || v4.is_loopback()      // 127.0.0.0/8
+        || v4.is_private()       // 10/8, 172.16/12, 192.168/16
+        || v4.is_link_local()    // 169.254.0.0/16 (AWS/GCP/Azure metadata 169.254.169.254)
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_multicast()
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19)) // 198.18.0.0/15 benchmark
+        || octets[0] >= 240 // Reserved class E
+}
+
+pub fn is_forbidden_ssrf_v6(v6: Ipv6Addr) -> bool {
+    if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+        return is_forbidden_ssrf_v4(mapped_v4);
+    }
+    let segs = v6.segments();
+    v6.is_unspecified()                       // ::
+        || v6.is_loopback()                   // ::1
+        || v6.is_multicast()                  // ff00::/8
+        || (segs[0] & 0xfe00) == 0xfc00       // fc00::/7 Unique Local
+        || (segs[0] & 0xffc0) == 0xfe80       // fe80::/10 Link-Local
+        || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 Documentation
+}
+
+pub fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ssrf_v4(v4),
+        IpAddr::V6(v6) => is_forbidden_ssrf_v6(v6),
+    }
+}
+
+/// Validates a URL's scheme (`http`/`https`), rejects embedded credentials,
+/// and blocks loopback/private/link-local/metadata hostnames & IP literals.
+pub fn validate_public_http_url(raw: &str, allow_http: bool) -> AppResult<Url> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed).map_err(|_| AppError::validation("URL 格式不合法"))?;
+
+    match parsed.scheme() {
+        "https" => {}
+        "http" if allow_http => {}
+        _ => {
+            return Err(AppError::validation(if allow_http {
+                "URL 仅允许 http 或 https 协议"
+            } else {
+                "URL 必须使用 https 协议"
+            }));
+        }
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::validation("URL 不允许包含内嵌凭据"));
+    }
+
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| AppError::validation("URL 缺少有效主机名"))?;
+    let lower_host = host_str.trim_matches(['[', ']']).to_ascii_lowercase();
+
+    if lower_host.is_empty()
+        || lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".internal")
+        || lower_host == "metadata.google.internal"
+    {
+        return Err(AppError::validation(
+            "禁止将外部服务 URL 指向本地或内网保留主机",
+        ));
+    }
+
+    if let Ok(ip) = lower_host.parse::<IpAddr>()
+        && is_forbidden_ssrf_ip(ip)
+    {
+        return Err(AppError::validation(
+            "禁止将外部服务 URL 指向内网、回环或元数据 IP 地址",
+        ));
+    }
+
+    Ok(parsed)
+}
+
+/// Validates URL syntax AND resolves DNS via `lookup_host` to prevent DNS-rebinding SSRF to internal IPs.
+pub async fn ensure_safe_outbound_url(
+    raw: &str,
+    allow_http: bool,
+    enforce_ssrf: bool,
+) -> AppResult<Url> {
+    let trimmed = raw.trim();
+    if !enforce_ssrf {
+        let parsed = Url::parse(trimmed).map_err(|_| AppError::validation("URL 格式不合法"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(AppError::validation("URL 仅允许 http 或 https 协议"));
+        }
+        return Ok(parsed);
+    }
+
+    let parsed = validate_public_http_url(trimmed, allow_http)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| AppError::validation("URL 缺少有效主机名"))?
+        .trim_matches(['[', ']']);
+    let port = parsed.port_or_known_default().unwrap_or(443);
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_forbidden_ssrf_ip(ip) {
+            return Err(AppError::validation("禁止访问内网或回环地址"));
+        }
+        return Ok(parsed);
+    }
+
+    let addrs: Vec<SocketAddr> = lookup_host((host, port))
+        .await
+        .map_err(|_| AppError::business(502, 502, "无法解析目标网关域名"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(AppError::business(502, 502, "目标网关域名无有效解析记录"));
+    }
+    for addr in addrs {
+        if is_forbidden_ssrf_ip(addr.ip()) {
+            return Err(AppError::validation(
+                "目标域名解析到了受禁止的内网或元数据地址",
+            ));
+        }
+    }
+
+    Ok(parsed)
+}
+
+/// Resolves a BARE hostname (no URL — e.g. an SMTP host) and rejects it when
+/// any resolved IP is forbidden (R-L7). Same resolve-then-check posture as
+/// [`ensure_safe_outbound_url`], for call sites that have a host + port
+/// rather than a URL: a hostname resolving to a private/loopback/metadata
+/// IP must fail before any credentials are sent to it. Literal IPs are
+/// checked directly without DNS. With `enforce_ssrf = false` (dev
+/// carve-out) this is a no-op, mirroring `ensure_safe_outbound_url`.
+///
+/// Residual, recorded honestly: like `ensure_safe_outbound_url`, this is a
+/// pre-connect check — the transport re-resolves at connect time, so a
+/// rebinding hostname can still land on an internal IP. For HTTP call
+/// sites [`reject_forbidden_peer_addr`] closes that window after connect;
+/// SMTP (lettre) exposes no connected-peer address, so no post-connect
+/// check exists for it. The SMTP host is admin-controlled (not
+/// user-supplied), so the remaining risk is a malicious/compromised admin
+/// setting, not unauthenticated SSRF.
+pub async fn ensure_safe_outbound_host(host: &str, port: u16, enforce_ssrf: bool) -> AppResult<()> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation("目标主机名不能为空"));
+    }
+    if !enforce_ssrf {
+        return Ok(());
+    }
+    let bare = trimmed.trim_matches(['[', ']']);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if is_forbidden_ssrf_ip(ip) {
+            return Err(AppError::validation("禁止将外部服务指向内网或回环地址"));
+        }
+        return Ok(());
+    }
+    let addrs: Vec<SocketAddr> = lookup_host((trimmed, port))
+        .await
+        .map_err(|_| AppError::business(502, 502, "无法解析目标主机域名"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(AppError::business(502, 502, "目标主机域名无有效解析记录"));
+    }
+    for addr in addrs {
+        if is_forbidden_ssrf_ip(addr.ip()) {
+            return Err(AppError::validation(
+                "目标域名解析到了受禁止的内网或元数据地址",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates the admin-saved `app_url` site base URL (R3-L9): empty
+/// means "unset" and is allowed (the admin UI warns in place, and
+/// checkout fails closed without it unless the request arrives over
+/// https through a trusted proxy). A non-empty value must be a bare
+/// `http(s)://host` base URL — a scheme and a host, with no path
+/// (other than `/`), query, fragment or embedded credentials, because
+/// callers build links/callbacks by appending paths to it
+/// (`{app_url}/#/login?verify=…`, `{app_url}/api/…`).
+///
+/// Deliberately NOT the SSRF validator: `app_url` is never fetched
+/// outbound, so `http` (staging) and private/LAN hosts are legitimate
+/// here — the old `save_config` arm ran it through
+/// `validate_public_http_url(…, false)`, which rejected both and so
+/// blocked a staging `http://…` site URL from being saved at all.
+pub fn validate_app_url(raw: &str) -> AppResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        AppError::validation(
+            "app_url 格式不正确：应为合法的 http(s):// 地址，例如 https://panel.example.com",
+        )
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::validation("app_url 仅允许 http 或 https 协议"));
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(AppError::validation("app_url 缺少有效主机名"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::validation("app_url 不允许包含内嵌凭据"));
+    }
+    if !(parsed.path().is_empty() || parsed.path() == "/")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(AppError::validation(
+            "app_url 应为站点根地址，不含路径、查询参数或锚点",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a browser-loaded URL (P3-M1): the login background image
+/// is fetched by the visitor's browser, not by the server, so the
+/// SSRF validator's HTTPS + public-host rules are wrong here — a
+/// staging/LAN `http://` image host is legitimate. Syntax-only:
+/// http(s) scheme, a host present, no embedded credentials; a path,
+/// query or fragment is fine (the background URL carries a path).
+/// Deliberately NOT `validate_app_url` (that rejects paths) and NOT
+/// `validate_public_http_url` (that demands https + a public host).
+/// Use only for browser-loaded URLs, never for server fetches.
+pub fn validate_browser_url(raw: &str) -> AppResult<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| AppError::validation("URL 格式不正确：应为合法的 http(s):// 地址"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::validation("URL 仅允许 http 或 https 协议"));
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(AppError::validation("URL 缺少有效主机名"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::validation("URL 不允许包含内嵌凭据"));
+    }
+    Ok(())
+}
+
+/// Validates a node host saved via the admin panel (C-L2): it must be a bare IP
+/// literal or DNS name — no userinfo, path, query, whitespace or control
+/// characters, and no embedded port (the port is a separate field). Uses
+/// `url::Host::parse`, which rejects `victim.com@attacker.com`, `host/path` and
+/// similar smuggling outright.
+pub fn validate_node_host(host: &str) -> AppResult<()> {
+    let h = host.trim();
+    if h.is_empty() {
+        return Err(AppError::validation("节点地址不能为空"));
+    }
+    if url::Host::parse(h).is_err() {
+        return Err(AppError::validation(
+            "节点地址格式不正确：仅允许 IP 或域名（不含协议、端口、路径或 @）",
+        ));
+    }
+    Ok(())
+}
+
+/// Post-connect SSRF guard (C-M5 residual): after an outbound request completes,
+/// rejects the response when the socket actually connected to a forbidden
+/// (private/loopback/link-local/metadata) IP. This closes the resolve-then-check
+/// TOCTOU / DNS-rebinding window for call sites that invoke it: `ensure_safe_outbound_url`
+/// validates the IPs returned by DNS at check time, but the HTTP client re-resolves
+/// at connect time — a rebinding hostname can still land on an internal IP, and only
+/// the connected peer address proves where the request actually went.
+/// `None` (peer address unavailable, e.g. non-network responses) is allowed: there is
+/// no peer to check. Invoked by `getBotInfo` and — since R-L8 — by every
+/// payment driver that makes HTTP requests (AlipayF2F, Stripe, BTCPay,
+/// Coinbase, MGate; EPay and CoinPayments make no HTTP requests). The full
+/// fix — pinning the validated IPs into the HTTP client's resolver so the
+/// client cannot re-resolve at all — is a design proposal in `notes-ws1c.md`
+/// (it touches every outbound call site, incl. payment drivers).
+pub fn reject_forbidden_peer_addr(addr: Option<SocketAddr>) -> AppResult<()> {
+    if let Some(peer) = addr
+        && is_forbidden_ssrf_ip(peer.ip())
+    {
+        return Err(AppError::validation(
+            "目标服务解析到了受禁止的内网或元数据地址",
+        ));
+    }
+    Ok(())
+}
+
+// =============================================================================
+// 4. Open-Redirect Sanitizer (`H5`)
+// =============================================================================
+
+/// Sanitizes a frontend SPA `redirect` target so it can NEVER trigger an open redirect
+/// or inject extra query/fragment parameters. Returns a clean relative path segment (default `"dashboard"`).
+pub fn sanitize_relative_redirect(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return "dashboard".to_string();
+    };
+    let stripped = s
+        .strip_prefix("#/")
+        .or_else(|| s.strip_prefix('#'))
+        .unwrap_or(s)
+        .trim_start_matches('/');
+
+    if stripped.is_empty()
+        || stripped.len() > 128
+        || stripped.contains("://")
+        || stripped.contains("//")
+        || stripped.contains('\\')
+        || stripped.contains("..")
+        || stripped.contains('@')
+        || stripped.contains(':')
+        || !stripped
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'))
+    {
+        return "dashboard".to_string();
+    }
+
+    stripped.to_string()
+}
+
+// =============================================================================
+// 5. CSV Formula Injection Defense (`M6`), LIKE Escaper (`M7`) & URI Redactor (`M10`)
+// =============================================================================
+
+/// Escapes a CSV cell per RFC 4180 AND neutralizes spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).
+pub fn csv_escape_safe(input: &str) -> String {
+    let trimmed_start = input.trim_start_matches(' ');
+    let first_byte = trimmed_start.as_bytes().first().copied();
+    let is_pure_signed_number = matches!(first_byte, Some(b'-' | b'+'))
+        && trimmed_start.len() > 1
+        && trimmed_start[1..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b'.');
+
+    let safe_val = if !is_pure_signed_number
+        && matches!(
+            input.as_bytes().first().copied().or(first_byte),
+            Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')
+        ) {
+        format!("'{input}")
+    } else {
+        input.to_string()
+    };
+
+    if safe_val.contains(',')
+        || safe_val.contains('"')
+        || safe_val.contains('\n')
+        || safe_val.contains('\r')
+        || safe_val.starts_with('\'')
+    {
+        format!("\"{}\"", safe_val.replace('"', "\"\""))
+    } else {
+        safe_val
+    }
+}
+
+/// Escapes SQL `LIKE` / `ILIKE` wildcard metacharacters (`\`, `%`, `_`) for `ESCAPE '\'`.
+pub fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 4);
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Redacts sensitive query parameter values (`token`, `access_token`, `auth_data`, `authorization`,
+/// `verify`, `password`, `secret`, `sign`) for safe structured logging.
+pub fn redact_uri_query(raw_uri: &str) -> String {
+    let Some((path, query)) = raw_uri.split_once('?') else {
+        return raw_uri.to_string();
+    };
+    if query.is_empty() {
+        return path.to_string();
+    }
+    let redacted_pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((k, _)) => {
+                let kl = k.trim().to_ascii_lowercase();
+                if matches!(
+                    kl.as_str(),
+                    "token"
+                        | "access_token"
+                        | "auth_data"
+                        | "authorization"
+                        | "verify"
+                        | "password"
+                        | "secret"
+                        | "sign"
+                ) || kl.ends_with("_token")
+                    || kl.ends_with("_key")
+                {
+                    format!("{k}=[REDACTED]")
+                } else {
+                    pair.to_string()
+                }
+            }
+            None => pair.to_string(),
+        })
+        .collect();
+    format!("{path}?{}", redacted_pairs.join("&"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jwt_secret_strength_rejects_placeholders_and_short_secrets() {
+        assert!(validate_jwt_secret_strength("short").is_err());
+        assert!(validate_jwt_secret_strength("please-change-this-32-byte-jwt-secret-key").is_err());
+        assert!(
+            validate_jwt_secret_strength("replace-with-random-secret-at-least-32-chars").is_err()
+        );
+        assert!(validate_jwt_secret_strength("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_err());
+        assert!(
+            validate_jwt_secret_strength(
+                "9f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b4a39281706f5e4d3c2b1a0"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn trusted_proxy_ip_extraction_prevents_xff_spoofing() {
+        let peer_direct: IpAddr = "203.0.113.50".parse().unwrap();
+        let peer_proxy: IpAddr = "10.0.0.2".parse().unwrap();
+        let trusted = parse_trusted_proxy_cidrs("10.0.0.0/8, 172.16.0.0/12");
+
+        // Untrusted peer spoofing X-Forwarded-For -> ignored, returns peer IP
+        assert_eq!(
+            resolve_trusted_client_ip(Some(peer_direct), Some("1.2.3.4"), None, &trusted)
+                .as_deref(),
+            Some("203.0.113.50")
+        );
+
+        // Trusted proxy forwarding chain `spoofed, real_client, inner_proxy` -> picks `real_client`
+        assert_eq!(
+            resolve_trusted_client_ip(
+                Some(peer_proxy),
+                Some("8.8.8.8, 198.51.100.77, 172.16.1.5"),
+                None,
+                &trusted
+            )
+            .as_deref(),
+            Some("198.51.100.77")
+        );
+    }
+
+    #[test]
+    fn subscribe_client_ip_cf_header_wins_over_xff_and_peer() {
+        let cf_edge: IpAddr = "203.0.113.10".parse().unwrap();
+        let trusted = parse_trusted_proxy_cidrs("203.0.113.0/24, 127.0.0.1/32");
+        let cloudflare = parse_trusted_proxy_cidrs("203.0.113.0/24");
+
+        // CF-Connecting-IP beats X-Forwarded-For and the peer, but only
+        // when the peer is a Cloudflare edge node.
+        assert_eq!(
+            resolve_subscribe_client_ip(
+                Some(cf_edge),
+                Some("198.51.100.77"),
+                Some("198.51.100.77, 203.0.113.10"),
+                None,
+                &trusted,
+                &cloudflare
+            )
+            .as_deref(),
+            Some("198.51.100.77")
+        );
+        // Invalid CF header falls back to XFF.
+        assert_eq!(
+            resolve_subscribe_client_ip(
+                Some(cf_edge),
+                Some("not-an-ip"),
+                Some("198.51.100.77"),
+                None,
+                &trusted,
+                &cloudflare
+            )
+            .as_deref(),
+            Some("198.51.100.77")
+        );
+        // No headers at all: direct peer.
+        assert_eq!(
+            resolve_subscribe_client_ip(Some(cf_edge), None, None, None, &trusted, &cloudflare)
+                .as_deref(),
+            Some("203.0.113.10")
+        );
+        // Untrusted peer: every header is ignored, even a plausible CF one.
+        let direct: IpAddr = "198.51.100.99".parse().unwrap();
+        assert_eq!(
+            resolve_subscribe_client_ip(
+                Some(direct),
+                Some("1.2.3.4"),
+                Some("1.2.3.4"),
+                None,
+                &trusted,
+                &cloudflare
+            )
+            .as_deref(),
+            Some("198.51.100.99")
+        );
+        // No peer at all: nothing to trust.
+        assert_eq!(
+            resolve_subscribe_client_ip(None, Some("1.2.3.4"), None, None, &trusted, &cloudflare),
+            None
+        );
+    }
+
+    /// R2-M1: a loopback-trusted peer (same-host Caddy, the default) must
+    /// NOT make `CF-Connecting-IP` trustworthy — Caddy passes the header
+    /// through untouched, so any client could otherwise forge its own
+    /// "real IP" and bypass every per-IP rate limit. With no Cloudflare
+    /// edge configured the header is ignored and the XFF walk / peer
+    /// decides; with the edge ranges configured it is honoured again.
+    #[test]
+    fn subscribe_client_ip_cf_header_ignored_from_loopback_proxy() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let trusted = parse_trusted_proxy_cidrs("127.0.0.0/8, ::1/128");
+        let no_cloudflare: Vec<IpCidr> = vec![];
+
+        // Forged CF header from a client behind loopback Caddy: ignored.
+        // XFF is walked right-to-left; the forged first hop is passed
+        // over because the loopback peer is trusted and appended last.
+        assert_eq!(
+            resolve_subscribe_client_ip(
+                Some(loopback),
+                Some("1.2.3.4"),
+                Some("1.2.3.4, 127.0.0.1"),
+                None,
+                &trusted,
+                &no_cloudflare
+            )
+            .as_deref(),
+            Some("1.2.3.4")
+        );
+        // No XFF either: the peer itself, never the forged CF value.
+        assert_eq!(
+            resolve_subscribe_client_ip(
+                Some(loopback),
+                Some("1.2.3.4"),
+                None,
+                None,
+                &trusted,
+                &no_cloudflare
+            )
+            .as_deref(),
+            Some("127.0.0.1")
+        );
+        // Same request, but the peer IS a configured Cloudflare edge:
+        // the header is honoured again.
+        let cf_edge: IpAddr = "173.245.48.10".parse().unwrap();
+        let cf_trusted = parse_trusted_proxy_cidrs("173.245.48.0/20, 127.0.0.1/32");
+        let cf_ranges = parse_trusted_proxy_cidrs("173.245.48.0/20");
+        assert_eq!(
+            resolve_subscribe_client_ip(
+                Some(cf_edge),
+                Some("198.51.100.77"),
+                None,
+                None,
+                &cf_trusted,
+                &cf_ranges
+            )
+            .as_deref(),
+            Some("198.51.100.77")
+        );
+    }
+
+    /// R3-M1: the STANDARD topology (`client -> Cloudflare -> Caddy on
+    /// this host -> API`) never sees a Cloudflare edge as its TCP peer
+    /// — the peer is loopback — so the CF header is unreachable there
+    /// and the real IP comes from the XFF walk instead: Cloudflare
+    /// writes the client IP, Caddy appends the edge IP, and the walk
+    /// (right-to-left) skips the edge hop only when the edge ranges are
+    /// in `TRUSTED_PROXIES`. With only `CLOUDFLARE_TRUSTED_PROXIES`
+    /// filled, the walk stops at the untrusted edge hop and every
+    /// Cloudflare user is attributed to one edge IP.
+    #[test]
+    fn subscribe_client_ip_xff_walk_crosses_trusted_cloudflare_edge() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let edge_range = "173.245.48.0/20";
+        // Edge ranges in TRUSTED_PROXIES (the documented standard-topology
+        // setup): the walk skips the edge hop and returns the real client.
+        let trusted = parse_trusted_proxy_cidrs(&format!("127.0.0.1/32, {edge_range}"));
+        let no_cloudflare: Vec<IpCidr> = vec![];
+        assert_eq!(
+            resolve_subscribe_client_ip(
+                Some(loopback),
+                Some("1.2.3.4"), // forged CF header: ignored from loopback
+                Some("198.51.100.77, 173.245.48.10"),
+                None,
+                &trusted,
+                &no_cloudflare
+            )
+            .as_deref(),
+            Some("198.51.100.77")
+        );
+        // Same request, edge ranges NOT in TRUSTED_PROXIES (the old
+        // docs' "only fill CLOUDFLARE_TRUSTED_PROXIES" setup): the walk
+        // stops at the edge hop — the failure R3-M1 documents.
+        let loopback_only = parse_trusted_proxy_cidrs("127.0.0.1/32");
+        let cf_only = parse_trusted_proxy_cidrs(edge_range);
+        assert_eq!(
+            resolve_subscribe_client_ip(
+                Some(loopback),
+                Some("198.51.100.77"),
+                Some("198.51.100.77, 173.245.48.10"),
+                None,
+                &loopback_only,
+                &cf_only
+            )
+            .as_deref(),
+            Some("173.245.48.10")
+        );
+    }
+
+    /// R3-L9: `app_url` is a bare site base URL — scheme + host, no
+    /// path/query/fragment/credentials. Empty means "unset" and stays
+    /// allowed; `http` (staging) and private/LAN hosts are legitimate
+    /// here because the value is never fetched outbound.
+    #[test]
+    fn app_url_validator_accepts_bare_base_and_rejects_the_rest() {
+        assert!(validate_app_url("").is_ok());
+        assert!(validate_app_url("   ").is_ok());
+        assert!(validate_app_url("https://panel.example.com").is_ok());
+        assert!(validate_app_url("https://panel.example.com/").is_ok());
+        assert!(validate_app_url("http://panel.example.com").is_ok());
+        assert!(validate_app_url("http://192.168.1.10:18080").is_ok());
+        assert!(validate_app_url("panel.example.com").is_err());
+        assert!(validate_app_url("ftp://panel.example.com").is_err());
+        assert!(validate_app_url("https://").is_err());
+        assert!(validate_app_url("https://panel.example.com/app").is_err());
+        assert!(validate_app_url("https://panel.example.com/?x=1").is_err());
+        assert!(validate_app_url("https://panel.example.com/#frag").is_err());
+        assert!(validate_app_url("https://user:pass@panel.example.com").is_err());
+    }
+
+    /// P3-M1: a browser-loaded URL (login background) is syntax-only —
+    /// http(s) + host, no credentials; a path/query/fragment is fine
+    /// (the background URL carries a path), and `http` + private/LAN
+    /// hosts are legitimate because the browser fetches it, not the
+    /// server. `validate_app_url` would reject the path; the SSRF
+    /// validator would demand https + a public host.
+    #[test]
+    fn browser_url_validator_allows_paths_and_private_hosts() {
+        assert!(validate_browser_url("").is_ok());
+        assert!(validate_browser_url("   ").is_ok());
+        assert!(validate_browser_url("https://tc.565585.xyz/i/2026/09/12/5jqm2u.png").is_ok());
+        assert!(validate_browser_url("http://192.168.1.10:8080/bg.jpg").is_ok());
+        assert!(validate_browser_url("https://example.com/bg.jpg?x=1#f").is_ok());
+        assert!(validate_browser_url("tc.565585.xyz/i/2026/09/12/5jqm2u.png").is_err());
+        assert!(validate_browser_url("ftp://example.com/bg.jpg").is_err());
+        assert!(validate_browser_url("https://").is_err());
+        assert!(validate_browser_url("https://user:pass@example.com/bg.jpg").is_err());
+    }
+
+    #[test]
+    fn ssrf_validator_blocks_private_loopback_and_metadata_targets() {
+        assert!(
+            validate_public_http_url("http://169.254.169.254/latest/meta-data/", true).is_err()
+        );
+        assert!(validate_public_http_url("https://127.0.0.1:8080/api", true).is_err());
+        assert!(validate_public_http_url("https://10.1.2.3/webhook", true).is_err());
+        assert!(validate_public_http_url("https://[::ffff:127.0.0.1]/x", true).is_err());
+        assert!(validate_public_http_url("file:///etc/passwd", true).is_err());
+        assert!(validate_public_http_url("https://localhost/api", true).is_err());
+        assert!(
+            validate_public_http_url("https://api.stripe.com/v1/checkout/sessions", false).is_ok()
+        );
+    }
+
+    /// C-L2: node hosts must be bare IPs or DNS names.
+    #[test]
+    fn node_host_validator_rejects_smuggled_hosts() {
+        assert!(validate_node_host("node1.example.com").is_ok());
+        assert!(validate_node_host("203.0.113.10").is_ok());
+        assert!(validate_node_host("[2001:db8::1]").is_ok());
+        assert!(validate_node_host("victim.com@attacker.com").is_err());
+        assert!(validate_node_host("example.com/path").is_err());
+        assert!(validate_node_host("example.com:8443").is_err());
+        assert!(validate_node_host("example.com?x=1").is_err());
+        assert!(validate_node_host("exam ple.com").is_err());
+        assert!(validate_node_host("").is_err());
+        assert!(validate_node_host("   ").is_err());
+    }
+
+    /// F-27: post-connect peer check rejects forbidden peers (the address the request
+    /// actually connected to) and allows public peers / unknown peers.
+    #[test]
+    fn forbidden_peer_addr_check_rejects_internal_peers() {
+        let loopback: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        assert!(reject_forbidden_peer_addr(Some(loopback)).is_err());
+        let private: SocketAddr = "10.0.0.5:443".parse().unwrap();
+        assert!(reject_forbidden_peer_addr(Some(private)).is_err());
+        let metadata: SocketAddr = "169.254.169.254:80".parse().unwrap();
+        assert!(reject_forbidden_peer_addr(Some(metadata)).is_err());
+        let public: SocketAddr = "149.154.167.220:443".parse().unwrap();
+        assert!(reject_forbidden_peer_addr(Some(public)).is_ok());
+        assert!(reject_forbidden_peer_addr(None).is_ok());
+    }
+
+    /// R-L7: a bare hostname resolving to a private/loopback IP is rejected,
+    /// exactly like the URL form — the SMTP posture must match getBotInfo's.
+    #[tokio::test]
+    async fn safe_outbound_host_rejects_hostnames_resolving_to_private_ips() {
+        // Literal private/loopback IPs: rejected without DNS.
+        assert!(
+            ensure_safe_outbound_host("127.0.0.1", 465, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            ensure_safe_outbound_host("10.0.0.5", 465, true)
+                .await
+                .is_err()
+        );
+        // `localhost` resolves to 127.0.0.1 — rejected via DNS, not literals.
+        assert!(
+            ensure_safe_outbound_host("localhost", 465, true)
+                .await
+                .is_err()
+        );
+        // Unresolvable hostnames fail closed (never silently pass).
+        assert!(
+            ensure_safe_outbound_host("nonexistent.invalid", 465, true)
+                .await
+                .is_err()
+        );
+        assert!(ensure_safe_outbound_host("", 465, true).await.is_err());
+        // Dev carve-out off: everything passes (mirrors
+        // `ensure_safe_outbound_url` with `enforce_ssrf = false`).
+        assert!(
+            ensure_safe_outbound_host("localhost", 465, false)
+                .await
+                .is_ok()
+        );
+    }
+
+    /// F-27: `getBotInfo`-style enforcement rejects loopback/private targets when
+    /// `enforce_ssrf` is on, while the old `enforce=false` path lets them through.
+    #[tokio::test]
+    async fn ensure_safe_outbound_url_enforcement_flag_matters() {
+        assert!(
+            ensure_safe_outbound_url("https://127.0.0.1:8080/botTOKEN/getMe", true, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            ensure_safe_outbound_url("https://localhost:8080/botTOKEN/getMe", true, true)
+                .await
+                .is_err()
+        );
+        assert!(
+            ensure_safe_outbound_url("https://127.0.0.1:8080/botTOKEN/getMe", true, false)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn redirect_sanitizer_blocks_open_redirects_and_allows_spa_paths() {
+        assert_eq!(
+            sanitize_relative_redirect(Some("https://evil.com")),
+            "dashboard"
+        );
+        assert_eq!(
+            sanitize_relative_redirect(Some("//evil.com/login")),
+            "dashboard"
+        );
+        assert_eq!(
+            sanitize_relative_redirect(Some("javascript:alert(1)")),
+            "dashboard"
+        );
+        assert_eq!(
+            sanitize_relative_redirect(Some("dashboard&verify=hijack")),
+            "dashboard"
+        );
+        assert_eq!(
+            sanitize_relative_redirect(Some("/orders/20261201")),
+            "orders/20261201"
+        );
+        assert_eq!(sanitize_relative_redirect(Some("#/tickets")), "tickets");
+    }
+
+    #[test]
+    fn csv_escaper_neutralizes_formula_injection() {
+        assert_eq!(
+            csv_escape_safe("=cmd|'/c calc'!A0@evil.com"),
+            "\"'=cmd|'/c calc'!A0@evil.com\""
+        );
+        assert_eq!(csv_escape_safe("@SUM(A1:A2)"), "\"'@SUM(A1:A2)\"");
+        assert_eq!(csv_escape_safe("-250"), "-250");
+        assert_eq!(csv_escape_safe("normal@example.com"), "normal@example.com");
+    }
+
+    #[test]
+    fn uri_redactor_masks_sensitive_query_tokens() {
+        assert_eq!(
+            redact_uri_query("/api/v1/server/UniProxy/user?node_id=1&token=secret123"),
+            "/api/v1/server/UniProxy/user?node_id=1&token=[REDACTED]"
+        );
+        assert_eq!(
+            redact_uri_query("/api/v1/guest/telegram/webhook?access_token=abcdef"),
+            "/api/v1/guest/telegram/webhook?access_token=[REDACTED]"
+        );
+    }
+}

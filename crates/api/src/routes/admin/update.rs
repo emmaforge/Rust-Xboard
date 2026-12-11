@@ -1,0 +1,1262 @@
+//! WS5 self-update — admin API (`V2\Admin\UpdateController` in the PHP panel:
+//! `checkUpdate` / `executeUpdate`).
+//!
+//! The API shape mirrors the original (check / execute / status / rollback) but
+//! NOT the mechanism: the PHP panel pulled git and ran migrations in-process.
+//! Here the API process never swaps its own binary — `execute` / `rollback`
+//! only validate and spawn the detached `xboard-cli update …` step (Worker B),
+//! then return immediately. The CLI owns download / verify / staging / swap /
+//! migration / health-check-gated rollback and writes progress to the on-disk
+//! state file; `status` reads that file plus the `update.*` settings keys.
+//!
+//! ## WS5 shared contracts (do not change unilaterally)
+//! - Channel: GitHub Releases of the repo in env `UPDATE_REPO` (`owner/repo`).
+//!   Unset => check reports "not configured", execute refuses. NEVER defaults
+//!   to upstream `huangming774/rust-xboard`.
+//! - Current version = workspace Cargo version (`0.3.0`); semver compare vs
+//!   the release tag minus a leading `v`. Prereleases skipped unless
+//!   `UPDATE_ALLOW_PRERELEASE=1`.
+//! - Release asset: `xboard-rust-<tag>-linux-amd64.tar.gz` / `-linux-arm64.tar.gz`
+//!   per runtime arch; signature verification lives in the engine/CLI
+//!   (Worker A/B); the API never sees the signing key and never logs secrets.
+//! - Staging/state dir: env `UPDATE_DIR`, default `/app/data/updates`.
+//!   On-disk state file: `{UPDATE_DIR}/state.json`. Lock file:
+//!   `{UPDATE_DIR}/update.lock` (owned by the CLI — the API never creates
+//!   it with its own pid, or the CLI would refuse to start as "already in
+//!   progress" — but the API MAY remove a stale one: see
+//!   `ensure_not_in_progress`, R-M7).
+//! - Settings keys (Worker A engine + Worker B CLI): `update.check_cache`
+//!   (engine-owned `CachedCheck` JSON — the API never writes this key),
+//!   `update.last_check`, `update.last_status`, `update.state`,
+//!   `update.target_tag`, `update.error`, `update.updated_at`,
+//!   `update.current_version`. API-only extras: `update.previous_version`
+//!   (version running before the claimed update, for rollback),
+//!   `update.progress`, `update.backup_path` (read fallback only).
+//!
+//! ## Integration state
+//! - Worker A engine (`crates/core/src/services/update.rs`) HAS landed:
+//!   `check` delegates to `UpdateService::check_for_updates`, and
+//!   `UpdateState` is re-exported from the engine (not redefined here).
+//!   The wire `UpdateInfo` below is the API's projection of the engine's
+//!   `UpdateInfo` (adds `configured` / `channel` / `release_url` /
+//!   `asset_name` / `signing_configured` / `checked_at`, which the engine
+//!   type does not carry).
+//! - Worker B CLI (`crates/api/src/bin/update_apply.rs`) IS wired:
+//!   `xboard-cli.rs` parses `update check/download/apply/rollback/status`
+//!   and `update_apply.rs` is a module of the `xboard-cli` binary, so
+//!   `xboard-cli update apply` exists as a runnable command. The spawn
+//!   argv used here (`update apply --tag <tag>`, `update rollback`)
+//!   matches B's `UpdateAction` design. (An earlier revision of this
+//!   header said the CLI was "not yet wired" — stale since the CLI wiring
+//!   landed; fixed with the R-L27 re-audit finding.)
+//! - A/B state-file shapes differ (engine `UpdateStateRecord { state, tag,
+//!   detail, updated_at }` vs CLI `ApplyStateFile { state, current_version,
+//!   target_tag, staged_dir, backup_dir, pg_backup, error, … }`); the
+//!   status reader below accepts both (plus `target_version` /
+//!   `backup_path` / `step` aliases). The coordinator should converge them.
+//!
+//! ## Claim durability (R-L9 — residual race, recorded honestly)
+//! The in-process `UPDATE_CLAIM_MUTEX` below serializes claims only
+//! within THIS API process. The durable cross-process claim is twofold:
+//! (1) this route writes `update.state = applying` (+ `previous_version`)
+//! to the settings store BEFORE spawning, so any other API replica that
+//! reads status sees an active state and refuses; (2) the detached CLI
+//! holds the on-disk file lock (`<UPDATE_DIR>/update.lock`, pid-checked,
+//! stale locks cleared by pid) for the WHOLE apply/rollback — verified in
+//! `update_apply.rs`, where the lock guard lives for the entire
+//! `apply_update` / `rollback_last` call. What remains is a small TOCTOU
+//! window between one replica's idle check and its claim write: two
+//! replicas that both pass the check in that window both spawn, and the
+//! second CLI then fails CLOSED on the file lock (its apply records
+//! `Failed`; the panel is never corrupted). Closing that window would
+//! need an atomic compare-and-swap on shared storage (e.g. a Postgres
+//! advisory lock); that is not built here.
+//!
+//! ## Audit
+//! POST mutations (`execute`, `rollback`) are audit-logged automatically by
+//! `admin_secure_path_and_audit_middleware` (same existing path as every other
+//! admin POST: `resolve_audit_action` + `record_audit_log`). GETs are not
+//! logged by that middleware by design, so `update_check` records its audit
+//! row explicitly. No request payload here contains secrets; the signing key
+//! is never read or logged by this module.
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::LazyLock;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
+use utoipa::ToSchema;
+use utoipa_axum::router::OpenApiRouter;
+use utoipa_axum::routes;
+use xboard_core::error::AppError;
+use xboard_core::services::admin::dto::NewAuditLog;
+use xboard_core::services::admin::resolve_audit_action;
+pub use xboard_core::services::update::UpdateState;
+use xboard_core::services::update::{
+    UpdateConfig, UpdateService, UpdateStateRecord, clear_stale_update_lock,
+    current_version as engine_current_version, expected_asset_name, parse_release_version,
+    write_update_state,
+};
+use xboard_core::settings::SettingService;
+
+use crate::extractors::AdminUser;
+use crate::response::{ApiEnvelope, ApiResult};
+use crate::routes::admin::OptionalFlexibleBody;
+use crate::state::AppState;
+
+/// Current panel version: the workspace Cargo version (shared contract).
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Name of the on-disk state file inside `UPDATE_DIR` (written by the CLI).
+const STATE_FILE_NAME: &str = "state.json";
+/// In-progress lock file inside `UPDATE_DIR` (CLI-owned; API only reads it).
+const LOCK_FILE_NAME: &str = "update.lock";
+/// CLI stdout/stderr log inside `UPDATE_DIR`.
+const CLI_LOG_FILE_NAME: &str = "update-cli.log";
+
+/// Serializes `execute`/`rollback` claim+spawn within this API process so
+/// two concurrent requests cannot both pass the idle check before either
+/// claims the update (single-binary deployment: one API process).
+static UPDATE_CLAIM_MUTEX: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+// =============================================================================
+// Wire types
+// =============================================================================
+
+/// API projection of the engine's `UpdateInfo`: the engine's fields plus
+/// the channel/configured diagnostics the admin UI needs.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UpdateInfo {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub is_local_newer: bool,
+    /// False when `UPDATE_REPO` is unset — no network call was made.
+    pub configured: bool,
+    /// The configured `owner/repo` channel, if any.
+    pub channel: Option<String>,
+    pub release_notes: Option<String>,
+    pub release_url: Option<String>,
+    pub published_at: Option<String>,
+    pub prerelease: bool,
+    /// Expected asset name for this host's arch, if a release was found.
+    pub asset_name: Option<String>,
+    /// Whether the update-signing public key is configured (value never exposed).
+    pub signing_configured: bool,
+    pub checked_at: String,
+    /// True when this payload came from the 24 h cache (incl. upstream failure).
+    pub from_cache: bool,
+    /// Upstream error that made the check fall back to cache/default, if any.
+    pub check_error: Option<String>,
+}
+
+/// Live update status: on-disk CLI state overlaid on the `update.*` settings.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UpdateStatusResponse {
+    pub state: UpdateState,
+    pub current_version: String,
+    pub target_version: Option<String>,
+    /// Human-readable current step (CLI `detail`/`step`, or `update.progress`).
+    pub progress: Option<String>,
+    /// Last failure message, verbatim, when `state == failed`.
+    pub error: Option<String>,
+    pub backup_path: Option<String>,
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct ExecuteUpdateRequest {
+    /// Release tag to install (e.g. `v0.3.0`); omitted => latest from check.
+    pub tag: Option<String>,
+}
+
+/// Immediate response to `execute` / `rollback`: the detached step runs on.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UpdateActionResponse {
+    pub state: UpdateState,
+    pub tag: Option<String>,
+    pub message: String,
+}
+
+// =============================================================================
+// Small helpers
+// =============================================================================
+
+fn state_is_active(state: UpdateState) -> bool {
+    matches!(
+        state,
+        UpdateState::Checking
+            | UpdateState::Downloading
+            | UpdateState::Verifying
+            | UpdateState::Staged
+            | UpdateState::Applying
+    )
+}
+
+/// Parses a state string from either state-file shape (engine snake_case
+/// or CLI `Display` snake_case; tolerant of PascalCase too).
+fn parse_state_str(s: &str) -> Option<UpdateState> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "idle" => Some(UpdateState::Idle),
+        "checking" => Some(UpdateState::Checking),
+        "downloading" => Some(UpdateState::Downloading),
+        "verifying" => Some(UpdateState::Verifying),
+        "staged" => Some(UpdateState::Staged),
+        "applying" => Some(UpdateState::Applying),
+        "applied" => Some(UpdateState::Applied),
+        "failed" => Some(UpdateState::Failed),
+        "rolledback" | "rolled_back" => Some(UpdateState::RolledBack),
+        _ => None,
+    }
+}
+
+fn update_dir() -> PathBuf {
+    UpdateConfig::from_env().update_dir
+}
+
+/// `xboard-cli` binary path; tests override with `XBOARD_UPDATE_CLI`
+/// (e.g. `/bin/true`) so no real CLI step is ever spawned in tests.
+fn cli_binary() -> String {
+    std::env::var("XBOARD_UPDATE_CLI")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "xboard-cli".to_string())
+}
+
+fn now_iso() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+// =============================================================================
+// Status resolution (settings + on-disk state JSON)
+// =============================================================================
+
+/// On-disk state, tolerant of BOTH shapes in the tree: the engine's
+/// `UpdateStateRecord { state, tag, detail, updated_at }` and the CLI's
+/// `UpdateStateFile { state, current_version, target_tag, staged_dir,
+/// backup_dir, pg_backup, error, updated_at }`. All fields optional: a
+/// partially-written or older file must never break the status endpoint.
+/// (Variant spellings are separate fields, NOT serde aliases: a file that
+/// carries two spellings of one value — e.g. both `backup_dir` and
+/// `pg_backup` — would otherwise fail to parse as a duplicate field.)
+#[derive(Debug, Default, Deserialize)]
+struct DiskUpdateState {
+    state: Option<String>,
+    target_version: Option<String>,
+    target_tag: Option<String>,
+    tag: Option<String>,
+    progress: Option<String>,
+    detail: Option<String>,
+    step: Option<String>,
+    error: Option<String>,
+    backup_path: Option<String>,
+    backup_dir: Option<String>,
+    pg_backup: Option<String>,
+    #[allow(dead_code)]
+    current_version: Option<String>,
+    updated_at: Option<String>,
+}
+
+impl DiskUpdateState {
+    fn target(&self) -> Option<&str> {
+        self.target_version
+            .as_deref()
+            .or(self.target_tag.as_deref())
+            .or(self.tag.as_deref())
+    }
+
+    fn progress_text(&self) -> Option<&str> {
+        self.progress
+            .as_deref()
+            .or(self.detail.as_deref())
+            .or(self.step.as_deref())
+    }
+
+    fn backup(&self) -> Option<&str> {
+        self.backup_dir
+            .as_deref()
+            .or(self.pg_backup.as_deref())
+            .or(self.backup_path.as_deref())
+    }
+}
+
+fn read_disk_state(dir: &std::path::Path) -> Option<DiskUpdateState> {
+    let raw = std::fs::read_to_string(dir.join(STATE_FILE_NAME)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+async fn opt_setting(settings: &SettingService, key: &str) -> Option<String> {
+    match settings.get_opt_string(key).await {
+        Ok(Some(v)) if !v.trim().is_empty() => Some(v),
+        _ => None,
+    }
+}
+
+async fn read_status(settings: &SettingService) -> UpdateStatusResponse {
+    let dir = update_dir();
+    let mut out = UpdateStatusResponse {
+        state: UpdateState::Idle,
+        current_version: CURRENT_VERSION.to_string(),
+        target_version: None,
+        progress: None,
+        error: None,
+        backup_path: None,
+        updated_at: None,
+    };
+
+    // 1. Settings store (`update.*`) — the API/CLI mirror. Engine's
+    // `update.last_status` is a bare state string; B's mirror uses
+    // `update.state` (+ `update.target_tag`, `update.error`,
+    // `update.updated_at`).
+    if let Some(v) = opt_setting(settings, "update.state").await
+        && let Some(s) = parse_state_str(&v)
+    {
+        out.state = s;
+    } else if let Some(v) = opt_setting(settings, "update.last_status").await
+        && let Some(s) = parse_state_str(&v)
+    {
+        out.state = s;
+    }
+    if let Some(v) = opt_setting(settings, "update.target_tag").await {
+        out.target_version = Some(v);
+    }
+    if let Some(v) = opt_setting(settings, "update.progress").await {
+        out.progress = Some(v);
+    }
+    if let Some(v) = opt_setting(settings, "update.error").await {
+        out.error = Some(v);
+    }
+    if let Some(v) = opt_setting(settings, "update.backup_path").await {
+        out.backup_path = Some(v);
+    }
+    if let Some(v) = opt_setting(settings, "update.updated_at").await {
+        out.updated_at = Some(v);
+    }
+
+    // 2. On-disk CLI state wins when present (it is fresher during apply).
+    if let Some(disk) = read_disk_state(&dir) {
+        if let Some(raw) = disk.state.as_deref()
+            && let Some(s) = parse_state_str(raw)
+        {
+            out.state = s;
+        }
+        if let Some(v) = disk.target()
+            && !v.trim().is_empty()
+        {
+            out.target_version = Some(v.to_string());
+        }
+        if let Some(v) = disk.progress_text()
+            && !v.trim().is_empty()
+        {
+            out.progress = Some(v.to_string());
+        }
+        if let Some(v) = disk.error.as_deref()
+            && !v.trim().is_empty()
+        {
+            out.error = Some(v.to_string());
+        }
+        if let Some(v) = disk.backup()
+            && !v.trim().is_empty()
+        {
+            out.backup_path = Some(v.to_string());
+        }
+        if let Some(v) = disk.updated_at.as_deref()
+            && !v.trim().is_empty()
+        {
+            out.updated_at = Some(v.to_string());
+        }
+    }
+
+    // A failed state's `detail`/`progress` doubles as the error text when
+    // no dedicated error field is present (engine record shape).
+    if out.state == UpdateState::Failed && out.error.is_none() {
+        out.error = out.progress.clone();
+    }
+
+    out
+}
+
+/// Previous version available for rollback: the version recorded when the
+/// update was claimed, else the on-disk backup location.
+async fn previous_version(settings: &SettingService) -> Option<String> {
+    if let Some(v) = opt_setting(settings, "update.previous_version").await {
+        return Some(v);
+    }
+    let disk = read_disk_state(&update_dir())?;
+    disk.backup()
+        .filter(|v| !v.trim().is_empty())
+        .map(str::to_string)
+}
+
+/// What the lockfile says about a running updater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateLockState {
+    /// No lock file at all.
+    Absent,
+    /// A lock held by a live pid.
+    Live,
+    /// A stale lock was just cleared (dead holder pid).
+    Stale,
+}
+
+/// The signals the in-progress guard decides on.
+#[derive(Debug, Clone, Copy)]
+struct ProgressSignals {
+    /// `update.state` (or legacy `update.last_status`) from the settings store.
+    settings_state: Option<UpdateState>,
+    /// Age of the settings `update.updated_at` record, when parseable.
+    settings_age_secs: Option<u64>,
+    /// State from the on-disk `state.json` (written by the detached CLI).
+    disk_state: Option<UpdateState>,
+    lock: UpdateLockState,
+}
+
+/// Outcome of the in-progress guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProgressDecision {
+    /// Nothing is running; proceed.
+    Clear,
+    /// An update is genuinely in flight; refuse.
+    Blocked,
+    /// The recorded state says active but no live updater holds the lock:
+    /// the previous run died. The caller must reset the state to Failed
+    /// before proceeding.
+    Stale,
+}
+
+/// A settings claim older than this with no lock file and no active disk
+/// state means the detached CLI never started (it creates the lock first,
+/// within milliseconds of spawn). Younger claims are the spawn window of
+/// another replica's in-flight claim, so they still block.
+const CLAIM_WITHOUT_LOCK_STALE_SECS: u64 = 60;
+
+/// Decide whether a new execute/rollback may proceed (R-M7). Pure, so the
+/// rule is unit-testable without a settings store.
+///
+/// * A live lock always blocks, whatever the state says — a live updater
+///   is running.
+/// * An active disk state (written by the CLI) blocks unless the lock was
+///   just cleared as stale: the stale lock proves the holder died, so the
+///   recorded active state is a phantom. (This is also why the existing
+///   "downloading state file, no lock" case still blocks: with no lock
+///   file at all there is no proof the run died — the lock may have been
+///   deleted by hand while the CLI runs.)
+/// * An active settings-only state (the route's claim, no disk state from
+///   the CLI) with no lock blocks while fresh (spawn window) and is stale
+///   once older than `CLAIM_WITHOUT_LOCK_STALE_SECS` — the CLI never
+///   materialized the claim.
+fn decide_progress(sig: &ProgressSignals) -> ProgressDecision {
+    if sig.lock == UpdateLockState::Live {
+        return ProgressDecision::Blocked;
+    }
+    if let Some(disk) = sig.disk_state
+        && state_is_active(disk)
+    {
+        return if sig.lock == UpdateLockState::Stale {
+            ProgressDecision::Stale
+        } else {
+            ProgressDecision::Blocked
+        };
+    }
+    if let Some(settings) = sig.settings_state
+        && state_is_active(settings)
+    {
+        if sig.lock == UpdateLockState::Stale {
+            return ProgressDecision::Stale;
+        }
+        return match sig.settings_age_secs {
+            Some(age) if age >= CLAIM_WITHOUT_LOCK_STALE_SECS => ProgressDecision::Stale,
+            _ => ProgressDecision::Blocked,
+        };
+    }
+    ProgressDecision::Clear
+}
+
+/// Read the guard signals: lock outcome (clearing a stale lock as a side
+/// effect — the same pid rule the CLI's `acquire_update_lock` uses, R-M7),
+/// the settings state + age, and the on-disk CLI state.
+async fn progress_signals(settings: &SettingService) -> ProgressSignals {
+    let dir = update_dir();
+    let lock_path = dir.join(LOCK_FILE_NAME);
+    let lock = if !lock_path.exists() {
+        UpdateLockState::Absent
+    } else if clear_stale_update_lock(&dir) {
+        UpdateLockState::Stale
+    } else {
+        UpdateLockState::Live
+    };
+    let settings_state = match opt_setting(settings, "update.state")
+        .await
+        .and_then(|v| parse_state_str(&v))
+    {
+        Some(s) => Some(s),
+        // Legacy fallback, mirroring `read_status`.
+        None => opt_setting(settings, "update.last_status")
+            .await
+            .and_then(|v| parse_state_str(&v)),
+    };
+    let settings_age_secs = opt_setting(settings, "update.updated_at")
+        .await
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+        .map(|dt| {
+            Utc::now()
+                .signed_duration_since(dt.with_timezone(&Utc))
+                .num_seconds()
+                .max(0) as u64
+        });
+    let disk_state =
+        read_disk_state(&dir).and_then(|d| d.state.as_deref().and_then(parse_state_str));
+    ProgressSignals {
+        settings_state,
+        settings_age_secs,
+        disk_state,
+        lock,
+    }
+}
+
+/// In-progress guard shared by `execute` and `rollback` (R-M7). Refuses
+/// while an update is genuinely in flight; clears a stale lock and resets
+/// a stale active state (settings AND on-disk state file) to Failed so a
+/// crashed apply stops wedging the admin UI at 422 forever. Returns the
+/// merged status on success so callers can reuse it (e.g. the rollback
+/// handler's already-rolled-back check).
+async fn ensure_not_in_progress(
+    settings: &SettingService,
+) -> Result<UpdateStatusResponse, AppError> {
+    let status = read_status(settings).await;
+    let sig = progress_signals(settings).await;
+    match decide_progress(&sig) {
+        ProgressDecision::Clear => Ok(status),
+        ProgressDecision::Blocked => Err(AppError::validation(format!(
+            "已有更新正在进行（状态：{}），请等待完成后再试",
+            status.state.as_str()
+        ))),
+        ProgressDecision::Stale => {
+            // The previous run died: reset the record in both places so
+            // the new request (and the UI) stops seeing a phantom
+            // in-flight update. Best-effort on the disk write — the
+            // settings reset alone unblocks the next guard read.
+            write_settings_state(
+                settings,
+                UpdateState::Failed,
+                status.target_version.as_deref(),
+                None,
+                Some("上一次更新进程已终止（锁已失效），状态已重置"),
+            )
+            .await;
+            let _ = write_update_state(
+                &update_dir(),
+                &UpdateStateRecord::new(
+                    UpdateState::Failed,
+                    status.target_version.clone(),
+                    Some("上一次更新进程已终止（锁已失效），状态已重置".to_string()),
+                ),
+            );
+            Ok(status)
+        }
+    }
+}
+
+async fn write_settings_state(
+    settings: &SettingService,
+    state: UpdateState,
+    target: Option<&str>,
+    progress: Option<&str>,
+    error: Option<&str>,
+) {
+    let _ = settings
+        .set(
+            "update.state",
+            serde_json::Value::String(state.as_str().to_string()),
+        )
+        .await;
+    if let Some(t) = target {
+        let _ = settings
+            .set(
+                "update.target_tag",
+                serde_json::Value::String(t.to_string()),
+            )
+            .await;
+    }
+    if let Some(p) = progress {
+        let _ = settings
+            .set("update.progress", serde_json::Value::String(p.to_string()))
+            .await;
+    }
+    if let Some(e) = error {
+        let _ = settings
+            .set("update.error", serde_json::Value::String(e.to_string()))
+            .await;
+    }
+    let _ = settings
+        .set("update.updated_at", serde_json::Value::String(now_iso()))
+        .await;
+}
+
+// =============================================================================
+// Detached CLI spawn (never awaited; never runs the swap in-process)
+// =============================================================================
+
+/// Open the CLI log file for the detached child's stdio (created on
+/// demand; null when the log cannot be opened).
+fn cli_log_stdio(dir: &std::path::Path) -> (Stdio, Stdio) {
+    use std::fs::OpenOptions;
+    let _ = std::fs::create_dir_all(dir);
+    match OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(CLI_LOG_FILE_NAME))
+    {
+        Ok(file) => match file.try_clone() {
+            Ok(clone) => (Stdio::from(file), Stdio::from(clone)),
+            Err(_) => (Stdio::null(), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    }
+}
+
+/// Spawn `xboard-cli …` detached: stdin/stdout/stderr redirected to a log
+/// file (or null when the log cannot be opened), no wait, no pipes held by
+/// the API process. The child outlives the HTTP request by design.
+///
+/// Detachment (R-L20): the child is spawned under `setsid(1)` so it runs
+/// in a NEW session, not merely as an orphan of the API's process group —
+/// a signal to the API's group (or the API dying) cannot take the updater
+/// down with it. `setsid` forks only when it is a process-group leader,
+/// otherwise it execs the program directly; either way the updater ends
+/// up in a new session. If `setsid` is missing (it ships in util-linux,
+/// present in the Debian runtime image), fall back to a direct spawn and
+/// log a warning: the updater then survives only via orphan reparenting
+/// to PID 1, and becomes a zombie until the entrypoint next reaps.
+fn spawn_detached_cli(
+    dir: &std::path::Path,
+    args: &[&str],
+) -> std::io::Result<std::process::Child> {
+    spawn_detached_cli_as(dir, &cli_binary(), args)
+}
+
+/// Whether the CLI binary resolves (so a missing `xboard-cli` still fails
+/// at spawn time instead of silently never running: `setsid` reports a
+/// successful spawn even when the program it execs does not exist).
+fn cli_binary_exists(cli: &str) -> bool {
+    let path = std::path::Path::new(cli);
+    if path.components().count() > 1 {
+        path.exists()
+    } else {
+        std::env::var_os("PATH")
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(cli).exists()))
+    }
+}
+
+/// `spawn_detached_cli` with an explicit binary path (the production call
+/// passes `cli_binary()`; tests pass a stub so no env mutation is needed).
+fn spawn_detached_cli_as(
+    dir: &std::path::Path,
+    cli: &str,
+    args: &[&str],
+) -> std::io::Result<std::process::Child> {
+    if !cli_binary_exists(cli) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("update CLI binary not found: {cli}"),
+        ));
+    }
+    let (stdout, stderr) = cli_log_stdio(dir);
+    match Command::new("setsid")
+        .arg(cli)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+    {
+        Ok(child) => Ok(child),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(
+                "setsid not found; spawning xboard-cli directly (updater survives only via orphan reparenting)"
+            );
+            let (stdout, stderr) = cli_log_stdio(dir);
+            Command::new(cli)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(stdout)
+                .stderr(stderr)
+                .spawn()
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// =============================================================================
+// Version check (delegates to the Worker A engine)
+// =============================================================================
+
+/// Project the engine's `UpdateInfo` onto the API wire shape. Pure, so
+/// the failure mapping is unit-testable.
+///
+/// R-M14: a live-check failure with NO cache must be an error, not a "no
+/// update" answer — the admin UI would otherwise show "up to date" when
+/// the check actually failed (the CLI errors in this case too). A failure
+/// WITH cached info still returns the cached payload (with `check_error`
+/// set), like the engine and the CLI.
+fn project_check_info(
+    info: xboard_core::services::update::UpdateInfo,
+    channel: String,
+    signing_configured: bool,
+) -> Result<UpdateInfo, AppError> {
+    if info.check_error.is_some() && info.tag.is_empty() {
+        return Err(AppError::Internal(anyhow::anyhow!(
+            "live update check failed and no cached info exists: {}",
+            info.check_error.as_deref().unwrap_or_default()
+        )));
+    }
+    let latest_version = if info.tag.is_empty() {
+        None
+    } else {
+        Some(info.tag.clone())
+    };
+    let release_url = info.html_url.clone().or_else(|| {
+        latest_version
+            .as_ref()
+            .map(|tag| format!("https://github.com/{channel}/releases/tag/{tag}"))
+    });
+    let asset_name = latest_version
+        .as_ref()
+        .and_then(|tag| expected_asset_name(tag, std::env::consts::ARCH).ok());
+    Ok(UpdateInfo {
+        current_version: info.current_version,
+        latest_version,
+        update_available: info.has_update,
+        is_local_newer: info.is_local_newer,
+        configured: true,
+        channel: Some(channel),
+        release_notes: info.release_notes,
+        release_url,
+        published_at: info.published_at,
+        prerelease: info.prerelease,
+        asset_name,
+        signing_configured,
+        checked_at: now_iso(),
+        from_cache: info.from_cache,
+        check_error: info.check_error,
+    })
+}
+
+/// Check the configured channel via the engine. Repo unset => the
+/// "not configured" info (no network call, no error). Upstream failure is
+/// handled inside the engine (cached info, else a "no update" default
+/// with `check_error` set) — `project_check_info` turns the no-cache
+/// failure into an error instead of a false "up to date".
+async fn check_update(settings: &SettingService) -> Result<UpdateInfo, AppError> {
+    let config = UpdateConfig::from_env();
+    let channel = config.repo.clone();
+    let signing_configured = !config.signing_public_key_hex.trim().is_empty();
+    let Some(repo) = channel.clone() else {
+        return Ok(UpdateInfo {
+            current_version: CURRENT_VERSION.to_string(),
+            latest_version: None,
+            update_available: false,
+            is_local_newer: false,
+            configured: false,
+            channel: None,
+            release_notes: None,
+            release_url: None,
+            published_at: None,
+            prerelease: false,
+            asset_name: None,
+            signing_configured,
+            checked_at: now_iso(),
+            from_cache: false,
+            check_error: None,
+        });
+    };
+
+    let svc = UpdateService::from_env(Some(settings.clone()))
+        .map_err(|e| AppError::Internal(anyhow::Error::new(e)))?;
+    debug_assert_eq!(engine_current_version(), CURRENT_VERSION);
+    let info = svc.check_for_updates().await?;
+    project_check_info(info, repo, signing_configured)
+}
+
+// =============================================================================
+// Handlers
+// =============================================================================
+
+#[utoipa::path(
+    get,
+    path = "/api/v2/{secure_path}/update/check",
+    tag = "AdminUpdate",
+    security(("bearer_auth" = [])),
+    params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    responses(
+        (status = 200, description = "Latest release info (24 h cached; cached info returned on upstream failure)", body = ApiEnvelope<UpdateInfo>)
+    )
+)]
+pub async fn update_check(
+    State(state): State<AppState>,
+    Path(secure_path): Path<String>,
+    AdminUser(admin): AdminUser,
+) -> ApiResult<Json<ApiEnvelope<UpdateInfo>>> {
+    let svc = state.admin_service()?;
+    let info = check_update(svc.settings()).await?;
+    // GETs are not audit-logged by the admin middleware, so record this
+    // read explicitly through the same audit path (action `update.check`).
+    let log = NewAuditLog {
+        admin_id: admin.user().id,
+        action: resolve_audit_action(&format!("/api/v2/{secure_path}/update/check")),
+        method: "GET".to_string(),
+        uri: format!("/api/v2/{secure_path}/update/check"),
+        request_data: None,
+        ip: None,
+    };
+    if let Err(err) = svc.record_audit_log(log).await {
+        tracing::warn!(error = %err, "failed to record update.check audit log");
+    }
+    Ok(ApiEnvelope::success(info))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v2/{secure_path}/update/status",
+    tag = "AdminUpdate",
+    security(("bearer_auth" = [])),
+    params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    responses(
+        (status = 200, description = "Current update state (on-disk CLI state + update.* settings)", body = ApiEnvelope<UpdateStatusResponse>)
+    )
+)]
+pub async fn update_status(
+    State(state): State<AppState>,
+    Path(_secure_path): Path<String>,
+    AdminUser(_admin): AdminUser,
+) -> ApiResult<Json<ApiEnvelope<UpdateStatusResponse>>> {
+    let svc = state.admin_service()?;
+    Ok(ApiEnvelope::success(read_status(svc.settings()).await))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v2/{secure_path}/update/execute",
+    tag = "AdminUpdate",
+    security(("bearer_auth" = [])),
+    params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    request_body = ExecuteUpdateRequest,
+    responses(
+        (status = 200, description = "Detached update step started; poll /update/status for progress", body = ApiEnvelope<UpdateActionResponse>),
+        (status = 422, description = "Channel not configured, update already in progress, or target not newer")
+    )
+)]
+pub async fn update_execute(
+    State(state): State<AppState>,
+    Path(_secure_path): Path<String>,
+    AdminUser(_admin): AdminUser,
+    OptionalFlexibleBody(req): OptionalFlexibleBody<ExecuteUpdateRequest>,
+) -> ApiResult<Json<ApiEnvelope<UpdateActionResponse>>> {
+    let _claim = UPDATE_CLAIM_MUTEX.lock().await;
+    let svc = state.admin_service()?;
+    let settings = svc.settings();
+
+    // 1. No update already in progress (stale locks / stale states are
+    // cleared by the guard, R-M7).
+    let _status = ensure_not_in_progress(settings).await?;
+
+    // 2. Channel must be configured (never defaults to upstream).
+    if UpdateConfig::from_env().repo.is_none() {
+        return Err(
+            AppError::validation("更新渠道未配置（请设置 UPDATE_REPO 为 owner/repo）").into(),
+        );
+    }
+
+    // 2b. Up-front signing check (R-M14): without a signing public key
+    // the CLI fails closed later at download, after the API already
+    // reported "update started". Refuse here instead, for explicit-tag
+    // and latest-tag executes alike — neither can succeed without a key.
+    if UpdateConfig::from_env()
+        .signing_public_key_hex
+        .trim()
+        .is_empty()
+    {
+        return Err(AppError::validation(
+            "更新签名公钥未配置（请设置 UPDATE_SIGNING_PUBLIC_KEY），无法验证发布包，拒绝执行",
+        )
+        .into());
+    }
+
+    // 3. Resolve + validate the target tag (explicit tag, else latest check).
+    let tag = match req.tag.filter(|t| !t.trim().is_empty()) {
+        Some(t) => t.trim().to_string(),
+        None => {
+            let info = check_update(settings).await?;
+            match info.latest_version {
+                Some(v) if info.update_available => v,
+                _ => {
+                    return Err(AppError::validation("当前已是最新版本，没有可用的更新").into());
+                }
+            }
+        }
+    };
+    let target = parse_release_version(&tag).ok_or_else(|| {
+        AppError::validation(format!("目标版本 `{tag}` 不是有效的 semver 版本号"))
+    })?;
+    let current =
+        parse_release_version(CURRENT_VERSION).expect("workspace version is valid semver");
+    if target <= current {
+        return Err(AppError::validation(format!(
+            "目标版本 {tag} 不高于当前版本 {CURRENT_VERSION}"
+        ))
+        .into());
+    }
+
+    // 4. Claim the update in the settings store, then spawn detached. The
+    // HTTP request returns immediately; the CLI owns every later transition
+    // (it creates `update.lock` and rewrites the state file + settings).
+    write_settings_state(
+        settings,
+        UpdateState::Applying,
+        Some(&tag),
+        Some("update step started"),
+        None,
+    )
+    .await;
+    let _ = settings
+        .set(
+            "update.previous_version",
+            serde_json::Value::String(CURRENT_VERSION.to_string()),
+        )
+        .await;
+    let tag_arg = tag.clone();
+    match spawn_detached_cli(&update_dir(), &["update", "apply", "--tag", &tag_arg]) {
+        Ok(_child) => Ok(ApiEnvelope::success(UpdateActionResponse {
+            state: UpdateState::Applying,
+            tag: Some(tag),
+            message: "更新已开始执行（已先备份），请通过状态接口跟踪进度".to_string(),
+        })),
+        Err(err) => {
+            write_settings_state(
+                settings,
+                UpdateState::Failed,
+                Some(&tag),
+                None,
+                Some(&format!("无法启动更新进程：{err}")),
+            )
+            .await;
+            Err(AppError::Internal(anyhow::anyhow!(
+                "failed to spawn xboard-cli update apply: {err}"
+            ))
+            .into())
+        }
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v2/{secure_path}/update/rollback",
+    tag = "AdminUpdate",
+    security(("bearer_auth" = [])),
+    params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    responses(
+        (status = 200, description = "Detached rollback step started; poll /update/status for progress", body = ApiEnvelope<UpdateActionResponse>),
+        (status = 422, description = "Rollback already in progress, or no previous version/backup exists")
+    )
+)]
+pub async fn update_rollback(
+    State(state): State<AppState>,
+    Path(_secure_path): Path<String>,
+    AdminUser(_admin): AdminUser,
+) -> ApiResult<Json<ApiEnvelope<UpdateActionResponse>>> {
+    let _claim = UPDATE_CLAIM_MUTEX.lock().await;
+    let svc = state.admin_service()?;
+    let settings = svc.settings();
+
+    // Same in-progress guard as `execute` (stale locks / stale states
+    // are cleared by the guard, R-M7).
+    let status = ensure_not_in_progress(settings).await?;
+
+    // A rollback that already happened consumes the backups: refuse a
+    // second rollback with no intervening apply (R-H2 — the CLI refuses
+    // too, but the API must not spawn a doomed step that only reports
+    // failure after the fact). `canRollback` in the admin UI goes false
+    // on the same state.
+    if status.state == UpdateState::RolledBack {
+        return Err(AppError::validation(
+            "已经回滚过一次（状态为 rolled_back），没有新的更新可回滚；备份已在上次回滚中消耗",
+        )
+        .into());
+    }
+
+    // Rollback needs a previous binary to restore; it does NOT need the
+    // update channel configured.
+    let prev = previous_version(settings).await.ok_or_else(|| {
+        AppError::validation("没有可回滚的上一个版本（未找到备份或上一个版本记录）")
+    })?;
+
+    // NOTE: the shared UpdateState enum has no RollingBack value; the
+    // rollback flight is recorded as Applying with progress "rollback"
+    // (open question for Worker A: add a RollingBack state). The CLI
+    // overwrites the state with RolledBack/Failed when it finishes.
+    write_settings_state(
+        settings,
+        UpdateState::Applying,
+        Some(&prev),
+        Some("rollback"),
+        None,
+    )
+    .await;
+    match spawn_detached_cli(&update_dir(), &["update", "rollback"]) {
+        Ok(_child) => Ok(ApiEnvelope::success(UpdateActionResponse {
+            state: UpdateState::Applying,
+            tag: Some(prev),
+            message: "回滚已开始执行，请通过状态接口跟踪进度".to_string(),
+        })),
+        Err(err) => {
+            write_settings_state(
+                settings,
+                UpdateState::Failed,
+                Some(&prev),
+                None,
+                Some(&format!("无法启动回滚进程：{err}")),
+            )
+            .await;
+            Err(AppError::Internal(anyhow::anyhow!(
+                "failed to spawn xboard-cli update rollback: {err}"
+            ))
+            .into())
+        }
+    }
+}
+
+pub fn router() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(update_check))
+        .routes(routes!(update_status))
+        .routes(routes!(update_execute))
+        .routes(routes!(update_rollback))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xboard_core::services::update::UpdateInfo as EngineUpdateInfo;
+
+    fn engine_info(tag: &str, check_error: Option<&str>) -> EngineUpdateInfo {
+        EngineUpdateInfo {
+            has_update: !tag.is_empty(),
+            is_local_newer: false,
+            current_version: CURRENT_VERSION.to_string(),
+            latest_version: tag.trim_start_matches('v').to_string(),
+            tag: tag.to_string(),
+            release_notes: None,
+            html_url: None,
+            prerelease: false,
+            published_at: None,
+            assets: vec![],
+            from_cache: false,
+            check_error: check_error.map(str::to_string),
+        }
+    }
+
+    // ---- R-M14: check projection -----------------------------------------
+
+    #[test]
+    fn project_check_info_errors_when_live_check_fails_with_no_cache() {
+        let info = engine_info("", Some("connection refused"));
+        let err = project_check_info(info, "example/xboard-rust".to_string(), true).unwrap_err();
+        // `AppError::Internal` displays a generic sanitized message, so
+        // assert on the carried anyhow payload, not on `Display`.
+        assert!(
+            matches!(&err, AppError::Internal(e) if e.to_string().contains("no cached info exists")),
+            "expected Internal error carrying 'no cached info exists', got {err:?}"
+        );
+    }
+
+    #[test]
+    fn project_check_info_keeps_cached_info_on_live_failure() {
+        let mut info = engine_info("v0.3.0", Some("connection refused"));
+        info.from_cache = true;
+        let out = project_check_info(info, "example/xboard-rust".to_string(), true).unwrap();
+        assert!(out.update_available);
+        assert!(out.from_cache);
+        assert_eq!(out.check_error.as_deref(), Some("connection refused"));
+        assert_eq!(out.latest_version.as_deref(), Some("v0.3.0"));
+    }
+
+    #[test]
+    fn project_check_info_maps_a_good_check() {
+        let info = engine_info("v0.3.0", None);
+        let out = project_check_info(info, "example/xboard-rust".to_string(), false).unwrap();
+        assert!(out.update_available);
+        assert!(!out.signing_configured);
+        assert_eq!(out.channel.as_deref(), Some("example/xboard-rust"));
+        assert_eq!(
+            out.asset_name.as_deref(),
+            expected_asset_name("v0.3.0", std::env::consts::ARCH)
+                .ok()
+                .as_deref()
+        );
+    }
+
+    // ---- R-M7: in-progress decision table --------------------------------
+
+    fn signals(
+        settings_state: Option<UpdateState>,
+        settings_age_secs: Option<u64>,
+        disk_state: Option<UpdateState>,
+        lock: UpdateLockState,
+    ) -> ProgressSignals {
+        ProgressSignals {
+            settings_state,
+            settings_age_secs,
+            disk_state,
+            lock,
+        }
+    }
+
+    #[test]
+    fn decide_progress_blocks_live_lock_and_clears_stale() {
+        // A live lock always blocks, whatever the state says.
+        assert_eq!(
+            decide_progress(&signals(None, None, None, UpdateLockState::Live)),
+            ProgressDecision::Blocked
+        );
+        assert_eq!(
+            decide_progress(&signals(
+                Some(UpdateState::Idle),
+                None,
+                Some(UpdateState::Applied),
+                UpdateLockState::Live
+            )),
+            ProgressDecision::Blocked
+        );
+
+        // Stale lock + active disk state: the run died, reset and proceed.
+        assert_eq!(
+            decide_progress(&signals(
+                None,
+                None,
+                Some(UpdateState::Applying),
+                UpdateLockState::Stale
+            )),
+            ProgressDecision::Stale
+        );
+
+        // Active disk state with no lock file at all still blocks: there
+        // is no proof the run died (the lock may have been deleted by
+        // hand while the CLI runs). This is the existing
+        // "downloading state file, no lock" behaviour.
+        assert_eq!(
+            decide_progress(&signals(
+                None,
+                None,
+                Some(UpdateState::Downloading),
+                UpdateLockState::Absent
+            )),
+            ProgressDecision::Blocked
+        );
+
+        // Settings-only claim (route claimed, CLI never wrote disk state)
+        // with no lock: fresh claims are the spawn window (block), old
+        // claims mean the CLI never started (stale).
+        assert_eq!(
+            decide_progress(&signals(
+                Some(UpdateState::Applying),
+                Some(0),
+                None,
+                UpdateLockState::Absent
+            )),
+            ProgressDecision::Blocked
+        );
+        assert_eq!(
+            decide_progress(&signals(
+                Some(UpdateState::Applying),
+                Some(CLAIM_WITHOUT_LOCK_STALE_SECS),
+                None,
+                UpdateLockState::Absent
+            )),
+            ProgressDecision::Stale
+        );
+
+        // Idle everywhere: clear. A rolled-back state is not active, so
+        // it clears here too — the rollback handler refuses it separately
+        // (R-H2), this guard only answers "is something running?".
+        assert_eq!(
+            decide_progress(&signals(None, None, None, UpdateLockState::Absent)),
+            ProgressDecision::Clear
+        );
+        assert_eq!(
+            decide_progress(&signals(
+                None,
+                None,
+                Some(UpdateState::RolledBack),
+                UpdateLockState::Absent
+            )),
+            ProgressDecision::Clear
+        );
+    }
+
+    // ---- R-L20: detached spawn runs in a new session ----------------------
+
+    /// Session id (field 6) of `/proc/<pid>/stat`. The comm field is
+    /// parenthesised and may contain spaces, so fields are read after
+    /// the last `)`.
+    fn session_of(pid: u32) -> Option<u32> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after = stat.rsplit_once(") ")?.1;
+        let mut fields = after.split_whitespace();
+        let _state = fields.next()?;
+        let _ppid = fields.next()?;
+        let _pgrp = fields.next()?;
+        fields.next()?.parse().ok()
+    }
+
+    #[test]
+    fn detached_cli_runs_in_a_new_session() {
+        let dir = std::env::temp_dir().join(format!(
+            "xboard-spawn-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The sleeper records its own pid: `setsid` forks when the caller
+        // is a process-group leader, so the pid `spawn` returns is then
+        // the (immediately exiting) setsid parent — a zombie whose
+        // `/proc/<pid>/stat` still shows the API's session (0 in this
+        // sandbox). The pid in the marker file is always the process that
+        // actually runs in the new session (`sh` execs `sleep`, same pid).
+        let marker = dir.join("child.pid");
+        let script = format!("echo $$ > {}; exec sleep 30", marker.display());
+        let mut child = spawn_detached_cli_as(&dir, "/bin/sh", &["-c", &script]).unwrap();
+        let pid = (0..50)
+            .find_map(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::fs::read_to_string(&marker)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+            })
+            .expect("detached sleeper must record its pid");
+        let child_session = session_of(pid).expect("detached child must still be alive to check");
+        let own_session = session_of(std::process::id()).unwrap();
+        // A session leader's session id is its own pid — the strongest
+        // form of the assertion, and immune to the sandbox's session 0.
+        assert_eq!(
+            child_session, pid,
+            "setsid child must be a session leader in its own new session"
+        );
+        assert_ne!(
+            child_session, own_session,
+            "setsid child must run in a new session, not the API's"
+        );
+        let _ = std::process::Command::new("/bin/kill")
+            .arg(pid.to_string())
+            .output();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

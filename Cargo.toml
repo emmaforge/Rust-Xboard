@@ -1,0 +1,131 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/protocols",
+    "crates/api",
+    "crates/jobs",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Internal workspace crates
+xboard-core = { path = "crates/core" }
+xboard-protocols = { path = "crates/protocols" }
+xboard-jobs = { path = "crates/jobs" }
+
+# Stage 1: Core runtime, HTTP, PostgreSQL, JSON & structured logging
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "signal", "fs"] }
+axum = { version = "0.8.9", features = ["macros", "ws", "multipart"] }
+tower = { version = "0.5.3", features = ["util", "limit"] }
+tower-http = { version = "0.7.1", features = ["trace", "timeout", "limit", "compression-gzip", "compression-zstd", "cors", "request-id", "catch-panic", "set-header"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate", "chrono", "json", "uuid"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+
+# Stage 1 Infrastructure: Redis, multi-tier settings cache, password hashing & auth
+redis = { version = "1.8.3", features = ["tokio-comp", "connection-manager", "cluster", "cluster-async"] }
+arc-swap = "1.9.5"
+moka = { version = "0.12.16", features = ["future"] }
+bcrypt = "0.19.3"
+argon2 = "0.6.0"
+md-5 = "0.11.0"
+sha2 = "0.11.3"
+jsonwebtoken = { version = "12.0.0", default-features = false, features = ["rust_crypto"] }
+subtle = "2.6.1"
+hex = "0.4.3"
+
+# Stage 2 (Passport & Guest): HTTP client (Captcha), SMTP mailer, URL/IDNA & CSPRNG
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "multipart", "rustls"] }
+lettre = { version = "0.11.24", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "pool", "builder"] }
+url = { version = "2.5.9", features = ["serde"] }
+rand = "0.10.4"
+
+# Stage 3 (UniProxy Node Sync & WebSocket): Base64 SS2022 keys, SHA-1 ETag, DashMap WS registry
+base64 = "0.23.1"
+dashmap = "6.2.1"
+sha1 = "0.11.0"
+futures-util = "0.3.34"
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+
+# Stage 4 (Client Subscription Protocols): Mihomo/Clash YAML & proxy-group regex matching
+serde-saphyr = "2.2.0"
+regex = "1.13.2"
+
+# WS3 Theme system (Phase 1): zip theme packages (stored + deflate only — the
+# only compression methods standard theme tooling produces) and semver compare
+# for the "re-upload only if strictly newer" rule. Deliberately no bzip2/zstd/
+# lzma support: a smaller decompressor surface for an admin-uploaded archive.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+semver = "1"
+
+# Ticket image uploads: decode png/jpeg/gif/webp, resize + re-encode
+# (JPEG q80 / PNG when alpha). Default features off to keep the dep tree
+# small; no WebP encoding needed (alpha keeps PNG, otherwise JPEG).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+qrcode = "0.15"
+
+# SubscriptionGuard (subscribe anti-sharing): offline IPv4 geolocation.
+# `xdb-parse` reads the vendored ip2region v4 database straight from the
+# embedded byte slice — no runtime data file to deploy or lose.
+xdb-parse = "0.2.0"
+
+# Admin two-factor auth (TOTP, RFC 6238): `ring` AEAD (AES-256-GCM)
+# encrypts stored TOTP secrets at rest; `data-encoding` provides RFC 4648
+# base32 for the otpauth secret. Both were already in Cargo.lock as
+# transitive deps (ring 0.17.14, data-encoding 2.11.1).
+ring = "0.17"
+data-encoding = "2.11"
+
+# Stage 5 (User Commerce & Payment Gateways): HMAC & Pure-Rust RSA2 (zero openssl-sys)
+hmac = "0.13.0"
+rsa = { version = "0.10.0", features = ["pkcs1v15"] }
+
+# WS5 self-update (Workers A/B): Ed25519 release-signature verification and
+# tarball extraction. (Signals go through the `sh` builtin `kill`, not
+# libc — the workspace forbids `unsafe_code` and edition-2024 extern calls
+# need `unsafe`; see crates/api/src/bin/update_apply.rs.)
+# (`rand_core` added by Worker A: tests generate throwaway keypairs with
+# `SigningKey::generate`; production code only verifies, never generates.
+# Never generate or commit a production keypair — the key ceremony is
+# operator-led, see crates/core/src/services/update.rs.)
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+flate2 = "1"
+tar = "0.4"
+
+# Stage 6 (Background Cron Scheduler): tokio-cron-scheduler
+tokio-cron-scheduler = "0.15.1"
+
+# Security Hardening: Rate limiting & standard RFC 7748 X25519
+governor = "0.10.4"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+
+# VLESS Encryption key generation (`xray vlessenc` equivalent): ML-KEM-768
+# (FIPS 203) via audited RustCrypto `ml-kem`. Default features off: only
+# the `kem` traits + `zeroize` are needed; no PKCS#8/PEM support.
+ml-kem = { version = "0.3.4", default-features = false }
+
+# Shared types, OpenAPI & error handling
+chrono = { version = "0.4.45", features = ["serde"] }
+chrono-tz = "0.10"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+thiserror = "2.0.21"
+anyhow = "1.0.105"
+dotenvy = "0.15.7"
+utoipa = { version = "6.0.0", features = ["axum_extras", "chrono", "uuid"] }
+utoipa-axum = "0.3.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+overflow-checks = true
+lto = "thin"
+codegen-units = 1
+panic = "abort"
