@@ -221,10 +221,24 @@ fn update_dir() -> PathBuf {
 /// `xboard-cli` binary path; tests override with `XBOARD_UPDATE_CLI`
 /// (e.g. `/bin/true`) so no real CLI step is ever spawned in tests.
 fn cli_binary() -> String {
-    std::env::var("XBOARD_UPDATE_CLI")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| "xboard-cli".to_string())
+    if let Ok(v) = std::env::var("XBOARD_UPDATE_CLI")
+        && !v.trim().is_empty()
+    {
+        return v;
+    }
+    // Host installs keep xboard-cli next to xboard-api (e.g.
+    // /opt/xboard-rust/bin/), which is not on systemd's default PATH, so a
+    // bare "xboard-cli" lookup fails there. Prefer the sibling binary;
+    // fall back to the PATH name for layouts that install it system-wide.
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("xboard-cli");
+        if sibling.exists() {
+            return sibling.to_string_lossy().into_owned();
+        }
+    }
+    "xboard-cli".to_string()
 }
 
 fn now_iso() -> String {
