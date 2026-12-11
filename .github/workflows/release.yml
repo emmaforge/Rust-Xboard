@@ -226,8 +226,58 @@ jobs:
           # be uploaded as an asset) and off disk as soon as we are done.
           keydir="$(mktemp -d)"
           trap 'rm -rf "${keydir}"' EXIT
-          printf '%s' "${SIGNING_KEY}" > "${keydir}/signing-key.pem"
+          # Normalize the secret into a PKCS#8 PEM file. Operators paste
+          # whatever their key tool exported: a full PEM block, an
+          # OpenSSH-format key, bare base64, or hex. Accept all of them
+          # (and CRLF line endings) instead of failing the release.
+          printf '%s' "${SIGNING_KEY}" > "${keydir}/signing-key.raw"
+          python3 - "${keydir}/signing-key.raw" > "${keydir}/signing-key.pem" <<'PYEOF'
+          import base64, re, struct, sys
+          raw = open(sys.argv[1], "rb").read().decode("utf-8", "replace").replace("\r", "").strip()
+          def emit_pem(der):
+              b64 = base64.b64encode(der).decode()
+              lines = [b64[i:i+64] for i in range(0, len(b64), 64)]
+              print("-----BEGIN PRIVATE KEY-----")
+              print("\n".join(lines))
+              print("-----END PRIVATE KEY-----")
+          if "BEGIN OPENSSH PRIVATE KEY" in raw:
+              body = "".join(l.strip() for l in raw.splitlines() if l.strip() and "-----" not in l)
+              data = base64.b64decode(body)
+              assert data.startswith(b"openssh-key-v1\x00"), "bad openssh magic"
+              off = len(b"openssh-key-v1\x00")
+              def rd_str(d, o):
+                  n = struct.unpack(">I", d[o:o+4])[0]
+                  return d[o+4:o+4+n], o+4+n
+              cipher, off = rd_str(data, off)
+              kdf, off = rd_str(data, off)
+              _, off = rd_str(data, off)  # kdfoptions
+              assert cipher == b"none", "passphrase-protected key not supported"
+              nkeys = struct.unpack(">I", data[off:off+4])[0]; off += 4
+              assert nkeys == 1
+              _, off = rd_str(data, off)  # public key section
+              priv, off = rd_str(data, off)
+              check1, check2 = struct.unpack(">II", priv[:8])
+              assert check1 == check2, "checkints mismatch"
+              p = 8
+              ktype, p = rd_str(priv, p)
+              assert ktype == b"ssh-ed25519", ktype
+              pub, p = rd_str(priv, p)
+              privkey, p = rd_str(priv, p)
+              seed = privkey[:32]
+              der = bytes.fromhex("302e020100300506032b657004220420") + seed
+              emit_pem(der)
+          elif "BEGIN" in raw:
+              print(raw)
+          else:
+              compact = re.sub(r"\s+", "", raw)
+              if re.fullmatch(r"[0-9a-fA-F]+", compact) and len(compact) % 2 == 0:
+                  der = bytes.fromhex(compact)
+              else:
+                  der = base64.b64decode(compact)
+              emit_pem(der)
+          PYEOF
           chmod 600 "${keydir}/signing-key.pem"
+          rm -f "${keydir}/signing-key.raw"
 
           # Sign the exact bytes of SHA256SUMS.txt.
           # Raw 64-byte Ed25519 signature (NOT base64, NOT minisign format),
