@@ -1,0 +1,308 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Determine tag and prerelease flag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="$(echo "${INPUT_TAG}" | xargs)"
+          fi
+
+          if [ -z "${tag}" ]; then
+            echo "::error::Release tag cannot be empty"
+            exit 1
+          fi
+
+          prerelease="false"
+          if [ "${INPUT_PRERELEASE}" = "true" ] || [[ "${tag}" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
+
+  build-frontend:
+    name: Build Frontend Assets
+    runs-on: ubuntu-24.04
+    needs: prepare
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build web-user
+        working-directory: web-user
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run gen:api
+          pnpm run typecheck
+          pnpm build
+
+      - name: Build web-admin
+        working-directory: web-admin
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run gen:api
+          pnpm run typecheck
+          pnpm build
+
+      - name: Package frontend dist archive
+        run: tar -czf frontend-dist.tar.gz web-user/dist web-admin/dist
+
+      - name: Upload frontend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend-dist.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  build-backend:
+    name: Build Release Archive (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    needs:
+      - prepare
+      - build-frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-amd64
+            runner: ubuntu-24.04
+          - arch: linux-arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure native build tools
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake pkg-config
+          fi
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-${{ matrix.arch }}
+
+      - name: Build release binaries
+        run: cargo build --release --locked --package xboard-api --bin xboard-api --bin xboard-cli
+
+      - name: Strip release binaries
+        run: strip target/release/xboard-api target/release/xboard-cli
+
+      - name: Download frontend dist archive
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: .
+
+      - name: Assemble release tarball
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          bundle="xboard-rust-${RELEASE_TAG}-${ARCH}"
+          mkdir -p "staging/${bundle}"
+
+          cp target/release/xboard-api "staging/${bundle}/xboard-api"
+          cp target/release/xboard-cli "staging/${bundle}/xboard-cli"
+          chmod +x "staging/${bundle}/xboard-api" "staging/${bundle}/xboard-cli"
+
+          tar -xzf frontend-dist.tar.gz -C "staging/${bundle}"
+          cp -r migrations "staging/${bundle}/migrations"
+          cp -r rules "staging/${bundle}/rules"
+          cp -r deploy "staging/${bundle}/deploy"
+          cp README.md LICENSE "staging/${bundle}/"
+          chmod +x "staging/${bundle}/deploy/host/install.sh" "staging/${bundle}/deploy/postgres/01-init-roles.sh"
+
+          mkdir -p release-out
+          tar -C staging -czf "release-out/${bundle}.tar.gz" "${bundle}"
+          ls -lh "release-out/${bundle}.tar.gz"
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: release-out/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs:
+      - prepare
+      - build-backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist-release
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Sign SHA256SUMS.txt (Ed25519)
+        working-directory: dist-release
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          # FAIL CLOSED: an unsigned release must never ship silently.
+          # The first release after this step lands requires the operator to
+          # set the UPDATE_SIGNING_KEY secret (PEM-encoded Ed25519 private
+          # key) in the repository settings first; until then this job fails
+          # here on purpose. That is intended fail-closed behavior, not a bug.
+          if [ -z "${SIGNING_KEY}" ]; then
+            echo "::error::UPDATE_SIGNING_KEY secret is not set. Refusing to publish an unsigned release. Set the secret (PEM-encoded Ed25519 private key) in the repository settings and re-run this release."
+            exit 1
+          fi
+
+          # Keep the private key out of the release directory (it must never
+          # be uploaded as an asset) and off disk as soon as we are done.
+          keydir="$(mktemp -d)"
+          trap 'rm -rf "${keydir}"' EXIT
+          printf '%s' "${SIGNING_KEY}" > "${keydir}/signing-key.pem"
+          chmod 600 "${keydir}/signing-key.pem"
+
+          # Sign the exact bytes of SHA256SUMS.txt.
+          # Raw 64-byte Ed25519 signature (NOT base64, NOT minisign format),
+          # matching what the panel updater verifies with ed25519-dalek.
+          openssl pkeyutl -sign -inkey "${keydir}/signing-key.pem" -rawin \
+            -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+
+          # The signature must be exactly 64 bytes.
+          sig_bytes="$(stat -c%s SHA256SUMS.txt.sig)"
+          if [ "${sig_bytes}" != "64" ]; then
+            echo "::error::SHA256SUMS.txt.sig is ${sig_bytes} bytes, expected exactly 64"
+            exit 1
+          fi
+
+          # Derive the matching public key as 32 raw bytes, hex-encoded, for
+          # cross-checking. The binary's trust anchor remains the
+          # configured/env public key (UPDATE_SIGNING_PUBLIC_KEY env var or
+          # compiled-in default), NOT this file.
+          openssl pkey -in "${keydir}/signing-key.pem" -pubout -outform DER \
+            | tail -c 32 | od -An -tx1 -v | tr -d ' \n' > UPDATE_SIGNING_PUBLIC_KEY
+          echo "UPDATE_SIGNING_PUBLIC_KEY=$(cat UPDATE_SIGNING_PUBLIC_KEY)"
+
+          # Verify the signature in this same step, before anything is
+          # published, so a bad signature can never reach a release.
+          openssl pkey -in "${keydir}/signing-key.pem" -pubout -out "${keydir}/signing-pubkey.pem"
+          openssl pkeyutl -verify -pubin -inkey "${keydir}/signing-pubkey.pem" -rawin \
+            -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+          echo "Ed25519 signature verified OK"
+
+      - name: Generate release description
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          repo_lower="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          cat <<'EOF' > release-notes.md
+          ### 预编译压缩包内容
+          每个归档包均包含 `xboard-api`、`xboard-cli`、已构建的 `web-user/dist` 与 `web-admin/dist`、`migrations/`、`rules/` 与 `deploy/`（宿主机部署文件）。本 fork 不提供 Docker 部署，宿主机源码部署见仓库 `docs/host-deployment.md`。
+
+          ```bash
+          # 校验下载完整性
+          sha256sum -c SHA256SUMS.txt
+          ```
+
+          `SHA256SUMS.txt.sig` 是对 `SHA256SUMS.txt` 原始字节的 Ed25519 签名（64 字节原始签名，非 base64/minisign 格式）；`UPDATE_SIGNING_PUBLIC_KEY` 为对应公钥的 32 字节 hex。面板自更新在下载后执行完全相同的校验（公钥来自配置/环境变量，而非本文件）。
+
+          ```bash
+          # 手动校验签名（需要 openssl + python3；等价于面板自更新的校验）
+          python3 - <<'PY'
+          raw = bytes.fromhex(open('UPDATE_SIGNING_PUBLIC_KEY').read().strip())
+          assert len(raw) == 32, "public key must be 32 bytes"
+          open('update-pubkey.der', 'wb').write(bytes.fromhex('302a300506032b6570032100') + raw)
+          PY
+          openssl pkey -pubin -inform DER -in update-pubkey.der -out update-pubkey.pem
+          openssl pkeyutl -verify -pubin -inkey update-pubkey.pem -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+          # 输出 "Signature Verified Successfully" 即通过
+          ```
+
+          ---
+          EOF
+          sed -i "s|__REPO__|${repo_lower}|g; s|__TAG__|${RELEASE_TAG}|g" release-notes.md
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: Rust-Xboard ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          body_path: release-notes.md
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist-release/*.tar.gz
+            dist-release/SHA256SUMS.txt
+            dist-release/SHA256SUMS.txt.sig
+            dist-release/UPDATE_SIGNING_PUBLIC_KEY
