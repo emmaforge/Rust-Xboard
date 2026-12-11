@@ -7074,7 +7074,7 @@ fn update_execute_refuses_when_update_in_progress() {
             Method::POST,
             &format!("{base}/execute"),
             Some(&admin_jwt),
-            Some(json!({ "tag": "v0.3.0" })),
+            Some(json!({ "tag": "v99.0.0" })),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -7108,7 +7108,7 @@ fn update_execute_refuses_when_channel_unconfigured() {
             Method::POST,
             &format!("{base}/execute"),
             Some(&admin_jwt),
-            Some(json!({ "tag": "v0.3.0" })),
+            Some(json!({ "tag": "v99.0.0" })),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -7214,12 +7214,12 @@ fn update_execute_spawns_configured_cli_stub_and_returns_immediately() {
                 Method::POST,
                 &format!("{base}/execute"),
                 Some(&admin_jwt),
-                Some(json!({ "tag": "v0.3.0" })),
+                Some(json!({ "tag": "v99.0.0" })),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["data"]["state"], "applying");
-            assert_eq!(body["data"]["tag"], "v0.3.0");
+            assert_eq!(body["data"]["tag"], "v99.0.0");
             // The API does NOT create the update.lock file (it is CLI-owned;
             // the API only reads it) — the claim is the settings state +
             // the log file.
@@ -7239,7 +7239,7 @@ fn update_execute_spawns_configured_cli_stub_and_returns_immediately() {
             .await;
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["data"]["state"], "applying");
-            assert_eq!(body["data"]["target_version"], "v0.3.0", "{body}");
+            assert_eq!(body["data"]["target_version"], "v99.0.0", "{body}");
 
             // A second execute while the (stub) update is "in progress" is refused.
             let (status, _) = send_json(
@@ -7247,7 +7247,7 @@ fn update_execute_spawns_configured_cli_stub_and_returns_immediately() {
                 Method::POST,
                 &format!("{base}/execute"),
                 Some(&admin_jwt),
-                Some(json!({ "tag": "v0.4.0" })),
+                Some(json!({ "tag": "v99.0.1" })),
             )
             .await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
