@@ -120,6 +120,15 @@ rand_hex() {
   fi
 }
 
+rand_base64() {
+  local bytes="${1:-32}"
+  if command -v openssl >/dev/null 2>&1; then
+    openssl rand -base64 "$bytes" | tr -d '\n'
+  else
+    od -An -N "$bytes" -tx1 /dev/urandom | tr -d ' \n' | xxd -r -p | base64 | tr -d '\n'
+  fi
+}
+
 rand_password() {
   local raw
   raw="$(rand_hex 16)"
@@ -369,6 +378,16 @@ generate_or_update_env() {
     chown xboard:xboard "$env_file"
     chmod 0600 "$env_file"
   fi
+  # Admin 2FA secret encryption key (base64 32 bytes, fail-closed in
+  # code): generate when missing/empty/placeholder, never rotate an
+  # existing value (rotating would orphan enrolled 2FA secrets).
+  case "$(read_env_var "TWO_FACTOR_ENCRYPTION_KEY" "$env_file")" in
+    ""|CHANGE_ME*)
+      upsert_env_var "TWO_FACTOR_ENCRYPTION_KEY" "$(rand_base64 32)" "$env_file"
+      chown xboard:xboard "$env_file"
+      chmod 0600 "$env_file"
+      ;;
+  esac
 }
 
 # polkit_supports_rules $1: true when polkit $1 reads .rules files.
