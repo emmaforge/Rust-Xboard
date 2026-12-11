@@ -33,6 +33,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
+import { StickyHScroll } from '../components/StickyHScroll';
 import {
   ApiRequestError,
   adminPathParams,
@@ -1117,7 +1118,7 @@ export function NodesPage() {
         <p className="text-xs text-secondary">{t('nodes.k104')}</p>
       )}
       <div className="overflow-hidden rounded-xl border border-border bg-surface">
-        <div className="overflow-x-auto">
+        <StickyHScroll>
           <DndContext
             sensors={sensors}
             collisionDetection={closestCenter}
@@ -1207,7 +1208,7 @@ export function NodesPage() {
               </tbody>
             </table>
           </DndContext>
-        </div>
+        </StickyHScroll>
       </div>
 
       <LoadDetailsDialog node={loadDetailsNode} onClose={() => setLoadDetailsNode(null)} />
