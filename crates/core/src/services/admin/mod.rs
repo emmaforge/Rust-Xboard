@@ -301,7 +301,7 @@ pub fn is_protected_config_key(key: &str) -> bool {
 /// error naming the unknown key(s), instead of silently persisting it as
 /// an unread junk row in the settings store (the old open fallback).
 ///
-/// Coverage (184 keys, verified against the code at HEAD `a08664d`):
+/// Coverage (185 keys, verified against the code at HEAD `a08664d`):
 /// - every key `fetch_config` exposes (all admin Settings sections),
 /// - every key the admin UI sends (`SettingsPage.tsx` save payloads,
 ///   including `admin_captcha_enable`),
@@ -434,6 +434,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "invite_gen_limit",
     "invite_never_expire",
     // --- l ---
+    "login_with_mail_link_enable",
     "logo",
     // --- m ---
     "macos_download_url",
@@ -897,6 +898,7 @@ impl AdminService {
             },
             "safe": {
                 "email_verify": self.settings.get_bool("email_verify", false).await?,
+                "login_with_mail_link_enable": self.settings.get_bool("login_with_mail_link_enable", false).await?,
                 "safe_mode_enable": self.settings.get_bool("safe_mode_enable", false).await?,
                 "secure_path": secure_path,
                 "email_whitelist_enable": self.settings.get_bool("email_whitelist_enable", false).await?,

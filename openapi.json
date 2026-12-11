@@ -14820,6 +14820,7 @@
             "description": "Public site configuration returned by `GET /api/v1/guest/comm/config`.",
             "required": [
               "is_email_verify",
+              "is_login_with_mail_link",
               "is_invite_force",
               "email_whitelist_suffix",
               "is_captcha",
@@ -14877,6 +14878,12 @@
               "is_invite_force": {
                 "type": "integer",
                 "format": "int32",
+                "minimum": 0
+              },
+              "is_login_with_mail_link": {
+                "type": "integer",
+                "format": "int32",
+                "description": "Whether passwordless mail-link login is enabled\n(`login_with_mail_link_enable`); the login page hides the\nmail-link tab when 0 instead of offering a dead end.",
                 "minimum": 0
               },
               "is_recaptcha": {
@@ -22794,6 +22801,7 @@
         "description": "Public site configuration returned by `GET /api/v1/guest/comm/config`.",
         "required": [
           "is_email_verify",
+          "is_login_with_mail_link",
           "is_invite_force",
           "email_whitelist_suffix",
           "is_captcha",
@@ -22851,6 +22859,12 @@
           "is_invite_force": {
             "type": "integer",
             "format": "int32",
+            "minimum": 0
+          },
+          "is_login_with_mail_link": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Whether passwordless mail-link login is enabled\n(`login_with_mail_link_enable`); the login page hides the\nmail-link tab when 0 instead of offering a dead end.",
             "minimum": 0
           },
           "is_recaptcha": {

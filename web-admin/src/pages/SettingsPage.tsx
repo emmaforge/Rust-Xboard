@@ -779,6 +779,13 @@ export function SettingsPage() {
             </label>
             <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
+                checked={asBool(formState.login_with_mail_link_enable)}
+                onCheckedChange={(v) => setField('login_with_mail_link_enable', v)}
+              />
+              <span>{t('settings.k175')}</span>
+            </label>
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+              <Switch
                 checked={asBool(formState.email_whitelist_enable)}
                 onCheckedChange={(v) => setField('email_whitelist_enable', v)}
               />
@@ -889,6 +896,7 @@ export function SettingsPage() {
                 saveConfigMutation.mutate([
                   'secure_path',
                   'email_verify',
+                  'login_with_mail_link_enable',
                   'email_whitelist_enable',
                   'email_whitelist_suffix',
                   'captcha_enable',

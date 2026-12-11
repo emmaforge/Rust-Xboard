@@ -1423,6 +1423,7 @@ export const en: Record<string, string> = {
     'Unbinding permanently deletes the secret and all recovery codes — you will need to scan a new QR code to bind again. Logins will no longer ask for a code.',
   'settings.k173': 'Confirm unbind',
   'settings.k174': 'Webhook set, but the bot command menu failed to register — please retry later',
+  'settings.k175': 'Enable Email Quick Login',
 
   'subscribeGuard.k001': 'Banned and subscription reset',
   'subscribeGuard.k002': 'Subscription reset',

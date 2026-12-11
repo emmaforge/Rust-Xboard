@@ -32,6 +32,10 @@ pub enum EmailWhitelistField {
 pub struct GuestCommConfig {
     pub tos_url: Option<String>,
     pub is_email_verify: u8,
+    /// Whether passwordless mail-link login is enabled
+    /// (`login_with_mail_link_enable`); the login page hides the
+    /// mail-link tab when 0 instead of offering a dead end.
+    pub is_login_with_mail_link: u8,
     pub is_invite_force: u8,
     pub email_whitelist_suffix: EmailWhitelistField,
     pub is_captcha: u8,
@@ -254,6 +258,11 @@ impl GuestService {
     /// Implements `Guest\CommController@config`.
     pub async fn get_comm_config(&self) -> AppResult<GuestCommConfig> {
         let is_email_verify = u8::from(self.settings.get_bool("email_verify", false).await?);
+        let is_login_with_mail_link = u8::from(
+            self.settings
+                .get_bool("login_with_mail_link_enable", false)
+                .await?,
+        );
         let is_invite_force = u8::from(self.settings.get_bool("invite_force", false).await?);
         let whitelist_enabled = self
             .settings
@@ -288,6 +297,7 @@ impl GuestService {
         Ok(GuestCommConfig {
             tos_url: self.settings.get_opt_string("tos_url").await?,
             is_email_verify,
+            is_login_with_mail_link,
             is_invite_force,
             email_whitelist_suffix,
             is_captcha,

@@ -5019,6 +5019,13 @@ export interface components {
                 is_invite_force: number;
                 /**
                  * Format: int32
+                 * @description Whether passwordless mail-link login is enabled
+                 *     (`login_with_mail_link_enable`); the login page hides the
+                 *     mail-link tab when 0 instead of offering a dead end.
+                 */
+                is_login_with_mail_link: number;
+                /**
+                 * Format: int32
                  * @description Backward-compatibility alias for `is_captcha`
                  */
                 is_recaptcha: number;
@@ -7791,6 +7798,13 @@ export interface components {
             is_email_verify: number;
             /** Format: int32 */
             is_invite_force: number;
+            /**
+             * Format: int32
+             * @description Whether passwordless mail-link login is enabled
+             *     (`login_with_mail_link_enable`); the login page hides the
+             *     mail-link tab when 0 instead of offering a dead end.
+             */
+            is_login_with_mail_link: number;
             /**
              * Format: int32
              * @description Backward-compatibility alias for `is_captcha`

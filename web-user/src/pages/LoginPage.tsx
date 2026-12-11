@@ -201,10 +201,12 @@ export function LoginPage() {
       )}
 
       <Tabs defaultValue="password" className="w-full">
-        <TabsList className="grid w-full grid-cols-2 mb-6">
-          <TabsTrigger value="password">{t('auth.passwordTab')}</TabsTrigger>
-          <TabsTrigger value="magic">{t('auth.magicLinkTab')}</TabsTrigger>
-        </TabsList>
+        {guestConfig.data?.is_login_with_mail_link ? (
+          <TabsList className="grid w-full grid-cols-2 mb-6">
+            <TabsTrigger value="password">{t('auth.passwordTab')}</TabsTrigger>
+            <TabsTrigger value="magic">{t('auth.magicLinkTab')}</TabsTrigger>
+          </TabsList>
+        ) : null}
 
         <TabsContent value="password">
           <form onSubmit={handlePasswordSubmit} className="space-y-4">
