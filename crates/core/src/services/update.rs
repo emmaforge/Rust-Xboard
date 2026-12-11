@@ -1170,13 +1170,26 @@ impl UpdateService {
     async fn read_cached_check(&self) -> Option<(i64, UpdateInfo)> {
         let settings = self.settings.as_ref()?;
         let raw = settings.get_opt_string(SETTING_CHECK_CACHE).await.ok()??;
-        let info: UpdateInfo = match serde_json::from_str(&raw) {
+        let mut info: UpdateInfo = match serde_json::from_str(&raw) {
             Ok(info) => info,
             Err(e) => {
                 warn!(error = %e, "update: cached check info did not parse, ignoring");
                 return None;
             }
         };
+        // The cache outlives the binary that wrote it: after a self-update
+        // the cached current_version/has_update describe the OLD version
+        // (panel kept showing 0.2.0 + "update available" on 0.3.0 until the
+        // 24 h TTL expired). Recompute the derived fields against the
+        // running binary; only the release facts come from the cache.
+        info.current_version = current_version().to_string();
+        if let (Some(latest), Some(current)) = (
+            parse_release_version(&info.tag),
+            parse_release_version(current_version()),
+        ) {
+            info.has_update = latest > current;
+            info.is_local_newer = current > latest;
+        }
         let checked_at = settings
             .get_i64(SETTING_CHECK_CACHED_AT, 0)
             .await
