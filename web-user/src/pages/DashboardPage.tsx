@@ -307,7 +307,11 @@ export function DashboardPage() {
               {CLIENT_TARGETS.map((client) => (
                 <a
                   key={client.id}
-                  href={buildClientSchemeUrl(client.id, sub.subscribe_url)}
+                  href={buildClientSchemeUrl(
+                    client.id,
+                    sub.subscribe_url,
+                    commConfigQuery.data?.app_name?.trim() || undefined,
+                  )}
                   className="group flex items-center justify-between rounded-xl border border-border/85 bg-subtle/45 px-3.5 py-2.5 text-start transition-[border-color,background-color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-brand/50 hover:bg-brand-soft"
                 >
                   <div className="min-w-0">
