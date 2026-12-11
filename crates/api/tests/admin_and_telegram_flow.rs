@@ -7041,7 +7041,7 @@ fn update_check_unconfigured_reports_not_configured() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["configured"], false);
         assert_eq!(body["data"]["update_available"], false);
-        assert_eq!(body["data"]["current_version"], "0.3.0");
+        assert_eq!(body["data"]["current_version"], env!("CARGO_PKG_VERSION"));
         assert!(body["data"]["latest_version"].is_null());
         assert!(body["data"]["channel"].is_null());
 
@@ -7140,7 +7140,7 @@ fn update_status_reflects_fabricated_on_disk_state() {
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["data"]["state"], "failed");
-        assert_eq!(body["data"]["current_version"], "0.3.0");
+        assert_eq!(body["data"]["current_version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(body["data"]["target_version"], "v0.3.0");
         assert_eq!(
             body["data"]["error"],
