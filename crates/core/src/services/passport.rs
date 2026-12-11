@@ -1703,7 +1703,7 @@ impl PassportService {
         let target_redirect = sanitize_relative_redirect(req.redirect.as_deref());
         let encoded_redirect: String =
             url::form_urlencoded::byte_serialize(target_redirect.as_bytes()).collect();
-        let link = format!("{base_url}/#/login?verify={code}&redirect={encoded_redirect}");
+        let link = format!("{base_url}/login?verify={code}&redirect={encoded_redirect}");
 
         let app_name = self.settings.get_string("app_name", "XBoard").await?;
         let mut vars = HashMap::with_capacity(3);
@@ -1771,7 +1771,7 @@ impl PassportService {
                     url::form_urlencoded::byte_serialize(target_redirect.as_bytes()).collect();
                 let base_url = self.resolve_base_url().await?;
                 let target = format!(
-                    "{base_url}/#/login?verify={encoded_token}&redirect={encoded_redirect}"
+                    "{base_url}/login?verify={encoded_token}&redirect={encoded_redirect}"
                 );
                 return Ok(Token2LoginOutcome::Redirect(target));
             }
@@ -1836,7 +1836,7 @@ impl PassportService {
         let base_url = self.resolve_base_url().await?;
 
         Ok(format!(
-            "{base_url}/#/login?verify={code}&redirect={encoded_redirect}"
+            "{base_url}/login?verify={code}&redirect={encoded_redirect}"
         ))
     }
 }
@@ -2510,7 +2510,7 @@ mod tests {
         assert_eq!(sent.len(), 1);
         let html = &sent[0].2;
         assert!(
-            html.contains("https://panel.example.com/#/login?verify="),
+            html.contains("https://panel.example.com/login?verify="),
             "mailed link must use the configured app_url, got: {html}"
         );
         assert!(

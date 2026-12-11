@@ -467,7 +467,7 @@ pub async fn ensure_safe_outbound_host(host: &str, port: u16, enforce_ssrf: bool
 /// `http(s)://host` base URL — a scheme and a host, with no path
 /// (other than `/`), query, fragment or embedded credentials, because
 /// callers build links/callbacks by appending paths to it
-/// (`{app_url}/#/login?verify=…`, `{app_url}/api/…`).
+/// (`{app_url}/login?verify=…`, `{app_url}/api/…`).
 ///
 /// Deliberately NOT the SSRF validator: `app_url` is never fetched
 /// outbound, so `http` (staging) and private/LAN hosts are legitimate

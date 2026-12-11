@@ -1551,7 +1551,7 @@ impl UserCenterService {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AppError::business(400, 400, "System app_url is not configured"))?;
         Ok(format!(
-            "{}/#/login?verify={code}&redirect={encoded_redirect}",
+            "{}/login?verify={code}&redirect={encoded_redirect}",
             base.trim_end_matches('/')
         ))
     }

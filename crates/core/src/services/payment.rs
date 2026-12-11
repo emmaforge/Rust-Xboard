@@ -432,7 +432,7 @@ impl PaymentService {
             &payment.payment,
             &payment.uuid,
         );
-        let return_url = format!("{}/#/order/{trade_no}", app_url.trim_end_matches('/'));
+        let return_url = format!("{}/orders/{trade_no}", app_url.trim_end_matches('/'));
 
         let ctx = PaymentContext {
             trade_no: trade_no.to_string(),

@@ -52,7 +52,7 @@ fn sample_ctx(trade_no: &str, cents: i64) -> PaymentContext {
         total_amount: cents,
         user_id: 42,
         notify_url: "https://panel.example.com/api/v1/guest/payment/notify/EPay/uuid-1".to_string(),
-        return_url: format!("https://panel.example.com/#/order/{trade_no}"),
+        return_url: format!("https://panel.example.com/orders/{trade_no}"),
         app_name: "XboardRust".to_string(),
     }
 }

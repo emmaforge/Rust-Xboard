@@ -1244,10 +1244,10 @@ impl AdminService {
         let app_name = self.settings.get_string("app_name", "XBoard").await?;
         let app_url = self.settings.get_string("app_url", "").await?;
         let mut vars = HashMap::new();
-        vars.insert("name".to_string(), app_name);
+        vars.insert("name".to_string(), app_name.clone());
         vars.insert(
             "content".to_string(),
-            "This is xboard test email".to_string(),
+            format!("This is {app_name} test email"),
         );
         vars.insert("url".to_string(), app_url);
 
@@ -1255,7 +1255,7 @@ impl AdminService {
             .mail
             .send_email(SendMailRequest {
                 email: admin_email.to_string(),
-                subject: "This is xboard test email".to_string(),
+                subject: format!("This is {app_name} test email"),
                 template_name: "notify".to_string(),
                 template_vars: vars,
             })
@@ -1263,7 +1263,7 @@ impl AdminService {
 
         Ok(json!({
             "email": admin_email,
-            "subject": "This is xboard test email",
+            "subject": format!("This is {app_name} test email"),
             "template_name": "notify",
             "error": error,
         }))

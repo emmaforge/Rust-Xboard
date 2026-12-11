@@ -560,7 +560,7 @@ async fn h5_m13_atomic_one_time_quick_login_and_open_redirect_protection() {
         .unwrap();
     assert_eq!(
         loc,
-        format!("https://panel.example.com/#/login?verify={hex_code}&redirect=dashboard")
+        format!("https://panel.example.com/login?verify={hex_code}&redirect=dashboard")
     );
 
     // 3. Fire 8 concurrent `token2Login?verify={hex_code}` exchange requests!

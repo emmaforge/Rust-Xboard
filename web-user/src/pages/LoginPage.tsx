@@ -35,7 +35,12 @@ export function LoginPage() {
   // Automatically exchange `?verify=` magic link token if present in URL
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const verifyToken = params.get('verify');
+    // Legacy mail links carried the token in the hash fragment
+    // (`#/login?verify=…`); accept both shapes.
+    const hashParams = new URLSearchParams(
+      window.location.hash.split('?')[1] ?? '',
+    );
+    const verifyToken = params.get('verify') ?? hashParams.get('verify');
     if (!verifyToken) return;
 
     let cancelled = false;
