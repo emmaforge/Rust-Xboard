@@ -4,7 +4,7 @@
     "title": "Xboard Rust API",
     "description": "Xboard Rust + PostgreSQL + React 19 Backend OpenAPI 3.0 Specification",
     "license": {
-      "name": "MIT"
+      "name": "Apache-2.0"
     },
     "version": "0.1.0"
   },
@@ -11721,11 +11721,20 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "force",
+            "in": "query",
+            "description": "Bypass the 24 h check cache and query GitHub live (manual check)",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "Latest release info (24 h cached; cached info returned on upstream failure)",
+            "description": "Latest release info (24 h cached unless force=true; cached info returned on upstream failure)",
             "content": {
               "application/json": {
                 "schema": {

@@ -3439,6 +3439,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/{secure_path}/system/telegram-suite/repush-ranks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["telegram_suite_repush_ranks"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/{secure_path}/system/telegram-suite/restore": {
         parameters: {
             query?: never;
@@ -6177,6 +6193,27 @@ export interface components {
                 latest_broadcast?: components["schemas"]["BroadcastRow"] | null;
                 latest_jackpot?: components["schemas"]["JackpotRow"] | null;
                 latest_report?: components["schemas"]["ReportRow"] | null;
+            };
+            error?: unknown;
+            message: string;
+            status: string;
+        };
+        /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
+        ApiEnvelope_TelegramSuiteRepushRanksDto: {
+            data?: {
+                /** @description The 00:05 run date that was replayed (CST, `YYYY-MM-DD`). */
+                date: string;
+                /**
+                 * Format: int64
+                 * @description Jackpot winner user id, when the configured cycle was due and a
+                 *     draw happened for the settled period.
+                 */
+                jackpot_winner?: number | null;
+                /**
+                 * @description Periods due on that run date (`day` always, plus `week` on
+                 *     Monday / `month` on the 1st).
+                 */
+                periods: string[];
             };
             error?: unknown;
             message: string;
@@ -9321,6 +9358,34 @@ export interface components {
          * @enum {string}
          */
         TelegramSuiteLogKind: "delivery" | "audit" | "checkin" | "jackpot" | "broadcast" | "report";
+        TelegramSuiteRepushRanksDto: {
+            /** @description The 00:05 run date that was replayed (CST, `YYYY-MM-DD`). */
+            date: string;
+            /**
+             * Format: int64
+             * @description Jackpot winner user id, when the configured cycle was due and a
+             *     draw happened for the settled period.
+             */
+            jackpot_winner?: number | null;
+            /**
+             * @description Periods due on that run date (`day` always, plus `week` on
+             *     Monday / `month` on the 1st).
+             */
+            periods: string[];
+        };
+        /**
+         * @description R-L3/S-L2 backfill: replay the settled-ranks run of a missed 00:05
+         *     date. `date` is the CST date of the run that should have happened
+         *     (e.g. the Monday whose run never executed); omitted it defaults to
+         *     yesterday. The replay draws the jackpot for the just-ended period
+         *     (idempotent — an already-drawn period is skipped), then pushes the
+         *     boards and personal summaries for that date's settled period. Keys
+         *     already set are skipped, so replaying a date that did push is a
+         *     no-op rather than a duplicate send.
+         */
+        TelegramSuiteRepushRanksRequest: {
+            date?: string | null;
+        };
         TelegramSuiteRestoreDto: {
             applied: boolean;
             changes: string[];
@@ -16304,6 +16369,33 @@ export interface operations {
             };
         };
     };
+    telegram_suite_repush_ranks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TelegramSuiteRepushRanksRequest"];
+            };
+        };
+        responses: {
+            /** @description Replayed settled-ranks run result */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_TelegramSuiteRepushRanksDto"];
+                };
+            };
+        };
+    };
     telegram_suite_restore_post: {
         parameters: {
             query?: never;
@@ -17132,7 +17224,10 @@ export interface operations {
     };
     update_check: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Bypass the 24 h check cache and query GitHub live (manual check) */
+                force?: boolean;
+            };
             header?: never;
             path: {
                 /** @description Dynamic admin secure path */
@@ -17142,7 +17237,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Latest release info (24 h cached; cached info returned on upstream failure) */
+            /** @description Latest release info (24 h cached unless force=true; cached info returned on upstream failure) */
             200: {
                 headers: {
                     [name: string]: unknown;
