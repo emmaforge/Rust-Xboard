@@ -102,8 +102,16 @@ impl TelegramSuiteService {
     }
 
     pub async fn site_name(&self) -> String {
+        // Explicit suite override wins; otherwise follow the panel's
+        // site name (`app_name`) so templates brand themselves
+        // automatically instead of showing the XBoard default.
+        if let Ok(Some(name)) = self.settings.get_opt_string("site_name").await
+            && !name.trim().is_empty()
+        {
+            return name;
+        }
         self.settings
-            .get_string("site_name", "XBoard")
+            .get_string("app_name", "XBoard")
             .await
             .unwrap_or_else(|_| "XBoard".to_string())
     }

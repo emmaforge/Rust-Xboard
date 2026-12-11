@@ -119,6 +119,7 @@ pub async fn drain_batch(
     pool: &PgPool,
     bot: &SuiteBot,
     mail: Option<&MailService>,
+    site_name: &str,
     limit: i64,
     cleanup: Option<&CleanupRegistrar>,
 ) -> AppResult<(i64, i64, i64)> {
@@ -155,7 +156,7 @@ pub async fn drain_batch(
                     // fully-rendered HTML; send through the generic notify
                     // template with the HTML as content.
                     let mut vars = std::collections::HashMap::new();
-                    vars.insert("name".to_string(), "XBoard".to_string());
+                    vars.insert("name".to_string(), site_name.to_string());
                     vars.insert("content".to_string(), html.to_string());
                     match mail
                         .send_email(SendMailRequest {

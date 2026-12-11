@@ -508,7 +508,15 @@ impl MailService {
     pub async fn send_email(&self, req: SendMailRequest) -> AppResult<Option<String>> {
         let mut safe_vars = HashMap::with_capacity(req.template_vars.len());
         for (k, v) in &req.template_vars {
-            safe_vars.insert(k.clone(), escape_html(v));
+            // `content` is the admin-authored HTML body channel (mass
+            // mail, Telegram Suite security/reminder mails): escaping it
+            // would show raw markup as visible code in the inbox. Every
+            // other variable is escaped.
+            if k == "content" {
+                safe_vars.insert(k.clone(), v.clone());
+            } else {
+                safe_vars.insert(k.clone(), escape_html(v));
+            }
         }
 
         let (final_subject, html_body, logged_tpl_name) =

@@ -539,10 +539,12 @@ pub async fn run_reports(svc: &TelegramSuiteService) -> AppResult<()> {
 pub async fn run_delivery(svc: &TelegramSuiteService) -> AppResult<(i64, i64, i64)> {
     let mail = svc.mail.as_deref();
     let registrar = svc.cleanup_registrar();
+    let site_name = svc.site_name().await;
     let result = delivery::drain_batch(
         &svc.pool,
         &svc.bot,
         mail,
+        &site_name,
         delivery::DELIVERY_BATCH,
         Some(&registrar),
     )
