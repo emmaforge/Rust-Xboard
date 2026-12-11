@@ -88,10 +88,11 @@ export function LoginPage() {
         }),
       ),
     onSuccess: (authData) => {
-      if (authData.requires_two_factor) {
-        // Admins with 2FA must finish the challenge in the admin console;
-        // the user frontend has no second-factor step.
-        toast.error(t('Admin two-factor verification is required — please sign in from the admin console'));
+      if (authData.requires_two_factor && authData.two_factor_token) {
+        // Admin account with 2FA: finish the challenge here instead of
+        // bouncing the owner to the admin console — the same account
+        // holds their subscription.
+        setTwoFactorToken(authData.two_factor_token);
         return;
       }
       setAuthFromResponse(authData);
@@ -102,6 +103,28 @@ export function LoginPage() {
     },
     // Tokens are single-use; reset the widget for a fresh challenge.
     onSettled: () => captchaRef.current?.reset(),
+  });
+
+  const [twoFactorToken, setTwoFactorToken] = useState<string | null>(null);
+  const [twoFactorCode, setTwoFactorCode] = useState('');
+  const twoFactorMutation = useMutation({
+    mutationFn: async (code: string) =>
+      unwrapEnvelope(
+        await apiClient.POST('/api/v1/passport/auth/loginTwoFactor', {
+          body: { two_factor_token: twoFactorToken ?? '', code },
+        }),
+      ),
+    onSuccess: (authData) => {
+      setAuthFromResponse(authData);
+      void navigate({ to: '/dashboard' });
+    },
+    onError: (err) => {
+      if (err instanceof ApiRequestError && (err.status === 400 || err.status === 429)) {
+        setTwoFactorToken(null);
+        setTwoFactorCode('');
+      }
+      toast.error(err instanceof ApiRequestError ? t(err.message) : t('Request failed, please try again later'));
+    },
   });
 
   const magicLinkMutation = useMutation({
@@ -205,6 +228,39 @@ export function LoginPage() {
         </div>
       )}
 
+      {twoFactorToken ? (
+        <form
+          className="space-y-4"
+          onSubmit={(e) => {
+            e.preventDefault();
+            twoFactorMutation.mutate(twoFactorCode.trim());
+          }}
+        >
+          <div className="space-y-1.5">
+            <Label htmlFor="login-two-factor">{t('auth.twoFactorCode')}</Label>
+            <div className="login-field">
+              <LockKeyhole aria-hidden="true" />
+              <Input
+                id="login-two-factor"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                required
+                value={twoFactorCode}
+                onChange={(e) => setTwoFactorCode(e.target.value)}
+                placeholder={t('auth.twoFactorPlaceholder')}
+              />
+            </div>
+            <p className="text-xs text-secondary">{t('auth.twoFactorHint')}</p>
+          </div>
+          <Button
+            type="submit"
+            className="w-full"
+            disabled={twoFactorMutation.isPending || twoFactorCode.trim().length < 6}
+          >
+            {t('auth.twoFactorBtn')} <ArrowRight size={20} aria-hidden="true" />
+          </Button>
+        </form>
+      ) : (
       <Tabs defaultValue="password" className="w-full">
         {guestConfig.data?.is_login_with_mail_link ? (
           <TabsList className="grid w-full grid-cols-2 mb-6">
@@ -302,6 +358,7 @@ export function LoginPage() {
           </form>
         </TabsContent>
       </Tabs>
+      )}
 
       <div className="mt-6 border-t border-border pt-5 text-center text-sm text-secondary">
         <span>{t('auth.noAccount')} </span>
