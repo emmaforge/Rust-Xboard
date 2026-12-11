@@ -207,10 +207,11 @@ impl LettreMailTransport {
     ) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
         // L26: Strictly require TLS or STARTTLS unless `email_encryption == "none"` AND `ALLOW_INSECURE_SMTP=true`
         let mut builder = match key.encryption.as_str() {
-            "ssl" | "tls" | "smtps" | "" => AsyncSmtpTransport::<Tokio1Executor>::relay(&key.host)
+            "ssl" | "smtps" | "" => AsyncSmtpTransport::<Tokio1Executor>::relay(&key.host)
                 .map_err(|_| "SMTP TLS relay configuration error".to_string())?
                 .port(key.port),
-            "starttls" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&key.host)
+            // Laravel/original semantics: "tls" = STARTTLS (587), "ssl" = implicit (465).
+            "tls" | "starttls" => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&key.host)
                 .map_err(|_| "SMTP STARTTLS relay configuration error".to_string())?
                 .port(key.port),
             "none" if key.allow_insecure => {
