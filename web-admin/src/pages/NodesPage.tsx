@@ -1117,7 +1117,7 @@ export function NodesPage() {
       {sort !== null && (
         <p className="text-xs text-secondary">{t('nodes.k104')}</p>
       )}
-      <div className="overflow-hidden rounded-xl border border-border bg-surface">
+      <div className="rounded-xl border border-border bg-surface">
         <StickyHScroll>
           <DndContext
             sensors={sensors}

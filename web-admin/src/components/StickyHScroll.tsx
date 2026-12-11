@@ -41,7 +41,7 @@ export function StickyHScroll({ children }: { children: ReactNode }) {
     <div className="relative">
       <div
         ref={mainRef}
-        className="overflow-x-auto"
+        className="overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         onScroll={() => sync(mainRef.current, barRef.current)}
       >
         {children}
