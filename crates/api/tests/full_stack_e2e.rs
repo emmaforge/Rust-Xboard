@@ -2531,7 +2531,7 @@ async fn full_stack_closed_loop_e2e() {
     assert_eq!(pre_buy_sub.status(), StatusCode::FORBIDDEN);
     assert_eq!(
         pre_buy_sub.headers().get(CONTENT_TYPE).unwrap(),
-        "text/plain"
+        "text/plain; charset=utf-8"
     );
     assert!(
         to_bytes(pre_buy_sub.into_body(), 4096)
