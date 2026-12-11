@@ -759,6 +759,7 @@ export function DashboardPage() {
                     type="category"
                     dataKey="name"
                     width={108}
+                    interval={0}
                     tick={{ fontSize: 11, fill: 'var(--fg)' }}
                     axisLine={false}
                     tickLine={false}
@@ -840,6 +841,7 @@ export function DashboardPage() {
                   type="category"
                   dataKey="name"
                   width={220}
+                  interval={0}
                   tick={{ fontSize: 11, fill: 'var(--fg)' }}
                   tickFormatter={(value: string) =>
                     value.length > 28 ? `${value.slice(0, 28)}…` : value
