@@ -6932,7 +6932,6 @@ export interface components {
                 /** Format: int64 */
                 id: number;
                 name: string;
-                payment: string;
             }[];
             error?: unknown;
             message: string;
@@ -8236,7 +8235,6 @@ export interface components {
             /** Format: int64 */
             id: number;
             name: string;
-            payment: string;
         };
         /** @description Request body for `POST /api/v1/user/order/save`. */
         OrderSaveRequest: {
@@ -8289,7 +8287,6 @@ export interface components {
             /** Format: int64 */
             id: number;
             name: string;
-            payment: string;
         };
         /** @description Checkout payload returned to the client (`OrderController@checkout`). */
         PaymentPayResult: {

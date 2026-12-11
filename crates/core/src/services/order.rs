@@ -118,7 +118,7 @@ pub struct OrderTradeNoQuery {
 pub struct OrderPaymentBriefDto {
     pub id: i64,
     pub name: String,
-    pub payment: String,
+    // Gateway driver name deliberately omitted (module fingerprinting).
     pub icon: Option<String>,
 }
 
@@ -205,7 +205,6 @@ impl OrderDto {
             payment: payment.map(|p| OrderPaymentBriefDto {
                 id: p.id,
                 name: p.name.clone(),
-                payment: p.payment.clone(),
                 icon: p.icon.clone(),
             }),
             try_out_plan_id: None,

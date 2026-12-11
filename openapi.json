@@ -20289,8 +20289,7 @@
               "description": "Public payment method item returned by `GET /api/v1/user/order/getPaymentMethod`.",
               "required": [
                 "id",
-                "name",
-                "payment"
+                "name"
               ],
               "properties": {
                 "handling_fee_fixed": {
@@ -20311,9 +20310,6 @@
                   "format": "int64"
                 },
                 "name": {
-                  "type": "string"
-                },
-                "payment": {
                   "type": "string"
                 }
               }
@@ -24044,8 +24040,7 @@
         "description": "Embedded payment summary in `OrderResource`.",
         "required": [
           "id",
-          "name",
-          "payment"
+          "name"
         ],
         "properties": {
           "icon": {
@@ -24057,9 +24052,6 @@
             "format": "int64"
           },
           "name": {
-            "type": "string"
-          },
-          "payment": {
             "type": "string"
           }
         }
@@ -24177,8 +24169,7 @@
         "description": "Public payment method item returned by `GET /api/v1/user/order/getPaymentMethod`.",
         "required": [
           "id",
-          "name",
-          "payment"
+          "name"
         ],
         "properties": {
           "handling_fee_fixed": {
@@ -24199,9 +24190,6 @@
             "format": "int64"
           },
           "name": {
-            "type": "string"
-          },
-          "payment": {
             "type": "string"
           }
         }

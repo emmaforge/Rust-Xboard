@@ -39,7 +39,8 @@ pub enum PaymentNotifyOutcome {
 pub struct PaymentMethodItemDto {
     pub id: i64,
     pub name: String,
-    pub payment: String,
+    // The gateway driver name (`payment` column) is deliberately NOT
+    // exposed to users: it fingerprints the payment module in use.
     pub icon: Option<String>,
     /// Fixed handling fee in cents (`i64`, 分).
     pub handling_fee_fixed: Option<i64>,
@@ -66,7 +67,6 @@ impl From<&Payment> for PaymentMethodItemDto {
         Self {
             id: p.id,
             name: p.name.clone(),
-            payment: p.payment.clone(),
             icon: p.icon.clone(),
             handling_fee_fixed: p.handling_fee_fixed,
             handling_fee_percent,
