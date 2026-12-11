@@ -2865,12 +2865,17 @@ impl AdminService {
     // 4. Orders
     // =========================================================================
 
-    fn map_order_dto(order: Order, plan_name: Option<String>) -> AdminOrderItemDto {
+    fn map_order_dto(
+        order: Order,
+        plan_name: Option<String>,
+        user_email: Option<String>,
+    ) -> AdminOrderItemDto {
         let plan_id = order.plan_id;
         AdminOrderItemDto {
             id: order.id,
             invite_user_id: order.invite_user_id,
             user_id: order.user_id,
+            user_email,
             plan_id,
             plan: plan_name.map(|name| PlanBriefDto { id: plan_id, name }),
             coupon_id: order.coupon_id,
@@ -2906,7 +2911,7 @@ impl AdminService {
         let (rows, total) = self.store.query_orders(query).await?;
         let data = rows
             .into_iter()
-            .map(|r| Self::map_order_dto(r.order, r.plan_name))
+            .map(|r| Self::map_order_dto(r.order, r.plan_name, r.user_email))
             .collect();
         Ok(PaginatedData::new(total, current, page_size, data))
     }
@@ -2963,11 +2968,12 @@ impl AdminService {
             .await?
             .ok_or_else(|| AppError::business(404, 400202, "订单不存在"))?;
         let plan_name = rec.plan.as_ref().map(|p| p.name.clone());
-        let order_dto = Self::map_order_dto(rec.order, plan_name);
+        let user_email = rec.user.as_ref().map(|u| u.email.clone());
+        let order_dto = Self::map_order_dto(rec.order, plan_name, user_email);
         let surplus_orders = rec
             .surplus_orders
             .into_iter()
-            .map(|o| Self::map_order_dto(o, None))
+            .map(|o| Self::map_order_dto(o, None, None))
             .collect();
 
         Ok(AdminOrderDetailDto {

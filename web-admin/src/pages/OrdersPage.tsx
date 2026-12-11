@@ -213,7 +213,17 @@ export function OrdersPage() {
       {
         accessorKey: 'user_id',
         header: t('orders.k016'),
-        cell: ({ row }) => <span className="font-mono text-xs">#{row.original.user_id}</span>,
+        cell: ({ row }) =>
+          row.original.user_email ? (
+            <div className="text-xs">
+              <span className="font-medium text-foreground">{row.original.user_email}</span>
+              <span className="block font-mono text-[11px] text-secondary">
+                #{row.original.user_id}
+              </span>
+            </div>
+          ) : (
+            <span className="font-mono text-xs">#{row.original.user_id}</span>
+          ),
       },
       {
         id: 'plan',
@@ -467,6 +477,23 @@ export function OrdersPage() {
                     {formatCents(detailQuery.data.surplus_amount)}
                   </p>
                 </div>
+                <div>
+                  <span className="text-xs text-secondary">{t('orders.k049')}</span>
+                  <p className="mt-0.5 break-all text-foreground">
+                    {detailQuery.data.user_email ?? '—'}
+                    <span className="ml-1 font-mono text-[11px] text-secondary">
+                      #{detailQuery.data.user_id}
+                    </span>
+                  </p>
+                </div>
+                {(detailQuery.data.invite_user as { email?: string } | null)?.email ? (
+                  <div>
+                    <span className="text-xs text-secondary">{t('orders.k050')}</span>
+                    <p className="mt-0.5 break-all text-foreground">
+                      {(detailQuery.data.invite_user as { email?: string }).email}
+                    </p>
+                  </div>
+                ) : null}
                 <div>
                   <span className="text-xs text-secondary">{t('orders.k036')}</span>
                   <p className="mt-0.5 font-mono text-xs text-foreground">

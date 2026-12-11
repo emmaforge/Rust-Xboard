@@ -1071,7 +1071,7 @@ export const en: Record<string, string> = {
   'orders.k013': 'Commission review status updated',
   'orders.k014': 'Failed to dispatch order',
   'orders.k015': 'Order No.',
-  'orders.k016': 'User ID',
+  'orders.k016': 'User',
   'orders.k017': 'Plan / Billing Cycle',
   'orders.k018': 'Amount Paid',
   'orders.k019': 'Referral Commission',
@@ -1104,6 +1104,8 @@ export const en: Record<string, string> = {
   'orders.k046': 'Supports order search, manual order confirmation and activation, review of old-order credit details, and referral commission approval.',
   'orders.k047': 'Approve & Issue',
   'orders.k048': 'Balance Top-up',
+  'orders.k049': 'User Email',
+  'orders.k050': 'Inviter Email',
 
   'reconciliation.k001': 'Reconciliation',
   'reconciliation.k002':

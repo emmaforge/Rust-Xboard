@@ -140,6 +140,7 @@ pub struct PlanWithStats {
 pub struct OrderWithPlan {
     pub order: Order,
     pub plan_name: Option<String>,
+    pub user_email: Option<String>,
 }
 
 /// Record returned for order detail.

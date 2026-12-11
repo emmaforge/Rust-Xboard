@@ -2917,7 +2917,7 @@ impl AdminStore for PgRedisAdminStore {
             let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
 
             let mut data_qb: QueryBuilder<Postgres> = QueryBuilder::new(
-                "SELECT o.*, p.name AS plan_name FROM v2_order o LEFT JOIN v2_plan p ON p.id = o.plan_id WHERE 1=1",
+                "SELECT o.*, p.name AS plan_name, u.email AS user_email FROM v2_order o LEFT JOIN v2_plan p ON p.id = o.plan_id LEFT JOIN v2_user u ON u.id = o.user_id WHERE 1=1",
             );
             push_order_filters(&mut data_qb, &q)?;
 
@@ -2952,6 +2952,7 @@ impl AdminStore for PgRedisAdminStore {
                 #[sqlx(flatten)]
                 order: Order,
                 plan_name: Option<String>,
+                user_email: Option<String>,
             }
             let rows: Vec<Row> = data_qb.build_query_as().fetch_all(&self.db).await?;
             Ok((
@@ -2959,6 +2960,7 @@ impl AdminStore for PgRedisAdminStore {
                     .map(|r| OrderWithPlan {
                         order: r.order,
                         plan_name: r.plan_name,
+                        user_email: r.user_email,
                     })
                     .collect(),
                 total,

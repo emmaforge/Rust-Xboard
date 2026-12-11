@@ -876,7 +876,7 @@ export const zh = {
   "orders.k013": "佣金审核状态已更新",
   "orders.k014": "派单失败",
   "orders.k015": "订单号",
-  "orders.k016": "用户 ID",
+  "orders.k016": "用户",
   "orders.k017": "套餐 / 周期",
   "orders.k018": "实付金额",
   "orders.k019": "邀请返佣",
@@ -909,6 +909,8 @@ export const zh = {
   "orders.k046": "支持订单检索、人工补单确认开通、旧单折抵明细审查与邀请佣金核准。",
   "orders.k047": "批准发放",
   "orders.k048": "余额充值",
+  "orders.k049": "用户邮箱",
+  "orders.k050": "邀请人邮箱",
 
   "reconciliation.k001": "对账记录",
   "reconciliation.k002": "金额/币种不符与开通失败的已付款订单都记录在这里；核实后标记为已退款或确认收款无误。",

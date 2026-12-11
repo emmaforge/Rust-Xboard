@@ -4344,6 +4344,7 @@ export interface components {
             type: number;
             /** Format: date-time */
             updated_at: string;
+            user_email?: string | null;
             /** Format: int64 */
             user_id: number;
         };
@@ -5516,6 +5517,7 @@ export interface components {
                     type: number;
                     /** Format: date-time */
                     updated_at: string;
+                    user_email?: string | null;
                     /** Format: int64 */
                     user_id: number;
                 }[];

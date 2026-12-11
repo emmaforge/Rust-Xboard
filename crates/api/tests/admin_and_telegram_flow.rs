@@ -2424,6 +2424,7 @@ impl AdminStore for InMemoryAdminHarness {
             .map(|order| OrderWithPlan {
                 order,
                 plan_name: Some("Starter Plan".into()),
+                user_email: Some("buyer@example.com".into()),
             })
             .collect();
         Box::pin(async move { Ok((list, total)) })

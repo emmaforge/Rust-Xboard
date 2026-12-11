@@ -12965,6 +12965,10 @@
             "type": "string",
             "format": "date-time"
           },
+          "user_email": {
+            "type": "string",
+            "nullable": true
+          },
           "user_id": {
             "type": "integer",
             "format": "int64"
@@ -16367,6 +16371,10 @@
                     "updated_at": {
                       "type": "string",
                       "format": "date-time"
+                    },
+                    "user_email": {
+                      "type": "string",
+                      "nullable": true
                     },
                     "user_id": {
                       "type": "integer",

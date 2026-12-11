@@ -1250,6 +1250,7 @@ pub struct AdminOrderItemDto {
     pub id: i64,
     pub invite_user_id: Option<i64>,
     pub user_id: i64,
+    pub user_email: Option<String>,
     pub plan_id: i64,
     pub plan: Option<PlanBriefDto>,
     pub coupon_id: Option<i64>,
