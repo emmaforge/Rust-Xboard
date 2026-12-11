@@ -6,7 +6,7 @@ import {
   RotateCcw,
   ShieldCheck,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ApiRequestError,
   adminPathParams,
@@ -39,6 +39,47 @@ const POLLING_STATES: ReadonlySet<string> = new Set([
   'verifying',
   'applying',
 ]);
+
+// Progress step ids written by the detached updater CLI into the shared
+// state file's detail field (surfaced as status.progress), mapped to a
+// bar percentage + i18n label. Unknown progress text is shown verbatim
+// (older CLIs wrote free-form detail).
+const PROGRESS_STEPS: Record<string, { percent: number; labelKey: string }> = {
+  downloading: { percent: 15, labelKey: 'updates.k051' },
+  verifying: { percent: 30, labelKey: 'updates.k052' },
+  backing_up_db: { percent: 45, labelKey: 'updates.k053' },
+  snapshotting: { percent: 55, labelKey: 'updates.k054' },
+  swapping: { percent: 70, labelKey: 'updates.k055' },
+  migrating: { percent: 80, labelKey: 'updates.k056' },
+  restarting: { percent: 90, labelKey: 'updates.k057' },
+  health_check: { percent: 95, labelKey: 'updates.k058' },
+  rolling_back: { percent: 70, labelKey: 'updates.k059' },
+};
+
+function progressView(
+  state: string,
+  progress: string | null | undefined,
+): { percent: number; label: string } | null {
+  if (state === 'applied') {
+    return { percent: 100, label: t('updates.k060') };
+  }
+  if (!ACTIVE_STATES.has(state)) return null;
+  const step = progress ? PROGRESS_STEPS[progress] : undefined;
+  if (step) return { percent: step.percent, label: t(step.labelKey) };
+  // No (or unknown) step id yet: fall back to a state-based estimate and
+  // show any free-form progress text as-is.
+  const fallbackPercent =
+    state === 'downloading'
+      ? 15
+      : state === 'verifying'
+        ? 30
+        : state === 'staged'
+          ? 35
+          : state === 'applying'
+            ? 50
+            : 5;
+  return { percent: fallbackPercent, label: progress ?? stateLabel(state) };
+}
 
 function stateLabel(state: string): string {
   switch (state) {
@@ -157,6 +198,53 @@ export function UpdatesPage() {
       status.backup_path !== '') ||
     status?.state === 'applied' ||
     status?.state === 'failed';
+
+  // Auto-refresh on update completion: when the polled state transitions
+  // from in-flight to applied, toast, re-check, and reload the page so the
+  // browser picks up the new frontend assets. First mount only records
+  // the state (no toast/reload for an update that finished earlier), but
+  // if we mount already-applied while the check still claims an update is
+  // available, invalidate the check once so it re-reads the new version.
+  const prevStateRef = useRef<string | undefined>(undefined);
+  const mountCheckInvalidatedRef = useRef(false);
+  const reloadScheduledRef = useRef(false);
+  const statusState = status?.state as string | undefined;
+  const updateAvailable = info?.update_available;
+  useEffect(() => {
+    if (statusState === undefined) return;
+    const prev = prevStateRef.current;
+    if (prev === undefined || prev === statusState) {
+      prevStateRef.current = statusState;
+      if (
+        statusState === 'applied' &&
+        updateAvailable === true &&
+        !mountCheckInvalidatedRef.current
+      ) {
+        mountCheckInvalidatedRef.current = true;
+        void queryClient.invalidateQueries({
+          queryKey: ['admin', 'updates', 'check'],
+        });
+      }
+      return;
+    }
+    prevStateRef.current = statusState;
+    if (!POLLING_STATES.has(prev) && !ACTIVE_STATES.has(prev)) return;
+    if (statusState === 'applied') {
+      toast.success(t('updates.k060'));
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'updates'] });
+      if (!reloadScheduledRef.current) {
+        reloadScheduledRef.current = true;
+        window.setTimeout(() => window.location.reload(), 2500);
+      }
+    } else if (statusState === 'failed' || statusState === 'rolled_back') {
+      toast.error(stateLabel(statusState));
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'updates'] });
+    }
+  }, [statusState, updateAvailable, queryClient, toast]);
+
+  const progress = status
+    ? progressView(status.state as string, status.progress)
+    : null;
 
   return (
     <div className="space-y-6">
@@ -368,7 +456,24 @@ export function UpdatesPage() {
                     </span>
                   )}
                 </p>
-                {status.progress && <p>{t('updates.k027', { v0: status.progress })}</p>}
+                {progress ? (
+                  <div className="pt-1">
+                    <div className="flex items-center justify-between text-xs text-muted">
+                      <span>{progress.label}</span>
+                      <span>{progress.percent}%</span>
+                    </div>
+                    <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-subtle">
+                      <div
+                        className="h-full rounded-full bg-brand transition-all duration-500"
+                        style={{ width: `${progress.percent}%` }}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  status.progress && (
+                    <p>{t('updates.k027', { v0: status.progress })}</p>
+                  )
+                )}
                 {status.backup_path && (
                   <p className="break-all">{t('updates.k026', { v0: status.backup_path })}</p>
                 )}

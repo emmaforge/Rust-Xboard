@@ -395,6 +395,17 @@ fn record_shared_state(
     }
 }
 
+/// Record an in-flight progress step for the admin panel (detail = step id,
+/// mapped to i18n labels + a progress bar by the frontend).
+fn record_progress(config: &UpdateCliConfig, tag: Option<&str>, step: &str) {
+    record_shared_state(
+        config,
+        upd::UpdateState::Applying,
+        tag.map(str::to_string),
+        Some(step.to_string()),
+    );
+}
+
 /// Mirror the state into the settings store (`update.*` keys in
 /// `v2_settings`, the same table `SettingService` reads). Best-effort: a
 /// missing/unreachable database must never fail an update command — the
@@ -864,6 +875,7 @@ pub async fn download_and_stage(
     if tarball_path.exists() && manifest_path.exists() {
         // Already staged: re-verify (never trust it blindly) and re-extract.
         eprintln!("re-verifying previously staged bundle for {}...", info.tag);
+        record_progress(config, Some(&info.tag), "verifying");
         let staged = verify_staged_dir(config, &staged_dir, &asset_name)?;
         let payload_dir = staged_dir.join("payload");
         let _ = fs::remove_dir_all(&payload_dir);
@@ -877,6 +889,7 @@ pub async fn download_and_stage(
         return Ok(staged);
     }
 
+    record_progress(config, Some(&info.tag), "downloading");
     service.download_release(&info, None).await?;
     // The engine verifies in memory but does not persist the checksum
     // files; save them so `apply` can re-verify offline later.
@@ -906,6 +919,7 @@ pub async fn download_and_stage(
     fs::write(staged_dir.join(upd::SHA256SUMS_NAME), &sums_bytes)?;
     fs::write(staged_dir.join(upd::SHA256SUMS_SIG_NAME), &sig_bytes)?;
     // Re-verify from the files just written (proves the on-disk state).
+    record_progress(config, Some(&info.tag), "verifying");
     let staged = verify_staged_dir(config, &staged_dir, &asset_name)?;
     let payload_dir = staged_dir.join("payload");
     extract_tarball(&tarball_path, &payload_dir)?;
@@ -1942,6 +1956,7 @@ async fn resolve_staged(
         let asset = upd::expected_asset_name(want, std::env::consts::ARCH)?;
         if staged_dir.join(&asset).exists() && staged_dir.join(upd::STAGED_MANIFEST_NAME).exists() {
             eprintln!("re-verifying previously staged bundle for {want}...");
+            record_progress(config, Some(want), "verifying");
             let staged = verify_staged_dir(config, &staged_dir, &asset)?;
             let payload_dir = staged_dir.join("payload");
             let _ = fs::remove_dir_all(&payload_dir);
@@ -2064,6 +2079,7 @@ async fn apply_update_inner(
     fs::create_dir_all(&backup_dir)?;
     let pg_backup_path = backup_dir.join("db-backup.dump");
     eprintln!("backing up PostgreSQL to {}...", pg_backup_path.display());
+    record_progress(config, Some(&staged.tag), "backing_up_db");
     run_pg_backup(config, &pg_backup_path)?;
     state.pg_backup = Some(pg_backup_path.clone());
     state.backup_dir = Some(backup_dir.clone());
@@ -2074,6 +2090,7 @@ async fn apply_update_inner(
         "snapshotting current install tree to {}...",
         backup_dir.display()
     );
+    record_progress(config, Some(&staged.tag), "snapshotting");
     snapshot_current(config, &backup_dir)?;
 
     // 5. Atomic swap (all-or-nothing per file, plan recorded per step so a
@@ -2083,6 +2100,7 @@ async fn apply_update_inner(
     state.swap_steps = steps.clone();
     state.save(&config.apply_state_path())?;
     eprintln!("swapping in {} ...", staged.tag);
+    record_progress(config, Some(&staged.tag), "swapping");
     // Index loop (not `for step in steps.iter_mut()`): the loop body
     // calls `steps.clone()` below, which cannot borrow `steps` mutably
     // for the whole loop (E0502).
@@ -2112,16 +2130,19 @@ async fn apply_update_inner(
 
     // 6. Migrations AFTER the swap, with the NEW binary's embedded set.
     // A migration failure rolls back BEFORE the API is restarted.
+    record_progress(config, Some(&staged.tag), "migrating");
     if let Err(err) = run_migrations_with_new_binary(config) {
         rollback_swap_steps(config, &steps, restore_db, state).await;
         return Err(err);
     }
 
     // 7. Restart the API, then health-gate as the supervisor.
+    record_progress(config, Some(&staged.tag), "restarting");
     if let Err(err) = restart_api(config) {
         rollback_swap_steps(config, &steps, restore_db, state).await;
         return Err(err);
     }
+    record_progress(config, Some(&staged.tag), "health_check");
     match poll_health(
         &config.health_url(),
         Duration::from_secs(config.health_timeout_secs),
@@ -2163,6 +2184,7 @@ async fn rollback_swap_steps(
     restore_db: bool,
     state: &mut ApplyStateFile,
 ) {
+    record_progress(config, state.target_tag.as_deref(), "rolling_back");
     let mut invert_err: Option<String> = None;
     // Pre-verify ALL backups before moving ANY target: a missing backup
     // must fail the rollback with the install tree untouched.
