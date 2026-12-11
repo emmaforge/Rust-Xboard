@@ -41,7 +41,7 @@ export function TopupPage() {
   const toast = useToast();
   const queryClient = useQueryClient();
 
-  const [amountYuan, setAmountYuan] = useState('');
+  const [amountYuan, setAmountYuan] = useState('50');
   const [amountTouched, setAmountTouched] = useState(false);
   const [selectedMethodId, setSelectedMethodId] = useState<number | null>(null);
   const [tradeNo, setTradeNo] = useState<string | null>(null);
@@ -389,7 +389,6 @@ export function TopupPage() {
                     )}
                   >
                     <span className="text-sm font-medium text-foreground">{m.name}</span>
-                    <span className="text-xs text-secondary">{m.payment}</span>
                   </button>
                 ))}
               </div>

@@ -335,7 +335,6 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                               )}
                               <span>{method.name}</span>
                             </span>
-                            <span className="text-xs opacity-75">{method.payment}</span>
                           </button>
                         );
                       })}
