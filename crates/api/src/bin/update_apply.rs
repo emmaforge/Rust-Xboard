@@ -855,7 +855,7 @@ pub async fn download_and_stage(
     let info = match tag {
         Some(want) => fetch_release_by_tag(config, want).await?,
         None => {
-            let info = service.check_for_updates().await?;
+            let info = service.check_for_updates(false).await?;
             if !info.has_update {
                 if let Some(err) = info.check_error {
                     return Err(ApplyError::Engine(upd::UpdateError::Http(format!(
@@ -2437,7 +2437,7 @@ pub async fn run_update_command(action: UpdateAction) -> anyhow::Result<()> {
                 return Ok(());
             }
             let service = config.engine_service()?;
-            match service.check_for_updates().await {
+            match service.check_for_updates(true).await {
                 Ok(info) => {
                     println!("{}", serde_json::to_string_pretty(&info)?);
                     if let Some(err) = &info.check_error {

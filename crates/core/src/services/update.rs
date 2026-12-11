@@ -1128,16 +1128,19 @@ impl UpdateService {
     /// Checks GitHub Releases for a newer version.
     ///
     /// * Repo unset => [`UpdateError::NotConfigured`].
-    /// * Fresh (< 24 h) cached info => returned without any HTTP call.
+    /// * Fresh (< 24 h) cached info => returned without any HTTP call,
+    ///   unless `force` is set (manual check), which always queries
+    ///   GitHub live so a just-published release is seen immediately.
     /// * Live check succeeds => info cached (settings) and returned.
     /// * Live check fails => the cached info is returned (even if stale,
     ///   like the PHP original), marked `from_cache` + `check_error`;
     ///   with no cache at all a "no update" default is returned.
-    pub async fn check_for_updates(&self) -> Result<UpdateInfo, UpdateError> {
+    pub async fn check_for_updates(&self, force: bool) -> Result<UpdateInfo, UpdateError> {
         let repo = self.config.repo.clone().ok_or(UpdateError::NotConfigured)?;
         validate_repo(&repo)?;
 
-        if let Some((checked_at, mut info)) = self.read_cached_check().await
+        if !force
+            && let Some((checked_at, mut info)) = self.read_cached_check().await
             && Utc::now().timestamp() - checked_at < CHECK_CACHE_TTL_SECS
         {
             info.from_cache = true;
@@ -1539,8 +1542,8 @@ mod tests {
 
     #[test]
     fn current_version_is_workspace_version() {
-        assert_eq!(current_version(), "0.3.0");
-        assert_eq!(UpdateService::current_version(), "0.3.0");
+        assert_eq!(current_version(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(UpdateService::current_version(), env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
@@ -2012,7 +2015,7 @@ mod tests {
             )
         });
         let info = stub_service(port, "stub-arch")
-            .check_for_updates()
+            .check_for_updates(false)
             .await
             .unwrap();
         assert_eq!(info.tag, "v0.8.0");
@@ -2041,7 +2044,7 @@ mod tests {
         // empty tag (the shape the API route must turn into an error, not
         // a false "no update" — R-M14).
         let info = stub_service(port, "stub-noasset")
-            .check_for_updates()
+            .check_for_updates(false)
             .await
             .unwrap();
         assert!(info.check_error.is_some());
@@ -2074,7 +2077,7 @@ mod tests {
             }
         });
         let info = stub_service(port, "stub-redirect")
-            .check_for_updates()
+            .check_for_updates(false)
             .await
             .unwrap();
         assert_eq!(info.tag, "v0.3.0");
@@ -2093,7 +2096,7 @@ mod tests {
             )
         });
         let info2 = stub_service(port2, "stub-loop")
-            .check_for_updates()
+            .check_for_updates(false)
             .await
             .unwrap();
         assert!(info2.check_error.is_some());

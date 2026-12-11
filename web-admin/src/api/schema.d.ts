@@ -17224,7 +17224,10 @@ export interface operations {
     };
     update_check: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Bypass the 24 h check cache and query GitHub live (manual check) */
+                force?: boolean;
+            };
             header?: never;
             path: {
                 /** @description Dynamic admin secure path */
@@ -17234,7 +17237,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Latest release info (24 h cached; cached info returned on upstream failure) */
+            /** @description Latest release info (24 h cached unless force=true; cached info returned on upstream failure) */
             200: {
                 headers: {
                     [name: string]: unknown;

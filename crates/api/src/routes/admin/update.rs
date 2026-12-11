@@ -85,7 +85,7 @@ use std::process::{Command, Stdio};
 use std::sync::LazyLock;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -166,6 +166,13 @@ pub struct UpdateStatusResponse {
     pub error: Option<String>,
     pub backup_path: Option<String>,
     pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UpdateCheckQuery {
+    /// Bypass the 24 h check cache and query GitHub live (manual check).
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
@@ -391,6 +398,19 @@ async fn read_status(settings: &SettingService) -> UpdateStatusResponse {
         out.error = out.progress.clone();
     }
 
+    // During execute, the engine records Staged (and the CLI may still be
+    // downloading/verifying) while the detached updater keeps running
+    // under the update lock. Report Applying in that window: the update
+    // is in flight, not parked at "staged" awaiting an admin action —
+    // otherwise the panel stops polling and never sees Applied.
+    if matches!(
+        out.state,
+        UpdateState::Staged | UpdateState::Downloading | UpdateState::Verifying
+    ) && update_lock_state(&dir) == UpdateLockState::Live
+    {
+        out.state = UpdateState::Applying;
+    }
+
     out
 }
 
@@ -415,6 +435,18 @@ enum UpdateLockState {
     Live,
     /// A stale lock was just cleared (dead holder pid).
     Stale,
+}
+
+/// Lock outcome for `dir` (clearing a stale lock as a side effect — the
+/// same pid rule the CLI's `acquire_update_lock` uses, R-M7).
+fn update_lock_state(dir: &std::path::Path) -> UpdateLockState {
+    if !dir.join(LOCK_FILE_NAME).exists() {
+        UpdateLockState::Absent
+    } else if clear_stale_update_lock(dir) {
+        UpdateLockState::Stale
+    } else {
+        UpdateLockState::Live
+    }
 }
 
 /// The signals the in-progress guard decides on.
@@ -495,14 +527,7 @@ fn decide_progress(sig: &ProgressSignals) -> ProgressDecision {
 /// the settings state + age, and the on-disk CLI state.
 async fn progress_signals(settings: &SettingService) -> ProgressSignals {
     let dir = update_dir();
-    let lock_path = dir.join(LOCK_FILE_NAME);
-    let lock = if !lock_path.exists() {
-        UpdateLockState::Absent
-    } else if clear_stale_update_lock(&dir) {
-        UpdateLockState::Stale
-    } else {
-        UpdateLockState::Live
-    };
+    let lock = update_lock_state(&dir);
     let settings_state = match opt_setting(settings, "update.state")
         .await
         .and_then(|v| parse_state_str(&v))
@@ -765,7 +790,7 @@ fn project_check_info(
 /// handled inside the engine (cached info, else a "no update" default
 /// with `check_error` set) — `project_check_info` turns the no-cache
 /// failure into an error instead of a false "up to date".
-async fn check_update(settings: &SettingService) -> Result<UpdateInfo, AppError> {
+async fn check_update(settings: &SettingService, force: bool) -> Result<UpdateInfo, AppError> {
     let config = UpdateConfig::from_env();
     let channel = config.repo.clone();
     let signing_configured = !config.signing_public_key_hex.trim().is_empty();
@@ -792,7 +817,7 @@ async fn check_update(settings: &SettingService) -> Result<UpdateInfo, AppError>
     let svc = UpdateService::from_env(Some(settings.clone()))
         .map_err(|e| AppError::Internal(anyhow::Error::new(e)))?;
     debug_assert_eq!(engine_current_version(), CURRENT_VERSION);
-    let info = svc.check_for_updates().await?;
+    let info = svc.check_for_updates(force).await?;
     project_check_info(info, repo, signing_configured)
 }
 
@@ -805,18 +830,22 @@ async fn check_update(settings: &SettingService) -> Result<UpdateInfo, AppError>
     path = "/api/v2/{secure_path}/update/check",
     tag = "AdminUpdate",
     security(("bearer_auth" = [])),
-    params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    params(
+        ("secure_path" = String, Path, description = "Dynamic admin secure path"),
+        ("force" = Option<bool>, Query, description = "Bypass the 24 h check cache and query GitHub live (manual check)")
+    ),
     responses(
-        (status = 200, description = "Latest release info (24 h cached; cached info returned on upstream failure)", body = ApiEnvelope<UpdateInfo>)
+        (status = 200, description = "Latest release info (24 h cached unless force=true; cached info returned on upstream failure)", body = ApiEnvelope<UpdateInfo>)
     )
 )]
 pub async fn update_check(
     State(state): State<AppState>,
     Path(secure_path): Path<String>,
     AdminUser(admin): AdminUser,
+    Query(query): Query<UpdateCheckQuery>,
 ) -> ApiResult<Json<ApiEnvelope<UpdateInfo>>> {
     let svc = state.admin_service()?;
-    let info = check_update(svc.settings()).await?;
+    let info = check_update(svc.settings(), query.force).await?;
     // GETs are not audit-logged by the admin middleware, so record this
     // read explicitly through the same audit path (action `update.check`).
     let log = NewAuditLog {
@@ -904,7 +933,7 @@ pub async fn update_execute(
     let tag = match req.tag.filter(|t| !t.trim().is_empty()) {
         Some(t) => t.trim().to_string(),
         None => {
-            let info = check_update(settings).await?;
+            let info = check_update(settings, false).await?;
             match info.latest_version {
                 Some(v) if info.update_available => v,
                 _ => {

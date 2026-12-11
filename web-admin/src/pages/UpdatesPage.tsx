@@ -30,9 +30,12 @@ const ACTIVE_STATES: ReadonlySet<string> = new Set([
 ]);
 
 // States where something is actually in flight and the status can change.
-// R-L28: 'staged' is NOT here — a staged release sits idle until the admin
-// applies or rolls it back, so polling every 2 s while merely staged burns
-// requests forever for a status that cannot change on its own.
+// R-L28 (revised): 'staged' is NOT here, but it still polls (see
+// refetchInterval below) — during execute, staged is a transient state
+// the detached updater passes through on its way to applied, so stopping
+// polling there would freeze the page at "staged" and miss completion.
+// The 10-minute cap keeps a genuinely idle staged release (downloaded,
+// never applied) from polling forever.
 const POLLING_STATES: ReadonlySet<string> = new Set([
   'checking',
   'downloading',
@@ -115,6 +118,10 @@ export function UpdatesPage() {
   const queryClient = useQueryClient();
   const [confirmUpdate, setConfirmUpdate] = useState(false);
   const [confirmRollback, setConfirmRollback] = useState(false);
+  const [manualChecking, setManualChecking] = useState(false);
+  // First time the polled status was seen as 'staged' (epoch ms); caps
+  // staged polling at 10 minutes. Cleared when the state leaves staged.
+  const stagedSinceRef = useRef<number | null>(null);
 
   const checkQuery = useQuery({
     queryKey: ['admin', 'updates', 'check'],
@@ -134,16 +141,43 @@ export function UpdatesPage() {
           params: { path: adminPathParams() },
         }),
       ),
-    // Live polling while an update (or rollback) is running. Stops once
-    // the release is merely staged — nothing changes until the admin acts.
+    // Live polling while an update (or rollback) is running. 'staged'
+    // also polls (transient during execute — must keep watching for
+    // applied), capped at 10 minutes from first sight so an idle staged
+    // release does not poll forever.
     refetchInterval: (query) => {
       const state = query.state.data?.state;
+      if (state === 'staged') {
+        const now = Date.now();
+        if (stagedSinceRef.current === null) stagedSinceRef.current = now;
+        return now - stagedSinceRef.current < 10 * 60_000 ? 2000 : false;
+      }
+      stagedSinceRef.current = null;
       return state !== undefined && POLLING_STATES.has(state) ? 2000 : false;
     },
   });
 
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ['admin', 'updates'] });
+  };
+
+  // Manual check bypasses the backend's 24 h cache (force=true) so a
+  // just-published release shows up immediately; the initial page load
+  // above still uses the cached check.
+  const manualCheck = async () => {
+    setManualChecking(true);
+    try {
+      const data = unwrapEnvelope(
+        await apiClient.GET('/api/v2/{secure_path}/update/check', {
+          params: { path: adminPathParams(), query: { force: true } },
+        }),
+      );
+      queryClient.setQueryData(['admin', 'updates', 'check'], data);
+    } catch (err) {
+      toast.error(errorMessage(err, t('updates.k016')));
+    } finally {
+      setManualChecking(false);
+    }
   };
 
   const executeMutation = useMutation({
@@ -258,11 +292,13 @@ export function UpdatesPage() {
         <Button
           type="button"
           variant="outline"
-          disabled={checkQuery.isFetching}
-          onClick={() => void checkQuery.refetch()}
+          disabled={checkQuery.isFetching || manualChecking}
+          onClick={() => void manualCheck()}
         >
           <RefreshCw className="h-4 w-4" />
-          {checkQuery.isFetching ? t('updates.k014') : t('updates.k015')}
+          {checkQuery.isFetching || manualChecking
+            ? t('updates.k014')
+            : t('updates.k015')}
         </Button>
       </div>
 

@@ -298,7 +298,7 @@ async fn check_returns_latest_stable_and_skips_prerelease() {
     let older = make_release(addr, "v0.2.0", false, &[asset_name("v0.2.0")]);
     *state.releases_json.lock().await = releases_body(vec![newest_prerelease, stable, older]);
     let service = service_for(addr, "", None);
-    let info = service.check_for_updates().await.unwrap();
+    let info = service.check_for_updates(false).await.unwrap();
     assert_eq!(info.latest_version, "0.4.0");
     assert_eq!(info.tag, "v0.4.0");
     assert!(info.has_update, "current is {}", current_version());
@@ -312,7 +312,7 @@ async fn check_returns_latest_stable_and_skips_prerelease() {
 async fn check_reports_local_newer_and_equal() {
     let state = StubState::new(String::new());
     let (addr, state) = start_stub(state).await;
-    // Older release: local (0.3.0) is newer.
+    // Older release: local version is newer.
     *state.releases_json.lock().await = releases_body(vec![make_release(
         addr,
         "v0.1.0",
@@ -320,20 +320,21 @@ async fn check_reports_local_newer_and_equal() {
         &[asset_name("v0.1.0")],
     )]);
     let service = service_for(addr, "", None);
-    let info = service.check_for_updates().await.unwrap();
+    let info = service.check_for_updates(false).await.unwrap();
     assert!(!info.has_update);
     assert!(info.is_local_newer);
     assert_eq!(info.latest_version, "0.1.0");
 
     // Same version: neither.
+    let current_tag = format!("v{}", current_version());
     *state.releases_json.lock().await = releases_body(vec![make_release(
         addr,
-        "v0.3.0",
+        &current_tag,
         false,
-        &[asset_name("v0.3.0")],
+        &[asset_name(&current_tag)],
     )]);
     let service2 = service_for(addr, "", None);
-    let info2 = service2.check_for_updates().await.unwrap();
+    let info2 = service2.check_for_updates(false).await.unwrap();
     assert!(!info2.has_update);
     assert!(!info2.is_local_newer);
 }
@@ -353,7 +354,7 @@ async fn check_reports_not_configured_without_repo() {
     .unwrap();
     assert!(!service.is_configured());
     assert!(matches!(
-        service.check_for_updates().await,
+        service.check_for_updates(false).await,
         Err(UpdateError::NotConfigured)
     ));
     // The compiled-in default is the operator's real release key
@@ -381,15 +382,28 @@ async fn check_honors_24h_cache_and_refreshes_after_expiry() {
     )]);
     let settings = test_settings();
     let service = service_for(addr, "", Some(settings.clone()));
-    let first = service.check_for_updates().await.unwrap();
+    let first = service.check_for_updates(false).await.unwrap();
     assert!(!first.from_cache);
     assert_eq!(state.releases_hits.load(Ordering::SeqCst), 1);
 
     // Second check within 24 h: no second HTTP hit.
-    let second = service.check_for_updates().await.unwrap();
+    let second = service.check_for_updates(false).await.unwrap();
     assert!(second.from_cache);
     assert_eq!(second.latest_version, "0.4.0");
     assert_eq!(state.releases_hits.load(Ordering::SeqCst), 1);
+
+    // Manual (forced) check bypasses the fresh cache and sees a
+    // just-published release immediately.
+    *state.releases_json.lock().await = releases_body(vec![make_release(
+        addr,
+        "v0.5.0",
+        false,
+        &[asset_name("v0.5.0")],
+    )]);
+    let forced = service.check_for_updates(true).await.unwrap();
+    assert!(!forced.from_cache);
+    assert_eq!(forced.latest_version, "0.5.0");
+    assert_eq!(state.releases_hits.load(Ordering::SeqCst), 2);
 
     // Age the cache past 24 h (timestamp lives in update.check_cached_at):
     // the next check must refetch.
@@ -398,9 +412,9 @@ async fn check_honors_24h_cache_and_refreshes_after_expiry() {
         .set("update.check_cached_at", json!(stale))
         .await
         .unwrap();
-    let third = service.check_for_updates().await.unwrap();
+    let third = service.check_for_updates(false).await.unwrap();
     assert!(!third.from_cache);
-    assert_eq!(state.releases_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(state.releases_hits.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -415,7 +429,7 @@ async fn check_api_failure_returns_cached_info() {
     )]);
     let settings = test_settings();
     let service = service_for(addr, "", Some(settings.clone()));
-    let ok = service.check_for_updates().await.unwrap();
+    let ok = service.check_for_updates(false).await.unwrap();
     assert_eq!(ok.latest_version, "0.4.0");
 
     // Age the cache so the next check must go live, then break upstream:
@@ -426,7 +440,7 @@ async fn check_api_failure_returns_cached_info() {
         .await
         .unwrap();
     *state.releases_status.lock().await = 500;
-    let fallback = service.check_for_updates().await.unwrap();
+    let fallback = service.check_for_updates(false).await.unwrap();
     assert!(fallback.from_cache);
     assert_eq!(fallback.latest_version, "0.4.0");
     assert!(fallback.has_update);
@@ -439,7 +453,7 @@ async fn check_api_failure_without_cache_returns_default_info() {
     let (addr, state) = start_stub(state).await;
     *state.releases_status.lock().await = 500;
     let service = service_for(addr, "", None);
-    let info = service.check_for_updates().await.unwrap();
+    let info = service.check_for_updates(false).await.unwrap();
     assert!(!info.has_update);
     assert!(!info.is_local_newer);
     assert_eq!(info.latest_version, current_version());
@@ -453,7 +467,7 @@ async fn check_api_failure_without_cache_returns_default_info() {
 async fn download_happy_path_verifies_hash_and_signature() {
     let asset_bytes = b"fake release tarball bytes v0.4.0";
     let (service, state, _signing) = signed_release_setup("v0.4.0", asset_bytes).await;
-    let info = service.check_for_updates().await.unwrap();
+    let info = service.check_for_updates(false).await.unwrap();
     assert!(info.has_update);
 
     let mut seen: Vec<(u64, u64)> = vec![];
@@ -522,7 +536,7 @@ async fn download_tampered_asset_fails_hash_and_cleans_up() {
     );
     *stub.releases_json.lock().await = releases_body(vec![release]);
     let service2 = service_for(addr, &pubkey_hex, Some(test_settings()));
-    let info2 = service2.check_for_updates().await.unwrap();
+    let info2 = service2.check_for_updates(false).await.unwrap();
     let staged_dir = service2.update_dir().join("v0.4.0");
     let err = service2.download_release(&info2, None).await.unwrap_err();
     assert!(
@@ -574,7 +588,7 @@ async fn download_tampered_sums_fails_signature_and_cleans_up() {
     );
     *stub.releases_json.lock().await = releases_body(vec![release]);
     let service = service_for(addr, &pubkey_hex, Some(test_settings()));
-    let info = service.check_for_updates().await.unwrap();
+    let info = service.check_for_updates(false).await.unwrap();
     let staged_dir = service.update_dir().join("v0.4.0");
     let err = service.download_release(&info, None).await.unwrap_err();
     assert!(
@@ -621,7 +635,7 @@ async fn download_wrong_arch_asset_rejected() {
     // The check layer (R-M14) now skips a release with no asset for this
     // host's architecture, so the live check falls back to the "no update"
     // default instead of surfacing the wrong-arch release.
-    let info = service.check_for_updates().await.unwrap();
+    let info = service.check_for_updates(false).await.unwrap();
     assert!(!info.has_update);
     assert_eq!(info.latest_version, current_version());
     // `download_release`, handed such a release's info directly (as the
@@ -677,7 +691,7 @@ async fn download_wrong_arch_asset_rejected() {
 async fn download_missing_pubkey_fails_closed_without_network() {
     let asset_bytes = b"release bytes";
     let (service, state, _signing) = signed_release_setup("v0.4.0", asset_bytes).await;
-    let info = service.check_for_updates().await.unwrap();
+    let info = service.check_for_updates(false).await.unwrap();
     // Same release, but a service with no pubkey configured.
     let unconfigured = UpdateService::new(
         UpdateConfig {
@@ -721,8 +735,8 @@ async fn check_info_round_trips_through_settings_cache() {
     )]);
     let settings = test_settings();
     let service = service_for(addr, "", Some(settings.clone()));
-    let first = service.check_for_updates().await.unwrap();
-    let second = service.check_for_updates().await.unwrap();
+    let first = service.check_for_updates(false).await.unwrap();
+    let second = service.check_for_updates(false).await.unwrap();
     assert_eq!(first.latest_version, second.latest_version);
     assert_eq!(first.assets, second.assets);
     assert_eq!(
