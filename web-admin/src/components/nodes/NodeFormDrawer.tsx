@@ -1,6 +1,6 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { KeyRound, Plus, Sparkles, X } from 'lucide-react';
+import { Eye, EyeOff, KeyRound, Plus, Sparkles, X } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useForm, useFieldArray } from 'react-hook-form';
 import { z } from 'zod';
@@ -273,7 +273,6 @@ const nodeFormSchema = z.object({
   certHttpPort: z.coerce.number<number>().int().min(0),
   certDnsProvider: z.string(),
   certDnsEnv: z.string(),
-  certDnsToken: z.string(),
   certFilePath: z.string(),
   certKeyPath: z.string(),
   certContent: z.string(),
@@ -420,11 +419,6 @@ function parseOptionalJson(
 
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 
-/// Placeholder the backend returns in place of a stored secret
-/// (`CERT_SECRET_MASK` in `crates/core/src/services/admin/cert_config.rs`).
-/// Saving it back keeps the stored value; a real value replaces it.
-const CERT_SECRET_MASK = '••••••••';
-
 /// DNS providers xbnode supports for ACME DNS-01, in the order of
 /// `docs-dns-providers.md`. Cloudflare is first / the default.
 const DNS_PROVIDERS = [
@@ -454,7 +448,7 @@ const DNS_PROVIDERS = [
 /// Expected env vars per DNS provider (xbnode `docs-dns-providers.md`),
 /// shown as the `dns_env` textarea placeholder.
 const DNS_PROVIDER_ENV_VARS: Record<string, string> = {
-  cloudflare: 'CLOUDFLARE_DNS_API_TOKEN=...',
+  cloudflare: 'CF_API_TOKEN=...',
   alidns: 'ALICLOUD_ACCESS_KEY_ID=...\nALICLOUD_ACCESS_KEY_SECRET=...',
   tencentcloud: 'TENCENTCLOUD_SECRET_ID=...\nTENCENTCLOUD_SECRET_KEY=...',
   route53: 'AWS_ACCESS_KEY_ID=...\nAWS_SECRET_ACCESS_KEY=...',
@@ -745,7 +739,6 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
       certHttpPort: 80,
       certDnsProvider: 'cloudflare',
       certDnsEnv: '',
-      certDnsToken: '',
       certFilePath: '',
       certKeyPath: '',
       certContent: '',
@@ -915,10 +908,9 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
     certEmail: readStr(certObj, 'email', ''),
     certHttpPort: readNum(certObj, 'http_port', 80),
     certDnsProvider: normalizeDnsProvider(readStr(certObj, 'dns_provider', 'cloudflare')),
+    // Plaintext, like the original panel: saved dns_env lines echo back
+    // into the textarea for editing.
     certDnsEnv: dnsEnvToLines(certObj.dns_env),
-    // Never populated from the server: the backend only returns the mask.
-    // Empty means "keep the stored token".
-    certDnsToken: '',
     certFilePath: readStr(certObj, 'cert_file', ''),
     certKeyPath: readStr(certObj, 'key_file', ''),
     certContent: readStr(certObj, 'cert_content', ''),
@@ -1506,9 +1498,10 @@ export function NodeFormDrawer({
   const certMode = form.watch('certMode');
   const certDnsProvider = form.watch('certDnsProvider');
   const certDnsEnvText = form.watch('certDnsEnv');
-  // A stored Cloudflare token reaches the form only as the mask.
-  const cfTokenSaved =
-    parseDnsEnvLines(certDnsEnvText).CLOUDFLARE_DNS_API_TOKEN === CERT_SECRET_MASK;
+  // dns_env holds provider secrets: masked by default (CSS text-security),
+  // eye toggle reveals the plaintext for editing. The form value itself
+  // is untouched either way.
+  const [certDnsEnvVisible, setCertDnsEnvVisible] = useState(false);
 
   const echMutation = useMutation({
     mutationFn: async (domain: string) => {
@@ -1631,15 +1624,6 @@ export function NodeFormDrawer({
         }
         if (mode === 'dns') {
           const dnsEnv = parseDnsEnvLines(values.certDnsEnv);
-          // Cloudflare token: typed value replaces the stored one; empty
-          // keeps the stored token (the textarea holds the masked value,
-          // which the backend preserves on save).
-          if (
-            values.certDnsProvider === 'cloudflare' &&
-            values.certDnsToken.trim()
-          ) {
-            dnsEnv.CLOUDFLARE_DNS_API_TOKEN = values.certDnsToken.trim();
-          }
           return {
             cert_mode: 'dns',
             domain,
@@ -2846,39 +2830,49 @@ export function NodeFormDrawer({
                           ))}
                         </Select>
                       </div>
-                      {certDnsProvider === 'cloudflare' ? (
-                        <div className="space-y-1.5">
-                          <Label>{t('nodeForm.k198')}</Label>
-                          <Input
-                            type="password"
-                            autoComplete="new-password"
-                            placeholder={
-                              cfTokenSaved
-                                ? t('nodeForm.k199')
-                                : 'CLOUDFLARE_DNS_API_TOKEN'
-                            }
-                            {...form.register('certDnsToken')}
-                          />
-                          <p className="text-[11px] text-secondary">
-                            {t('nodeForm.k200')}
-                          </p>
-                        </div>
-                      ) : (
-                        <div className="space-y-1.5">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
                           <Label>{t('nodeForm.k147')}</Label>
-                          <Textarea
-                            rows={2}
-                            className="font-mono text-xs"
-                            placeholder={
-                              DNS_PROVIDER_ENV_VARS[certDnsProvider] ?? 'KEY=VALUE'
+                          <button
+                            type="button"
+                            aria-label={
+                              certDnsEnvVisible
+                                ? t('nodeForm.k199')
+                                : t('nodeForm.k198')
                             }
-                            {...form.register('certDnsEnv')}
-                          />
-                          <p className="text-[11px] text-secondary">
-                            {t('nodeForm.k200')}
-                          </p>
+                            title={
+                              certDnsEnvVisible
+                                ? t('nodeForm.k199')
+                                : t('nodeForm.k198')
+                            }
+                            className="text-secondary transition-colors hover:text-foreground"
+                            onClick={() =>
+                              setCertDnsEnvVisible((visible) => !visible)
+                            }
+                          >
+                            {certDnsEnvVisible ? (
+                              <EyeOff className="h-4 w-4" />
+                            ) : (
+                              <Eye className="h-4 w-4" />
+                            )}
+                          </button>
                         </div>
-                      )}
+                        <Textarea
+                          rows={2}
+                          className="font-mono text-xs"
+                          style={
+                            !certDnsEnvVisible && certDnsEnvText
+                              ? ({
+                                  WebkitTextSecurity: 'disc',
+                                } as React.CSSProperties)
+                              : undefined
+                          }
+                          placeholder={
+                            DNS_PROVIDER_ENV_VARS[certDnsProvider] ?? 'KEY=VALUE'
+                          }
+                          {...form.register('certDnsEnv')}
+                        />
+                      </div>
                     </>
                   )}
                   {certMode === 'file' && (
@@ -2921,9 +2915,6 @@ export function NodeFormDrawer({
                         placeholder="-----BEGIN PRIVATE KEY-----"
                         {...form.register('certKeyContent')}
                       />
-                      <p className="text-[11px] text-secondary">
-                        {t('nodeForm.k200')}
-                      </p>
                     </div>
                   </div>
                 ) : null}

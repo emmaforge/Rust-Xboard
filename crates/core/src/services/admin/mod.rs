@@ -2348,11 +2348,9 @@ impl AdminService {
                     protocol_settings: s.protocol_settings.0,
                     custom_outbounds: s.custom_outbounds.map(|j| j.0),
                     custom_routes: s.custom_routes.map(|j| j.0),
-                    // Secrets (DNS provider keys, content-mode private key) are
-                    // masked: the admin UI never receives them in plaintext.
-                    cert_config: s
-                        .cert_config
-                        .map(|j| cert_config::mask_cert_config_for_admin(&j.0)),
+                    // Plaintext, like the original panel: the admin edits
+                    // dns_env / key_content directly in the node form.
+                    cert_config: s.cert_config.map(|j| j.0),
                     show: s.show,
                     enabled: s.enabled.unwrap_or(true),
                     sort: s.sort,
@@ -2416,9 +2414,9 @@ impl AdminService {
         let old_machine_id = existing_server.as_ref().and_then(|s| s.machine_id);
         let old_enabled = existing_server.as_ref().and_then(|s| s.enabled);
 
-        // A masked secret saved back keeps the stored value (the admin UI
-        // never holds the plaintext). Only applies to edits; new nodes have
-        // nothing stored yet.
+        // A legacy mask placeholder saved back (stale masked-UI tab) keeps
+        // the stored secret instead of overwriting it. Only applies to
+        // edits; new nodes have nothing stored yet.
         let cert_config = match (&req.id, &req.cert_config) {
             (Some(_), Some(incoming)) => {
                 let existing = existing_server
