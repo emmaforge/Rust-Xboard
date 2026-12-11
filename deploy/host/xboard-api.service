@@ -87,14 +87,16 @@ LimitNOFILE=65535
 # atomic swap also replaces web-user/dist, web-admin/dist and migrations/,
 # so those three must be writable too: with only data/ + bin/ writable,
 # every host `update apply` fails at the web-dist swap step (binaries
-# already swapped, then automatic rollback). .env, rules/ and the rest of
-# the install root stay read-only: the updater never writes them (.env is
-# only ever restored on rollback, best-effort — and under this sandbox
-# that restore cannot write at all, which is harmless because an apply
-# never modifies .env).
+# already swapped, then automatic rollback). The install root itself must
+# be writable as well: the swap RENAMES whole directories (migrations/ ->
+# backup), and renaming a directory needs write access to its PARENT —
+# ReadWritePaths on migrations/ alone only makes its contents writable,
+# the rename still dies with EROFS (proven on the first real update,
+# 2026-12-11). That also makes .env/rules/ writable by the service user;
+# accepted, because the updater is part of the trusted install.
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/opt/xboard-rust/data /opt/xboard-rust/bin /opt/xboard-rust/web-user /opt/xboard-rust/web-admin /opt/xboard-rust/migrations
+ReadWritePaths=/opt/xboard-rust /opt/xboard-rust/data /opt/xboard-rust/bin /opt/xboard-rust/web-user /opt/xboard-rust/web-admin /opt/xboard-rust/migrations
 PrivateTmp=true
 ProtectHome=true
 PrivateDevices=true
