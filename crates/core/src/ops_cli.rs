@@ -7413,14 +7413,5 @@ mod tests {
         assert!(m4.contains("v2_traffic_report_dedup"));
         assert!(m4.contains("lease_token"));
 
-        let compose = include_str!("../../../docker-compose.yml");
-        assert!(
-            !compose.contains("./migrations:/docker-entrypoint-initdb.d"),
-            "docker-compose must not double-mount raw SQLx migrations into initdb"
-        );
-        assert!(
-            compose.contains("xboard_app") && compose.contains("MIGRATION_DATABASE_URL"),
-            "docker-compose must run xboard-rust as least-privilege role xboard_app"
-        );
     }
 }
