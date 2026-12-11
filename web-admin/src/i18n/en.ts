@@ -136,11 +136,11 @@ export const en: Record<string, string> = {
   'login.k022': 'Wrong or expired code — please sign in again',
   'login.k023': 'Loading verification...',
   'login.k024':
-    'Failed to load the verification script. Check your network or disable the ad blocker for this site, then refresh and try again.',
+    'Human verification failed to load. Please refresh and try again; if it still does not work, switch networks or disable your ad blocker and retry.',
   'login.k025':
-    'The verification service returned an error. Check the site key and the domain allowlist.',
+    'Human verification failed to load. Please refresh and try again; if it still does not work, switch networks or disable your ad blocker and retry.',
   'login.k026':
-    'The verification script loaded but the verification object is not ready. Please refresh and try again.',
+    'Human verification failed to load. Please refresh and try again; if it still does not work, switch networks or disable your ad blocker and retry.',
   'login.k027': 'Retry',
   'login.k028': 'Human verification is not configured. Please contact the administrator.',
   'login.k029': 'Please complete the human verification first',
