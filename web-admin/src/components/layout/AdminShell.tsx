@@ -337,7 +337,7 @@ export function AdminShell() {
           </div>
         </header>
 
-        <main className="flex-1 mx-auto w-full max-w-7xl px-4 py-6 sm:px-7 sm:py-7">
+        <main className="flex-1 mx-auto w-full max-w-[1920px] px-4 py-6 sm:px-8 sm:py-7">
           <Suspense
             fallback={
               <div className="flex justify-center py-16">

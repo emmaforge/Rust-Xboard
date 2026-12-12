@@ -258,7 +258,7 @@ export function AppShell() {
           </div>
         </header>
 
-        <main className="flex-1 mx-auto w-full max-w-6xl px-4 py-6 sm:px-7 sm:py-8">
+        <main className="flex-1 mx-auto w-full max-w-[1600px] px-4 py-6 sm:px-8 sm:py-8">
           <Suspense
             fallback={
               <div className="flex justify-center py-16">
