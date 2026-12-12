@@ -1,7 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
-import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail, Moon, Sun } from 'lucide-react';
+import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
@@ -17,9 +17,9 @@ import { CaptchaWidget, type CaptchaWidgetHandle } from '@/components/CaptchaWid
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { LanguageSwitcher } from '@/components/LanguageSwitcher';
+import { ThemeToggle } from '@/components/ThemeToggle';
 import { captchaRequestFields, resolveAdminCaptchaConfig } from '@/lib/captcha';
 import { useAdminAuth } from '@/providers/auth';
-import { useTheme } from '@/providers/theme';
 import { useToast } from '@/providers/toast';
 import { t, useLocale } from '@/i18n';
 import './LoginPage.css';
@@ -34,7 +34,6 @@ type LoginFormValues = z.infer<typeof loginSchema>;
 
 export function LoginPage() {
   const { setAdminAuth } = useAdminAuth();
-  const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
   const toast = useToast();
 
@@ -191,9 +190,7 @@ export function LoginPage() {
         </div>
         <div className="admin-login-controls">
           <LanguageSwitcher />
-          <Button variant="outline" size="icon" onClick={toggleTheme} aria-label={t('login.k006')}>
-            {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </Button>
+          <ThemeToggle />
         </div>
       </header>
 

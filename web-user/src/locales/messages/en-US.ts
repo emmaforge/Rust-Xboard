@@ -9,6 +9,7 @@ export const MESSAGES: Record<string, string> = {
     'nav.knowledge': 'Guides',
     'nav.profile': 'Security',
     'nav.logout': 'Sign out',
+    'theme.system': 'Follow system',
     'theme.light': 'Light mode',
     'theme.dark': 'Dark mode',
     'common.loading': 'Loading...',

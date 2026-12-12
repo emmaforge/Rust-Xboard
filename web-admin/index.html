@@ -3,7 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Xboard Admin Console</title>
+    <meta name="color-scheme" content="light dark" />
+    <script>try{var p=localStorage.getItem("xboard_admin_theme");if(p==="dark"||(p!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches))document.documentElement.classList.add("dark")}catch(e){}</script>
+    <title></title><script>try{var b=JSON.parse(localStorage.getItem("xb-branding")||"{}");if(b.app_name)document.title=b.app_name+" Admin"}catch(e){}</script>
   </head>
   <body class="bg-background text-foreground antialiased selection:bg-brand/20">
     <div id="root"></div>

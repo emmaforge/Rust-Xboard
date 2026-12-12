@@ -16,10 +16,11 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import { Suspense, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { formatCents } from '@/lib/format';
+import { cacheBranding, cachedBranding } from '@/lib/branding';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/providers/auth';
 import { useI18n } from '@/providers/i18n';
@@ -65,14 +66,16 @@ export function AppShell() {
   const currencySymbol = commConfigQuery.data?.currency_symbol ?? '¥';
   // Site name from the admin "站点基础" `app_name` setting; blank falls
   // back to the default brand so the sidebar never renders empty.
+  const cached = cachedBranding();
   const brandName = commConfigQuery.data?.app_name?.trim()
     ? commConfigQuery.data.app_name
-    : 'Xboard';
+    : cached.app_name || (commConfigQuery.isLoading ? '' : 'Xboard');
+  useEffect(()=>{ if(commConfigQuery.data) cacheBranding(commConfigQuery.data.app_name, commConfigQuery.data.logo); },[commConfigQuery.data]);
   // Site logo from the admin "站点基础" `logo` setting (same user comm
   // config as the site name). Empty/absent = no icon, name text only.
   const logoUrl = commConfigQuery.data?.logo?.trim()
     ? commConfigQuery.data.logo.trim()
-    : null;
+    : cached.logo || null;
 
   const navGroups = [
     [

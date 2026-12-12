@@ -3,7 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Xboard</title>
+    <meta name="color-scheme" content="light dark" />
+    <script>try{var p=localStorage.getItem("xboard_theme");if(p==="dark"||(p!=="light"&&matchMedia("(prefers-color-scheme: dark)").matches))document.documentElement.classList.add("dark")}catch(e){}</script>
+    <title></title><script>try{var b=JSON.parse(localStorage.getItem("xb-branding")||"{}");if(b.app_name)document.title=b.app_name}catch(e){}</script>
     <!-- Login background photo, served as one tiny stylesheet from the
          backend so the browser starts downloading the image while
          parsing this HTML — before any JS runs and before the guest

@@ -29,6 +29,9 @@ export const en: Record<string, string> = {
   'shell.k019': 'Administrator',
   'shell.k020': 'Subscription Risk Control',
   'shell.k021': 'Telegram Suite',
+  'shell.k022': 'Follow system',
+  'shell.k023': 'Light mode',
+  'shell.k024': 'Dark mode',
 
   'common.actions': 'Actions',
   'common.all': 'All',

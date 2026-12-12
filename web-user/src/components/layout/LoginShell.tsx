@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { cacheBranding, cachedBranding } from '@/lib/branding';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { TopControls } from './TopControls';
 import './LoginShell.css';
@@ -75,7 +76,7 @@ export function LoginShell({ children, logo, description, appName, background, b
   // Empty/blank names fall back to the default brand so the header and
   // footer never render blank — but only after loading finishes. While
   // loading, `undefined` means "not known yet", not "empty".
-  const brandName = loading ? '' : (appName?.trim() ? appName : 'Xboard');
+  const brandName = appName?.trim() ? appName : (cachedBranding().app_name || (loading ? '' : 'Xboard')); if(appName?.trim()) cacheBranding(appName, logo);
   // Footer is the site description verbatim — no "© {year}" prefix, no
   // site name, no concatenation. Empty (or still loading) renders
   // nothing: no fallback to the name or to 'Xboard'.

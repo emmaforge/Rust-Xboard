@@ -1,4 +1,5 @@
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
+import { cacheBranding, cachedBranding } from '@/lib/branding';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
@@ -17,7 +18,6 @@ import {
   Mail,
   Menu,
   MessageSquare,
-  Moon,
   Package,
   Palette,
   Puzzle,
@@ -28,18 +28,17 @@ import {
   Server,
   Settings,
   ShieldAlert,
-  Sun,
   Users,
   X,
 } from 'lucide-react';
 import { Suspense, useState } from 'react';
 import { apiClient, getSecurePath, unwrapEnvelope } from '@/api/client';
 import { LanguageSwitcher } from '@/components/LanguageSwitcher';
+import { ThemeToggle } from '@/components/ThemeToggle';
 import { Button } from '@/components/ui/button';
 import { t } from '@/i18n';
 import { cn } from '@/lib/utils';
 import { useAdminAuth } from '@/providers/auth';
-import { useTheme } from '@/providers/theme';
 
 interface NavGroup {
   label: string;
@@ -99,7 +98,6 @@ const NAV_GROUPS: readonly NavGroup[] = [
 
 export function AdminShell() {
   const { session, logout } = useAdminAuth();
-  const { theme, toggleTheme } = useTheme();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -116,11 +114,10 @@ export function AdminShell() {
     queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/guest/comm/config')),
     staleTime: 300_000,
   });
-  const siteName = siteNameQuery.isLoading
-    ? ''
-    : siteNameQuery.data?.app_name?.trim()
-      ? siteNameQuery.data.app_name
-      : 'Xboard';
+  const siteName = siteNameQuery.data?.app_name?.trim()
+    ? siteNameQuery.data.app_name
+    : cachedBranding().app_name || (siteNameQuery.isLoading ? '' : 'Xboard');
+  if (siteNameQuery.data?.app_name?.trim()) cacheBranding(siteNameQuery.data.app_name, siteNameQuery.data.logo);
   const brandName = siteName ? `${siteName} Admin` : '';
   // Site logo from the admin "站点基础" `logo` setting (same guest
   // config as the site name). Empty/absent = no logo — the sidebar shows
@@ -325,15 +322,7 @@ export function AdminShell() {
               /api/v2/{securePath}
             </span>
             <LanguageSwitcher />
-            <Button
-              type="button"
-              variant="outline"
-              size="icon"
-              onClick={toggleTheme}
-              aria-label={t('shell.k018')}
-            >
-              {theme === 'dark' ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </Button>
+            <ThemeToggle />
           </div>
         </header>
 

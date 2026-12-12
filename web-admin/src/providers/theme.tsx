@@ -10,6 +10,9 @@ import {
 import { adminPathParams, apiClient, readStoredAdminAuth, unwrapEnvelope } from '@/api/client';
 
 export type ThemeMode = 'light' | 'dark';
+/** User preference: 'system' follows the device (prefers-color-scheme)
+ * live; 'light'/'dark' are manual overrides. Default is 'system'. */
+export type ThemePreference = 'system' | ThemeMode;
 
 const THEME_STORAGE_KEY = 'xboard_admin_theme';
 const THEME_COLOR_STORAGE_KEY = 'xboard_admin_theme_color';
@@ -134,25 +137,34 @@ export function setAdminThemeColor(color: string): void {
   window.dispatchEvent(new CustomEvent<string>(ADMIN_THEME_COLOR_EVENT, { detail: color }));
 }
 
-function readInitialTheme(): ThemeMode {
+function readInitialPreference(): ThemePreference {
   try {
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'light' || saved === 'dark') return saved;
+    if (saved === 'system' || saved === 'light' || saved === 'dark') return saved;
   } catch {
     // ignore
   }
+  return 'system';
+}
+
+function readSystemTheme(): ThemeMode {
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
 interface ThemeContextValue {
+  /** Resolved mode actually applied. */
   theme: ThemeMode;
+  preference: ThemePreference;
+  setPreference: (preference: ThemePreference) => void;
   toggleTheme: () => void;
 }
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const [preference, setPreference] = useState<ThemePreference>(readInitialPreference);
+  const [systemTheme, setSystemTheme] = useState<ThemeMode>(readSystemTheme);
+  const theme: ThemeMode = preference === 'system' ? systemTheme : preference;
   const [color, setColor] = useState<string>(readCachedColor);
 
   useEffect(() => {
@@ -162,13 +174,29 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     } else {
       root.classList.remove('dark');
     }
+    root.style.colorScheme = theme;
     applyBrandColor(theme, color);
+  }, [theme, color]);
+
+  // Persist only the preference — never the resolved mode, otherwise a
+  // system-derived value would silently become a manual override.
+  useEffect(() => {
     try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+      window.localStorage.setItem(THEME_STORAGE_KEY, preference);
     } catch {
       // ignore
     }
-  }, [theme, color]);
+  }, [preference]);
+
+  // Live-follow device appearance changes while preference is 'system'
+  // (resolved theme recomputes; manual overrides ignore this).
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => setSystemTheme(mq.matches ? 'dark' : 'light');
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   useEffect(() => {
     const onColor = (event: Event) => {
@@ -204,10 +232,13 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+    setPreference((prev) => (prev === 'system' ? 'light' : prev === 'light' ? 'dark' : 'system'));
   }, []);
 
-  const value = useMemo(() => ({ theme, toggleTheme }), [theme, toggleTheme]);
+  const value = useMemo(
+    () => ({ theme, preference, setPreference, toggleTheme }),
+    [theme, preference, toggleTheme],
+  );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }

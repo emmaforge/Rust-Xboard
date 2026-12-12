@@ -9,6 +9,7 @@ export const MESSAGES: Record<string, string> = {
     'nav.knowledge': '使用文檔',
     'nav.profile': '個人設置',
     'nav.logout': '登出帳戶',
+    'theme.system': '跟隨系統',
     'theme.light': '亮色模式',
     'theme.dark': '暗色模式',
     'common.loading': '正在載入資料...',
