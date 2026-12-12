@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    b64_std, b64_url_nopad, build_query_rfc1738, ech_config_list_param, extract_alpn,
+    b64_std, b64_url_nopad, build_query_rfc1738, ech_config_list_param, extract_alpn, quic_alpn,
     extract_finalmask_json, extract_reality_mldsa65_verify, extract_reality_spider_x,
     extract_vless_encryption, extract_xhttp_extra, extract_xhttp_host, first_str,
     get_reality_fingerprint, get_tls_fingerprint, json_bool, json_i64, json_str, raw_urlencode,
@@ -476,7 +476,7 @@ fn build_hysteria(password: &str, node: &NodeConfig) -> String {
         "0"
     };
     q.push(("insecure", insecure.to_string()));
-    if let Some(alpn) = extract_alpn(s) {
+    if let Some(alpn) = quic_alpn(s) {
         q.push(("alpn", alpn.join(",")));
     }
 
@@ -533,7 +533,7 @@ fn build_tuic(password: &str, node: &NodeConfig) -> String {
     if let Some(sni) = json_str(s, "/tls/server_name") {
         q.push(("sni", sni.to_string()));
     }
-    if let Some(alpn) = extract_alpn(s) {
+    if let Some(alpn) = quic_alpn(s) {
         q.push(("alpn", alpn.join(",")));
     }
     let cc = json_str(s, "/congestion_control").unwrap_or("cubic");

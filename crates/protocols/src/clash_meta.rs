@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    build_clash_xhttp_opts, extract_alpn, extract_reality_support_x25519mlkem768,
+    build_clash_xhttp_opts, extract_alpn, quic_alpn, extract_reality_support_x25519mlkem768,
     extract_vless_encryption, get_reality_fingerprint, get_tls_fingerprint, json_bool, json_i64,
     json_str, normalize_ech, normalize_vless_flow_standard, parse_plugin_opts, raw_urlencode,
     render_clash_family_yaml, string_vec, subscription_userinfo_value, to_mihomo_ech_config,
@@ -393,7 +393,7 @@ pub fn build_hysteria(password: &str, node: &NodeConfig) -> Value {
         "skip-cert-verify".to_string(),
         json!(json_bool(s, "/tls/allow_insecure")),
     );
-    if let Some(alpn) = extract_alpn(s) {
+    if let Some(alpn) = quic_alpn(s) {
         obj.insert("alpn".to_string(), json!(alpn));
     }
     if let Some(ref ports) = node.ports {
@@ -459,7 +459,7 @@ pub fn build_tuic(password: &str, node: &NodeConfig) -> Value {
     if let Some(sni) = json_str(s, "/tls/server_name") {
         obj.insert("sni".to_string(), json!(sni));
     }
-    if let Some(alpn) = extract_alpn(s) {
+    if let Some(alpn) = quic_alpn(s) {
         obj.insert("alpn".to_string(), json!(alpn));
     }
     obj.insert(

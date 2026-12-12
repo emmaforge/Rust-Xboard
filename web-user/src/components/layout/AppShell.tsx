@@ -192,7 +192,7 @@ export function AppShell() {
             className="fixed inset-0 xb-overlay bg-black/40 backdrop-blur-[2px]"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="fixed inset-y-0 start-0 z-50 flex w-72 flex-col border-e border-border/60 xb-glass xb-drawer-pop shadow-2xl">
+          <aside className="fixed inset-y-0 start-0 z-50 flex w-72 max-w-[85dvw] flex-col border-e border-border/60 xb-glass xb-drawer-pop shadow-2xl">
             <div className="flex h-15 items-center justify-between border-b border-border px-4">
               <div className="flex items-center gap-2.5">
                 <BrandLogo logo={logoUrl} appName={brandName} />

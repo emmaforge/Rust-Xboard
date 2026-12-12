@@ -1425,6 +1425,14 @@ export const en: Record<string, string> = {
   'settings.k175': 'Enable Email Quick Login',
   'settings.k176': 'Fast traffic-exhaustion cutoff (immediate removal push + near-quota hint)',
   'settings.k177': 'Show real client IP (resolve behind Cloudflare/reverse proxy)',
+  'settings.k178': 'Node auth requires a bound machine token',
+  'settings.k179':
+    'When on, nodes not bound to a machine immediately lose reporting and sync (the global communication key alone is rejected). Bind every node to a machine before enabling.',
+  'settings.k180': 'Confirm machine-token requirement change?',
+  'settings.k181':
+    'Turning this on immediately cuts off reporting from unbound nodes; turning it off lets unbound nodes report with only the global communication key. Enter your admin password to confirm.',
+  'settings.k182': 'Admin password',
+  'settings.k183': 'Confirm and save',
 
   'subscribeGuard.k001': 'Banned and subscription reset',
   'subscribeGuard.k002': 'Subscription reset',

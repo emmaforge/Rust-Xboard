@@ -7,7 +7,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    b64_std, compare_versions, extract_alpn, first_str, get_reality_fingerprint,
+    b64_std, compare_versions, extract_alpn, quic_alpn, first_str, get_reality_fingerprint,
     get_tls_fingerprint, is_vless_pq_encryption, json_bool, json_i64, json_str,
     matches_singbox_pattern, normalize_ech, normalize_vless_flow_standard,
     subscription_userinfo_value, template_content_key,
@@ -633,7 +633,7 @@ fn build_hysteria(password: &str, node: &NodeConfig, supports_1_11: bool) -> Val
     if let Some(sni) = json_str(s, "/tls/server_name") {
         tls.insert("server_name".to_string(), json!(sni));
     }
-    if let Some(alpn) = extract_alpn(s) {
+    if let Some(alpn) = quic_alpn(s) {
         tls.insert("alpn".to_string(), json!(alpn));
     }
     append_ech(&mut tls, s.pointer("/tls/ech"));
@@ -672,7 +672,7 @@ fn build_hysteria(password: &str, node: &NodeConfig, supports_1_11: bool) -> Val
 
 fn build_tuic(password: &str, node: &NodeConfig) -> Value {
     let s = &node.protocol_settings;
-    let alpn = extract_alpn(s).unwrap_or_else(|| vec!["h3".to_string()]);
+    let alpn = quic_alpn(s).unwrap_or_else(|| vec!["h3".to_string()]);
     let mut tls = Map::new();
     tls.insert("enabled".to_string(), json!(true));
     tls.insert(

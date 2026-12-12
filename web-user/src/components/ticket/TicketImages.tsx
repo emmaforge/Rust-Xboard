@@ -350,7 +350,7 @@ export function TicketImageLightbox({
   if (!current) return null;
   return (
     <div
-      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 p-4"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 p-4 [touch-action:pinch-zoom]"
       onClick={onClose}
       role="dialog"
       aria-label={t('ticket.image.preview')}

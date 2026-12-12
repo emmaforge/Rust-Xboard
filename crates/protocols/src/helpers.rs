@@ -311,6 +311,18 @@ pub fn extract_alpn(settings: &Value) -> Option<Vec<String>> {
         .or_else(|| string_vec(settings, "/tls_settings/alpn"))
 }
 
+/// ALPN for QUIC protocols (Hysteria2/TUIC): always `h3`.
+/// The panel's generic TLS ALPN (h2,http/1.1) is meant for TCP
+/// TLS; carrying it into a Hy2/TUIC subscription makes clients
+/// offer only those values, so the server either rejects the
+/// handshake (no_application_protocol) or negotiates a non-h3
+/// ALPN that strict clients silently drop, surfacing as a
+/// handshake timeout. The configured value is deliberately
+/// ignored here.
+pub fn quic_alpn(_settings: &Value) -> Option<Vec<String>> {
+    Some(vec!["h3".to_string()])
+}
+
 /// Resolves uTLS client fingerprint (`Helper::getTlsFingerprint`).
 pub fn get_tls_fingerprint(settings: &Value) -> Option<String> {
     let utls = settings.get("utls")?;

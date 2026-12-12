@@ -171,6 +171,20 @@ pub struct SystemStatusDto {
     pub schedule_last_runtime: Option<i64>,
 }
 
+/// Request payload for
+/// `POST /api/v2/{secure_path}/config/nodeAuthRequireMachineToken`.
+///
+/// `node_auth_require_machine_token` is a protected config key: the
+/// generic config endpoint must never flip it, so the settings page
+/// sends it here instead, with the admin's password as re-authentication
+/// (same bar as the 2FA global switch). Enabling it immediately rejects
+/// every node that is not bound to a machine.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct NodeAuthRequireMachineTokenRequest {
+    pub enabled: bool,
+    pub password: String,
+}
+
 /// Request payload for `POST /api/v2/{secure_path}/system/redisCache`.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct ToggleRedisCacheRequest {

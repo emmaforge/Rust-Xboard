@@ -68,7 +68,12 @@ impl ApiRateLimiter {
             || path == "/api/v1/user/gift-card/redeem"
             || path == "/api/v1/user/gift-card/check"
             || path == "/api/v1/user/coupon/check"
-            || path == "/api/v1/guest/telegram/webhook";
+            || path == "/api/v1/guest/telegram/webhook"
+            // Password re-authentication endpoints (dynamic secure path,
+            // so match the suffix): a stolen admin session must not get
+            // the general-tier budget for password guessing.
+            || path.ends_with("/config/nodeAuthRequireMachineToken")
+            || path.ends_with("/twoFactor/global");
 
         if is_sensitive && self.auth_limiter.check_key(&ip_key.to_string()).is_err() {
             return Err(5);
@@ -183,6 +188,27 @@ mod tests {
         assert!(
             limiter
                 .check_path("10.0.0.9", "/api/v1/client/subscribe")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn password_reauth_endpoints_use_sensitive_tier() {
+        let limiter = ApiRateLimiter::new(1, 1, 100, 100);
+        assert!(
+            limiter
+                .check_path(
+                    "10.0.0.10",
+                    "/api/v2/example/config/nodeAuthRequireMachineToken"
+                )
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_path(
+                    "10.0.0.10",
+                    "/api/v2/example/config/nodeAuthRequireMachineToken"
+                )
                 .is_err()
         );
     }

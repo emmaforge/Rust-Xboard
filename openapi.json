@@ -2125,6 +2125,56 @@
         ]
       }
     },
+    "/api/v2/{secure_path}/config/nodeAuthRequireMachineToken": {
+      "post": {
+        "tags": [
+          "AdminConfig"
+        ],
+        "summary": "Flips `node_auth_require_machine_token` (Settings → node\ncommunication). The key is protected from the generic config\nendpoint, so it has this dedicated route requiring the admin's\npassword. Enabling it immediately rejects every node that is not\nbound to a machine; the settings page warns about that before\nsending. The change is recorded by the admin audit middleware\n(the password field is stripped from the logged payload).",
+        "operationId": "config_set_node_auth_require_machine_token",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NodeAuthRequireMachineTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "New node_auth_require_machine_token value",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_bool"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Wrong admin password"
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
     "/api/v2/{secure_path}/config/save": {
       "post": {
         "tags": [
@@ -23740,6 +23790,22 @@
           "windows_version": {
             "type": "string",
             "nullable": true
+          }
+        }
+      },
+      "NodeAuthRequireMachineTokenRequest": {
+        "type": "object",
+        "description": "Request payload for\n`POST /api/v2/{secure_path}/config/nodeAuthRequireMachineToken`.\n\n`node_auth_require_machine_token` is a protected config key: the\ngeneric config endpoint must never flip it, so the settings page\nsends it here instead, with the admin's password as re-authentication\n(same bar as the 2FA global switch). Enabling it immediately rejects\nevery node that is not bound to a machine.",
+        "required": [
+          "enabled",
+          "password"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "password": {
+            "type": "string"
           }
         }
       },

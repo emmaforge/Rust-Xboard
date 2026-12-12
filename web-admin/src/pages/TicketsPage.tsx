@@ -453,7 +453,7 @@ export function TicketsPage() {
       </div>
       {lightbox && lightbox.urls[lightbox.index] && (
         <div
-          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 p-4"
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 p-4 [touch-action:pinch-zoom]"
           onClick={() => setLightbox(null)}
           role="dialog"
           aria-label={t('tickets.k020')}

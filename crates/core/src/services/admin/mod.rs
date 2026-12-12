@@ -15,7 +15,9 @@ use uuid::Uuid;
 
 use crate::auth::AuthService;
 use crate::crypto::ech::{EchKeyPair, generate_ech_key_pair};
-use crate::crypto::password::{hash_password_argon2_async, validate_new_password};
+use crate::crypto::password::{
+    hash_password_argon2_async, validate_new_password, verify_password_async,
+};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     Coupon, GiftCardCode, GiftCardTemplate, Knowledge, Notice, Order, Payment, PlanPeriod, Server,
@@ -274,7 +276,9 @@ pub fn is_secret_setting_key(key: &str) -> bool {
 /// session / XSS in the admin SPA could otherwise flip kill-switches
 /// (legacy-password verification, machine-token requirement, the Telegram
 /// private-API carve-out) or forge update-engine state through the
-/// generic config endpoint.
+/// generic config endpoint. (`node_auth_require_machine_token` has its
+/// own endpoint, `POST .../config/nodeAuthRequireMachineToken`,
+/// requiring the admin's password.)
 pub fn is_protected_config_key(key: &str) -> bool {
     matches!(
         key,
@@ -1242,6 +1246,47 @@ impl AdminService {
             .set("server_token", Value::String(new_token.clone()))
             .await?;
         Ok(new_token)
+    }
+
+    /// Flips `node_auth_require_machine_token` through its dedicated
+    /// endpoint. The key stays protected from the generic config API;
+    /// changing it here requires the admin's password (a stolen session
+    /// alone must not be able to silently weaken node auth, nor break
+    /// every unbound node by turning the requirement on). Node auth
+    /// reads the setting live, so the change takes effect immediately.
+    /// The password is stripped from the audit log by
+    /// `sanitize_audit_payload`.
+    pub async fn set_node_auth_require_machine_token(
+        &self,
+        admin_id: i64,
+        enabled: bool,
+        password: &str,
+    ) -> AppResult<bool> {
+        let admin = self
+            .store
+            .find_user_by_id(admin_id)
+            .await?
+            .map(|found| found.user)
+            .filter(|user| user.is_admin);
+        let password_ok = match admin {
+            Some(user) => verify_password_async(
+                password,
+                &user.password,
+                user.password_algo.as_deref(),
+                user.password_salt.as_deref(),
+            )
+            .await
+            .map(|outcome| outcome.valid)
+            .unwrap_or(false),
+            None => false,
+        };
+        if !password_ok {
+            return Err(AppError::business(400, 400003, "管理员密码错误"));
+        }
+        self.settings
+            .set("node_auth_require_machine_token", Value::Bool(enabled))
+            .await?;
+        Ok(enabled)
     }
 
     pub async fn test_send_mail(&self, admin_email: &str) -> AppResult<Value> {

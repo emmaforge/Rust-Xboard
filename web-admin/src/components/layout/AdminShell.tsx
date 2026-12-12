@@ -260,7 +260,7 @@ export function AdminShell() {
             className="fixed inset-0 xb-overlay bg-black/40 backdrop-blur-[2px]"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="fixed inset-y-0 left-0 z-50 flex w-68 flex-col border-r border-border/60 xb-glass xb-drawer-pop shadow-2xl">
+          <aside className="fixed inset-y-0 left-0 z-50 flex w-68 max-w-[85dvw] flex-col border-r border-border/60 xb-glass xb-drawer-pop shadow-2xl">
             <div className="flex h-15 items-center justify-between border-b border-border px-4">
               <div className="flex min-w-0 items-center gap-2.5">
                 {logoUrl && (

@@ -231,3 +231,12 @@ table :focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-x: contain;
 }
+
+/* iOS Safari auto-zooms on focus when a form control's font-size is <16px,
+   and the zoomed page then can't be pinched back inside dialogs/drawers.
+   Force >=16px on mobile for every native control, including per-page
+   text-xs/text-sm overrides. Desktop sizes unchanged. */
+@media (max-width: 1023px), (pointer: coarse) {
+  input, select, textarea, [contenteditable="true"], button[role="combobox"] { font-size: 16px !important; }
+}
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }

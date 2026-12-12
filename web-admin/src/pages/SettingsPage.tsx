@@ -69,6 +69,15 @@ export function SettingsPage() {
   // config reloads.
   const [adminCaptchaTouched, setAdminCaptchaTouched] = useState(false);
   const [fetchedAdminCaptcha, setFetchedAdminCaptcha] = useState<boolean | null>(null);
+  // `node_auth_require_machine_token` is a protected config key: it is
+  // never sent through the generic config save. Track the fetched
+  // value so saving the node-communication tab only asks for the
+  // admin password (dedicated endpoint) when the switch changed.
+  const [fetchedNodeAuthRequireMachineToken, setFetchedNodeAuthRequireMachineToken] = useState<
+    boolean | null
+  >(null);
+  const [nodeAuthDialogOpen, setNodeAuthDialogOpen] = useState(false);
+  const [nodeAuthPassword, setNodeAuthPassword] = useState('');
   const [selectedMailTpl, setSelectedMailTpl] = useState<string>('verify');
   const [mailSubject, setMailSubject] = useState('');
   const [mailContent, setMailContent] = useState('');
@@ -141,6 +150,7 @@ export function SettingsPage() {
     setFormState(merged);
     setFetchedAdminCaptcha(asBool(merged.admin_captcha_enable));
     setAdminCaptchaTouched(false);
+    setFetchedNodeAuthRequireMachineToken(asBool(merged.node_auth_require_machine_token));
   }, [configQuery.data]);
 
   useEffect(() => {
@@ -286,6 +296,27 @@ export function SettingsPage() {
     onError: () => toast.error(t('common.requestFailed')),
   });
 
+  const nodeAuthRequireMachineTokenMutation = useMutation({
+    mutationFn: async (input: { enabled: boolean; password: string }) =>
+      unwrapEnvelope(
+        await apiClient.POST('/api/v2/{secure_path}/config/nodeAuthRequireMachineToken', {
+          params: { path: adminPathParams() },
+          body: input,
+        }),
+      ),
+    onSuccess: (enabled) => {
+      setFetchedNodeAuthRequireMachineToken(Boolean(enabled));
+      setField('node_auth_require_machine_token', Boolean(enabled));
+      setNodeAuthPassword('');
+      setNodeAuthDialogOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'config'] });
+      toast.success(t('settings.k001'));
+    },
+    onError: (err) => {
+      toast.error(err instanceof ApiRequestError ? err.message : t('settings.k002'));
+    },
+  });
+
   const copyText = async (text: string) => {
     const ok = await copyTextToClipboard(text);
     if (ok) {
@@ -395,6 +426,47 @@ export function SettingsPage() {
       toast.success(t('settings.k009'));
     },
   });
+
+  const nodeAuthRequireMachineToken = asBool(formState.node_auth_require_machine_token);
+  const nodeAuthRequireMachineTokenChanged =
+    fetchedNodeAuthRequireMachineToken !== null &&
+    nodeAuthRequireMachineToken !== fetchedNodeAuthRequireMachineToken;
+
+  const saveServerConfig = async () => {
+    await saveConfigMutation.mutateAsync([
+      'server_token',
+      'server_pull_interval',
+      'server_push_interval',
+      'server_ws_enable',
+      'server_ws_url',
+      'fast_cutoff_enable',
+      'real_ip_resolve_enable',
+    ]);
+  };
+
+  const handleSaveServerConfig = () => {
+    if (nodeAuthRequireMachineTokenChanged) {
+      setNodeAuthPassword('');
+      setNodeAuthDialogOpen(true);
+      return;
+    }
+    void saveServerConfig().catch(() => undefined);
+  };
+
+  const confirmNodeAuthRequireMachineToken = async () => {
+    try {
+      // Save the ordinary node-communication keys first; the protected
+      // switch flips only after the password check succeeds.
+      await saveServerConfig();
+      await nodeAuthRequireMachineTokenMutation.mutateAsync({
+        enabled: nodeAuthRequireMachineToken,
+        password: nodeAuthPassword,
+      });
+    } catch {
+      // Both mutations surface their own error toast; keep the dialog
+      // open so a wrong password can be corrected.
+    }
+  };
 
   return (
     <div className="space-y-5">
@@ -1310,22 +1382,29 @@ export function SettingsPage() {
                 />
                 <span>{t('settings.k177')}</span>
               </label>
+              <div className="space-y-1">
+                <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+                  <Switch
+                    checked={nodeAuthRequireMachineToken}
+                    onCheckedChange={(v) =>
+                      setField('node_auth_require_machine_token', v)
+                    }
+                  />
+                  <span>{t('settings.k178')}</span>
+                </label>
+                <p className="max-w-xl text-xs font-medium text-amber-600 dark:text-amber-400">
+                  {t('settings.k179')}
+                </p>
+              </div>
             </div>
 
             <Button
               type="button"
-              disabled={saveConfigMutation.isPending}
-              onClick={() =>
-                saveConfigMutation.mutate([
-                  'server_token',
-                  'server_pull_interval',
-                  'server_push_interval',
-                  'server_ws_enable',
-                  'server_ws_url',
-                  'fast_cutoff_enable',
-                  'real_ip_resolve_enable',
-                ])
+              disabled={
+                saveConfigMutation.isPending ||
+                nodeAuthRequireMachineTokenMutation.isPending
               }
+              onClick={handleSaveServerConfig}
             >
               <Save className="h-4 w-4" />
               <span>{t('settings.k079')}</span>
@@ -1348,6 +1427,55 @@ export function SettingsPage() {
                   onClick={() => rotateTokenMutation.mutate()}
                 >
                   {t('settings.k108')}
+                </Button>
+              </div>
+            </DialogContent>
+          </Dialog>
+
+          <Dialog
+            open={nodeAuthDialogOpen}
+            onOpenChange={(open) => {
+              setNodeAuthDialogOpen(open);
+              if (!open) setNodeAuthPassword('');
+            }}
+          >
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>{t('settings.k180')}</DialogTitle>
+                <DialogDescription>{t('settings.k181')}</DialogDescription>
+              </DialogHeader>
+              <div className="space-y-1.5">
+                <Label>{t('settings.k182')}</Label>
+                <Input
+                  type="password"
+                  autoComplete="current-password"
+                  value={nodeAuthPassword}
+                  onChange={(e) => setNodeAuthPassword(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && nodeAuthPassword) {
+                      void confirmNodeAuthRequireMachineToken();
+                    }
+                  }}
+                />
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setNodeAuthDialogOpen(false)}
+                >
+                  {t('settings.k107')}
+                </Button>
+                <Button
+                  type="button"
+                  disabled={
+                    !nodeAuthPassword ||
+                    saveConfigMutation.isPending ||
+                    nodeAuthRequireMachineTokenMutation.isPending
+                  }
+                  onClick={() => void confirmNodeAuthRequireMachineToken()}
+                >
+                  {t('settings.k183')}
                 </Button>
               </div>
             </DialogContent>

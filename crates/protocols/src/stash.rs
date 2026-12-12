@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    build_clash_xhttp_opts, extract_alpn, extract_reality_support_x25519mlkem768,
+    build_clash_xhttp_opts, extract_alpn, quic_alpn, extract_reality_support_x25519mlkem768,
     extract_vless_encryption, get_reality_fingerprint, get_tls_fingerprint, json_bool, json_i64,
     json_str, normalize_vless_flow_standard, raw_urlencode, render_clash_family_yaml, string_vec,
     subscription_userinfo_value,
@@ -434,7 +434,7 @@ fn build_hysteria(password: &str, node: &NodeConfig) -> Value {
     if let Some(sni) = json_str(s, "/tls/server_name") {
         obj.insert("sni".to_string(), json!(sni));
     }
-    if let Some(alpn) = extract_alpn(s) {
+    if let Some(alpn) = quic_alpn(s) {
         obj.insert("alpn".to_string(), json!(alpn));
     }
     if let Some(ref ports) = node.ports {
@@ -472,7 +472,7 @@ fn build_hysteria(password: &str, node: &NodeConfig) -> Value {
 fn build_tuic(password: &str, node: &NodeConfig) -> Value {
     let s = &node.protocol_settings;
     let ver = json_i64(s, "/version").unwrap_or(5);
-    let alpn = extract_alpn(s).unwrap_or_else(|| vec!["h3".to_string()]);
+    let alpn = quic_alpn(s).unwrap_or_else(|| vec!["h3".to_string()]);
 
     let mut obj = Map::new();
     obj.insert("name".to_string(), json!(node.name));

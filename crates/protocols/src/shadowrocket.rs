@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::helpers::{
     b64_std, b64_url_nopad, build_query_rfc1738, build_query_rfc3986, bytes_to_gb_hundredths,
-    ech_config_list_param, extract_alpn, extract_finalmask_json, extract_reality_mldsa65_verify,
+    ech_config_list_param, extract_alpn, quic_alpn, extract_finalmask_json, extract_reality_mldsa65_verify,
     extract_xhttp_extra, extract_xhttp_host, first_str, format_date_ymd, format_hundredths,
     get_tls_fingerprint, json_bool, json_i64, json_str, raw_urlencode, subscription_userinfo_value,
     wrap_ipv6,
@@ -562,7 +562,7 @@ fn build_hysteria(password: &str, node: &NodeConfig) -> String {
                 q.push(("obfs-password", obfs_pw.to_string()));
             }
             q.push(("insecure", insecure.to_string()));
-            if let Some(alpn) = extract_alpn(s) {
+            if let Some(alpn) = quic_alpn(s) {
                 q.push(("alpn", alpn.join(",")));
             }
             // ECH: `ech=<base64 ECHConfigList>` per the official Hysteria2
@@ -594,7 +594,7 @@ fn build_tuic(password: &str, node: &NodeConfig) -> String {
     let addr = wrap_ipv6(&node.host);
     let mut q: Vec<(&str, String)> = Vec::new();
 
-    if let Some(alpn) = extract_alpn(s) {
+    if let Some(alpn) = quic_alpn(s) {
         q.push(("alpn", alpn.join(",")));
     }
     if let Some(sni) = json_str(s, "/tls/server_name") {

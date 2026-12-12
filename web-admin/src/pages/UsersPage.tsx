@@ -1389,7 +1389,7 @@ export function UsersPage() {
             className="absolute w-52 overflow-hidden rounded-xl border border-border bg-surface py-1 shadow-xl"
             style={{
               left: Math.max(8, Math.min(menuAnchor.x - 208, window.innerWidth - 216)),
-              top: Math.min(menuAnchor.y + 6, window.innerHeight - 380),
+              top: Math.max(8, Math.min(menuAnchor.y + 6, window.innerHeight - 380)),
             }}
             onClick={(e) => e.stopPropagation()}
           >

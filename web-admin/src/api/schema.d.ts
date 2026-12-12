@@ -1108,6 +1108,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/{secure_path}/config/nodeAuthRequireMachineToken": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Flips `node_auth_require_machine_token` (Settings → node
+         *     communication). The key is protected from the generic config
+         *     endpoint, so it has this dedicated route requiring the admin's
+         *     password. Enabling it immediately rejects every node that is not
+         *     bound to a machine; the settings page warns about that before
+         *     sending. The change is recorded by the admin audit middleware
+         *     (the password field is stripped from the logged payload).
+         */
+        post: operations["config_set_node_auth_require_machine_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/{secure_path}/config/save": {
         parameters: {
             query?: never;
@@ -8136,6 +8161,20 @@ export interface components {
             windows_download_url?: string | null;
             windows_version?: string | null;
         };
+        /**
+         * @description Request payload for
+         *     `POST /api/v2/{secure_path}/config/nodeAuthRequireMachineToken`.
+         *
+         *     `node_auth_require_machine_token` is a protected config key: the
+         *     generic config endpoint must never flip it, so the settings page
+         *     sends it here instead, with the admin's password as re-authentication
+         *     (same bar as the 2FA global switch). Enabling it immediately rejects
+         *     every node that is not bound to a machine.
+         */
+        NodeAuthRequireMachineTokenRequest: {
+            enabled: boolean;
+            password: string;
+        };
         NoticeDto: {
             content: string;
             /** Format: int64 */
@@ -11793,6 +11832,40 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_Vec_String"];
                 };
+            };
+        };
+    };
+    config_set_node_auth_require_machine_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NodeAuthRequireMachineTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description New node_auth_require_machine_token value */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_bool"];
+                };
+            };
+            /** @description Wrong admin password */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

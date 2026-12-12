@@ -11,11 +11,11 @@ use xboard_core::services::admin::dto::{
     AuditLogPageDto, AuditLogQuery, ConfigFetchQuery, FailedJobsPageDto, FailedJobsQuery,
     JobRunLogPageDto, JobRunLogQuery, LogCleanupRequest, LogCleanupResultDto, MailLogPageDto,
     MailLogQuery, MailTemplateDetail, MailTemplateListItem, MailTemplateNameRequest,
-    MailTemplateSaveRequest, MailTemplateTestRequest, PluginCodeRequest, PluginConfigUpdateRequest,
-    PluginInfoDto, PluginListQuery, PluginTypeDto, QueueStatsDto, QueueWorkloadItemDto,
-    SaveThemeConfigRequest, SetTelegramWebhookRequest, SystemStatusDto, ThemeInfoDto,
-    ThemeListResponse, ThemeNameRequest, ToggleRedisCacheRequest, UserLoginLogPageDto,
-    UserLoginLogQuery,
+    MailTemplateSaveRequest, MailTemplateTestRequest, NodeAuthRequireMachineTokenRequest,
+    PluginCodeRequest, PluginConfigUpdateRequest, PluginInfoDto, PluginListQuery, PluginTypeDto,
+    QueueStatsDto, QueueWorkloadItemDto, SaveThemeConfigRequest, SetTelegramWebhookRequest,
+    SystemStatusDto, ThemeInfoDto, ThemeListResponse, ThemeNameRequest, ToggleRedisCacheRequest,
+    UserLoginLogPageDto, UserLoginLogQuery,
 };
 use xboard_core::services::telegram::SetTelegramWebhookResult;
 use xboard_core::services::theme::MAX_THEME_ARCHIVE_BYTES;
@@ -122,6 +122,38 @@ pub async fn config_rotate_server_token(
 ) -> ApiResult<Json<ApiEnvelope<Value>>> {
     let token = state.admin_service()?.rotate_server_token().await?;
     Ok(ApiEnvelope::success(json!({ "server_token": token })))
+}
+
+/// Flips `node_auth_require_machine_token` (Settings → node
+/// communication). The key is protected from the generic config
+/// endpoint, so it has this dedicated route requiring the admin's
+/// password. Enabling it immediately rejects every node that is not
+/// bound to a machine; the settings page warns about that before
+/// sending. The change is recorded by the admin audit middleware
+/// (the password field is stripped from the logged payload).
+#[utoipa::path(
+    post,
+    path = "/api/v2/{secure_path}/config/nodeAuthRequireMachineToken",
+    tag = "AdminConfig",
+    security(("bearer_auth" = [])),
+    params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    request_body = NodeAuthRequireMachineTokenRequest,
+    responses(
+        (status = 200, description = "New node_auth_require_machine_token value", body = ApiEnvelope<bool>),
+        (status = 400, description = "Wrong admin password")
+    )
+)]
+pub async fn config_set_node_auth_require_machine_token(
+    State(state): State<AppState>,
+    Path(_secure_path): Path<String>,
+    AdminUser(admin): AdminUser,
+    FlexibleBody(req): FlexibleBody<NodeAuthRequireMachineTokenRequest>,
+) -> ApiResult<Json<ApiEnvelope<bool>>> {
+    let enabled = state
+        .admin_service()?
+        .set_node_auth_require_machine_token(admin.user().id, req.enabled, &req.password)
+        .await?;
+    Ok(ApiEnvelope::success(enabled))
 }
 
 #[utoipa::path(
@@ -1192,6 +1224,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(config_save))
         .routes(routes!(config_reveal_server_token))
         .routes(routes!(config_rotate_server_token))
+        .routes(routes!(config_set_node_auth_require_machine_token))
         .routes(routes!(config_get_email_template))
         .routes(routes!(config_get_theme_template))
         .routes(routes!(config_set_telegram_webhook))

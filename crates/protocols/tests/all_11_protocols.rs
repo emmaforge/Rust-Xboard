@@ -3802,7 +3802,14 @@ fn test_20_shadowrocket_and_general_ech_params() {
             .lines()
             .find(|l| l.starts_with("hysteria2://") && l.contains("sr-hy2-ech.xboard.test"))
             .expect("hy2 ECH line");
+        // QUIC protocols emit ECH (Aerion core supports server ECH)
+        // and ALPN is forced to h3 for QUIC.
         assert_ech_value(&query_map(hy2_ech));
+        assert_eq!(
+            query_map(hy2_ech).get("alpn").map(String::as_str),
+            Some("h3"),
+            "hy2 alpn must be h3: {hy2_ech}"
+        );
         assert!(
             !hy2_ech.contains("BEGIN ECH"),
             "subscription must never carry PEM markers or the private key: {hy2_ech}"
