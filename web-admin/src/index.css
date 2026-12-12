@@ -178,7 +178,8 @@
 @keyframes xb-page-in { from { opacity: 0; transform: translateY(8px) scale(.998); } to { opacity: 1; transform: none; } }
 .xb-page { animation: xb-page-in 420ms var(--ease-spring) backwards; }
 @keyframes xb-overlay-in { from { opacity: 0; } to { opacity: 1; } }
-@keyframes xb-pop-in { from { opacity: 0; transform: translate(-50%,-48%) scale(.96); } to { opacity: 1; transform: translate(-50%,-50%) scale(1); } }
+/* centering via Tailwind translate property; keyframes must NOT add translate() or it doubles and dialog flies top-left */
+@keyframes xb-pop-in { from { opacity: 0; transform: scale(.96); } to { opacity: 1; transform: scale(1); } }
 @keyframes xb-menu-in { from { opacity: 0; transform: translateY(-4px) scale(.97); } to { opacity: 1; transform: none; } }
 @keyframes xb-drawer-in { from { transform: translateX(24px); opacity: .6; } to { transform: none; opacity: 1; } }
 @keyframes xb-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }

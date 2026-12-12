@@ -16,6 +16,7 @@ import { Switch, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/u
 import {
   Dialog,
   DialogContent,
+  DrawerContent,
   DialogDescription,
   DialogHeader,
   DialogTitle,
@@ -1750,7 +1751,7 @@ export function NodeFormDrawer({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent disableOverlayDismiss>
+      <DrawerContent className="max-w-3xl" disableOverlayDismiss>
         <DialogHeader className="-mx-6 -mt-6 rounded-t-2xl border-b border-border bg-muted/20 px-6 pr-12 pt-6 pb-4">
           <div className="flex flex-nowrap items-center gap-2">
             <DialogTitle className="min-w-0 truncate font-mono text-lg">
@@ -2738,7 +2739,7 @@ export function NodeFormDrawer({
           </FormSection>
 
           {/* Footer Switches & Submit */}
-          <div className="flex flex-wrap items-center justify-between gap-4 border-t border-border pt-4">
+          <div className="sticky bottom-0 z-10 -mx-6 flex flex-wrap items-center justify-between gap-4 border-t border-border xb-glass px-6 py-4">
             <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
               <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
                 <Switch
@@ -3105,7 +3106,7 @@ export function NodeFormDrawer({
             </div>
           </DialogContent>
         </Dialog>
-      </DialogContent>
+      </DrawerContent>
     </Dialog>
   );
 }
