@@ -11,7 +11,7 @@ use governor::clock::DefaultClock;
 use governor::state::keyed::DashMapStateStore;
 use governor::{Quota, RateLimiter};
 use xboard_core::error::AppError;
-use xboard_core::security::resolve_trusted_client_ip;
+use xboard_core::security::resolve_real_client_ip;
 
 use crate::response::ApiError;
 use crate::state::AppState;
@@ -99,14 +99,26 @@ pub async fn api_rate_limit_middleware(
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
+    let cf_ip = req
+        .headers()
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok());
     let xff = req
         .headers()
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok());
     let x_real_ip = req.headers().get("x-real-ip").and_then(|v| v.to_str().ok());
 
-    let ip_key = resolve_trusted_client_ip(peer_ip, xff, x_real_ip, &state.trusted_proxies)
-        .unwrap_or_else(|| "local-inproc".to_string());
+    let ip_key = resolve_real_client_ip(
+        peer_ip,
+        cf_ip,
+        xff,
+        x_real_ip,
+        &state.trusted_proxies,
+        &state.cloudflare_proxies,
+        state.real_ip_resolve_enabled().await,
+    )
+    .unwrap_or_else(|| "local-inproc".to_string());
 
     let path = req.uri().path();
     if let Err(retry_secs) = state.rate_limiter.check_path(&ip_key, path) {

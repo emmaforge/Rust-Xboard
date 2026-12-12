@@ -234,7 +234,7 @@ export function PlansPage() {
 
                   {headlinePeriod && (
                     <div className="mt-5 flex items-baseline gap-1.5 tabular-nums">
-                      <span className="font-[var(--font-display)] text-3xl sm:text-4xl font-bold tracking-tight text-foreground">
+                      <span className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-foreground">
                         {formatCents(headlinePeriod.priceCents, currencySymbol)}
                       </span>
                       <span className="text-sm text-secondary">

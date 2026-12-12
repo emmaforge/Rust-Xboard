@@ -209,7 +209,7 @@ export function TopupPage() {
       <div className="xb-surface flex items-center justify-between rounded-2xl p-5">
         <div>
           <p className="text-xs font-medium text-secondary">{t('topup.currentBalance')}</p>
-          <p className="mt-1 font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
+          <p className="mt-1 font-display text-2xl font-bold text-foreground tabular-nums">
             {formatCents(userInfoQuery.data?.balance ?? 0, currencySymbol)}
           </p>
         </div>

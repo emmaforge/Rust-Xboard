@@ -14,7 +14,7 @@ export function DialogOverlay({
   return (
     <DialogPrimitive.Overlay
       className={cn(
-        'fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs transition-opacity duration-180',
+        'fixed inset-0 z-50 xb-overlay bg-black/40 backdrop-blur-[2px] transition-opacity duration-180',
         className,
       )}
       {...props}
@@ -32,7 +32,7 @@ export function DialogContent({
       <DialogOverlay />
       <DialogPrimitive.Content
         className={cn(
-          'fixed top-1/2 left-1/2 z-50 grid w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 gap-5 rounded-2xl border border-border bg-surface p-6 sm:p-7 text-foreground shadow-[var(--shadow-elevated)] transition-[opacity,transform] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
+          'fixed top-1/2 left-1/2 z-50 grid w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 gap-5 xb-dialog-pop rounded-3xl border border-border/60 xb-glass p-6 sm:p-7 text-foreground shadow-[var(--shadow-elevated)] transition-[opacity,transform] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
           className,
         )}
         {...props}

@@ -555,7 +555,7 @@ export function DashboardPage() {
             </div>
           </div>
           <div className="mt-3 flex items-baseline justify-between gap-2">
-            <span className="font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
+            <span className="font-display text-2xl font-bold text-foreground tabular-nums">
               {formatCents(s?.todayIncome)}
             </span>
             {s && <GrowthBadge value={s.dayIncomeGrowth} />}
@@ -573,7 +573,7 @@ export function DashboardPage() {
             </div>
           </div>
           <div className="mt-3 flex items-baseline justify-between gap-2">
-            <span className="font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
+            <span className="font-display text-2xl font-bold text-foreground tabular-nums">
               {formatCents(s?.currentMonthIncome)}
             </span>
             {s && <GrowthBadge value={s.monthIncomeGrowth} />}
@@ -591,7 +591,7 @@ export function DashboardPage() {
             </div>
           </div>
           <div className="mt-3 flex items-baseline justify-between gap-2">
-            <span className="font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
+            <span className="font-display text-2xl font-bold text-foreground tabular-nums">
               {s?.currentMonthNewUsers ?? 0}
             </span>
             {s && <GrowthBadge value={s.userGrowth} />}
@@ -609,7 +609,7 @@ export function DashboardPage() {
             </div>
           </div>
           <div className="mt-3 flex items-baseline justify-between gap-2 tabular-nums">
-            <span className="font-[var(--font-display)] text-2xl font-bold text-foreground">
+            <span className="font-display text-2xl font-bold text-foreground">
               {s?.onlineUsers ?? 0}{' '}
               <span className="font-sans text-xs font-normal text-secondary">{t('dashboard.k021')}</span>
             </span>
@@ -882,7 +882,7 @@ export function DashboardPage() {
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <div className="xb-surface rounded-2xl p-5 tabular-nums">
           <span className="text-xs font-medium text-secondary">{t('dashboard.k030')}</span>
-          <p className="mt-1.5 font-[var(--font-display)] text-lg font-bold text-foreground">
+          <p className="mt-1.5 font-display text-lg font-bold text-foreground">
             {formatBytes(s?.todayTraffic.total)}
           </p>
           <p className="mt-1 text-xs text-muted">
@@ -892,7 +892,7 @@ export function DashboardPage() {
 
         <div className="xb-surface rounded-2xl p-5 tabular-nums">
           <span className="text-xs font-medium text-secondary">{t('dashboard.k031')}</span>
-          <p className="mt-1.5 font-[var(--font-display)] text-lg font-bold text-foreground">
+          <p className="mt-1.5 font-display text-lg font-bold text-foreground">
             {formatBytes(s?.monthTraffic.total)}
           </p>
           <p className="mt-1 text-xs text-muted">
@@ -902,7 +902,7 @@ export function DashboardPage() {
 
         <div className="xb-surface rounded-2xl p-5 tabular-nums">
           <span className="text-xs font-medium text-secondary">{t('dashboard.k032')}</span>
-          <p className="mt-1.5 font-[var(--font-display)] text-lg font-bold text-foreground">
+          <p className="mt-1.5 font-display text-lg font-bold text-foreground">
             {formatBytes(s?.totalTraffic.total)}
           </p>
           <p className="mt-1 text-xs text-muted">

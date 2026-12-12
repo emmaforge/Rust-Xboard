@@ -31,11 +31,27 @@ const PORTAL_BRAND_PALETTES: Record<
   string,
   { light: PortalBrandPalette; dark: PortalBrandPalette }
 > = {
+  // Original Xboard default green (primaryColor #316C72 in the
+  // original theme bundle; config label 默认(绿色)).
+  green: {
+    light: {
+      brand: '#0f766e',
+      brandHover: '#0b5a54',
+      brandSoft: 'rgba(15, 118, 110, 0.15)',
+      brandFg: '#ffffff',
+    },
+    dark: {
+      brand: '#5fb3ba',
+      brandHover: '#7cc4cb',
+      brandSoft: 'rgba(95, 179, 186, 0.16)',
+      brandFg: '#06272b',
+    },
+  },
   blue: {
     light: {
-      brand: '#2563eb',
-      brandHover: '#1d4ed8',
-      brandSoft: 'rgba(37, 99, 235, 0.1)',
+      brand: '#0066ff',
+      brandHover: '#004fc4',
+      brandSoft: 'rgba(0, 102, 255, 0.14)',
       brandFg: '#ffffff',
     },
     dark: {

@@ -31,6 +31,57 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 // Wire DTOs for UniProxy & ServerV2 / Machine Endpoints
 // =============================================================================
 
+/// Admin setting toggling fast traffic-exhaustion cutoff (immediate
+/// `sync.user.delta` removal push after a traffic report + the
+/// `near_quota` user-sync hint). Default enabled; when `"0"`, report
+/// handling and user-sync payloads are byte-identical to the legacy
+/// behavior (removal only via the periodic `check:traffic-exceeded`
+/// job / node user pull).
+pub const FAST_CUTOFF_ENABLE_KEY: &str = "fast_cutoff_enable";
+
+/// Remaining-quota percentage below which a user is flagged
+/// `near_quota` in node user sync so nodes can shorten their traffic
+/// reporting interval before the quota is exhausted.
+pub const NEAR_QUOTA_THRESHOLD_PERCENT: i128 = 5;
+
+/// Whether an available user's remaining quota is below
+/// [`NEAR_QUOTA_THRESHOLD_PERCENT`]% of `transfer_enable`.
+/// Users with no quota (`transfer_enable <= 0`) or already at/over
+/// quota are not "near" — they are cutoff, not available. `i128`
+/// arithmetic keeps the percentage comparison exact at i64 extremes.
+pub fn is_near_quota(u: i64, d: i64, transfer_enable: i64) -> bool {
+    if transfer_enable <= 0 {
+        return false;
+    }
+    let used = i128::from(u) + i128::from(d);
+    let total = i128::from(transfer_enable);
+    let remaining = total - used;
+    remaining > 0 && remaining * 100 < total * NEAR_QUOTA_THRESHOLD_PERCENT
+}
+
+/// Whether a user must no longer be served by nodes — the exact
+/// negation of the `fetch_available_users` availability predicate
+/// (banned, no quota, quota exhausted, or expired). Used by the
+/// admin-edit cutoff hook; the traffic-report path evaluates the
+/// same predicate in SQL (`find_cutoff_users`).
+pub fn user_is_cutoff(
+    banned: bool,
+    u: i64,
+    d: i64,
+    transfer_enable: i64,
+    expired_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    banned
+        || transfer_enable <= 0
+        || i128::from(u) + i128::from(d) >= i128::from(transfer_enable)
+        || expired_at.is_some_and(|exp| exp < now)
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// User entry returned by `GET /UniProxy/user` and WS `sync.users`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeAvailableUser {
@@ -38,6 +89,24 @@ pub struct NodeAvailableUser {
     pub uuid: Uuid,
     pub speed_limit: Option<i32>,
     pub device_limit: Option<i32>,
+    /// Fast-cutoff hint: remaining quota below
+    /// [`NEAR_QUOTA_THRESHOLD_PERCENT`]% — nodes may shorten their
+    /// reporting interval for this user. Omitted from the wire when
+    /// `false` (including whenever `fast_cutoff_enable` is off), so
+    /// legacy payloads stay byte-identical and old nodes simply
+    /// ignore the unknown field when present.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub near_quota: bool,
+}
+
+/// A user who must be removed from nodes immediately (quota
+/// exhausted / expired / banned), with the permission group whose
+/// nodes serve them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CutoffUser {
+    pub id: i64,
+    pub uuid: Uuid,
+    pub group_id: i64,
 }
 
 /// Route entry embedded in `build_node_config` when `node.route_ids` is non-empty.
@@ -892,6 +961,43 @@ pub trait ServerNodeStore: Send + Sync {
         })
     }
 
+    /// Fast cutoff: of `user_ids`, those belonging to `group_ids` who
+    /// must be removed from nodes right now (banned / no quota /
+    /// quota exhausted / expired — see [`user_is_cutoff`]).
+    /// Fail-closed: empty `group_ids` or `user_ids` returns empty, so
+    /// a node can only trigger removal checks for its own permission
+    /// groups. The default returns empty (legacy behavior: removal
+    /// via the periodic check job only); production overrides it.
+    fn find_cutoff_users(
+        &self,
+        _user_ids: &[i64],
+        _group_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<CutoffUser>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    /// Enabled server IDs serving each of `group_ids`, as
+    /// `(server_id, group_id)` pairs (a server serving several of
+    /// the groups appears once per group). Mirrors the periodic
+    /// check job's `find_servers_for_group` (enabled nodes only).
+    fn list_server_ids_for_groups(
+        &self,
+        group_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<(i64, i64)>>> {
+        let gids = group_ids.to_vec();
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for gid in gids {
+                for srv in self.list_servers_by_group(gid).await? {
+                    if srv.enabled.unwrap_or(true) {
+                        out.push((srv.id, gid));
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Single-transaction batch traffic update (`v2_user` + `v2_stat_user` + `v2_server` + `v2_stat_server`)
     /// with strict node permission-group isolation and optional transactional `batch_id` deduplication.
     /// Returns `Ok(true)` when newly applied, `Ok(false)` when skipped (duplicate batch or empty group).
@@ -1216,9 +1322,10 @@ impl ServerNodeStore for PgRedisServerNodeStore {
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
-            let rows: Vec<(i64, Uuid, Option<i32>, Option<i32>)> = sqlx::query_as(
+            type AvailableUserRow = (i64, Uuid, Option<i32>, Option<i32>, i64, i64, i64);
+            let rows: Vec<AvailableUserRow> = sqlx::query_as(
                 r#"
-                SELECT id, uuid, speed_limit, device_limit
+                SELECT id, uuid, speed_limit, device_limit, u, d, transfer_enable
                 FROM v2_user
                 WHERE group_id = ANY($1)
                   AND banned = FALSE
@@ -1234,12 +1341,19 @@ impl ServerNodeStore for PgRedisServerNodeStore {
 
             Ok(rows
                 .into_iter()
-                .map(|(id, uuid, speed_limit, device_limit)| NodeAvailableUser {
-                    id,
-                    uuid,
-                    speed_limit,
-                    device_limit,
-                })
+                .map(
+                    |(id, uuid, speed_limit, device_limit, u, d, transfer_enable)| {
+                        NodeAvailableUser {
+                            id,
+                            uuid,
+                            speed_limit,
+                            device_limit,
+                            // Always computed here; the service layer
+                            // strips it when `fast_cutoff_enable` is off.
+                            near_quota: is_near_quota(u, d, transfer_enable),
+                        }
+                    },
+                )
                 .collect())
         })
     }
@@ -1296,6 +1410,75 @@ impl ServerNodeStore for PgRedisServerNodeStore {
             .fetch_all(&self.db)
             .await?;
             Ok(allowed)
+        })
+    }
+
+    fn find_cutoff_users(
+        &self,
+        user_ids: &[i64],
+        group_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<CutoffUser>>> {
+        let uids = user_ids.to_vec();
+        let gids = group_ids.to_vec();
+        Box::pin(async move {
+            if uids.is_empty() || gids.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Exact negation of the `fetch_available_users` predicate,
+            // scoped to the reporting node's permission groups.
+            let rows: Vec<(i64, Uuid, i64)> = sqlx::query_as(
+                r#"
+                SELECT id, uuid, group_id
+                FROM v2_user
+                WHERE id = ANY($1)
+                  AND group_id = ANY($2)
+                  AND (
+                      banned = TRUE
+                      OR transfer_enable <= 0
+                      OR (u::numeric + d::numeric) >= transfer_enable::numeric
+                      OR (expired_at IS NOT NULL AND expired_at < NOW())
+                  )
+                ORDER BY id ASC
+                "#,
+            )
+            .bind(&uids)
+            .bind(&gids)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows
+                .into_iter()
+                .map(|(id, uuid, group_id)| CutoffUser { id, uuid, group_id })
+                .collect())
+        })
+    }
+
+    fn list_server_ids_for_groups(
+        &self,
+        group_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<(i64, i64)>>> {
+        let gids = group_ids.to_vec();
+        Box::pin(async move {
+            if gids.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Same enabled-node + group-membership semantics as the
+            // periodic check job's `find_servers_for_group`, batched
+            // over all groups in one query. `group_ids` JSON may hold
+            // numbers or strings depending on the writer.
+            let rows: Vec<(i64, i64)> = sqlx::query_as(
+                r#"
+                SELECT s.id, g.gid
+                FROM v2_server s
+                CROSS JOIN UNNEST($1::bigint[]) AS g(gid)
+                WHERE COALESCE(s.enabled, TRUE) = TRUE
+                  AND (s.group_ids @> to_jsonb(g.gid) OR s.group_ids @> to_jsonb(g.gid::text))
+                ORDER BY s.id ASC, g.gid ASC
+                "#,
+            )
+            .bind(&gids)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows)
         })
     }
 
@@ -1611,12 +1794,77 @@ impl AsRef<[u8]> for CachedJsonPayload {
 }
 
 type NodeConfigCacheKey = (u64, i64, i64, i64, i64, i64, u8);
-type GroupUsersCacheKey = (u64, Vec<i64>);
+/// `(users_epoch, group_ids, fast_cutoff_enable)` — the toggle is part
+/// of the key so flipping it never serves a cached snapshot carrying
+/// (or missing) `near_quota` hints from the other mode.
+type GroupUsersCacheKey = (u64, Vec<i64>, bool);
+
+/// How long a fast-cutoff removal push for one user suppresses
+/// duplicate pushes triggered by other nodes' reports. Matches the
+/// periodic check job's cadence, which remains the fallback and
+/// re-pushes within ~1 minute regardless.
+const FAST_CUTOFF_DEDUPE_TTL_SECS: u64 = 60;
+/// Max users per `sync.user.delta` removal frame (same batch size as
+/// the periodic check job).
+const FAST_CUTOFF_FRAME_MAX_USERS: usize = 500;
 
 #[derive(Default)]
 struct DeviceSyncCoalescer {
     pending_groups: std::sync::Mutex<std::collections::HashSet<i64>>,
     scheduled: std::sync::atomic::AtomicBool,
+}
+
+/// Clears `near_quota` hints (toggle off): with the field omitted
+/// when `false`, the serialized payload is byte-identical to the
+/// legacy user-sync format.
+fn strip_near_quota_hints(users: &mut [NodeAvailableUser]) {
+    for user in users {
+        user.near_quota = false;
+    }
+}
+
+/// Pushes `sync.user.delta` `remove` frames for `users` to every
+/// node in `server_ids` (local WS, else PG outbox for cross-instance
+/// delivery), chunked to [`FAST_CUTOFF_FRAME_MAX_USERS`] users per
+/// frame. Same wire shape as the periodic `check:traffic-exceeded`
+/// job, so existing nodes handle it unchanged. Returns whether at
+/// least one node accepted at least one frame.
+pub async fn push_user_removal_delta(
+    registry: &NodeRegistry,
+    server_ids: &[i64],
+    users: &[CutoffUser],
+) -> bool {
+    // Bounded-concurrency fan-out: cross-instance delivery is one
+    // PG outbox INSERT per node, and this runs on the traffic-report
+    // path, so sequential sends to many nodes would delay the
+    // report ACK. Local WS sends are non-blocking try_sends.
+    use futures_util::stream::{self, StreamExt};
+    let frames: Vec<Value> = users
+        .chunks(FAST_CUTOFF_FRAME_MAX_USERS)
+        .map(|chunk| {
+            let payload_users: Vec<Value> = chunk
+                .iter()
+                .map(|u| json!({ "id": u.id, "uuid": u.uuid.to_string() }))
+                .collect();
+            json!({
+                "action": "remove",
+                "users": payload_users,
+            })
+        })
+        .collect();
+    let sends: Vec<(i64, Value)> = frames
+        .iter()
+        .flat_map(|delta| server_ids.iter().map(move |&sid| (sid, delta.clone())))
+        .collect();
+    stream::iter(sends)
+        .map(|(server_id, delta)| async move {
+            registry
+                .send_or_enqueue_node_event(server_id, "sync.user.delta", delta)
+                .await
+        })
+        .buffer_unordered(16)
+        .fold(false, |acc, delivered| async move { acc || delivered })
+        .await
 }
 
 // =============================================================================
@@ -1633,6 +1881,10 @@ pub struct ServerNodeService {
     group_users_payload_cache: Cache<GroupUsersCacheKey, Arc<CachedJsonPayload>>,
     touch_debounce_cache: Cache<i64, ()>,
     device_sync_coalescer: Arc<DeviceSyncCoalescer>,
+    /// Users already sent a fast-cutoff removal push recently
+    /// (per-user dedupe against push storms from staggered node
+    /// reports; see [`FAST_CUTOFF_DEDUPE_TTL_SECS`]).
+    cutoff_push_dedupe: Cache<i64, ()>,
 }
 
 impl ServerNodeService {
@@ -1664,6 +1916,10 @@ impl ServerNodeService {
             .max_capacity(10_000)
             .time_to_live(Duration::from_secs(15))
             .build();
+        let cutoff_push_dedupe = Cache::builder()
+            .max_capacity(100_000)
+            .time_to_live(Duration::from_secs(FAST_CUTOFF_DEDUPE_TTL_SECS))
+            .build();
         Self {
             settings,
             devices,
@@ -1673,6 +1929,7 @@ impl ServerNodeService {
             group_users_payload_cache,
             touch_debounce_cache,
             device_sync_coalescer: Arc::new(DeviceSyncCoalescer::default()),
+            cutoff_push_dedupe,
         }
     }
 
@@ -1823,11 +2080,19 @@ impl ServerNodeService {
             let sha1_hex = hex::encode(Sha1::digest(&bytes));
             return Ok(Arc::new(CachedJsonPayload { bytes, sha1_hex }));
         }
-        let cache_key: GroupUsersCacheKey = (self.registry.users_cache_epoch(), group_ids.clone());
+        let fast_cutoff = self.fast_cutoff_enabled().await;
+        let cache_key: GroupUsersCacheKey = (
+            self.registry.users_cache_epoch(),
+            group_ids.clone(),
+            fast_cutoff,
+        );
         let store = Arc::clone(&self.store);
         self.group_users_payload_cache
             .try_get_with(cache_key, async move {
-                let users = store.fetch_available_users(&group_ids).await?;
+                let mut users = store.fetch_available_users(&group_ids).await?;
+                if !fast_cutoff {
+                    strip_near_quota_hints(&mut users);
+                }
                 let bytes = serde_json::to_vec(&json!({ "users": users })).map_err(|err| {
                     AppError::Internal(anyhow::anyhow!("JSON encode error: {err}"))
                 })?;
@@ -1847,7 +2112,114 @@ impl ServerNodeService {
     /// Returns available users belonging to `node.group_ids` (`GET /UniProxy/user`).
     pub async fn get_available_users(&self, node: &Server) -> AppResult<Vec<NodeAvailableUser>> {
         let group_ids = extract_server_group_ids(node);
-        self.store.fetch_available_users(&group_ids).await
+        let mut users = self.store.fetch_available_users(&group_ids).await?;
+        if !self.fast_cutoff_enabled().await {
+            strip_near_quota_hints(&mut users);
+        }
+        Ok(users)
+    }
+
+    /// Whether fast traffic-exhaustion cutoff is enabled
+    /// (`fast_cutoff_enable`, default on). A settings read failure
+    /// fails closed to the legacy behavior (no push, no hint); the
+    /// periodic check job still removes cutoff users.
+    pub async fn fast_cutoff_enabled(&self) -> bool {
+        match self.settings.get_bool(FAST_CUTOFF_ENABLE_KEY, true).await {
+            Ok(enabled) => enabled,
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to read fast_cutoff_enable; treating as disabled");
+                false
+            }
+        }
+    }
+
+    /// Fast cutoff after a traffic report: immediately push
+    /// `sync.user.delta` removal for reported users who are now over
+    /// quota / expired / banned, to every enabled node serving their
+    /// permission group (local WS or PG outbox via
+    /// `send_or_enqueue_node_event`), instead of waiting for the
+    /// periodic `check:traffic-exceeded` job.
+    ///
+    /// Best-effort by contract: never returns an error and never
+    /// touches billing or the `v2_traffic_pending_check` queue, so a
+    /// push failure cannot break report handling and the periodic
+    /// job remains the fallback (it re-pushes and acks). Per-user
+    /// dedupe ([`FAST_CUTOFF_DEDUPE_TTL_SECS`]) bounds push storms
+    /// from staggered reports across nodes; a user is only marked
+    /// deduped once at least one node accepted the frame (or no
+    /// node serves their group), so total send failure retries on
+    /// the next report.
+    async fn fast_cutoff_after_report(&self, node: &Server, reported_uids: &[i64]) {
+        if reported_uids.is_empty() || !self.fast_cutoff_enabled().await {
+            return;
+        }
+        let node_groups = extract_server_group_ids(node);
+        if node_groups.is_empty() {
+            return;
+        }
+        let cutoff = match self
+            .store
+            .find_cutoff_users(reported_uids, &node_groups)
+            .await
+        {
+            Ok(users) => users,
+            Err(err) => {
+                tracing::warn!(node_id = node.id, error = %err, "Fast-cutoff user check failed; periodic job remains fallback");
+                return;
+            }
+        };
+        if cutoff.is_empty() {
+            return;
+        }
+
+        // Dedupe against pushes already sent for these users.
+        let mut fresh: Vec<CutoffUser> = Vec::with_capacity(cutoff.len());
+        for user in cutoff {
+            if self.cutoff_push_dedupe.get(&user.id).await.is_none() {
+                fresh.push(user);
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+
+        // HTTP-pull nodes must see the removal on their next pull:
+        // invalidate the serialized user snapshots (epoch + cache),
+        // exactly like the periodic job's epoch bump.
+        self.invalidate_group_users_cache();
+
+        let mut by_group: BTreeMap<i64, Vec<CutoffUser>> = BTreeMap::new();
+        for user in fresh {
+            by_group.entry(user.group_id).or_default().push(user);
+        }
+        let group_ids: Vec<i64> = by_group.keys().copied().collect();
+        let server_groups = match self.store.list_server_ids_for_groups(&group_ids).await {
+            Ok(pairs) => pairs,
+            Err(err) => {
+                tracing::warn!(node_id = node.id, error = %err, "Fast-cutoff server lookup failed; periodic job remains fallback");
+                return;
+            }
+        };
+        let mut servers_by_group: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        for (server_id, group_id) in server_groups {
+            servers_by_group
+                .entry(group_id)
+                .or_default()
+                .push(server_id);
+        }
+
+        for (group_id, users) in by_group {
+            let server_ids = servers_by_group.get(&group_id).cloned().unwrap_or_default();
+            let delivered = push_user_removal_delta(&self.registry, &server_ids, &users).await;
+            // Mark deduped only when a node accepted the removal or
+            // there is no node to notify; on total send failure the
+            // next report (or the periodic job) retries.
+            if delivered || server_ids.is_empty() {
+                for user in &users {
+                    self.cutoff_push_dedupe.insert(user.id, ()).await;
+                }
+            }
+        }
     }
 
     /// Processes reported `[u, d]` traffic map (`POST /UniProxy/push` & `POST /v2/server/report`).
@@ -1959,25 +2331,37 @@ impl ServerNodeService {
         ];
         self.store.set_cache_json_batch(&runtime_entries).await?;
 
-        if deltas.is_empty() {
-            return Ok(false);
-        }
+        let applied = if deltas.is_empty() {
+            false
+        } else {
+            // Bucket by the CST (Shanghai) calendar day, not the UTC day, so
+            // the daily rows line up with the dashboard "今日" window.
+            let day_start = traffic_day_start(now);
 
-        // Bucket by the CST (Shanghai) calendar day, not the UTC day, so
-        // the daily rows line up with the dashboard "今日" window.
-        let day_start = traffic_day_start(now);
+            self.store
+                .commit_traffic_batch(
+                    node,
+                    rate_bps,
+                    raw_total_u,
+                    raw_total_d,
+                    &deltas,
+                    day_start,
+                    batch_id,
+                )
+                .await?
+        };
 
-        self.store
-            .commit_traffic_batch(
-                node,
-                rate_bps,
-                raw_total_u,
-                raw_total_d,
-                &deltas,
-                day_start,
-                batch_id,
-            )
-            .await
+        // Fast cutoff (best-effort, toggle-gated): after billing has
+        // committed, immediately push removal for reported users who
+        // are now over quota / expired / banned. Runs also for
+        // zero-traffic and duplicate-batch reports — the check is
+        // state-based and idempotent, and per-user dedupe bounds
+        // repeat pushes; billing and `batch_id` dedup above are
+        // untouched. A commit error propagates before this point, so
+        // no push is ever based on uncommitted traffic.
+        self.fast_cutoff_after_report(node, &reported_uids).await;
+
+        Ok(applied)
     }
 
     /// Processes reported `[u, d]` traffic map with optional transactional `batch_id` deduplication.
@@ -3189,5 +3573,317 @@ mod tests {
             traffic_day_start(utc(2026, 12, 9, 0, 0, 0)),
             utc(2026, 12, 8, 16, 0, 0)
         );
+    }
+    // =====================================================================
+    // Fast traffic-exhaustion cutoff
+    // =====================================================================
+
+    #[test]
+    fn near_quota_threshold_boundaries() {
+        // 1000 total: remaining < 50 is near, exactly 50 (5%) is not.
+        assert!(!is_near_quota(0, 0, 1000));
+        assert!(!is_near_quota(900, 50, 1000)); // remaining 50 = exactly 5%
+        assert!(is_near_quota(900, 51, 1000)); // remaining 49 < 5%
+        assert!(is_near_quota(999, 0, 1000)); // remaining 1
+        // At/over quota is cutoff, not near.
+        assert!(!is_near_quota(1000, 0, 1000));
+        assert!(!is_near_quota(1500, 0, 1000));
+        // No quota / negative quota never near.
+        assert!(!is_near_quota(0, 0, 0));
+        assert!(!is_near_quota(0, 0, -5));
+        // i64 extremes must not overflow the percentage comparison.
+        assert!(is_near_quota(i64::MAX - 1, 0, i64::MAX));
+        assert!(!is_near_quota(0, 0, i64::MAX));
+    }
+
+    #[test]
+    fn cutoff_predicate_mirrors_availability() {
+        let now = Utc.timestamp_opt(1_700_000_000, 0).single().unwrap();
+        let past = Some(now - chrono::Duration::seconds(1));
+        let future = Some(now + chrono::Duration::seconds(1));
+        assert!(!user_is_cutoff(false, 10, 10, 1000, None, now));
+        assert!(!user_is_cutoff(false, 10, 10, 1000, future, now));
+        assert!(user_is_cutoff(true, 0, 0, 1000, None, now)); // banned
+        assert!(user_is_cutoff(false, 600, 400, 1000, None, now)); // exactly quota
+        assert!(user_is_cutoff(false, 600, 401, 1000, None, now)); // over quota
+        assert!(user_is_cutoff(false, 0, 0, 0, None, now)); // no quota
+        assert!(user_is_cutoff(false, 0, 0, 1000, past, now)); // expired
+        // Expiry exactly now is still available (fetch uses >= NOW()).
+        assert!(!user_is_cutoff(false, 0, 0, 1000, Some(now), now));
+    }
+
+    #[test]
+    fn near_quota_omitted_from_wire_when_false() {
+        let base = NodeAvailableUser {
+            id: 7,
+            uuid: Uuid::nil(),
+            speed_limit: None,
+            device_limit: Some(3),
+            near_quota: false,
+        };
+        let wire = serde_json::to_string(&base).unwrap();
+        assert!(
+            !wire.contains("near_quota"),
+            "false hint must be omitted for legacy byte-identity: {wire}"
+        );
+        let near = NodeAvailableUser {
+            near_quota: true,
+            ..base
+        };
+        let wire = serde_json::to_string(&near).unwrap();
+        assert!(wire.contains(r#""near_quota":true"#), "{wire}");
+        // Old payloads without the field still deserialize.
+        let old: NodeAvailableUser = serde_json::from_str(
+            r#"{"id":7,"uuid":"00000000-0000-0000-0000-000000000000","speed_limit":null,"device_limit":3}"#,
+        )
+        .unwrap();
+        assert!(!old.near_quota);
+    }
+
+    /// In-memory settings backing for fast-cutoff tests.
+    struct FakeSettingStore {
+        values: std::sync::Mutex<HashMap<String, Option<String>>>,
+    }
+
+    impl crate::settings::SettingStore for FakeSettingStore {
+        fn load_from_cache(&self) -> BoxFuture<'_, AppResult<Option<HashMap<String, String>>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn save_to_cache(&self, _raw: &HashMap<String, String>) -> BoxFuture<'_, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn invalidate_cache(&self) -> BoxFuture<'_, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn load_all_from_db(&self) -> BoxFuture<'_, AppResult<HashMap<String, Option<String>>>> {
+            let values = self.values.lock().unwrap().clone();
+            Box::pin(async move { Ok(values) })
+        }
+        fn upsert_entries(
+            &self,
+            _entries: &[(String, Option<String>)],
+        ) -> BoxFuture<'_, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn delete_entry(&self, _name: &str) -> BoxFuture<'_, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// Minimal node store: one node (id 1, group 1), user 42 whose
+    /// usage crosses quota on commit, user 43 near quota.
+    struct FakeCutoffStore {
+        usage: std::sync::Mutex<HashMap<i64, (i64, i64, i64)>>, // uid -> (u, d, quota)
+        cutoff_queries: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ServerNodeStore for FakeCutoffStore {
+        fn find_server_by_id(&self, _node_id: i64) -> BoxFuture<'_, AppResult<Option<Server>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn list_servers_by_group(&self, _group_id: i64) -> BoxFuture<'_, AppResult<Vec<Server>>> {
+            let node = make_sample_node("vless", json!({}));
+            Box::pin(async move { Ok(vec![node]) })
+        }
+        fn list_machine_nodes(&self, _machine_id: i64) -> BoxFuture<'_, AppResult<Vec<Server>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn authenticate_machine<'a>(
+            &'a self,
+            _machine_id: i64,
+            _token: &'a str,
+        ) -> BoxFuture<'a, AppResult<Option<crate::models::ServerMachine>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn fetch_routes(&self, _route_ids: &[i64]) -> BoxFuture<'_, AppResult<Vec<NodeRouteItem>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn fetch_available_users(
+            &self,
+            _group_ids: &[i64],
+        ) -> BoxFuture<'_, AppResult<Vec<NodeAvailableUser>>> {
+            let usage = self.usage.lock().unwrap().clone();
+            Box::pin(async move {
+                Ok(usage
+                    .into_iter()
+                    .filter(|(_, (u, d, quota))| u + d < *quota)
+                    .map(|(id, (u, d, quota))| NodeAvailableUser {
+                        id,
+                        uuid: Uuid::nil(),
+                        speed_limit: None,
+                        device_limit: None,
+                        near_quota: is_near_quota(u, d, quota),
+                    })
+                    .collect())
+            })
+        }
+        fn find_cutoff_users(
+            &self,
+            user_ids: &[i64],
+            group_ids: &[i64],
+        ) -> BoxFuture<'_, AppResult<Vec<CutoffUser>>> {
+            self.cutoff_queries
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let usage = self.usage.lock().unwrap().clone();
+            let uids = user_ids.to_vec();
+            let in_group = group_ids.contains(&1);
+            Box::pin(async move {
+                if !in_group {
+                    return Ok(Vec::new());
+                }
+                Ok(uids
+                    .into_iter()
+                    .filter(|uid| usage.get(uid).is_some_and(|(u, d, quota)| u + d >= *quota))
+                    .map(|id| CutoffUser {
+                        id,
+                        uuid: Uuid::nil(),
+                        group_id: 1,
+                    })
+                    .collect())
+            })
+        }
+        fn commit_traffic_batch<'a>(
+            &'a self,
+            _node: &'a Server,
+            _rate_bps: i64,
+            _raw_total_u: i64,
+            _raw_total_d: i64,
+            deltas: &'a [UserTrafficDelta],
+            _day_start_utc: DateTime<Utc>,
+            _batch_id: Option<&'a str>,
+        ) -> BoxFuture<'a, AppResult<bool>> {
+            let deltas: Vec<(i64, i64, i64)> = deltas
+                .iter()
+                .map(|d| (d.user_id, d.charged_u, d.charged_d))
+                .collect();
+            Box::pin(async move {
+                let mut usage = self.usage.lock().unwrap();
+                for (uid, du, dd) in deltas {
+                    if let Some(entry) = usage.get_mut(&uid) {
+                        entry.0 += du;
+                        entry.1 += dd;
+                    }
+                }
+                Ok(true)
+            })
+        }
+        fn set_cache_json<'a>(
+            &'a self,
+            _key: &'a str,
+            _val: &'a Value,
+            _ttl_secs: u64,
+        ) -> BoxFuture<'a, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn save_machine_status<'a>(
+            &'a self,
+            _machine_id: i64,
+            _load_status: &'a Value,
+            _cpu_bps: i32,
+            _report: &'a MachineStatusReport,
+        ) -> BoxFuture<'a, AppResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn make_cutoff_service(
+        fast_cutoff: Option<&str>,
+    ) -> (
+        ServerNodeService,
+        NodeRegistry,
+        Arc<FakeCutoffStore>,
+        tokio::sync::mpsc::Receiver<String>,
+    ) {
+        let mut settings_values = HashMap::new();
+        if let Some(v) = fast_cutoff {
+            settings_values.insert(FAST_CUTOFF_ENABLE_KEY.to_string(), Some(v.to_string()));
+        }
+        let settings = SettingService::with_store(
+            Arc::new(FakeSettingStore {
+                values: std::sync::Mutex::new(settings_values),
+            }),
+            Duration::from_secs(60),
+        );
+        let store = Arc::new(FakeCutoffStore {
+            usage: std::sync::Mutex::new(HashMap::from([
+                (42, (900, 0, 1000)),
+                (43, (960, 0, 1000)), // near quota (4% left)
+            ])),
+            cutoff_queries: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let registry = NodeRegistry::new();
+        let (tx, rx) = tokio::sync::mpsc::channel::<String>(64);
+        registry.register_node(1, 1, tx);
+        let svc = ServerNodeService::new(
+            settings,
+            DeviceStateService::new(Arc::new(
+                crate::services::device::InMemoryDeviceStore::default(),
+            )),
+            registry.clone(),
+            store.clone(),
+        );
+        (svc, registry, store, rx)
+    }
+
+    #[tokio::test]
+    async fn traffic_report_crossing_quota_pushes_immediate_removal() {
+        let (svc, _registry, _store, mut rx) = make_cutoff_service(None);
+        let node = make_sample_node("vless", json!({}));
+        // rate 1.5x: raw 100 -> charged 150; 900 + 150 >= 1000.
+        let applied = svc
+            .process_traffic_typed(&node, [(42, 100, 0)], 1, Some("batch-1"))
+            .await
+            .unwrap();
+        assert!(applied);
+        let frame = rx.try_recv().expect("removal frame must be pushed");
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(frame["event"], "sync.user.delta");
+        assert_eq!(frame["data"]["action"], "remove");
+        assert_eq!(frame["data"]["users"][0]["id"], 42);
+
+        // A second report for the same cutoff user is deduped: no
+        // duplicate removal frame within the dedupe window.
+        svc.process_traffic_typed(&node, [(42, 100, 0)], 1, Some("batch-2"))
+            .await
+            .unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate cutoff push must be deduped"
+        );
+    }
+
+    #[tokio::test]
+    async fn toggle_off_disables_push_and_hint() {
+        let (svc, _registry, store, mut rx) = make_cutoff_service(Some("0"));
+        let node = make_sample_node("vless", json!({}));
+        let applied = svc
+            .process_traffic_typed(&node, [(42, 100, 0)], 1, Some("batch-1"))
+            .await
+            .unwrap();
+        assert!(applied, "billing still applies with toggle off");
+        assert!(rx.try_recv().is_err(), "no removal push with toggle off");
+        assert_eq!(
+            store
+                .cutoff_queries
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no cutoff query with toggle off (legacy behavior)"
+        );
+        // Near-quota hint stripped from user sync with toggle off.
+        let users = svc.get_available_users(&node).await.unwrap();
+        assert!(users.iter().all(|u| !u.near_quota));
+    }
+
+    #[tokio::test]
+    async fn toggle_on_exposes_near_quota_hint() {
+        let (svc, _registry, _store, _rx) = make_cutoff_service(None);
+        let node = make_sample_node("vless", json!({}));
+        let users = svc.get_available_users(&node).await.unwrap();
+        let near: Vec<i64> = users
+            .iter()
+            .filter(|u| u.near_quota)
+            .map(|u| u.id)
+            .collect();
+        assert_eq!(near, vec![43]);
     }
 }

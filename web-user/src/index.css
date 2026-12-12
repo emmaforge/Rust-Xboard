@@ -3,44 +3,50 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --bg-canvas: #f3f6fa;
+  --bg-canvas: #eef3f9;
   --bg-surface: #ffffff;
-  --bg-subtle: #edf2f7;
-  --fg-primary: #0a1222;
-  --fg-secondary: #475569;
-  --fg-muted: #64748b;
-  --border-hairline: #dce4f0;
-  --brand: #0284c7;
-  --brand-hover: #0369a1;
-  --brand-soft: rgba(2, 132, 199, 0.1);
+  --bg-subtle: #dde7f2;
+  --fg-primary: #0a1120;
+  --fg-secondary: rgba(10,17,32,0.86);
+  --fg-muted: rgba(10,17,32,0.70);
+  --border-hairline: rgba(10,17,32,0.18);
+  --brand: #0066ff;
+  --brand-hover: #004fc4;
+  --brand-soft: rgba(0,102,255,0.15);
   --brand-fg: #ffffff;
   --danger: #dc2626;
-  --success: #059669;
-  --warning: #d97706;
-  --shadow-card: 0 1px 2px rgba(10, 18, 34, 0.04), 0 10px 28px -14px rgba(10, 18, 34, 0.07);
-  --shadow-elevated: 0 4px 12px rgba(10, 18, 34, 0.06), 0 20px 44px -16px rgba(10, 18, 34, 0.12);
+  --success: #16a34a;
+  --warning: #ea580c;
+  --shadow-card: 0 0 0 0.5px rgba(0,0,0,0.02), 0 1px 2px rgba(0,0,0,0.04), 0 8px 24px -12px rgba(0,0,0,0.10), 0 24px 48px -24px rgba(0,0,0,0.08);
+  --shadow-elevated: 0 0 0 0.5px rgba(0,0,0,0.03), 0 4px 12px rgba(0,0,0,0.06), 0 16px 40px -12px rgba(0,0,0,0.16), 0 40px 80px -32px rgba(0,0,0,0.18);
 }
 
 .dark {
-  --bg-canvas: #070b14;
-  --bg-surface: #0e1525;
-  --bg-subtle: #152036;
-  --fg-primary: #f1f5f9;
-  --fg-secondary: #94a3b8;
-  --fg-muted: #64748b;
-  --border-hairline: #1e2b45;
-  --brand: #38bdf8;
-  --brand-hover: #7dd3fc;
-  --brand-soft: rgba(56, 189, 248, 0.14);
-  --brand-fg: #051324;
-  --danger: #f87171;
-  --success: #34d399;
-  --warning: #fbbf24;
+  --bg-canvas: #000000;
+  --bg-surface: #1c1c1e;
+  --bg-subtle: #2c2c2e;
+  --fg-primary: #ffffff;
+  --fg-secondary: rgba(235,235,245,0.82);
+  --fg-muted: rgba(235,235,245,0.64);
+  --border-hairline: rgba(84,84,88,0.38);
+  --brand: #0a84ff;
+  --brand-hover: #409cff;
+  --brand-soft: rgba(10,132,255,0.18);
+  --brand-fg: #ffffff;
+  --danger: #ff453a;
+  --success: #30d158;
+  --warning: #ff9f0a;
   --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 12px 32px -14px rgba(0, 0, 0, 0.55);
   --shadow-elevated: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 24px 56px -16px rgba(0, 0, 0, 0.72);
 }
 
 @theme inline {
+  --radius-sm: 0.5rem;
+  --radius-md: 0.625rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 0.875rem;
+  --radius-2xl: 1.125rem;
+  --radius-3xl: 1.375rem;
   --color-background: var(--bg-canvas);
   --color-surface: var(--bg-surface);
   --color-subtle: var(--bg-subtle);
@@ -55,12 +61,12 @@
   --color-danger: var(--danger);
   --color-success: var(--success);
   --color-warning: var(--warning);
-  --font-display: "Plus Jakarta Sans", "Inter", "PingFang SC", "Hiragino Sans GB", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Microsoft YaHei", "Noto Sans SC", "Noto Sans JP", "Segoe UI", "Tahoma", sans-serif;
+  --font-display: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
 }
 
 @layer base {
   html {
-    font-family: "Inter", "PingFang SC", "Hiragino Sans GB", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Microsoft YaHei", "Noto Sans SC", "Noto Sans JP", "Segoe UI", "Tahoma", system-ui, -apple-system, sans-serif;
+    font-family: "PingFang SC", "Microsoft YaHei", "Inter", "Hiragino Sans GB", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Microsoft YaHei", "Noto Sans SC", "Noto Sans JP", "Segoe UI", "Tahoma", system-ui, -apple-system, sans-serif;
     color-scheme: light;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -72,21 +78,25 @@
 
   body {
     background-color: var(--bg-canvas);
-    background-image: radial-gradient(ellipse 90% 420px at 50% -120px, rgba(2, 132, 199, 0.07), transparent 70%);
+    background-image: none;
     background-repeat: no-repeat;
     color: var(--fg-primary);
     font-size: 0.9375rem;
+    font-weight: 450;
     line-height: 1.6;
   }
 
   html.dark body {
-    background-image: radial-gradient(ellipse 90% 460px at 50% -140px, rgba(56, 189, 248, 0.09), transparent 72%);
+    background-image: none;
   }
 
   h1, h2, h3 {
     font-family: var(--font-display);
-    letter-spacing: -0.025em;
+    letter-spacing: -0.02em;
   }
+  h1 { font-size: 1.75rem; line-height: 1.18; font-weight: 700; }
+  h2 { font-size: 1.375rem; line-height: 1.25; font-weight: 700; }
+  h3 { font-size: 1.0625rem; line-height: 1.35; font-weight: 700; }
 
   th {
     text-align: inherit;
@@ -134,6 +144,7 @@
 .xb-markdown {
   color: var(--fg-primary);
   font-size: 0.9375rem;
+    font-weight: 450;
   line-height: 1.7;
   max-width: 65ch;
 }
@@ -235,4 +246,71 @@
   .xb-surface-interactive:hover {
     transform: none;
   }
+}
+
+/* Apple HIG-inspired refinement layer */
+:root {
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-pop: cubic-bezier(0.34, 1.3, 0.64, 1);
+  --glass-blur: saturate(160%) blur(14px);
+}
+::selection { background: color-mix(in srgb, var(--brand) 28%, transparent); }
+* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--fg-muted, var(--muted)) 35%, transparent) transparent; }
+.xb-glass {
+  background-color: color-mix(in srgb, var(--bg-surface, var(--surface)) 88%, transparent) !important;
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+.xb-surface, .xb-surface-interactive { border-radius: 1.125rem; }
+@keyframes xb-page-in { from { opacity: 0; transform: translateY(8px) scale(.998); } to { opacity: 1; transform: none; } }
+.xb-page { animation: xb-page-in 420ms var(--ease-spring) backwards; }
+@keyframes xb-overlay-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes xb-pop-in { from { opacity: 0; transform: translate(-50%,-48%) scale(.96); } to { opacity: 1; transform: translate(-50%,-50%) scale(1); } }
+@keyframes xb-menu-in { from { opacity: 0; transform: translateY(-4px) scale(.97); } to { opacity: 1; transform: none; } }
+@keyframes xb-drawer-in { from { transform: translateX(24px); opacity: .6; } to { transform: none; opacity: 1; } }
+@keyframes xb-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+.xb-overlay { animation: xb-overlay-in 240ms ease-out both; }
+.xb-dialog-pop { animation: xb-pop-in 360ms var(--ease-pop) both; }
+.xb-menu-pop { transform-origin: top center; animation: xb-menu-in 240ms var(--ease-pop) both; }
+.xb-drawer-pop { animation: xb-drawer-in 380ms var(--ease-spring) both; }
+div.animate-pulse {
+  animation: xb-shimmer 1.6s linear infinite;
+  background-image: linear-gradient(100deg, transparent 30%, color-mix(in srgb, var(--bg-surface, var(--surface)) 55%, transparent) 50%, transparent 70%);
+  background-size: 200% 100%;
+}
+@media (prefers-reduced-motion: reduce) {
+  .xb-page, .xb-dialog-pop, .xb-menu-pop, .xb-drawer-pop, .xb-overlay { animation: none; }
+}
+
+/* grouped inset list feel */
+.xb-surface table tbody tr { border-top: 0.5px solid var(--border-hairline, var(--border)); }
+.xb-surface table tbody tr:first-child { border-top: none; }
+
+/* dense table scroll perf (mobile fast-scroll jank):
+   - no transitions/shadows/backdrop inside tables: every row cell would
+     otherwise repaint its own shadow/transition layer while flinging
+   - hover paint only on hover-capable pointers (touch hover sticks and
+     repaints rows under the finger)
+   - NO content-visibility on <tr>: WebKit containment on table rows
+     forces layout/repaint as rows enter and intrinsic-size mismatch
+     makes the scrollbar jump; chunked rendering in the page instead */
+table *, table *::before, table *::after {
+  transition: none !important;
+  box-shadow: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
+table :focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+@media (hover: none) {
+  table tbody tr:hover { background-color: transparent !important; }
+  /* cheaper glass on touch: saturate()+14px blur under a sticky header
+     recomputes every scroll frame on mobile GPUs */
+  .xb-glass {
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
+  }
+}
+.overflow-x-auto {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
 }

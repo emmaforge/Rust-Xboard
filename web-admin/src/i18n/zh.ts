@@ -1210,6 +1210,8 @@ export const zh = {
   "settings.k173": "确认解绑",
   "settings.k174": "Webhook 已设置，但命令菜单注册失败，请稍后重试",
   "settings.k175": "启用邮件快捷登录",
+  "settings.k176": "流量耗尽快速截断（上报后立即下发移除 + 接近额度提示）",
+  "settings.k177": "显示用户真实 IP（Cloudflare/反代后解析，日志与防共享共用）",
   "shell.k001": "核心概览",
   "shell.k002": "数据概览",
   "shell.k003": "节点中心",

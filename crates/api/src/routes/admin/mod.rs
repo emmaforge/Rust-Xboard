@@ -23,7 +23,7 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use xboard_core::crypto::constant_time_eq_str;
 use xboard_core::error::AppError;
-use xboard_core::security::{IpCidr, resolve_trusted_client_ip};
+use xboard_core::security::resolve_real_client_ip;
 use xboard_core::services::admin::dto::{NewAuditLog, SortItem};
 use xboard_core::services::admin::{resolve_audit_action, sanitize_audit_payload};
 
@@ -160,17 +160,29 @@ fn extract_raw_credential(req: &Request) -> Option<String> {
     None
 }
 
-fn extract_client_ip(req: &Request, trusted_proxies: &[IpCidr]) -> Option<String> {
+fn extract_client_ip(req: &Request, state: &AppState, enabled: bool) -> Option<String> {
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip());
+    let cf_ip = req
+        .headers()
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok());
     let xff = req
         .headers()
         .get("x-forwarded-for")
         .and_then(|v| v.to_str().ok());
     let x_real_ip = req.headers().get("x-real-ip").and_then(|v| v.to_str().ok());
-    resolve_trusted_client_ip(peer_ip, xff, x_real_ip, trusted_proxies)
+    resolve_real_client_ip(
+        peer_ip,
+        cf_ip,
+        xff,
+        x_real_ip,
+        &state.trusted_proxies,
+        &state.cloudflare_proxies,
+        enabled,
+    )
 }
 
 fn parse_audit_payload(content_type: &str, body: &[u8]) -> Option<Value> {
@@ -232,7 +244,8 @@ pub async fn admin_secure_path_and_audit_middleware(
             .map(|principal| principal.user().id),
         None => None,
     };
-    let client_ip = extract_client_ip(&req, &state.trusted_proxies);
+    let real_ip_enabled = state.real_ip_resolve_enabled().await;
+    let client_ip = extract_client_ip(&req, &state, real_ip_enabled);
     let content_type = req
         .headers()
         .get(CONTENT_TYPE)

@@ -256,6 +256,126 @@ pub fn resolve_subscribe_client_ip(
     resolve_trusted_client_ip(peer_ip, xff_header, x_real_ip_header, trusted_proxies)
 }
 
+/// Settings key for the real-client-IP resolution toggle (admin
+/// config, default on). Off = always report the direct TCP peer.
+pub const REAL_IP_RESOLVE_ENABLE_KEY: &str = "real_ip_resolve_enable";
+
+/// Cloudflare's published edge ranges (cloudflare.com/ips). Built in
+/// so the standard `client -> Cloudflare -> nginx/Caddy (loopback)
+/// -> API` deployment resolves the real client without operator
+/// env config: the proxy appends the edge IP to `X-Forwarded-For`,
+/// and the right-to-left walk must skip that hop or every
+/// Cloudflare user is attributed to an edge address (the
+/// `2400:cb00::/32` subscription-log symptom).
+const CLOUDFLARE_EDGE_CIDRS: &[&str] = &[
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+    "2400:cb00::/32",
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+];
+
+pub fn cloudflare_edge_cidrs() -> &'static [IpCidr] {
+    static CIDRS: std::sync::OnceLock<Vec<IpCidr>> = std::sync::OnceLock::new();
+    CIDRS.get_or_init(|| {
+        CLOUDFLARE_EDGE_CIDRS
+            .iter()
+            .filter_map(|s| IpCidr::parse(s))
+            .collect()
+    })
+}
+
+fn is_cloudflare_edge(ip: IpAddr, extra: &[IpCidr]) -> bool {
+    is_trusted_proxy(ip, cloudflare_edge_cidrs()) || is_trusted_proxy(ip, extra)
+}
+
+/// Unified real-client-IP resolution used by every call site
+/// (subscription log, login log, admin audit, anti-sharing,
+/// rate limiting). Anti-spoof contract:
+///
+/// - Toggle off, or peer not in `trusted_proxies` (direct-to-origin):
+///   return the peer itself; all headers ignored, so a direct
+///   client cannot forge its IP.
+/// - Peer trusted (loopback reverse proxy by default): walk
+///   `X-Forwarded-For` right-to-left skipping trusted proxies AND
+///   Cloudflare edge hops. The proxy appends the real peer, so a
+///   forged left-hand entry is walked past; a direct forger's own
+///   address is the rightmost hop and is what gets returned.
+/// - `CF-Connecting-IP` is honoured only with proof the request
+///   traversed Cloudflare: peer itself is an edge node, or the
+///   rightmost XFF hop (appended by our proxy) is an edge address.
+///   A loopback peer alone is not proof (R2-M1).
+/// - `X-Real-IP` only when no usable XFF, peer trusted (the proxy
+///   overwrites it; with nginx `real_ip` it already holds the
+///   real client).
+pub fn resolve_real_client_ip(
+    peer_ip: Option<IpAddr>,
+    cf_connecting_ip: Option<&str>,
+    xff_header: Option<&str>,
+    x_real_ip_header: Option<&str>,
+    trusted_proxies: &[IpCidr],
+    cloudflare_proxies: &[IpCidr],
+    enabled: bool,
+) -> Option<String> {
+    let peer = peer_ip?;
+    if !enabled || !is_trusted_proxy(peer, trusted_proxies) {
+        return Some(peer.to_string());
+    }
+    let hops: Vec<IpAddr> = xff_header
+        .map(|xff| {
+            xff.split(',')
+                .filter_map(|part| part.trim().parse::<IpAddr>().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let traversed_cloudflare = is_cloudflare_edge(peer, cloudflare_proxies)
+        || hops
+            .last()
+            .is_some_and(|hop| is_cloudflare_edge(*hop, cloudflare_proxies));
+    if traversed_cloudflare
+        && let Some(cf) = cf_connecting_ip
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<IpAddr>().ok())
+    {
+        return Some(cf.to_string());
+    }
+    for hop in hops.iter().rev() {
+        if !is_trusted_proxy(*hop, trusted_proxies) && !is_cloudflare_edge(*hop, cloudflare_proxies)
+        {
+            return Some(hop.to_string());
+        }
+    }
+    if let Some(real_ip) = x_real_ip_header
+        .map(str::trim)
+        .and_then(|s| s.parse::<IpAddr>().ok())
+        && !is_cloudflare_edge(real_ip, cloudflare_proxies)
+    {
+        return Some(real_ip.to_string());
+    }
+    if let Some(first) = hops.first() {
+        return Some(first.to_string());
+    }
+    Some(peer.to_string())
+}
+
 /// Resolves `"http"` or `"https"` scheme, trusting `X-Forwarded-Proto` ONLY when `peer_ip` is in `trusted_proxies`.
 pub fn resolve_trusted_scheme(
     peer_ip: Option<IpAddr>,
@@ -1097,5 +1217,85 @@ mod tests {
             redact_uri_query("/api/v1/guest/telegram/webhook?access_token=abcdef"),
             "/api/v1/guest/telegram/webhook?access_token=[REDACTED]"
         );
+    }
+
+    #[test]
+    fn real_ip_behind_cloudflare_and_loopback_proxy() {
+        let trusted = parse_trusted_proxy_cidrs("127.0.0.0/8,::1/128");
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        // client -> CF edge (2400:cb00::/32) -> nginx appends edge to XFF
+        let got = resolve_real_client_ip(
+            Some(loopback),
+            Some("203.0.113.7"),
+            Some("203.0.113.7, 2400:cb00:1179:1000::1"),
+            Some("2400:cb00:1179:1000::1"),
+            &trusted,
+            &[],
+            true,
+        );
+        assert_eq!(got.as_deref(), Some("203.0.113.7"));
+        // No CF header: XFF walk skips the edge hop.
+        let got = resolve_real_client_ip(
+            Some(loopback),
+            None,
+            Some("198.51.100.9, 104.16.1.2"),
+            None,
+            &trusted,
+            &[],
+            true,
+        );
+        assert_eq!(got.as_deref(), Some("198.51.100.9"));
+    }
+
+    #[test]
+    fn real_ip_anti_spoof() {
+        let trusted = parse_trusted_proxy_cidrs("127.0.0.0/8,::1/128");
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        // Direct forger via nginx: nginx appends forger's real address;
+        // forged CF header + forged left XFF entries are ignored.
+        let got = resolve_real_client_ip(
+            Some(loopback),
+            Some("203.0.113.7"),
+            Some("203.0.113.7, 2400:cb00::1, 198.51.100.66"),
+            Some("198.51.100.66"),
+            &trusted,
+            &[],
+            true,
+        );
+        assert_eq!(got.as_deref(), Some("198.51.100.66"));
+        // Direct-to-origin (untrusted peer): all headers ignored.
+        let direct: IpAddr = "198.51.100.66".parse().unwrap();
+        let got = resolve_real_client_ip(
+            Some(direct),
+            Some("203.0.113.7"),
+            Some("203.0.113.7"),
+            Some("203.0.113.7"),
+            &trusted,
+            &[],
+            true,
+        );
+        assert_eq!(got.as_deref(), Some("198.51.100.66"));
+        // Toggle off: peer only.
+        let got = resolve_real_client_ip(
+            Some(loopback),
+            Some("203.0.113.7"),
+            Some("203.0.113.7, 2400:cb00::1"),
+            None,
+            &trusted,
+            &[],
+            false,
+        );
+        assert_eq!(got.as_deref(), Some("127.0.0.1"));
+        // Loopback alone does not prove Cloudflare (R2-M1).
+        let got = resolve_real_client_ip(
+            Some(loopback),
+            Some("203.0.113.7"),
+            None,
+            None,
+            &trusted,
+            &[],
+            true,
+        );
+        assert_eq!(got.as_deref(), Some("127.0.0.1"));
     }
 }

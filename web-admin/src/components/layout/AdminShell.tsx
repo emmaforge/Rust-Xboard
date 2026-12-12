@@ -177,13 +177,10 @@ export function AdminShell() {
                 className={cn(
                   'group relative flex items-center gap-2.5 rounded-xl px-3.5 py-2 text-sm font-semibold transition-[background-color,color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
                   active
-                    ? 'bg-brand-soft text-foreground'
+                    ? 'bg-subtle text-foreground shadow-[inset_0_0_0_0.5px_rgba(0,0,0,0.04)]'
                     : 'text-foreground hover:bg-subtle/85',
                 )}
               >
-                {active && (
-                  <span className="absolute left-0 top-1/2 h-4.5 w-1 -translate-y-1/2 rounded-r-full bg-brand" />
-                )}
                 <Icon
                   className={cn(
                     'h-4 w-4 shrink-0 transition-colors duration-180',
@@ -231,7 +228,7 @@ export function AdminShell() {
   return (
     <div className="min-h-dvh flex bg-background text-foreground">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:sticky lg:top-0 lg:h-dvh lg:flex lg:w-64 lg:shrink-0 lg:flex-col border-r border-border/85 bg-surface/92 backdrop-blur-md">
+      <aside className="hidden lg:sticky lg:top-0 lg:h-dvh lg:flex lg:w-64 lg:shrink-0 lg:flex-col border-r border-border/60 xb-glass">
         <div className="flex h-15.5 items-center gap-3 border-b border-border/75 px-5">
           {logoUrl && (
             <img
@@ -244,7 +241,7 @@ export function AdminShell() {
             />
           )}
           <div className="min-w-0">
-            <div className="font-[var(--font-display)] text-sm font-bold leading-tight text-foreground">
+            <div className="font-display text-sm font-bold leading-tight text-foreground">
               {brandName}
             </div>
             <div className="truncate font-mono text-xs text-muted">/{securePath}</div>
@@ -260,10 +257,10 @@ export function AdminShell() {
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden">
           <div
-            className="fixed inset-0 bg-slate-950/55 backdrop-blur-xs"
+            className="fixed inset-0 xb-overlay bg-black/40 backdrop-blur-[2px]"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="fixed inset-y-0 left-0 z-50 flex w-68 flex-col border-r border-border bg-surface shadow-2xl">
+          <aside className="fixed inset-y-0 left-0 z-50 flex w-68 flex-col border-r border-border/60 xb-glass xb-drawer-pop shadow-2xl">
             <div className="flex h-15 items-center justify-between border-b border-border px-4">
               <div className="flex min-w-0 items-center gap-2.5">
                 {logoUrl && (
@@ -276,7 +273,7 @@ export function AdminShell() {
                     }}
                   />
                 )}
-                <span className="truncate font-[var(--font-display)] text-sm font-bold">{brandName}</span>
+                <span className="truncate font-display text-sm font-bold">{brandName}</span>
               </div>
               <Button variant="ghost" size="icon" onClick={() => setMobileOpen(false)}>
                 <X className="h-4 w-4" />
@@ -290,7 +287,7 @@ export function AdminShell() {
 
       {/* Main Content */}
       <div className="flex flex-1 flex-col min-w-0">
-        <header className="sticky top-0 z-30 flex h-15.5 items-center justify-between border-b border-border/75 bg-surface/80 backdrop-blur-md px-4 sm:px-7">
+        <header className="sticky top-0 z-30 flex h-15.5 items-center justify-between border-b border-border/50 xb-glass px-4 sm:px-7">
           <div className="flex items-center gap-3">
             <Button
               variant="ghost"
@@ -301,7 +298,7 @@ export function AdminShell() {
             >
               <Menu className="h-5 w-5" />
             </Button>
-            <span className="flex items-center gap-2 font-[var(--font-display)] text-sm font-bold lg:hidden">
+            <span className="flex items-center gap-2 font-display text-sm font-bold lg:hidden">
               {logoUrl && (
                 <img
                   src={logoUrl}
@@ -348,7 +345,7 @@ export function AdminShell() {
               </div>
             }
           >
-            <Outlet />
+            <div key={pathname} className="xb-page"><Outlet /></div>
           </Suspense>
         </main>
       </div>

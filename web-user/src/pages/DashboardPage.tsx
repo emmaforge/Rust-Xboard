@@ -216,7 +216,7 @@ export function DashboardPage() {
                 </span>
                 <span
                   dir="ltr"
-                  className="inline-block font-[var(--font-display)] text-3xl sm:text-4xl font-bold tracking-tight text-foreground tabular-nums"
+                  className="inline-block font-display text-3xl sm:text-4xl font-bold tracking-tight text-foreground tabular-nums"
                 >
                   {formatBytes(remainingBytes)}
                 </span>
@@ -339,7 +339,7 @@ export function DashboardPage() {
         >
           <div>
             <p className="text-xs font-medium text-secondary">{t('common.balance')}</p>
-            <p className="mt-1.5 font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
+            <p className="mt-1.5 font-display text-2xl font-bold text-foreground tabular-nums">
               {formatCents(userInfoQuery.data?.balance ?? 0, currencySymbol)}
             </p>
             <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-brand">
@@ -358,7 +358,7 @@ export function DashboardPage() {
         >
           <div>
             <p className="text-xs font-medium text-secondary">{t('dash.pendingOrders')}</p>
-            <p className="mt-1.5 font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
+            <p className="mt-1.5 font-display text-2xl font-bold text-foreground tabular-nums">
               {pendingOrders}
             </p>
           </div>
@@ -373,7 +373,7 @@ export function DashboardPage() {
         >
           <div>
             <p className="text-xs font-medium text-secondary">{t('dash.openTickets')}</p>
-            <p className="mt-1.5 font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
+            <p className="mt-1.5 font-display text-2xl font-bold text-foreground tabular-nums">
               {openTickets}
             </p>
           </div>
@@ -388,7 +388,7 @@ export function DashboardPage() {
         >
           <div>
             <p className="text-xs font-medium text-secondary">{t('dash.invitedUsers')}</p>
-            <p className="mt-1.5 font-[var(--font-display)] text-2xl font-bold text-foreground tabular-nums">
+            <p className="mt-1.5 font-display text-2xl font-bold text-foreground tabular-nums">
               {invitedUsers}
             </p>
           </div>

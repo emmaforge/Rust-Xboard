@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use xboard_core::auth::{AdminPrincipal, AuthenticatedNode, AuthenticatedUser, NodeAuthQuery};
 use xboard_core::error::AppError;
 use xboard_core::security::{
-    resolve_subscribe_client_ip, resolve_trusted_scheme, validate_public_http_url,
+    resolve_real_client_ip, resolve_trusted_scheme, validate_public_http_url,
 };
 
 use crate::response::ApiError;
@@ -111,13 +111,15 @@ where
             .and_then(|v| v.to_str().ok());
         let x_real_ip = parts.headers.get("x-real-ip").and_then(|v| v.to_str().ok());
 
-        Ok(Self(resolve_subscribe_client_ip(
+        let enabled = app_state.real_ip_resolve_enabled().await;
+        Ok(Self(resolve_real_client_ip(
             peer_ip,
             cf_connecting_ip,
             xff,
             x_real_ip,
             &app_state.trusted_proxies,
             &app_state.cloudflare_proxies,
+            enabled,
         )))
     }
 }

@@ -301,7 +301,7 @@ pub fn is_protected_config_key(key: &str) -> bool {
 /// error naming the unknown key(s), instead of silently persisting it as
 /// an unread junk row in the settings store (the old open fallback).
 ///
-/// Coverage (185 keys, verified against the code at HEAD `a08664d`):
+/// Coverage (187 keys, verified against the code at HEAD `a08664d`):
 /// - every key `fetch_config` exposes (all admin Settings sections),
 /// - every key the admin UI sends (`SettingsPage.tsx` save payloads,
 ///   including `admin_captcha_enable`),
@@ -420,6 +420,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "email_whitelist_enable",
     "email_whitelist_suffix",
     // --- f ---
+    "fast_cutoff_enable",
     "force_https",
     "frontend_admin_path",
     "frontend_background_url",
@@ -447,6 +448,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "password_limit_expire",
     "plan_change_enable",
     // --- r ---
+    "real_ip_resolve_enable",
     "recaptcha_enable",
     "recaptcha_key",
     "recaptcha_site_key",
@@ -863,6 +865,8 @@ impl AdminService {
                 "server_push_interval": self.settings.get_i64("server_push_interval", 60).await?,
                 "device_limit_mode": self.settings.get_i64("device_limit_mode", 0).await?,
                 "server_ws_enable": self.settings.get_bool("server_ws_enable", true).await?,
+                "fast_cutoff_enable": self.settings.get_bool(crate::services::server::FAST_CUTOFF_ENABLE_KEY, true).await?,
+                "real_ip_resolve_enable": self.settings.get_bool(crate::security::REAL_IP_RESOLVE_ENABLE_KEY, true).await?,
                 "server_ws_url": self.settings.get_string("server_ws_url", "").await?,
                 // Audit #16 (read-only exposure for the Nodes page warning):
                 // whether node auth requires a bound machine token. Writes
@@ -3272,6 +3276,19 @@ impl AdminService {
             auth.invalidate_user(spec.id).await;
         }
         self.node_registry.bump_users_cache_epoch();
+        // Fast cutoff: an edit that bans, expires, or shrinks quota
+        // below usage removes the user from nodes immediately (the
+        // helper re-reads post-update state and no-ops when the user
+        // is still available, e.g. unban or quota raise).
+        if req.banned == Some(true)
+            || req.expired_at.is_some()
+            || req.transfer_enable.is_some()
+            || req.u.is_some()
+            || req.d.is_some()
+            || req.plan_id.is_some()
+        {
+            self.push_fast_cutoff_removal(&[spec.id]).await;
+        }
         Ok(updated)
     }
 
@@ -3608,6 +3625,65 @@ impl AdminService {
         Ok(sent_count)
     }
 
+    /// Fast cutoff (best-effort, `fast_cutoff_enable`-gated): after an
+    /// admin ban / expiry / quota edit, immediately push
+    /// `sync.user.delta` removal for the affected users who are now
+    /// cutoff, instead of waiting for their next traffic report or
+    /// the periodic check job. Never fails the admin operation —
+    /// errors are logged and the legacy paths remain the fallback.
+    async fn push_fast_cutoff_removal(&self, user_ids: &[i64]) {
+        if user_ids.is_empty() {
+            return;
+        }
+        let enabled = self
+            .settings
+            .get_bool(crate::services::server::FAST_CUTOFF_ENABLE_KEY, true)
+            .await
+            .unwrap_or(false);
+        if !enabled {
+            return;
+        }
+        let cutoff = match self.store.find_cutoff_users_by_ids(user_ids).await {
+            Ok(users) => users,
+            Err(err) => {
+                tracing::warn!(error = %err, "Fast-cutoff admin lookup failed; legacy removal paths remain fallback");
+                return;
+            }
+        };
+        if cutoff.is_empty() {
+            return;
+        }
+        let servers = match self.store.list_servers().await {
+            Ok(servers) => servers,
+            Err(err) => {
+                tracing::warn!(error = %err, "Fast-cutoff admin server lookup failed; legacy removal paths remain fallback");
+                return;
+            }
+        };
+        let mut by_group: BTreeMap<i64, Vec<crate::services::server::CutoffUser>> = BTreeMap::new();
+        for user in cutoff {
+            by_group.entry(user.group_id).or_default().push(user);
+        }
+        for (group_id, users) in by_group {
+            let server_ids: Vec<i64> = servers
+                .iter()
+                .filter(|srv| srv.enabled.unwrap_or(true))
+                .filter(|srv| {
+                    crate::services::server::extract_server_group_ids(srv).contains(&group_id)
+                })
+                .map(|srv| srv.id)
+                .collect();
+            if !server_ids.is_empty() {
+                crate::services::server::push_user_removal_delta(
+                    &self.node_registry,
+                    &server_ids,
+                    &users,
+                )
+                .await;
+            }
+        }
+    }
+
     pub async fn ban_users(&self, req: &AdminUserBulkScopeRequest) -> AppResult<usize> {
         let scope = Self::resolve_bulk_scope(req)?;
         let banned_ids = self.store.ban_users_by_scope(scope, req).await?;
@@ -3625,6 +3701,7 @@ impl AdminService {
         }
         if !banned_ids.is_empty() {
             self.node_registry.bump_users_cache_epoch();
+            self.push_fast_cutoff_removal(&banned_ids).await;
         }
         Ok(banned_ids.len())
     }
@@ -5012,6 +5089,7 @@ mod tests {
             "email_port",
             "email_username",
             "email_verify",
+            "fast_cutoff_enable",
             "email_whitelist_enable",
             "email_whitelist_suffix",
             "force_https",

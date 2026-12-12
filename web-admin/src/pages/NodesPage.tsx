@@ -32,7 +32,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { StickyHScroll } from '../components/StickyHScroll';
 import {
   ApiRequestError,
@@ -119,7 +119,49 @@ function availabilityLabel(status: number): string {
   return t('nodes.k041');
 }
 
-function SortableNodeRow({
+
+/** Machine picker with lazily rendered options: one <select> per node row
+ * each carrying every machine as an <option> multiplies DOM size by the
+ * machine count. Until focused, only the current value is rendered. */
+const MachineSelect = memo(function MachineSelect({
+  node,
+  machines,
+  onQuickUpdate,
+}: {
+  node: Schemas['AdminServerDto'];
+  machines: Schemas['ServerMachineDto'][];
+  onQuickUpdate: SortableNodeRowProps['onQuickUpdate'];
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const bound =
+    node.machine_id != null ? machines.find((m) => m.id === node.machine_id) : undefined;
+  return (
+    <Select
+      value={node.machine_id != null ? String(node.machine_id) : ''}
+      onFocus={() => setExpanded(true)}
+      onChange={(e) => {
+        const raw = e.target.value;
+        onQuickUpdate(node.id, {
+          machine_id: raw === '' ? null : Number.parseInt(raw, 10),
+        });
+      }}
+      className="w-40 text-xs"
+    >
+      <option value="">{t('nodes.k034')}</option>
+      {expanded ? (
+        machines.map((m) => (
+          <option key={m.id} value={String(m.id)}>
+            {m.name}
+          </option>
+        ))
+      ) : bound ? (
+        <option value={String(bound.id)}>{bound.name}</option>
+      ) : null}
+    </Select>
+  );
+});
+
+const SortableNodeRow = memo(function SortableNodeRow({
   node,
   machines,
   selected,
@@ -160,7 +202,7 @@ function SortableNodeRow({
       ref={setNodeRef}
       style={style}
       className={cn(
-        'group hover:bg-subtle/35 transition-colors duration-150 select-none',
+        'group hover:bg-subtle/35 select-none',
         selected && 'bg-brand-soft/45',
         isDragging && 'bg-subtle opacity-80',
       )}
@@ -205,14 +247,14 @@ function SortableNodeRow({
         <div className="flex items-center gap-2">
           <span
             className={cn(
-              'h-2.5 w-2.5 rounded-full shrink-0 shadow-sm',
+              'h-2.5 w-2.5 rounded-full shrink-0',
               node.available_status === 2 &&
-                'bg-emerald-500/80 shadow-emerald-500/50',
+                'bg-emerald-500/80',
               node.available_status === 1 &&
-                'bg-yellow-500/80 shadow-yellow-500/50',
+                'bg-yellow-500/80',
               node.available_status !== 1 &&
                 node.available_status !== 2 &&
-                'bg-danger/80 shadow-danger/50',
+                'bg-danger/80',
             )}
             title={
               node.available_status === 2
@@ -326,23 +368,7 @@ function SortableNodeRow({
       </td>
 
       <td className="px-3 py-3.5">
-        <Select
-          value={node.machine_id != null ? String(node.machine_id) : ''}
-          onChange={(e) => {
-            const raw = e.target.value;
-            onQuickUpdate(node.id, {
-              machine_id: raw === '' ? null : Number.parseInt(raw, 10),
-            });
-          }}
-          className="w-40 text-xs"
-        >
-          <option value="">{t('nodes.k034')}</option>
-          {machines.map((m) => (
-            <option key={m.id} value={String(m.id)}>
-              {m.name}
-            </option>
-          ))}
-        </Select>
+        <MachineSelect node={node} machines={machines} onQuickUpdate={onQuickUpdate} />
         {boundMachine ? (
           <div className="mt-1.5 space-y-1.5">
             <div className="flex items-center gap-1.5">
@@ -391,7 +417,7 @@ function SortableNodeRow({
         </span>
       </td>
 
-      <td className="sticky right-0 z-20 w-[68px] min-w-[68px] border-l border-border bg-surface px-3 py-3.5">
+      <td className="w-[68px] min-w-[68px] border-l border-border bg-surface px-3 py-3.5 sm:sticky sm:right-0 sm:z-20">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button type="button" variant="ghost" size="icon" className="h-8 w-8">
@@ -421,7 +447,7 @@ function SortableNodeRow({
       </td>
     </tr>
   );
-}
+});
 
 function readMetricString(obj: Record<string, unknown>, keys: string[]): string | null {
   for (const key of keys) {
@@ -916,11 +942,71 @@ export function NodesPage() {
     sortMutation.mutate(next.map((item) => item.id));
   };
 
-  const toggleSelect = (id: number) => {
+  const toggleSelect = useCallback((id: number) => {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id],
     );
-  };
+  }, []);
+
+  // Stable row callbacks so memoized rows skip re-render when unrelated
+  // page state changes (selection, chunk growth, drawer open...).
+  const rowQuickUpdate = useCallback(
+    (id: number, patch: { show?: boolean; enabled?: boolean; machine_id?: number | null }) =>
+      quickUpdateMutation.mutate({ id, patch }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [quickUpdateMutation.mutate],
+  );
+  const rowEdit = useCallback((n: Schemas['AdminServerDto']) => {
+    setEditingNode(n);
+    setDrawerOpen(true);
+  }, []);
+  const rowCopy = useCallback(
+    (id: number) => copyMutation.mutate(id),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [copyMutation.mutate],
+  );
+  const rowCopyAddress = useCallback(
+    (n: Schemas['AdminServerDto']) => void copyConnectionAddress(n),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [toast],
+  );
+  const rowResetTraffic = useCallback((id: number) => setConfirmResetId(id), []);
+  const rowDelete = useCallback((id: number) => setConfirmDeleteId(id), []);
+  const rowLoadDetails = useCallback(
+    (n: Schemas['AdminServerDto']) => setLoadDetailsNode(n),
+    [],
+  );
+  const machines = useMemo(() => machinesQuery.data ?? [], [machinesQuery.data]);
+
+  // Chunked rendering: 94 rows x 18 heavy cells (switches, selects, menus,
+  // dnd-kit sortable) is ~10k DOM nodes; rasterizing that layer makes
+  // fast horizontal flings jank on mobile. Render 30 rows, append as the
+  // sentinel approaches. Drag-sort still operates on the full ordered
+  // list; both drag endpoints are rendered rows by construction.
+  const CHUNK = 30;
+  const [renderedCount, setRenderedCount] = useState(CHUNK);
+  useEffect(() => {
+    setRenderedCount(CHUNK);
+  }, [protocolFilter, machineFilter, groupFilter, keyword, sort]);
+  const renderedNodes = useMemo(
+    () => visibleNodes.slice(0, renderedCount),
+    [visibleNodes, renderedCount],
+  );
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || renderedCount >= visibleNodes.length) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setRenderedCount((c) => c + CHUNK);
+        }
+      },
+      { rootMargin: '800px' },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [renderedCount, visibleNodes.length]);
 
   return (
     <div className="space-y-5">
@@ -1158,7 +1244,7 @@ export function NodesPage() {
                   <th className="px-3 py-2.5">{t('nodes.k035')}</th>
                   <th className="px-3 py-2.5">{t('nodes.k033')}</th>
                   <SortableTh id="available_status" label={t('common.status')} sort={sort} onSort={cycleSort} />
-                  <th className="sticky right-0 z-20 w-[68px] min-w-[68px] border-l border-border bg-surface px-3 py-2.5 whitespace-nowrap">
+                  <th className="w-[68px] min-w-[68px] border-l border-border bg-surface px-3 py-2.5 whitespace-nowrap sm:sticky sm:right-0 sm:z-20">
                     {t('common.actions')}
                   </th>
                 </tr>
@@ -1178,29 +1264,24 @@ export function NodesPage() {
                   </tr>
                 ) : (
                   <SortableContext
-                    items={visibleNodes.map((n) => n.id)}
+                    items={renderedNodes.map((n) => n.id)}
                     strategy={verticalListSortingStrategy}
                   >
-                    {visibleNodes.map((node) => (
+                    {renderedNodes.map((node) => (
                       <SortableNodeRow
                         key={node.id}
                         node={node}
-                        machines={machinesQuery.data ?? []}
+                        machines={machines}
                         selected={selectedIds.includes(node.id)}
                         dragDisabled={isFiltered || sort !== null}
                         onToggleSelect={toggleSelect}
-                        onQuickUpdate={(id, patch) =>
-                          quickUpdateMutation.mutate({ id, patch })
-                        }
-                        onEdit={(n) => {
-                          setEditingNode(n);
-                          setDrawerOpen(true);
-                        }}
-                        onCopy={(id) => copyMutation.mutate(id)}
-                        onCopyAddress={(n) => void copyConnectionAddress(n)}
-                        onResetTraffic={(id) => setConfirmResetId(id)}
-                        onDelete={(id) => setConfirmDeleteId(id)}
-                        onOpenLoadDetails={(n) => setLoadDetailsNode(n)}
+                        onQuickUpdate={rowQuickUpdate}
+                        onEdit={rowEdit}
+                        onCopy={rowCopy}
+                        onCopyAddress={rowCopyAddress}
+                        onResetTraffic={rowResetTraffic}
+                        onDelete={rowDelete}
+                        onOpenLoadDetails={rowLoadDetails}
                       />
                     ))}
                   </SortableContext>
@@ -1210,6 +1291,9 @@ export function NodesPage() {
           </DndContext>
         </StickyHScroll>
       </div>
+      {renderedCount < visibleNodes.length && (
+        <div ref={sentinelRef} aria-hidden="true" className="h-1" />
+      )}
 
       <LoadDetailsDialog node={loadDetailsNode} onClose={() => setLoadDetailsNode(null)} />
 

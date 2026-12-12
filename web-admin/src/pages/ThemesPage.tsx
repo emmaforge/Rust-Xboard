@@ -14,6 +14,7 @@ import { Button } from '@/components/ui/button';
 import { Input, Select, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useToast } from '@/providers/toast';
+import { setAdminThemeColor } from '@/providers/theme';
 import { t } from '@/i18n';
 
 type ThemeInfo = Schemas['ThemeInfoDto'];
@@ -91,6 +92,7 @@ function ThemeConfigEditor({
       ),
     onSuccess: () => {
       toast.success(t('themes.k028', { v0: theme.name }));
+      if (typeof draft.theme_color === 'string') setAdminThemeColor(draft.theme_color);
       onSaved();
     },
     onError: (err) =>
@@ -191,6 +193,8 @@ export function ThemesPage() {
       ),
     onSuccess: (theme) => {
       toast.success(t('themes.k027', { v0: theme.name }));
+      const config = (theme.config ?? {}) as Record<string, unknown>;
+      setAdminThemeColor(typeof config.theme_color === 'string' ? config.theme_color : 'default');
       invalidate();
     },
     onError: (err) =>

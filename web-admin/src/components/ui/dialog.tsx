@@ -15,7 +15,7 @@ export function DialogOverlay({
   return (
     <DialogPrimitive.Overlay
       className={cn(
-        'fixed inset-0 z-50 touch-none overscroll-contain bg-slate-950/55 backdrop-blur-xs transition-opacity duration-180',
+        'fixed inset-0 z-50 touch-none overscroll-contain xb-overlay bg-black/40 backdrop-blur-[2px] transition-opacity duration-180',
         className,
       )}
       {...props}
@@ -45,7 +45,7 @@ export function DialogContent({
       <DialogOverlay />
       <DialogPrimitive.Content
         className={cn(
-          'fixed top-1/2 left-1/2 z-50 grid w-[calc(100%-2rem)] max-w-xl max-h-[90dvh] overflow-x-hidden overflow-y-auto overscroll-contain [touch-action:pan-y] -translate-x-1/2 -translate-y-1/2 gap-4 rounded-2xl border border-border bg-surface p-6 text-foreground shadow-[var(--shadow-elevated)] transition-[opacity,transform] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
+          'fixed top-1/2 left-1/2 z-50 grid w-[calc(100%-2rem)] max-w-xl max-h-[90dvh] overflow-x-hidden overflow-y-auto overscroll-contain [touch-action:pan-y] -translate-x-1/2 -translate-y-1/2 gap-4 xb-dialog-pop rounded-3xl border border-border/60 xb-glass p-6 text-foreground shadow-[var(--shadow-elevated)] transition-[opacity,transform] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
           className,
         )}
         {...props}
@@ -84,7 +84,7 @@ export function DrawerContent({
       <DialogOverlay />
       <DialogPrimitive.Content
         className={cn(
-          'fixed inset-y-0 right-0 z-50 flex w-full max-w-2xl flex-col border-l border-border bg-surface p-6 text-foreground shadow-2xl overflow-y-auto overscroll-contain [touch-action:pan-y] transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
+          'fixed inset-y-0 right-0 z-50 flex w-full max-w-2xl flex-col xb-drawer-pop border-l border-border/60 xb-glass p-6 text-foreground shadow-2xl overflow-y-auto overscroll-contain [touch-action:pan-y] transition-transform duration-200 ease-[cubic-bezier(0.22,1,0.36,1)]',
           className,
         )}
         {...props}

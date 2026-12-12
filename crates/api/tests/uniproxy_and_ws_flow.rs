@@ -371,6 +371,7 @@ fn setup_node_router() -> (Router, Arc<NodeTestBackend>) {
         uuid: Uuid::new_v4(),
         speed_limit: Some(500),
         device_limit: Some(3),
+        near_quota: false,
     };
 
     // R-L2: the handshake `ws_url` is derived from the operator-configured
@@ -805,6 +806,7 @@ async fn ws_device_sync_broadcast_is_group_scoped_and_deduplicated() {
                 uuid: Uuid::new_v4(),
                 speed_limit: None,
                 device_limit: Some(3),
+                near_quota: false,
             },
             0,
             0,

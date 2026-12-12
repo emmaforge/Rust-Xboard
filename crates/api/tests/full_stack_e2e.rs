@@ -1452,6 +1452,11 @@ impl ServerNodeStore for FullStackHarness {
                     uuid: u.uuid,
                     speed_limit: u.speed_limit,
                     device_limit: u.device_limit,
+                    near_quota: xboard_core::services::server::is_near_quota(
+                        u.u,
+                        u.d,
+                        u.transfer_enable,
+                    ),
                 })
                 .collect())
         })

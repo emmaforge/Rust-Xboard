@@ -3539,6 +3539,47 @@ impl AdminStore for PgRedisAdminStore {
         })
     }
 
+    fn find_cutoff_users_by_ids(
+        &self,
+        ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<crate::services::server::CutoffUser>>> {
+        let ids = ids.to_vec();
+        Box::pin(async move {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            // Same cutoff predicate as the traffic-report path
+            // (`ServerNodeStore::find_cutoff_users`), without the
+            // node-group scoping (admin action, all groups).
+            let rows: Vec<(i64, Uuid, i64)> = sqlx::query_as(
+                r#"
+                SELECT id, uuid, group_id
+                FROM v2_user
+                WHERE id = ANY($1)
+                  AND group_id IS NOT NULL
+                  AND (
+                      banned = TRUE
+                      OR transfer_enable <= 0
+                      OR (u::numeric + d::numeric) >= transfer_enable::numeric
+                      OR (expired_at IS NOT NULL AND expired_at < NOW())
+                  )
+                ORDER BY id ASC
+                "#,
+            )
+            .bind(&ids)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows
+                .into_iter()
+                .map(|(id, uuid, group_id)| crate::services::server::CutoffUser {
+                    id,
+                    uuid,
+                    group_id,
+                })
+                .collect())
+        })
+    }
+
     fn reset_user_secret(
         &self,
         id: i64,

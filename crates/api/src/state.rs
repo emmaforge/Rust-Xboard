@@ -152,6 +152,21 @@ impl AppState {
         }
     }
 
+    /// Real-client-IP resolution toggle (`real_ip_resolve_enable`,
+    /// default on). Read failure keeps the default; resolution
+    /// itself stays trusted-proxy-only either way, so this can
+    /// never enable header forgery.
+    pub async fn real_ip_resolve_enabled(&self) -> bool {
+        match &self.core {
+            Some(core) => core
+                .settings
+                .get_bool(xboard_core::security::REAL_IP_RESOLVE_ENABLE_KEY, true)
+                .await
+                .unwrap_or(true),
+            None => true,
+        }
+    }
+
     pub fn with_concurrency_limits(
         mut self,
         max_concurrent_requests: usize,

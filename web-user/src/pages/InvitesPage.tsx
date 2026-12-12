@@ -192,31 +192,31 @@ export function InvitesPage() {
       <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
         <div className="xb-surface rounded-2xl p-4.5">
           <p className="text-xs text-secondary">{t('invite.availableCommission')}</p>
-          <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-brand tabular-nums">
+          <p className="mt-1.5 font-display text-xl font-bold text-brand tabular-nums">
             {formatCents(availableCommissionCents, currencySymbol)}
           </p>
         </div>
         <div className="xb-surface rounded-2xl p-4.5">
           <p className="text-xs text-secondary">{t('invite.settledCommission')}</p>
-          <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-foreground tabular-nums">
+          <p className="mt-1.5 font-display text-xl font-bold text-foreground tabular-nums">
             {formatCents(settledCommissionCents, currencySymbol)}
           </p>
         </div>
         <div className="xb-surface rounded-2xl p-4.5">
           <p className="text-xs text-secondary">{t('invite.pendingCommission')}</p>
-          <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-foreground tabular-nums">
+          <p className="mt-1.5 font-display text-xl font-bold text-foreground tabular-nums">
             {formatCents(pendingCommissionCents, currencySymbol)}
           </p>
         </div>
         <div className="xb-surface rounded-2xl p-4.5">
           <p className="text-xs text-secondary">{t('invite.commissionRate')}</p>
-          <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-foreground tabular-nums">
+          <p className="mt-1.5 font-display text-xl font-bold text-foreground tabular-nums">
             {commissionRatePct}%
           </p>
         </div>
         <div className="xb-surface rounded-2xl p-4.5 col-span-2 sm:col-span-1">
           <p className="text-xs text-secondary">{t('invite.registeredCount')}</p>
-          <p className="mt-1.5 font-[var(--font-display)] text-xl font-bold text-foreground tabular-nums">
+          <p className="mt-1.5 font-display text-xl font-bold text-foreground tabular-nums">
             {registeredCount}
           </p>
         </div>

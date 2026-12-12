@@ -44,7 +44,7 @@ export function Switch({
     >
       <SwitchPrimitive.Thumb
         className={cn(
-          'pointer-events-none block h-5 w-5 rounded-full bg-white shadow-sm transition-transform duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] data-[state=checked]:translate-x-5 rtl:data-[state=checked]:-translate-x-5 data-[state=unchecked]:translate-x-0',
+          'pointer-events-none block h-5 w-5 rounded-full bg-white shadow-[0_2px_6px_rgba(0,0,0,0.18)] transition-transform duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] data-[state=checked]:translate-x-5 rtl:data-[state=checked]:-translate-x-5 data-[state=unchecked]:translate-x-0',
         )}
       />
     </SwitchPrimitive.Root>

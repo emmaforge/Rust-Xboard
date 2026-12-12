@@ -1288,13 +1288,29 @@ export function SettingsPage() {
           </div>
 
           <div className="flex items-center justify-between border-t border-border pt-4">
-            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
-              <Switch
-                checked={asBool(formState.server_ws_enable, true)}
-                onCheckedChange={(v) => setField('server_ws_enable', v)}
-              />
-              <span>{t('settings.k078')}</span>
-            </label>
+            <div className="flex flex-col gap-2">
+              <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+                <Switch
+                  checked={asBool(formState.server_ws_enable, true)}
+                  onCheckedChange={(v) => setField('server_ws_enable', v)}
+                />
+                <span>{t('settings.k078')}</span>
+              </label>
+              <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+                <Switch
+                  checked={asBool(formState.fast_cutoff_enable, true)}
+                  onCheckedChange={(v) => setField('fast_cutoff_enable', v)}
+                />
+                <span>{t('settings.k176')}</span>
+              </label>
+              <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+                <Switch
+                  checked={asBool(formState.real_ip_resolve_enable, true)}
+                  onCheckedChange={(v) => setField('real_ip_resolve_enable', v)}
+                />
+                <span>{t('settings.k177')}</span>
+              </label>
+            </div>
 
             <Button
               type="button"
@@ -1306,6 +1322,8 @@ export function SettingsPage() {
                   'server_push_interval',
                   'server_ws_enable',
                   'server_ws_url',
+                  'fast_cutoff_enable',
+                  'real_ip_resolve_enable',
                 ])
               }
             >

@@ -642,7 +642,7 @@ pub async fn spa_fallback_handler(State(state): State<AppState>, req: Request) -
                 .extensions()
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|ci| ci.0.ip());
-            let real_ip = xboard_core::security::resolve_subscribe_client_ip(
+            let real_ip = xboard_core::security::resolve_real_client_ip(
                 peer_ip,
                 req.headers()
                     .get("cf-connecting-ip")
@@ -653,6 +653,7 @@ pub async fn spa_fallback_handler(State(state): State<AppState>, req: Request) -
                 req.headers().get("x-real-ip").and_then(|v| v.to_str().ok()),
                 &state.trusted_proxies,
                 &state.cloudflare_proxies,
+                state.real_ip_resolve_enabled().await,
             );
             return handle_short_subscribe_request(
                 &state,

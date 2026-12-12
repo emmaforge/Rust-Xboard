@@ -125,13 +125,10 @@ export function AppShell() {
                 className={cn(
                   'group relative flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-[background-color,color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
                   active
-                    ? 'bg-brand-soft text-brand font-semibold'
+                    ? 'bg-subtle text-foreground font-semibold shadow-[inset_0_0_0_0.5px_rgba(0,0,0,0.04)]'
                     : 'text-secondary hover:bg-subtle/80 hover:text-foreground',
                 )}
               >
-                {active && (
-                  <span className="absolute start-0 top-1/2 h-5 w-1 -translate-y-1/2 rounded-e-full bg-brand" />
-                )}
                 <Icon
                   className={cn(
                     'h-4.5 w-4.5 shrink-0 transition-colors duration-180',
@@ -150,10 +147,10 @@ export function AppShell() {
   return (
     <div className="min-h-dvh flex bg-background text-foreground">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:sticky lg:top-0 lg:h-dvh lg:flex lg:w-64 lg:shrink-0 lg:flex-col border-e border-border/85 bg-surface/90 backdrop-blur-md">
+      <aside className="hidden lg:sticky lg:top-0 lg:h-dvh lg:flex lg:w-64 lg:shrink-0 lg:flex-col border-e border-border/60 xb-glass">
         <div className="flex h-16 items-center gap-3 border-b border-border/75 px-5">
           <BrandLogo logo={logoUrl} appName={brandName} />
-          <span className="font-[var(--font-display)] text-lg font-bold tracking-tight text-foreground">
+          <span className="font-display text-lg font-bold tracking-tight text-foreground">
             {brandName}
           </span>
         </div>
@@ -192,14 +189,14 @@ export function AppShell() {
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden">
           <div
-            className="fixed inset-0 bg-slate-950/55 backdrop-blur-xs"
+            className="fixed inset-0 xb-overlay bg-black/40 backdrop-blur-[2px]"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="fixed inset-y-0 start-0 z-50 flex w-72 flex-col border-e border-border bg-surface shadow-2xl">
+          <aside className="fixed inset-y-0 start-0 z-50 flex w-72 flex-col border-e border-border/60 xb-glass xb-drawer-pop shadow-2xl">
             <div className="flex h-15 items-center justify-between border-b border-border px-4">
               <div className="flex items-center gap-2.5">
                 <BrandLogo logo={logoUrl} appName={brandName} />
-                <span className="font-[var(--font-display)] text-base font-bold">{brandName}</span>
+                <span className="font-display text-base font-bold">{brandName}</span>
               </div>
               <Button variant="ghost" size="icon" onClick={() => setMobileOpen(false)}>
                 <X className="h-4 w-4" />
@@ -222,7 +219,7 @@ export function AppShell() {
 
       {/* Main Content Area */}
       <div className="flex flex-1 flex-col min-w-0">
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between border-b border-border/75 bg-surface/80 backdrop-blur-md px-4 sm:px-7">
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between border-b border-border/50 xb-glass px-4 sm:px-7">
           <div className="flex items-center gap-3">
             <Button
               variant="ghost"
@@ -235,7 +232,7 @@ export function AppShell() {
             </Button>
             <div className="flex items-center gap-2.5 lg:hidden">
               <BrandLogo logo={logoUrl} appName={brandName} />
-              <span className="font-[var(--font-display)] text-base font-bold">{brandName}</span>
+              <span className="font-display text-base font-bold">{brandName}</span>
             </div>
             {activeNav && (
               <span className="hidden lg:inline-block text-sm font-semibold text-foreground">
@@ -269,7 +266,7 @@ export function AppShell() {
               </div>
             }
           >
-            <Outlet />
+            <div key={pathname} className="xb-page"><Outlet /></div>
           </Suspense>
         </main>
       </div>

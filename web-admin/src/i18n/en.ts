@@ -1423,6 +1423,8 @@ export const en: Record<string, string> = {
   'settings.k173': 'Confirm unbind',
   'settings.k174': 'Webhook set, but the bot command menu failed to register — please retry later',
   'settings.k175': 'Enable Email Quick Login',
+  'settings.k176': 'Fast traffic-exhaustion cutoff (immediate removal push + near-quota hint)',
+  'settings.k177': 'Show real client IP (resolve behind Cloudflare/reverse proxy)',
 
   'subscribeGuard.k001': 'Banned and subscription reset',
   'subscribeGuard.k002': 'Subscription reset',

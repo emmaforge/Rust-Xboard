@@ -192,6 +192,7 @@ pub fn builtin_xboard_manifest() -> ThemeManifest {
                     "blue": "蓝色",
                     "black": "黑色",
                     "darkblue": "暗蓝色",
+                    "green": "绿色（原版）",
                 }))
                 .unwrap_or_default(),
                 default_value: json!("default"),

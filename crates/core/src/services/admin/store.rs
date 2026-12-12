@@ -587,6 +587,16 @@ pub trait AdminStore: Send + Sync {
         scope: BulkScope,
         req: &AdminUserBulkScopeRequest,
     ) -> BoxFuture<'_, AppResult<Vec<i64>>>;
+    /// Fast cutoff: of `ids`, users who must be removed from nodes
+    /// now (banned / no quota / quota exhausted / expired) and have
+    /// a permission group. Default empty (legacy behavior);
+    /// production overrides it.
+    fn find_cutoff_users_by_ids(
+        &self,
+        _ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<crate::services::server::CutoffUser>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     fn reset_user_secret(
         &self,
         id: i64,
