@@ -1437,6 +1437,9 @@ export const en: Record<string, string> = {
     'Turning this on immediately cuts off reporting from unbound nodes; turning it off lets unbound nodes report with only the global communication key. Enter your admin password to confirm.',
   'settings.k182': 'Admin password',
   'settings.k183': 'Confirm and save',
+  'settings.k184': 'Webhook domain (telegram_webhook_url)',
+  'settings.k185':
+    'Dedicated domain for Telegram callbacks, e.g. https://hook.example.com; leave empty to use the site URL (app_url). Click "Register Webhook" after changing it.',
 
   'subscribeGuard.k001': 'Banned and subscription reset',
   'subscribeGuard.k002': 'Subscription reset',

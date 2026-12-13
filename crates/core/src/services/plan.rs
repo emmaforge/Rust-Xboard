@@ -94,7 +94,15 @@ pub fn validate_plan_purchase(
     }
 
     if period == PlanPeriod::ResetTraffic {
-        if !user_is_subscription_available(user, now) || user.plan_id != Some(plan.id) {
+        // A reset pack is bought precisely when traffic is exhausted, so
+        // remaining traffic must NOT gate it (user_is_subscription_available
+        // requires remaining > 0 and rejected every depleted user with
+        // 400). Require only: not banned, a real quota, not expired, and
+        // the reset pack belongs to the user's current plan.
+        let reset_eligible = !user.banned
+            && user.transfer_enable > 0
+            && user.expired_at.is_none_or(|exp| exp > now);
+        if !reset_eligible || user.plan_id != Some(plan.id) {
             return Err(AppError::business(
                 400,
                 400,
@@ -470,5 +478,30 @@ mod tests {
             ("month_price".to_string(), 2990_i64),
         ]));
         assert_eq!(both_plan.price_for_period(PlanPeriod::Monthly), Some(1999));
+    }
+
+    #[test]
+    fn validate_plan_purchase_allows_reset_pack_when_traffic_depleted() {
+        // Regression: reset pack purchase was gated on
+        // user_is_subscription_available (remaining traffic > 0), so the
+        // users who need a reset most — traffic exhausted — got 400.
+        let now = Utc::now();
+        let mut plan = sample_plan(true, true, true);
+        plan.prices = Json(BTreeMap::from([
+            ("monthly".to_string(), 800_i64),
+            ("reset_traffic".to_string(), 800_i64),
+        ]));
+        let mut depleted = sample_user(Some(7), Some(now + Duration::days(30)));
+        depleted.d = depleted.transfer_enable + 1;
+        assert_eq!(depleted.remaining_traffic(), 0);
+        let (period, price) = validate_plan_purchase(&plan, &depleted, "reset_price", 0, now)
+            .expect("depleted subscriber must be able to buy a reset pack");
+        assert_eq!(period, PlanPeriod::ResetTraffic);
+        assert_eq!(price, 800);
+        // Expired or other-plan users still cannot.
+        let expired = sample_user(Some(7), Some(now - Duration::days(1)));
+        assert!(validate_plan_purchase(&plan, &expired, "reset_price", 0, now).is_err());
+        let other_plan = sample_user(Some(9), Some(now + Duration::days(30)));
+        assert!(validate_plan_purchase(&plan, &other_plan, "reset_price", 0, now).is_err());
     }
 }

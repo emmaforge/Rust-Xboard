@@ -1219,6 +1219,8 @@ export const zh = {
   "settings.k181": "开启后，未绑定机器的节点会立即断开上报；关闭后，未绑定节点可仅凭全局通讯密钥上报。请输入管理员密码确认。",
   "settings.k182": "管理员密码",
   "settings.k183": "确认保存",
+  "settings.k184": "Webhook 域名 (telegram_webhook_url)",
+  "settings.k185": "Telegram 回调专用域名，如 https://hook.example.com；留空则使用站点地址 app_url。修改后点「一键注册 Webhook」生效。",
   "shell.k001": "核心概览",
   "shell.k002": "数据概览",
   "shell.k003": "节点中心",

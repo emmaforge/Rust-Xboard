@@ -196,6 +196,8 @@ export function SettingsPage() {
             .split(',')
             .map((s) => s.trim())
             .filter(Boolean);
+        } else if (k === 'telegram_webhook_url') {
+          payload[k] = asStr(formState.telegram_webhook_url).trim();
         } else if (k === 'commission_withdraw_method') {
           payload[k] = asStr(formState.commission_withdraw_method_text)
             .split(',')
@@ -341,15 +343,27 @@ export function SettingsPage() {
   };
 
   const webhookMutation = useMutation({
-    mutationFn: async () =>
+    mutationFn: async () => {
+      // Persist the webhook domain first: setTelegramWebhook reads the
+      // stored telegram_webhook_url, so an unsaved edit would register
+      // the old domain.
       unwrapEnvelope(
+        await apiClient.POST('/api/v2/{secure_path}/config/save', {
+          params: { path: adminPathParams() },
+          body: {
+            telegram_webhook_url: asStr(formState.telegram_webhook_url).trim(),
+          },
+        }),
+      );
+      return unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/config/setTelegramWebhook', {
           params: { path: adminPathParams() },
           body: {
             telegram_bot_token: asStr(formState.telegram_bot_token) || null,
           },
         }),
-      ),
+      );
+    },
     onSuccess: (data) => {
       // The webhook itself is set; only the command-menu registration
       // can fail — warn instead of claiming full success.
@@ -1598,6 +1612,15 @@ export function SettingsPage() {
                 onChange={(e) => setField('telegram_discuss_link', e.target.value)}
               />
             </div>
+            <div className="space-y-1.5 sm:col-span-2">
+              <Label>{t('settings.k184')}</Label>
+              <Input
+                placeholder="https://hook.example.com"
+                value={asStr(formState.telegram_webhook_url)}
+                onChange={(e) => setField('telegram_webhook_url', e.target.value)}
+              />
+              <p className="text-xs text-muted-foreground">{t('settings.k185')}</p>
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
@@ -1627,6 +1650,7 @@ export function SettingsPage() {
                     'telegram_bot_enable',
                     'telegram_bot_token',
                     'telegram_discuss_link',
+                    'telegram_webhook_url',
                   ])
                 }
               >

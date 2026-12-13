@@ -97,6 +97,18 @@ export function parseTicketDetail(raw: unknown): AdminTicketDetail | null {
   };
 }
 
+
+// Legacy/EZ-theme messages embedded uploaded images as markdown in the
+// body (`![image](/uploads/ticket/<32hex>.<ext>)`) instead of the
+// images[] field. Render those too, strict same-site path shape only.
+const LEGACY_TICKET_IMAGE_RE = /!\[[^\]]*\]\((\/uploads\/ticket\/[0-9a-f]{32}\.(?:png|jpe?g|gif|webp))\)/gi;
+function legacyTicketImages(message: string): string[] {
+  return [...message.matchAll(LEGACY_TICKET_IMAGE_RE)].map((m) => m[1]);
+}
+function stripLegacyTicketImages(message: string): string {
+  return message.replace(LEGACY_TICKET_IMAGE_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
 export function TicketsPage() {
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -357,7 +369,7 @@ export function TicketsPage() {
                     typeof msg.is_admin === 'boolean'
                       ? msg.is_admin
                       : msg.user_id !== detail.user_id;
-                  const imageUrls = [...(msg.images ?? []), ...(msg.linked_images ?? [])];
+                  const imageUrls = [...new Set([...(msg.images ?? []), ...(msg.linked_images ?? []), ...legacyTicketImages(msg.message)])];
                   return (
                     <div
                       key={msg.id}
@@ -378,7 +390,7 @@ export function TicketsPage() {
                             : 'border border-border bg-subtle/60 text-foreground',
                         )}
                       >
-                        {msg.message}
+                        {stripLegacyTicketImages(msg.message)}
                         {imageUrls.length > 0 && (
                           <div className="mt-2 flex flex-wrap gap-2">
                             {imageUrls.map((url, idx) =>
