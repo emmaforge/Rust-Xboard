@@ -393,6 +393,107 @@ pub const GIFT_REWARD_KEYS: &[&str] = &[
     "invite_reward_rate",
 ];
 
+/// Integer-typed keys across template conditions/rewards/limits/
+/// special_config (incl. mystery-pool entries). Float-typed keys
+/// (`transfer_enable` GB, `invite_reward_rate`, `festival_bonus`,
+/// traffic-GB conditions, ratio) are deliberately absent.
+const GIFT_INTEGER_KEYS: &[&str] = &[
+    "balance",
+    "expire_days",
+    "plan_validity_days",
+    "plan_id",
+    "device_limit",
+    "registered_after",
+    "registered_before",
+    "min_account_age_days",
+    "max_account_age_days",
+    "min_balance",
+    "max_balance",
+    "min_invitees",
+    "new_user_max_days",
+    "max_use_per_user",
+    "cooldown_hours",
+    "max_total_uses",
+    "start_time",
+    "end_time",
+    "weight",
+];
+const GIFT_ID_LIST_KEYS: &[&str] = &["group_ids", "plan_ids", "allowed_plans"];
+const GIFT_INTEGER_REWARD_KEYS: &[&str] = &[
+    "balance",
+    "expire_days",
+    "plan_validity_days",
+    "plan_id",
+    "device_limit",
+];
+
+fn normalize_integer_float(value: &mut Value, key: &str) -> Result<(), String> {
+    if value.as_i64().is_some() || !value.is_number() {
+        return Ok(());
+    }
+    let f = value.as_f64().unwrap_or(f64::NAN);
+    if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9.223372036854776e18 {
+        *value = json!(f as i64);
+        Ok(())
+    } else {
+        Err(format!("{key} 须为整数，实际为 {value}"))
+    }
+}
+
+fn normalize_integer_floats_inner(value: &mut Value) -> Result<(), String> {
+    match value {
+        Value::Object(obj) => {
+            for (k, v) in obj.iter_mut() {
+                if GIFT_INTEGER_KEYS.contains(&k.as_str()) {
+                    normalize_integer_float(v, k)?;
+                } else if GIFT_ID_LIST_KEYS.contains(&k.as_str()) {
+                    if let Some(arr) = v.as_array_mut() {
+                        for item in arr.iter_mut() {
+                            normalize_integer_float(item, k)?;
+                        }
+                    }
+                } else {
+                    normalize_integer_floats_inner(v)?;
+                }
+            }
+            Ok(())
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                normalize_integer_floats_inner(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Importer (A): normalize integer-valued floats (`10.0` -> `10`) in a
+/// template JSON field; reject true fractions naming the key. Legacy
+/// string-encoded JSON is handled by the caller before this.
+pub fn normalize_gift_card_integer_floats(value: &mut Value) -> Result<(), String> {
+    normalize_integer_floats_inner(value)
+}
+
+/// Redemption guard (B): refuse actual rewards whose integer-typed keys
+/// are non-integer JSON numbers (incl. `10.0`, which `as_i64` reads as
+/// absent -> silently grants 0). Called before any mutation in the
+/// redeem transaction, so the code is not consumed.
+pub fn validate_redeemable_rewards(actual: &Value) -> Result<(), String> {
+    let Some(obj) = actual.as_object() else {
+        return Err("奖励内容须为对象".to_string());
+    };
+    for key in GIFT_INTEGER_REWARD_KEYS {
+        if let Some(v) = obj.get(*key)
+            && v.is_number()
+            && v.as_i64().is_none()
+        {
+            return Err(format!("礼品卡奖励 {key} 配置异常，无法兑换"));
+        }
+    }
+    Ok(())
+}
+
 fn cond_int(obj: &Map<String, Value>, key: &str) -> Option<i64> {
     obj.get(key).and_then(Value::as_i64)
 }
@@ -1535,6 +1636,11 @@ impl GiftCardStore for PgGiftCardStore {
             }
 
             let (mut actual_rewards, multiplier_bps) = calculate_actual_rewards(&template, now);
+
+            // B guard: a legacy/imported float reward would grant 0 while
+            // consuming the code. Refuse before any mutation.
+            validate_redeemable_rewards(&actual_rewards)
+                .map_err(|e| AppError::business(400, 400, e))?;
 
             // Re-validate against the ACTUAL rewards: a mystery-box draw can
             // add plan-dependent rewards that the template-level check above
@@ -3073,5 +3179,44 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("新用户")));
         assert!(gift_card_condition_lines(None).is_empty());
         assert!(gift_card_condition_lines(Some(&json!({}))).is_empty());
+    }
+    #[test]
+    fn import_normalizes_integer_floats() {
+        let mut v = json!({"balance": 10.0, "transfer_enable": 2.5,
+            "random_rewards": [{"weight": 1.0, "expire_days": 30.0}],
+            "group_ids": [1.0, 2]});
+        normalize_gift_card_integer_floats(&mut v).unwrap();
+        assert_eq!(v["balance"], json!(10));
+        assert_eq!(v["transfer_enable"], json!(2.5));
+        assert_eq!(v["random_rewards"][0]["weight"], json!(1));
+        assert_eq!(v["random_rewards"][0]["expire_days"], json!(30));
+        assert_eq!(v["group_ids"], json!([1, 2]));
+    }
+
+    #[test]
+    fn import_rejects_fraction_naming_key() {
+        let mut v = json!({"balance": 10.5});
+        let e = normalize_gift_card_integer_floats(&mut v).unwrap_err();
+        assert!(e.contains("balance"), "{e}");
+    }
+
+    #[test]
+    fn redeem_guard_refuses_float_rewards() {
+        assert!(validate_redeemable_rewards(&json!({"balance": 10.0})).is_err());
+        assert!(validate_redeemable_rewards(&json!({"balance": 10.5})).is_err());
+        assert!(validate_redeemable_rewards(&json!({"plan_id": 1.0})).is_err());
+    }
+
+    #[test]
+    fn redeem_guard_allows_normal_rewards() {
+        assert!(
+            validate_redeemable_rewards(
+                &json!({"balance": 1000, "transfer_enable": 2.5, "expire_days": 30})
+            )
+            .is_ok()
+        );
+        let mut v = json!({"balance": 1000});
+        normalize_gift_card_integer_floats(&mut v).unwrap();
+        assert_eq!(v["balance"], json!(1000));
     }
 }

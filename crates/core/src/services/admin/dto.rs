@@ -1433,10 +1433,14 @@ pub struct AdminUserUpdateRequest {
     pub email: Option<String>,
     pub password: Option<String>,
     pub transfer_enable: Option<i64>,
+    #[serde(default, deserialize_with = "double_option")]
     pub expired_at: Option<Option<i64>>,
     pub banned: Option<bool>,
+    #[serde(default, deserialize_with = "double_option")]
     pub plan_id: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "double_option")]
     pub commission_rate: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "double_option")]
     pub discount: Option<Option<i32>>,
     pub is_admin: Option<bool>,
     pub is_staff: Option<bool>,
@@ -1448,8 +1452,11 @@ pub struct AdminUserUpdateRequest {
     /// Commission balance in yuan (parsed with integer math into exact `i64` cents).
     pub commission_balance: Option<Value>,
     pub invite_user_email: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
     pub remarks: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     pub speed_limit: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "double_option")]
     pub device_limit: Option<Option<i32>>,
 }
 
@@ -2111,5 +2118,33 @@ mod tests {
         let req: ServerQuickUpdateRequest =
             serde_json::from_str(r#"{"id": 11, "machine_id": 1}"#).unwrap();
         assert_eq!(req.machine_id, Some(Some(1)));
+    }
+    #[test]
+    fn user_update_expired_at_null_means_lifetime() {
+        let req: AdminUserUpdateRequest =
+            serde_json::from_str(r#"{"id": 1, "expired_at": null}"#).unwrap();
+        assert_eq!(req.expired_at, Some(None));
+        let req: AdminUserUpdateRequest = serde_json::from_str(r#"{"id": 1}"#).unwrap();
+        assert_eq!(req.expired_at, None);
+    }
+
+    #[test]
+    fn user_update_speed_device_limit_null_means_unlimited() {
+        // Empty in the admin form sends explicit null = clear to unlimited.
+        let req: AdminUserUpdateRequest = serde_json::from_str(
+            r#"{"id": 1, "speed_limit": null, "device_limit": null}"#,
+        )
+        .unwrap();
+        assert_eq!(req.speed_limit, Some(None));
+        assert_eq!(req.device_limit, Some(None));
+        let req: AdminUserUpdateRequest =
+            serde_json::from_str(r#"{"id": 1, "speed_limit": 1000, "device_limit": 99}"#)
+                .unwrap();
+        assert_eq!(req.speed_limit, Some(Some(1000)));
+        assert_eq!(req.device_limit, Some(Some(99)));
+        // Absent = leave unchanged.
+        let req: AdminUserUpdateRequest = serde_json::from_str(r#"{"id": 1}"#).unwrap();
+        assert_eq!(req.speed_limit, None);
+        assert_eq!(req.device_limit, None);
     }
 }

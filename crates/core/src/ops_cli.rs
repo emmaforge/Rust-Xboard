@@ -18,6 +18,7 @@ use crate::db::{create_migration_pg_pool, run_migrations};
 use crate::error::{AppError, AppResult};
 use crate::models::{Server, User, normalize_email};
 use crate::redis_pool::RuntimeRedisCache;
+use crate::services::gift_card::normalize_gift_card_integer_floats;
 use crate::services::guest::plan_transfer_to_bytes;
 use crate::services::telegram::TelegramService;
 use crate::services::telegram_suite::service::CST;
@@ -3668,6 +3669,30 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 if trunc {
                     summary.strings_truncated += 1;
                 }
+                // A: normalize integer-valued floats (10.0 -> 10) in
+                // template JSON; reject true fractions naming the
+                // template, instead of importing a card that grants 0.
+                let mut tpl_conditions = normalize_json_nullable(&tpl.conditions);
+                let mut tpl_rewards =
+                    normalize_json_nullable(&tpl.rewards).unwrap_or_else(|| json!({}));
+                let mut tpl_limits = normalize_json_nullable(&tpl.limits);
+                let mut tpl_special = normalize_json_nullable(&tpl.special_config);
+                for field in [
+                    tpl_conditions.as_mut(),
+                    Some(&mut tpl_rewards),
+                    tpl_limits.as_mut(),
+                    tpl_special.as_mut(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    normalize_gift_card_integer_floats(field).map_err(|e| {
+                        AppError::validation(format!(
+                            "礼品卡模板 id={} name={} 导入已中止: {e}",
+                            tpl.id, tpl.name
+                        ))
+                    })?;
+                }
                 let c_at = ts_or_now(tpl.created_at);
                 let u_at = ts_or_now(tpl.updated_at.or(tpl.created_at));
                 sqlx::query(
@@ -3696,12 +3721,10 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .bind(&tpl.description)
                 .bind(tpl.template_type)
                 .bind(tpl.status)
-                .bind(normalize_json_nullable(&tpl.conditions).map(sqlx::types::Json))
-                .bind(sqlx::types::Json(
-                    normalize_json_nullable(&tpl.rewards).unwrap_or_else(|| json!({})),
-                ))
-                .bind(normalize_json_nullable(&tpl.limits).map(sqlx::types::Json))
-                .bind(normalize_json_nullable(&tpl.special_config).map(sqlx::types::Json))
+                .bind(tpl_conditions.map(sqlx::types::Json))
+.bind(sqlx::types::Json(tpl_rewards))
+                .bind(tpl_limits.map(sqlx::types::Json))
+                .bind(tpl_special.map(sqlx::types::Json))
                 .bind(icon)
                 .bind(background_image)
                 .bind(&theme_color)
@@ -7412,6 +7435,5 @@ mod tests {
         assert!(m4.contains("idx_v2_order_paid_effective_at"));
         assert!(m4.contains("v2_traffic_report_dedup"));
         assert!(m4.contains("lease_token"));
-
     }
 }

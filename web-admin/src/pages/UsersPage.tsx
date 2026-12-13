@@ -86,6 +86,31 @@ const ASSIGN_PERIODS = [
   'reset_traffic',
 ] as const;
 
+// Quick expiry extensions in the edit-user drawer. A still-valid expiry
+// is extended from that date (renewal semantics — clicking +30 must never
+// shorten a far-future expiry); an expired or empty (long-term) value
+// counts from today.
+const EXPIRY_QUICK_DAYS = [7, 30, 90, 180, 365] as const;
+
+function addExpiryDays(current: string, days: number): string {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  let base = today;
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(current.trim());
+  if (m) {
+    const parsed = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    if (!Number.isNaN(parsed.getTime()) && parsed.getTime() > today.getTime()) {
+      base = parsed;
+    }
+  }
+  const next = new Date(base);
+  next.setDate(next.getDate() + days);
+  const yyyy = next.getFullYear();
+  const mm = String(next.getMonth() + 1).padStart(2, '0');
+  const dd = String(next.getDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
 const MENU_ITEM_CLS =
   'block w-full px-3.5 py-2 text-left text-xs font-medium text-foreground hover:bg-subtle transition-colors';
 const MENU_DANGER_CLS =
@@ -288,8 +313,16 @@ export function UsersPage() {
             d: Number.isFinite(downNum) ? giBToBytes(downNum) : 0,
             plan_id: editPlanId ? Number.parseInt(editPlanId, 10) : null,
             expired_at: editExpireDate ? dateInputToUnix(editExpireDate) : null,
-            speed_limit: editSpeedLimit.trim() ? Number.parseInt(editSpeedLimit, 10) : null,
-            device_limit: editDeviceLimit.trim() ? Number.parseInt(editDeviceLimit, 10) : null,
+            // Empty (or 0) = unlimited, like the original panel: send
+            // explicit null so the backend clears any previous limit.
+            speed_limit: (() => {
+              const v = Number.parseInt(editSpeedLimit, 10);
+              return Number.isFinite(v) && v > 0 ? v : null;
+            })(),
+            device_limit: (() => {
+              const v = Number.parseInt(editDeviceLimit, 10);
+              return Number.isFinite(v) && v > 0 ? v : null;
+            })(),
             remarks: editRemarks.trim() || null,
             banned: editBanned,
             is_admin: editIsAdmin,
@@ -670,7 +703,21 @@ export function UsersPage() {
         header: t('users.k105'),
         cell: ({ row }) => (
           <div>
-            <span className="text-xs font-semibold">{row.original.online_count}</span>
+            <span
+              className={`text-xs font-semibold${
+                row.original.device_limit != null &&
+                row.original.device_limit > 0 &&
+                row.original.online_count > row.original.device_limit
+                  ? ' text-danger'
+                  : ''
+              }`}
+            >
+              {row.original.online_count}
+              {' / '}
+              {row.original.device_limit != null && row.original.device_limit > 0
+                ? row.original.device_limit
+                : t('users.k118')}
+            </span>
             <div className="text-xs text-secondary">
               {row.original.online_count > 0
                 ? t('users.k113')
@@ -1102,6 +1149,35 @@ export function UsersPage() {
                       value={editExpireDate}
                       onChange={(e) => setEditExpireDate(e.target.value)}
                     />
+                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                      {EXPIRY_QUICK_DAYS.map((days) => (
+                        <Button
+                          key={days}
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className="h-7 px-2 text-xs tabular-nums"
+                          title={t('users.k160')}
+                          onClick={() =>
+                            setEditExpireDate((cur) => addExpiryDays(cur, days))
+                          }
+                        >
+                          {t('users.k159', { v0: days })}
+                        </Button>
+                      ))}
+                      <Button
+                        type="button"
+                        variant={editExpireDate ? 'outline' : 'secondary'}
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={() => setEditExpireDate('')}
+                      >
+                        {t('users.k035')}
+                      </Button>
+                    </div>
+                    <p className="text-[11px] leading-snug text-secondary">
+                      {t('users.k160')}
+                    </p>
                   </div>
 
                   <div className="space-y-1.5">
@@ -1182,17 +1258,43 @@ export function UsersPage() {
 
                   <div className="grid grid-cols-2 gap-2">
                     <div className="space-y-1.5">
-                      <Label>{t('users.k064')}</Label>
+                      <div className="flex items-center justify-between">
+                        <Label>{t('users.k064')}</Label>
+                        {editSpeedLimit ? (
+                          <button
+                            type="button"
+                            className="text-xs text-primary hover:underline"
+                            onClick={() => setEditSpeedLimit('')}
+                          >
+                            {t('users.k118')}
+                          </button>
+                        ) : null}
+                      </div>
                       <Input
                         type="number"
+                        min="0"
+                        placeholder={t('users.k118')}
                         value={editSpeedLimit}
                         onChange={(e) => setEditSpeedLimit(e.target.value)}
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <Label>{t('users.k065')}</Label>
+                      <div className="flex items-center justify-between">
+                        <Label>{t('users.k065')}</Label>
+                        {editDeviceLimit ? (
+                          <button
+                            type="button"
+                            className="text-xs text-primary hover:underline"
+                            onClick={() => setEditDeviceLimit('')}
+                          >
+                            {t('users.k118')}
+                          </button>
+                        ) : null}
+                      </div>
                       <Input
                         type="number"
+                        min="0"
+                        placeholder={t('users.k118')}
                         value={editDeviceLimit}
                         onChange={(e) => setEditDeviceLimit(e.target.value)}
                       />
