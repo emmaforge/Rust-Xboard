@@ -1,6 +1,21 @@
+import {
+  closestCenter,
+  DndContext,
+  type DragEndEvent,
+  PointerSensor,
+  useSensor,
+  useSensors,
+} from '@dnd-kit/core';
+import {
+  arrayMove,
+  SortableContext,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Edit3, Plus, Trash2 } from 'lucide-react';
-import { type FormEvent, useState } from 'react';
+import { Edit3, GripVertical, Plus, Trash2 } from 'lucide-react';
+import { type FormEvent, useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -51,9 +66,110 @@ function parseKnowledgeSingle(raw: unknown): AdminKnowledgeItem | null {
   return null;
 }
 
+function DragHandle({ attributes, listeners }: ReturnType<typeof useSortable>) {
+  return (
+    <button
+      type="button"
+      className="text-muted hover:text-foreground cursor-grab active:cursor-grabbing touch-none"
+      {...attributes}
+      {...listeners}
+    >
+      <GripVertical className="h-4 w-4" />
+    </button>
+  );
+}
+
+function SortableNoticeRow({
+  item,
+  onToggle,
+  onEdit,
+  onDelete,
+}: {
+  item: Schemas['AdminNoticeDto'];
+  onToggle: (id: number) => void;
+  onEdit: (item: Schemas['AdminNoticeDto']) => void;
+  onDelete: (id: number) => void;
+}) {
+  const sortable = useSortable({ id: item.id });
+  const { setNodeRef, transform, transition, isDragging } = sortable;
+  return (
+    <tr
+      ref={setNodeRef}
+      style={{ transform: CSS.Transform.toString(transform), transition }}
+      className={`hover:bg-subtle/35 ${isDragging ? 'bg-subtle opacity-80' : ''}`}
+    >
+      <td className="px-3 py-3 w-10"><DragHandle {...sortable} /></td>
+      <td className="px-4 py-3 font-mono text-xs text-secondary">#{item.id}</td>
+      <td className="px-4 py-3 font-medium text-foreground">{item.title}</td>
+      <td className="px-4 py-3 text-xs text-secondary">{item.tags.join(', ') || '—'}</td>
+      <td className="px-4 py-3">
+        <Switch checked={item.show} onCheckedChange={() => onToggle(item.id)} />
+      </td>
+      <td className="px-4 py-3 text-xs text-secondary">{formatDateTime(item.updated_at)}</td>
+      <td className="px-4 py-3 text-right">
+        <div className="inline-flex items-center gap-1">
+          <Button type="button" variant="ghost" size="icon" onClick={() => onEdit(item)}>
+            <Edit3 className="h-3.5 w-3.5" />
+          </Button>
+          <Button type="button" variant="ghost" size="icon" onClick={() => onDelete(item.id)}>
+            <Trash2 className="h-3.5 w-3.5 text-danger" />
+          </Button>
+        </div>
+      </td>
+    </tr>
+  );
+}
+
+function SortableDocRow({
+  item,
+  onToggle,
+  onEdit,
+  onDelete,
+}: {
+  item: AdminKnowledgeItem;
+  onToggle: (id: number) => void;
+  onEdit: (item: AdminKnowledgeItem) => void;
+  onDelete: (id: number) => void;
+}) {
+  const sortable = useSortable({ id: item.id });
+  const { setNodeRef, transform, transition, isDragging } = sortable;
+  return (
+    <tr
+      ref={setNodeRef}
+      style={{ transform: CSS.Transform.toString(transform), transition }}
+      className={`hover:bg-subtle/35 ${isDragging ? 'bg-subtle opacity-80' : ''}`}
+    >
+      <td className="px-3 py-3 w-10"><DragHandle {...sortable} /></td>
+      <td className="px-4 py-3 font-mono text-xs text-secondary">#{item.id}</td>
+      <td className="px-4 py-3">
+        <span className="rounded bg-subtle px-2 py-0.5 text-xs font-mono">{item.language}</span>
+      </td>
+      <td className="px-4 py-3 text-xs text-secondary">{item.category}</td>
+      <td className="px-4 py-3 font-medium text-foreground">{item.title}</td>
+      <td className="px-4 py-3">
+        <Switch checked={item.show} onCheckedChange={() => onToggle(item.id)} />
+      </td>
+      <td className="px-4 py-3 text-xs text-secondary">{formatDateTime(item.updated_at)}</td>
+      <td className="px-4 py-3 text-right">
+        <div className="inline-flex items-center gap-1">
+          <Button type="button" variant="ghost" size="icon" onClick={() => onEdit(item)}>
+            <Edit3 className="h-3.5 w-3.5" />
+          </Button>
+          <Button type="button" variant="ghost" size="icon" onClick={() => onDelete(item.id)}>
+            <Trash2 className="h-3.5 w-3.5 text-danger" />
+          </Button>
+        </div>
+      </td>
+    </tr>
+  );
+}
+
 export function ContentPage() {
   const toast = useToast();
   const queryClient = useQueryClient();
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
+  const [notices, setNotices] = useState<Schemas['AdminNoticeDto'][]>([]);
+  const [docs, setDocs] = useState<AdminKnowledgeItem[]>([]);
 
   // Notice Editor state
   const [noticeOpen, setNoticeOpen] = useState(false);
@@ -94,6 +210,14 @@ export function ContentPage() {
       return parseKnowledgeList(raw);
     },
   });
+
+  useEffect(() => {
+    if (noticesQuery.data) setNotices(noticesQuery.data);
+  }, [noticesQuery.data]);
+
+  useEffect(() => {
+    if (docsQuery.data) setDocs(docsQuery.data);
+  }, [docsQuery.data]);
 
   const openNoticeEditor = (item: Schemas['AdminNoticeDto'] | null) => {
     setEditingNotice(item);
@@ -238,6 +362,64 @@ export function ContentPage() {
     },
   });
 
+  const sortNoticeMutation = useMutation({
+    mutationFn: async (ids: number[]) =>
+      unwrapEnvelope(
+        await apiClient.POST('/api/v2/{secure_path}/notice/sort', {
+          params: { path: adminPathParams() },
+          body: { ids },
+        }),
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'notices'] });
+      toast.success(t('content.k040'));
+    },
+    onError: (err) => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'notices'] });
+      toast.error(err instanceof ApiRequestError ? err.message : t('nodeGroups.k003'));
+    },
+  });
+
+  const sortDocMutation = useMutation({
+    mutationFn: async (ids: number[]) =>
+      unwrapEnvelope(
+        await apiClient.POST('/api/v2/{secure_path}/knowledge/sort', {
+          params: { path: adminPathParams() },
+          body: { ids },
+        }),
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'knowledge'] });
+      toast.success(t('content.k040'));
+    },
+    onError: (err) => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'knowledge'] });
+      toast.error(err instanceof ApiRequestError ? err.message : t('nodeGroups.k003'));
+    },
+  });
+
+  const handleNoticeDragEnd = (e: DragEndEvent) => {
+    const { active, over } = e;
+    if (!over || active.id === over.id) return;
+    const oldIdx = notices.findIndex((i) => i.id === active.id);
+    const newIdx = notices.findIndex((i) => i.id === over.id);
+    if (oldIdx < 0 || newIdx < 0) return;
+    const next = arrayMove(notices, oldIdx, newIdx);
+    setNotices(next);
+    sortNoticeMutation.mutate(next.map((i) => i.id));
+  };
+
+  const handleDocDragEnd = (e: DragEndEvent) => {
+    const { active, over } = e;
+    if (!over || active.id === over.id) return;
+    const oldIdx = docs.findIndex((i) => i.id === active.id);
+    const newIdx = docs.findIndex((i) => i.id === over.id);
+    if (oldIdx < 0 || newIdx < 0) return;
+    const next = arrayMove(docs, oldIdx, newIdx);
+    setDocs(next);
+    sortDocMutation.mutate(next.map((i) => i.id));
+  };
+
   const handleNoticeSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!nTitle.trim()) return;
@@ -275,9 +457,11 @@ export function ContentPage() {
           </div>
 
           <div className="overflow-hidden rounded-xl border border-border bg-surface">
+            <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleNoticeDragEnd}>
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary">
+                  <th className="px-3 py-3 w-10" />
                   <th className="px-4 py-3">ID</th>
                   <th className="px-4 py-3">{t('content.k010')}</th>
                   <th className="px-4 py-3">{t('content.k011')}</th>
@@ -287,52 +471,28 @@ export function ContentPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border tabular-nums">
-                {(noticesQuery.data ?? []).length === 0 ? (
+                {notices.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-10 text-center text-secondary">
+                    <td colSpan={7} className="px-4 py-10 text-center text-secondary">
                       {t('content.k038')}
                     </td>
                   </tr>
                 ) : (
-                  (noticesQuery.data ?? []).map((n) => (
-                    <tr key={n.id} className="hover:bg-subtle/35">
-                      <td className="px-4 py-3 font-mono text-xs text-secondary">#{n.id}</td>
-                      <td className="px-4 py-3 font-medium text-foreground">{n.title}</td>
-                      <td className="px-4 py-3 text-xs text-secondary">{n.tags.join(', ') || '—'}</td>
-                      <td className="px-4 py-3">
-                        <Switch
-                          checked={n.show}
-                          onCheckedChange={() => toggleNoticeMutation.mutate(n.id)}
-                        />
-                      </td>
-                      <td className="px-4 py-3 text-xs text-secondary">
-                        {formatDateTime(n.updated_at)}
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => openNoticeEditor(n)}
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => dropNoticeMutation.mutate(n.id)}
-                          >
-                            <Trash2 className="h-3.5 w-3.5 text-danger" />
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
+                  <SortableContext items={notices.map((n) => n.id)} strategy={verticalListSortingStrategy}>
+                    {notices.map((n) => (
+                      <SortableNoticeRow
+                        key={n.id}
+                        item={n}
+                        onToggle={(id) => toggleNoticeMutation.mutate(id)}
+                        onEdit={openNoticeEditor}
+                        onDelete={(id) => dropNoticeMutation.mutate(id)}
+                      />
+                    ))}
+                  </SortableContext>
                 )}
               </tbody>
             </table>
+            </DndContext>
           </div>
         </TabsContent>
 
@@ -346,9 +506,11 @@ export function ContentPage() {
           </div>
 
           <div className="overflow-hidden rounded-xl border border-border bg-surface">
+            <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDocDragEnd}>
             <table className="w-full text-left text-sm">
               <thead>
                 <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary">
+                  <th className="px-3 py-3 w-10" />
                   <th className="px-4 py-3">ID</th>
                   <th className="px-4 py-3">{t('content.k013')}</th>
                   <th className="px-4 py-3">{t('content.k014')}</th>
@@ -359,57 +521,28 @@ export function ContentPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border tabular-nums">
-                {(docsQuery.data ?? []).length === 0 ? (
+                {docs.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="px-4 py-10 text-center text-secondary">
+                    <td colSpan={8} className="px-4 py-10 text-center text-secondary">
                       {t('content.k037')}
                     </td>
                   </tr>
                 ) : (
-                  (docsQuery.data ?? []).map((doc) => (
-                    <tr key={doc.id} className="hover:bg-subtle/35">
-                      <td className="px-4 py-3 font-mono text-xs text-secondary">#{doc.id}</td>
-                      <td className="px-4 py-3">
-                        <span className="rounded bg-subtle px-2 py-0.5 text-xs font-mono">
-                          {doc.language}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-xs text-secondary">{doc.category}</td>
-                      <td className="px-4 py-3 font-medium text-foreground">{doc.title}</td>
-                      <td className="px-4 py-3">
-                        <Switch
-                          checked={doc.show}
-                          onCheckedChange={() => toggleDocMutation.mutate(doc.id)}
-                        />
-                      </td>
-                      <td className="px-4 py-3 text-xs text-secondary">
-                        {formatDateTime(doc.updated_at)}
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-1">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => void openDocEditor(doc)}
-                          >
-                            <Edit3 className="h-3.5 w-3.5" />
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon"
-                            onClick={() => dropDocMutation.mutate(doc.id)}
-                          >
-                            <Trash2 className="h-3.5 w-3.5 text-danger" />
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))
+                  <SortableContext items={docs.map((d) => d.id)} strategy={verticalListSortingStrategy}>
+                    {docs.map((doc) => (
+                      <SortableDocRow
+                        key={doc.id}
+                        item={doc}
+                        onToggle={(id) => toggleDocMutation.mutate(id)}
+                        onEdit={(item) => void openDocEditor(item)}
+                        onDelete={(id) => dropDocMutation.mutate(id)}
+                      />
+                    ))}
+                  </SortableContext>
                 )}
               </tbody>
             </table>
+            </DndContext>
           </div>
         </TabsContent>
       </Tabs>

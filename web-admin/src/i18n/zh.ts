@@ -52,6 +52,7 @@ export const zh = {
   "content.k036": "保存公告",
   "content.k037": "暂无知识库文章",
   "content.k038": "暂无公告",
+  "content.k040": "排序已保存",
   "content.k039": "内置实时 GFM Markdown 双栏分屏预览，支持多语言教程分类与首页弹窗公告发布。",
   "dashboard.k001": "未知用户",
   "dashboard.k002": "今日",

@@ -348,6 +348,7 @@ export const en: Record<string, string> = {
   'content.k036': 'Save Announcement',
   'content.k037': 'No knowledge base articles yet',
   'content.k038': 'No announcements yet',
+  'content.k040': 'Sort order saved',
   'content.k039': 'Built-in live GFM Markdown dual-pane preview with multilingual tutorial categories and homepage popup announcement publishing.',
 
   'dataTable.k002': 'Total',
