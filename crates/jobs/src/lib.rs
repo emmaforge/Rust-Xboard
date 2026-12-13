@@ -2251,6 +2251,7 @@ mod tests {
         let frame: Value = serde_json::from_str(&rx.try_recv().expect("ws delta")).unwrap();
         assert_eq!(frame["event"], "sync.user.delta");
         assert_eq!(frame["data"]["action"], "remove");
+        assert_eq!(frame["data"]["node_id"], 77);
         assert_eq!(frame["data"]["users"][0]["id"], 909);
     }
 

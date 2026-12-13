@@ -915,21 +915,27 @@ impl ScheduledTasks {
                         .iter()
                         .map(|u| json!({ "id": u.id, "uuid": u.uuid.to_string() }))
                         .collect();
-                    let delta = json!({
-                        "action": "remove",
-                        "users": payload_users,
-                    });
                     let mut sent_any = false;
                     // `server_ids` is moved by the loop below; remember
                     // whether there was any node to notify (AJ-L2).
                     let no_servers = server_ids.is_empty();
                     for server_id in server_ids {
+                        // `node_id` tagged per target: the registry
+                        // only injects it for machine-multiplexed
+                        // sockets, and some nodes ignore delta
+                        // frames without it (see
+                        // `push_user_delta` in xboard-core).
+                        let delta = json!({
+                            "action": "remove",
+                            "node_id": server_id,
+                            "users": payload_users,
+                        });
                         if self
                             .node_registry
                             .send_or_enqueue_node_event(
                                 server_id,
                                 "sync.user.delta",
-                                delta.clone(),
+                                delta,
                             )
                             .await
                         {

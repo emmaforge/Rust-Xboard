@@ -39,13 +39,14 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// job / node user pull).
 pub const FAST_CUTOFF_ENABLE_KEY: &str = "fast_cutoff_enable";
 
-/// Remaining-quota percentage below which a user is flagged
+/// Remaining-quota percentage at or below which a user is flagged
 /// `near_quota` in node user sync so nodes can shorten their traffic
 /// reporting interval before the quota is exhausted.
 pub const NEAR_QUOTA_THRESHOLD_PERCENT: i128 = 5;
 
-/// Whether an available user's remaining quota is below
-/// [`NEAR_QUOTA_THRESHOLD_PERCENT`]% of `transfer_enable`.
+/// Whether an available user's remaining quota is at or below
+/// [`NEAR_QUOTA_THRESHOLD_PERCENT`]% of `transfer_enable` (exactly
+/// 5% remaining counts as near).
 /// Users with no quota (`transfer_enable <= 0`) or already at/over
 /// quota are not "near" — they are cutoff, not available. `i128`
 /// arithmetic keeps the percentage comparison exact at i64 extremes.
@@ -56,7 +57,7 @@ pub fn is_near_quota(u: i64, d: i64, transfer_enable: i64) -> bool {
     let used = i128::from(u) + i128::from(d);
     let total = i128::from(transfer_enable);
     let remaining = total - used;
-    remaining > 0 && remaining * 100 < total * NEAR_QUOTA_THRESHOLD_PERCENT
+    remaining > 0 && remaining * 100 <= total * NEAR_QUOTA_THRESHOLD_PERCENT
 }
 
 /// Whether a user must no longer be served by nodes — the exact
@@ -89,7 +90,7 @@ pub struct NodeAvailableUser {
     pub uuid: Uuid,
     pub speed_limit: Option<i32>,
     pub device_limit: Option<i32>,
-    /// Fast-cutoff hint: remaining quota below
+    /// Fast-cutoff hint: remaining quota at or below
     /// [`NEAR_QUOTA_THRESHOLD_PERCENT`]% — nodes may shorten their
     /// reporting interval for this user. Omitted from the wire when
     /// `false` (including whenever `fast_cutoff_enable` is off), so
@@ -104,6 +105,20 @@ pub struct NodeAvailableUser {
 /// nodes serve them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CutoffUser {
+    pub id: i64,
+    pub uuid: Uuid,
+    pub group_id: i64,
+}
+
+/// An available user whose remaining quota is at or below
+/// [`NEAR_QUOTA_THRESHOLD_PERCENT`]% (see [`is_near_quota`]), with
+/// the permission group whose nodes serve them. After a traffic
+/// report the panel proactively pushes a `sync.user.delta`
+/// `refresh` for these users so nodes re-pull user sync (and pick
+/// up the `near_quota` hint) immediately instead of at their next
+/// periodic pull.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NearQuotaUser {
     pub id: i64,
     pub uuid: Uuid,
     pub group_id: i64,
@@ -976,6 +991,43 @@ pub trait ServerNodeStore: Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    /// Near-quota refresh: of `user_ids`, those belonging to
+    /// `group_ids` who are still available (not cutoff) but whose
+    /// remaining quota is at or below
+    /// [`NEAR_QUOTA_THRESHOLD_PERCENT`]% (see [`is_near_quota`]).
+    /// Fail-closed: empty `group_ids` or `user_ids` returns empty.
+    /// The default filters `fetch_available_users` per group (the
+    /// store-level `near_quota` hint is always computed; only the
+    /// service layer strips it when `fast_cutoff_enable` is off);
+    /// production overrides it with a targeted SQL query.
+    fn find_near_quota_users(
+        &self,
+        user_ids: &[i64],
+        group_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<NearQuotaUser>>> {
+        let uids: std::collections::HashSet<i64> = user_ids.iter().copied().collect();
+        let gids = group_ids.to_vec();
+        Box::pin(async move {
+            if uids.is_empty() || gids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+            let mut out = Vec::new();
+            for gid in gids {
+                for user in self.fetch_available_users(&[gid]).await? {
+                    if user.near_quota && uids.contains(&user.id) && seen.insert(user.id) {
+                        out.push(NearQuotaUser {
+                            id: user.id,
+                            uuid: user.uuid,
+                            group_id: gid,
+                        });
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// Enabled server IDs serving each of `group_ids`, as
     /// `(server_id, group_id)` pairs (a server serving several of
     /// the groups appears once per group). Mirrors the periodic
@@ -1452,6 +1504,52 @@ impl ServerNodeStore for PgRedisServerNodeStore {
         })
     }
 
+    fn find_near_quota_users(
+        &self,
+        user_ids: &[i64],
+        group_ids: &[i64],
+    ) -> BoxFuture<'_, AppResult<Vec<NearQuotaUser>>> {
+        let uids = user_ids.to_vec();
+        let gids = group_ids.to_vec();
+        Box::pin(async move {
+            if uids.is_empty() || gids.is_empty() {
+                return Ok(Vec::new());
+            }
+            // The `fetch_available_users` availability predicate
+            // (inverse of `find_cutoff_users`), scoped to the
+            // reporting node's permission groups, plus the
+            // near-quota condition mirroring `is_near_quota`:
+            // remaining > 0 (the `< transfer_enable` clause) and
+            // remaining * 100 <= transfer_enable * threshold
+            // (exactly 5% remaining counts). `numeric` arithmetic
+            // keeps the comparison exact at i64 extremes.
+            let rows: Vec<(i64, Uuid, i64)> = sqlx::query_as(
+                r#"
+                SELECT id, uuid, group_id
+                FROM v2_user
+                WHERE id = ANY($1)
+                  AND group_id = ANY($2)
+                  AND banned = FALSE
+                  AND transfer_enable > 0
+                  AND (u::numeric + d::numeric) < transfer_enable::numeric
+                  AND (expired_at IS NULL OR expired_at >= NOW())
+                  AND (transfer_enable::numeric - (u::numeric + d::numeric)) * 100
+                      <= transfer_enable::numeric * $3::numeric
+                ORDER BY id ASC
+                "#,
+            )
+            .bind(&uids)
+            .bind(&gids)
+            .bind(NEAR_QUOTA_THRESHOLD_PERCENT as i64)
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows
+                .into_iter()
+                .map(|(id, uuid, group_id)| NearQuotaUser { id, uuid, group_id })
+                .collect())
+        })
+    }
+
     fn list_server_ids_for_groups(
         &self,
         group_ids: &[i64],
@@ -1834,6 +1932,34 @@ pub async fn push_user_removal_delta(
     server_ids: &[i64],
     users: &[CutoffUser],
 ) -> bool {
+    let pairs: Vec<(i64, Uuid)> = users.iter().map(|u| (u.id, u.uuid)).collect();
+    push_user_delta(registry, server_ids, &pairs, "remove").await
+}
+
+/// Pushes `sync.user.delta` `refresh` frames for near-quota `users`
+/// to every node in `server_ids`, prompting nodes to re-pull user
+/// sync immediately (picking up the `near_quota` hint and shortening
+/// their reporting interval) instead of waiting for the next
+/// periodic pull. Nodes that do not know the `refresh` action fall
+/// back to a full user reconcile/pull, so this is safe for legacy
+/// nodes. Returns whether at least one node accepted a frame.
+async fn push_user_refresh_delta(
+    registry: &NodeRegistry,
+    server_ids: &[i64],
+    users: &[NearQuotaUser],
+) -> bool {
+    let pairs: Vec<(i64, Uuid)> = users.iter().map(|u| (u.id, u.uuid)).collect();
+    push_user_delta(registry, server_ids, &pairs, "refresh").await
+}
+
+/// Shared `sync.user.delta` fan-out for [`push_user_removal_delta`]
+/// and [`push_user_refresh_delta`].
+async fn push_user_delta(
+    registry: &NodeRegistry,
+    server_ids: &[i64],
+    users: &[(i64, Uuid)],
+    action: &str,
+) -> bool {
     // Bounded-concurrency fan-out: cross-instance delivery is one
     // PG outbox INSERT per node, and this runs on the traffic-report
     // path, so sequential sends to many nodes would delay the
@@ -1844,17 +1970,30 @@ pub async fn push_user_removal_delta(
         .map(|chunk| {
             let payload_users: Vec<Value> = chunk
                 .iter()
-                .map(|u| json!({ "id": u.id, "uuid": u.uuid.to_string() }))
+                .map(|(id, uuid)| json!({ "id": id, "uuid": uuid.to_string() }))
                 .collect();
             json!({
-                "action": "remove",
+                "action": action,
                 "users": payload_users,
             })
         })
         .collect();
+    // Tag each frame with its target `node_id`: the registry only
+    // injects it for machine-multiplexed sockets, and some nodes
+    // (RsNode) ignore `sync.user.delta` frames without it even on a
+    // dedicated connection. Additive for nodes that key off the
+    // connection instead (xbnode parses it optionally).
     let sends: Vec<(i64, Value)> = frames
         .iter()
-        .flat_map(|delta| server_ids.iter().map(move |&sid| (sid, delta.clone())))
+        .flat_map(|delta| {
+            server_ids.iter().map(move |&sid| {
+                let mut delta = delta.clone();
+                if let Value::Object(ref mut map) = delta {
+                    map.insert("node_id".to_string(), json!(sid));
+                }
+                (sid, delta)
+            })
+        })
         .collect();
     stream::iter(sends)
         .map(|(server_id, delta)| async move {
@@ -1885,6 +2024,13 @@ pub struct ServerNodeService {
     /// (per-user dedupe against push storms from staggered node
     /// reports; see [`FAST_CUTOFF_DEDUPE_TTL_SECS`]).
     cutoff_push_dedupe: Cache<i64, ()>,
+    /// Users already sent a near-quota `refresh` push recently.
+    /// Separate from `cutoff_push_dedupe`: a refresh must not
+    /// suppress the later removal push when the user exhausts
+    /// quota, and vice versa. The 60s window also bounds refresh
+    /// pushes from the shortened (10s) reporting interval a
+    /// near-quota user triggers.
+    near_quota_push_dedupe: Cache<i64, ()>,
 }
 
 impl ServerNodeService {
@@ -1920,6 +2066,10 @@ impl ServerNodeService {
             .max_capacity(100_000)
             .time_to_live(Duration::from_secs(FAST_CUTOFF_DEDUPE_TTL_SECS))
             .build();
+        let near_quota_push_dedupe = Cache::builder()
+            .max_capacity(100_000)
+            .time_to_live(Duration::from_secs(FAST_CUTOFF_DEDUPE_TTL_SECS))
+            .build();
         Self {
             settings,
             devices,
@@ -1930,6 +2080,7 @@ impl ServerNodeService {
             touch_debounce_cache,
             device_sync_coalescer: Arc::new(DeviceSyncCoalescer::default()),
             cutoff_push_dedupe,
+            near_quota_push_dedupe,
         }
     }
 
@@ -2138,14 +2289,23 @@ impl ServerNodeService {
     /// quota / expired / banned, to every enabled node serving their
     /// permission group (local WS or PG outbox via
     /// `send_or_enqueue_node_event`), instead of waiting for the
-    /// periodic `check:traffic-exceeded` job.
+    /// periodic `check:traffic-exceeded` job. Reported users who are
+    /// still available but now near quota (remaining at or below
+    /// [`NEAR_QUOTA_THRESHOLD_PERCENT`]%) get a `refresh` delta
+    /// instead, so nodes re-pull user sync and pick up the
+    /// `near_quota` hint (shortening their reporting interval)
+    /// immediately rather than at the next periodic pull — without
+    /// this, a report that crosses the threshold only takes effect
+    /// up to one pull interval later.
     ///
     /// Best-effort by contract: never returns an error and never
     /// touches billing or the `v2_traffic_pending_check` queue, so a
     /// push failure cannot break report handling and the periodic
-    /// job remains the fallback (it re-pushes and acks). Per-user
-    /// dedupe ([`FAST_CUTOFF_DEDUPE_TTL_SECS`]) bounds push storms
-    /// from staggered reports across nodes; a user is only marked
+    /// job / periodic pull remain the fallback. The cutoff and
+    /// near-quota checks are independent: one failing does not skip
+    /// the other. Per-user dedupe ([`FAST_CUTOFF_DEDUPE_TTL_SECS`],
+    /// separate caches per action) bounds push storms from
+    /// staggered reports across nodes; a user is only marked
     /// deduped once at least one node accepted the frame (or no
     /// node serves their group), so total send failure retries on
     /// the next report.
@@ -2165,38 +2325,66 @@ impl ServerNodeService {
             Ok(users) => users,
             Err(err) => {
                 tracing::warn!(node_id = node.id, error = %err, "Fast-cutoff user check failed; periodic job remains fallback");
-                return;
+                Vec::new()
             }
         };
-        if cutoff.is_empty() {
-            return;
-        }
+        let near_quota = match self
+            .store
+            .find_near_quota_users(reported_uids, &node_groups)
+            .await
+        {
+            Ok(users) => users,
+            Err(err) => {
+                tracing::warn!(node_id = node.id, error = %err, "Near-quota user check failed; periodic pull remains fallback");
+                Vec::new()
+            }
+        };
 
-        // Dedupe against pushes already sent for these users.
-        let mut fresh: Vec<CutoffUser> = Vec::with_capacity(cutoff.len());
+        // Dedupe against pushes already sent for these users. A
+        // user is never both cutoff and near-quota (the predicates
+        // are disjoint), so the two lists cannot overlap.
+        let mut fresh_cutoff: Vec<CutoffUser> = Vec::with_capacity(cutoff.len());
         for user in cutoff {
             if self.cutoff_push_dedupe.get(&user.id).await.is_none() {
-                fresh.push(user);
+                fresh_cutoff.push(user);
             }
         }
-        if fresh.is_empty() {
+        let mut fresh_near: Vec<NearQuotaUser> = Vec::with_capacity(near_quota.len());
+        for user in near_quota {
+            if self.near_quota_push_dedupe.get(&user.id).await.is_none() {
+                fresh_near.push(user);
+            }
+        }
+        if fresh_cutoff.is_empty() && fresh_near.is_empty() {
             return;
         }
 
-        // HTTP-pull nodes must see the removal on their next pull:
-        // invalidate the serialized user snapshots (epoch + cache),
-        // exactly like the periodic job's epoch bump.
+        // Nodes re-pulling after the delta (and HTTP-pull nodes on
+        // their next pull) must see the removal / new `near_quota`
+        // hint: invalidate the serialized user snapshots (epoch +
+        // cache) before pushing, exactly like the periodic job's
+        // epoch bump.
         self.invalidate_group_users_cache();
 
-        let mut by_group: BTreeMap<i64, Vec<CutoffUser>> = BTreeMap::new();
-        for user in fresh {
-            by_group.entry(user.group_id).or_default().push(user);
+        let mut cutoff_by_group: BTreeMap<i64, Vec<CutoffUser>> = BTreeMap::new();
+        for user in fresh_cutoff {
+            cutoff_by_group.entry(user.group_id).or_default().push(user);
         }
-        let group_ids: Vec<i64> = by_group.keys().copied().collect();
+        let mut near_by_group: BTreeMap<i64, Vec<NearQuotaUser>> = BTreeMap::new();
+        for user in fresh_near {
+            near_by_group.entry(user.group_id).or_default().push(user);
+        }
+        let group_ids: Vec<i64> = cutoff_by_group
+            .keys()
+            .chain(near_by_group.keys())
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let server_groups = match self.store.list_server_ids_for_groups(&group_ids).await {
             Ok(pairs) => pairs,
             Err(err) => {
-                tracing::warn!(node_id = node.id, error = %err, "Fast-cutoff server lookup failed; periodic job remains fallback");
+                tracing::warn!(node_id = node.id, error = %err, "Fast-cutoff server lookup failed; periodic job/pull remains fallback");
                 return;
             }
         };
@@ -2208,15 +2396,25 @@ impl ServerNodeService {
                 .push(server_id);
         }
 
-        for (group_id, users) in by_group {
+        for group_id in group_ids {
             let server_ids = servers_by_group.get(&group_id).cloned().unwrap_or_default();
-            let delivered = push_user_removal_delta(&self.registry, &server_ids, &users).await;
-            // Mark deduped only when a node accepted the removal or
+            // Mark deduped only when a node accepted the frame or
             // there is no node to notify; on total send failure the
-            // next report (or the periodic job) retries.
-            if delivered || server_ids.is_empty() {
-                for user in &users {
-                    self.cutoff_push_dedupe.insert(user.id, ()).await;
+            // next report (or the periodic job/pull) retries.
+            if let Some(users) = cutoff_by_group.get(&group_id) {
+                let delivered = push_user_removal_delta(&self.registry, &server_ids, users).await;
+                if delivered || server_ids.is_empty() {
+                    for user in users {
+                        self.cutoff_push_dedupe.insert(user.id, ()).await;
+                    }
+                }
+            }
+            if let Some(users) = near_by_group.get(&group_id) {
+                let delivered = push_user_refresh_delta(&self.registry, &server_ids, users).await;
+                if delivered || server_ids.is_empty() {
+                    for user in users {
+                        self.near_quota_push_dedupe.insert(user.id, ()).await;
+                    }
                 }
             }
         }
@@ -2353,7 +2551,9 @@ impl ServerNodeService {
 
         // Fast cutoff (best-effort, toggle-gated): after billing has
         // committed, immediately push removal for reported users who
-        // are now over quota / expired / banned. Runs also for
+        // are now over quota / expired / banned, and a `refresh`
+        // delta for reported users now near quota so nodes pick up
+        // the hint without waiting for their next pull. Runs also for
         // zero-traffic and duplicate-batch reports — the check is
         // state-based and idempotent, and per-user dedupe bounds
         // repeat pushes; billing and `batch_id` dedup above are
@@ -3580,9 +3780,10 @@ mod tests {
 
     #[test]
     fn near_quota_threshold_boundaries() {
-        // 1000 total: remaining < 50 is near, exactly 50 (5%) is not.
+        // 1000 total: remaining <= 50 (5%, inclusive) is near.
         assert!(!is_near_quota(0, 0, 1000));
-        assert!(!is_near_quota(900, 50, 1000)); // remaining 50 = exactly 5%
+        assert!(!is_near_quota(900, 49, 1000)); // remaining 51 > 5%
+        assert!(is_near_quota(900, 50, 1000)); // remaining 50 = exactly 5%
         assert!(is_near_quota(900, 51, 1000)); // remaining 49 < 5%
         assert!(is_near_quota(999, 0, 1000)); // remaining 1
         // At/over quota is cutoff, not near.
@@ -3671,7 +3872,10 @@ mod tests {
     }
 
     /// Minimal node store: one node (id 1, group 1), user 42 whose
-    /// usage crosses quota on commit, user 43 near quota.
+    /// usage crosses quota on commit, user 43 near quota, user 44
+    /// at exactly 5% remaining. Does not override
+    /// `find_near_quota_users`, so the trait default (filtering
+    /// `fetch_available_users`) is exercised.
     struct FakeCutoffStore {
         usage: std::sync::Mutex<HashMap<i64, (i64, i64, i64)>>, // uid -> (u, d, quota)
         cutoff_queries: std::sync::atomic::AtomicUsize,
@@ -3808,6 +4012,7 @@ mod tests {
             usage: std::sync::Mutex::new(HashMap::from([
                 (42, (900, 0, 1000)),
                 (43, (960, 0, 1000)), // near quota (4% left)
+                (44, (950, 0, 1000)), // exactly 5% left (near, inclusive)
             ])),
             cutoff_queries: std::sync::atomic::AtomicUsize::new(0),
         });
@@ -3869,6 +4074,14 @@ mod tests {
             0,
             "no cutoff query with toggle off (legacy behavior)"
         );
+        // Near-quota user reporting with toggle off: no refresh push.
+        svc.process_traffic_typed(&node, [(43, 10, 0)], 1, Some("batch-2"))
+            .await
+            .unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "no near-quota refresh push with toggle off"
+        );
         // Near-quota hint stripped from user sync with toggle off.
         let users = svc.get_available_users(&node).await.unwrap();
         assert!(users.iter().all(|u| !u.near_quota));
@@ -3879,11 +4092,57 @@ mod tests {
         let (svc, _registry, _store, _rx) = make_cutoff_service(None);
         let node = make_sample_node("vless", json!({}));
         let users = svc.get_available_users(&node).await.unwrap();
-        let near: Vec<i64> = users
+        let mut near: Vec<i64> = users
             .iter()
             .filter(|u| u.near_quota)
             .map(|u| u.id)
             .collect();
-        assert_eq!(near, vec![43]);
+        near.sort_unstable();
+        // 43 (4% left) and 44 (exactly 5% left, inclusive).
+        assert_eq!(near, vec![43, 44]);
+    }
+
+    #[tokio::test]
+    async fn traffic_report_crossing_near_quota_pushes_refresh_and_dedupes() {
+        let (svc, _registry, _store, mut rx) = make_cutoff_service(None);
+        let node = make_sample_node("vless", json!({}));
+        // rate 1.5x: raw 40 -> charged 60; 900 + 60 = 960, 4% left.
+        // The crossing report itself must push a refresh so the
+        // node re-pulls and shortens its interval immediately,
+        // instead of waiting for its next periodic pull.
+        let applied = svc
+            .process_traffic_typed(&node, [(42, 40, 0)], 1, Some("batch-1"))
+            .await
+            .unwrap();
+        assert!(applied);
+        let frame = rx.try_recv().expect("refresh frame must be pushed");
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(frame["event"], "sync.user.delta");
+        assert_eq!(frame["data"]["action"], "refresh");
+        assert_eq!(frame["data"]["node_id"], 1);
+        assert_eq!(frame["data"]["users"][0]["id"], 42);
+
+        // Still near quota on the next report, but deduped within
+        // the window: no repeat refresh (the node is already on
+        // the shortened interval).
+        svc.process_traffic_typed(&node, [(42, 10, 0)], 1, Some("batch-2"))
+            .await
+            .unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "duplicate near-quota refresh must be deduped"
+        );
+
+        // Exactly 5% remaining also triggers a refresh, even on a
+        // zero-traffic report.
+        svc.process_traffic_typed(&node, [(44, 0, 0)], 1, Some("batch-3"))
+            .await
+            .unwrap();
+        let frame = rx
+            .try_recv()
+            .expect("refresh frame for exactly-5% user must be pushed");
+        let frame: Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(frame["data"]["action"], "refresh");
+        assert_eq!(frame["data"]["users"][0]["id"], 44);
     }
 }

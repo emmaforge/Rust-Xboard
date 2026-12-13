@@ -160,14 +160,20 @@ impl JobExecutorDeps {
                 users,
             } => {
                 self.node_registry.bump_users_cache_epoch();
-                let payload = json!({
-                    "action": action,
-                    "users": users,
-                });
                 for &node_id in node_ids {
+                    // `node_id` tagged per target: the registry
+                    // only injects it for machine-multiplexed
+                    // sockets, and some nodes ignore delta frames
+                    // without it (see `push_user_delta` in
+                    // xboard-core).
+                    let payload = json!({
+                        "action": action,
+                        "node_id": node_id,
+                        "users": users,
+                    });
                     let _ = self
                         .node_registry
-                        .send_or_enqueue_node_event(node_id, "sync.user.delta", payload.clone())
+                        .send_or_enqueue_node_event(node_id, "sync.user.delta", payload)
                         .await;
                 }
                 Ok(())
