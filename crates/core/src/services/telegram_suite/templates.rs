@@ -41,6 +41,7 @@
 use serde_json::{Value, json};
 
 use super::service::CST;
+use crate::security::frontend_page_url;
 
 /// Fixed emoji per meaning. Do not add ad-hoc emoji at call sites.
 pub mod emoji {
@@ -288,7 +289,7 @@ pub fn start_unbound(app_url: &str) -> (String, Option<Value>) {
     if !app_url.is_empty() {
         let _ = rows;
         let keyboard = json!({"inline_keyboard": [
-            [{"text": "注册新的账号", "url": format!("{}/register", app_url.trim_end_matches('/'))}],
+            [{"text": "注册新的账号", "url": frontend_page_url(app_url, "register", "register")}],
             [{"text": "绑定当前账号", "callback_data": "ts:self:bind"}],
         ]});
         return (text, Some(keyboard));

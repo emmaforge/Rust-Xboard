@@ -16,7 +16,7 @@ use crate::payments::{
     PaymentMethodDescriptor, PaymentPayResult, VerifiedNotify,
 };
 use crate::plugins::{PluginRegistry, is_enabled_or_default};
-use crate::security::validate_public_http_url;
+use crate::security::{frontend_page_url, origin_url, validate_public_http_url};
 use crate::settings::SettingService;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -114,7 +114,8 @@ pub fn build_notify_url(
         }
         return format!("{}{path}", domain.trim_end_matches('/'));
     }
-    format!("{}{path}", base_url.trim_end_matches('/'))
+    // Machine callback: origin only, never a frontend entry path.
+    format!("{}{path}", origin_url(base_url))
 }
 
 /// Storage abstraction for `v2_payment` queries.
@@ -432,7 +433,14 @@ impl PaymentService {
             &payment.payment,
             &payment.uuid,
         );
-        let return_url = format!("{}/orders/{trade_no}", app_url.trim_end_matches('/'));
+        // Human return link: hash route when app_url carries an
+        // entry path, native /orders/<trade_no> otherwise. Amount /
+        // signature handling is untouched (notify path only).
+        let return_url = frontend_page_url(
+            &app_url,
+            &format!("orders/{trade_no}"),
+            &format!("orders?trade_no={trade_no}"),
+        );
 
         let ctx = PaymentContext {
             trade_no: trade_no.to_string(),
@@ -494,5 +502,34 @@ impl PaymentService {
                 Ok(PaymentNotifyOutcome::Ignored { custom_result })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod notify_url_tests {
+    use super::build_notify_url;
+
+    #[test]
+    fn notify_url_never_carries_frontend_entry_path() {
+        // Fallback base is a path-bearing app_url: origin only.
+        assert_eq!(
+            build_notify_url("https://panel.example.com/app/", None, "alipay", "uuid-1"),
+            "https://panel.example.com/api/v1/guest/payment/notify/alipay/uuid-1"
+        );
+        // Dedicated notify domain wins and is origin-normalized.
+        assert_eq!(
+            build_notify_url(
+                "https://panel.example.com/app/",
+                Some("https://hook.example.com/"),
+                "alipay",
+                "uuid-1"
+            ),
+            "https://hook.example.com/api/v1/guest/payment/notify/alipay/uuid-1"
+        );
+        // Bare origin unchanged.
+        assert_eq!(
+            build_notify_url("https://panel.example.com", None, "epay", "uuid-2"),
+            "https://panel.example.com/api/v1/guest/payment/notify/epay/uuid-2"
+        );
     }
 }

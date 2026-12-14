@@ -176,8 +176,10 @@ pub async fn execute_subscribe(
                 // Original BurnService: an expired burn's old link 403s
                 // with "订阅链接已失效，请重新获取".
                 let mut res = (StatusCode::FORBIDDEN, "订阅链接已失效，请重新获取").into_response();
-                res.headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+                res.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
                 return Ok(res);
             }
             Ok(RiskPrecheckOutcome::Deny {
@@ -201,8 +203,10 @@ pub async fn execute_subscribe(
                 {
                     res.headers_mut().insert("retry-after", v);
                 }
-                res.headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+                res.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
                 return Ok(res);
             }
             Ok(RiskPrecheckOutcome::Allow { event_id, burn }) => {
@@ -219,8 +223,10 @@ pub async fn execute_subscribe(
                     "订阅服务暂时不可用，请稍后重试",
                 )
                     .into_response();
-                res.headers_mut()
-                    .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+                res.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
                 return Ok(res);
             }
         }
@@ -253,8 +259,10 @@ pub async fn execute_subscribe(
                             .await;
                     }
                     let mut res = (StatusCode::FORBIDDEN, String::new()).into_response();
-                    res.headers_mut()
-                        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+                    res.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                    );
                     return Ok(res);
                 }
             }
@@ -278,8 +286,10 @@ pub async fn execute_subscribe(
                         "订阅服务暂时不可用，请稍后重试",
                     )
                         .into_response();
-                    res.headers_mut()
-                        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+                    res.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                    );
                     return Ok(res);
                 }
             }
@@ -308,8 +318,10 @@ pub async fn execute_subscribe(
                     .await;
             }
             let mut res = (StatusCode::FORBIDDEN, String::new()).into_response();
-            res.headers_mut()
-                .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+            res.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
             return Ok(res);
         };
         let user_info = UserSubscriptionInfo {
@@ -360,8 +372,10 @@ pub async fn execute_subscribe(
                 .await;
         }
         let mut res = (StatusCode::FORBIDDEN, String::new()).into_response();
-        res.headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain; charset=utf-8"));
+        res.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
         return Ok(res);
     };
 

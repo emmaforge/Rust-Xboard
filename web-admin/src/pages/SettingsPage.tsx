@@ -164,24 +164,32 @@ export function SettingsPage() {
     setFormState((prev) => ({ ...prev, [key]: value }));
   };
 
-  // R3-L9: `app_url` is a bare site base URL — http(s) scheme + host,
-  // no path/query/fragment/credentials (empty = unset, allowed). The
-  // backend (`save_config`) enforces the same rule; this pre-check
-  // rejects the save in place with a prompt instead of round-tripping.
+  // `app_url`: bare origin, or origin + frontend entry path for a
+  // hash-routed SPA (e.g. https://panel.example.com/app/). The
+  // backend enforces the same allowlist; mirror it here so a bad
+  // value is rejected in place. Path segments are [A-Za-z0-9._~-]
+  // joined by single slashes — no //, .., backslash or % escapes.
   const isValidAppUrl = (raw: unknown) => {
     const s = typeof raw === 'string' ? raw.trim() : '';
     if (s === '') return true;
+    if (s.length > 2048 || /[\s\\]/.test(s) || s.includes('?') || s.includes('#')) {
+      return false;
+    }
     try {
       const u = new URL(s);
-      return (
-        (u.protocol === 'http:' || u.protocol === 'https:') &&
-        u.hostname !== '' &&
-        (u.pathname === '' || u.pathname === '/') &&
-        u.search === '' &&
-        u.hash === '' &&
-        u.username === '' &&
-        u.password === ''
-      );
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      if (u.hostname === '' || u.username !== '' || u.password !== '') return false;
+      if (u.search !== '' || u.hash !== '') return false;
+      const rawPath = s.slice(s.indexOf('://') + 3).replace(/^[^/]*/, '');
+      if (rawPath.length > 512) return false;
+      if (rawPath === '' || rawPath === '/') return true;
+      return rawPath
+        .replace(/^\/+|\/+$/g, '')
+        .split('/')
+        .every(
+          (seg) =>
+            seg !== '' && seg !== '.' && seg !== '..' && /^[A-Za-z0-9._~-]+$/.test(seg),
+        );
     } catch {
       return false;
     }
@@ -606,6 +614,7 @@ export function SettingsPage() {
                     {t('settings.k147')}
                   </p>
                 )}
+              <p className="text-xs text-muted-foreground">{t('settings.k186')}</p>
             </div>
             <div className="space-y-1.5 sm:col-span-2">
               <Label>{t('settings.k027')}</Label>
@@ -972,6 +981,70 @@ export function SettingsPage() {
             </div>
           </div>
 
+          {/* IP brute-force ban (ip_ban_*) */}
+          <div className="space-y-3 border-t border-border pt-4">
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold">{t('settings.k187')}</h3>
+              <p className="text-xs text-muted">{t('settings.k188')}</p>
+            </div>
+            <Switch
+              checked={asBool(formState.ip_ban_enable, false)}
+              onCheckedChange={(v) => setField('ip_ban_enable', v)}
+            />
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label>{t('settings.k189')}</Label>
+                <Input
+                  type="number"
+                  min={1}
+                  value={asStr(formState.ip_ban_probe_threshold, '30')}
+                  onChange={(e) => setField('ip_ban_probe_threshold', Number(e.target.value))}
+                />
+                <p className="text-xs text-muted">{t('settings.k190')}</p>
+              </div>
+              <div className="space-y-1.5">
+                <Label>{t('settings.k191')}</Label>
+                <Input
+                  type="number"
+                  min={1}
+                  value={asStr(formState.ip_ban_login_threshold, '20')}
+                  onChange={(e) => setField('ip_ban_login_threshold', Number(e.target.value))}
+                />
+                <p className="text-xs text-muted">{t('settings.k192')}</p>
+              </div>
+              <div className="space-y-1.5">
+                <Label>{t('settings.k193')}</Label>
+                <Input
+                  type="number"
+                  min={1}
+                  value={asStr(formState.ip_ban_window_minutes, '10')}
+                  onChange={(e) => setField('ip_ban_window_minutes', Number(e.target.value))}
+                />
+                <p className="text-xs text-muted">{t('settings.k194')}</p>
+              </div>
+              <div className="space-y-1.5">
+                <Label>{t('settings.k195')}</Label>
+                <Input
+                  type="number"
+                  min={1}
+                  value={asStr(formState.ip_ban_minutes, '60')}
+                  onChange={(e) => setField('ip_ban_minutes', Number(e.target.value))}
+                />
+                <p className="text-xs text-muted">{t('settings.k196')}</p>
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label>{t('settings.k197')}</Label>
+              <Textarea
+                rows={3}
+                placeholder={'203.0.113.7\n198.51.100.0/24'}
+                value={asStr(formState.ip_ban_whitelist)}
+                onChange={(e) => setField('ip_ban_whitelist', e.target.value)}
+              />
+              <p className="text-xs text-muted">{t('settings.k198')}</p>
+            </div>
+          </div>
+
           <TwoFactorSection />
 
           <div className="flex justify-end">
@@ -1002,6 +1075,12 @@ export function SettingsPage() {
                   'register_limit_by_ip_enable',
                   'register_limit_count',
                   'register_limit_expire',
+                  'ip_ban_enable',
+                  'ip_ban_probe_threshold',
+                  'ip_ban_login_threshold',
+                  'ip_ban_window_minutes',
+                  'ip_ban_minutes',
+                  'ip_ban_whitelist',
                 ])
               }
             >

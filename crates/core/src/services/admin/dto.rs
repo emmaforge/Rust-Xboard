@@ -2131,15 +2131,13 @@ mod tests {
     #[test]
     fn user_update_speed_device_limit_null_means_unlimited() {
         // Empty in the admin form sends explicit null = clear to unlimited.
-        let req: AdminUserUpdateRequest = serde_json::from_str(
-            r#"{"id": 1, "speed_limit": null, "device_limit": null}"#,
-        )
-        .unwrap();
+        let req: AdminUserUpdateRequest =
+            serde_json::from_str(r#"{"id": 1, "speed_limit": null, "device_limit": null}"#)
+                .unwrap();
         assert_eq!(req.speed_limit, Some(None));
         assert_eq!(req.device_limit, Some(None));
         let req: AdminUserUpdateRequest =
-            serde_json::from_str(r#"{"id": 1, "speed_limit": 1000, "device_limit": 99}"#)
-                .unwrap();
+            serde_json::from_str(r#"{"id": 1, "speed_limit": 1000, "device_limit": 99}"#).unwrap();
         assert_eq!(req.speed_limit, Some(Some(1000)));
         assert_eq!(req.device_limit, Some(Some(99)));
         // Absent = leave unchanged.

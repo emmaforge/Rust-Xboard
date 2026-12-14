@@ -32,6 +32,11 @@ export const en: Record<string, string> = {
   'shell.k022': 'Follow system',
   'shell.k023': 'Light mode',
   'shell.k024': 'Dark mode',
+  'shell.k025': 'Users & Plans',
+  'shell.k026': 'Finance & Orders',
+  'shell.k027': 'Operations Support',
+  'shell.k028': 'Security & Risk',
+  'shell.k029': 'System Management',
 
   'common.actions': 'Actions',
   'common.all': 'All',
@@ -1400,7 +1405,7 @@ export const en: Record<string, string> = {
   'settings.k147':
     'Without a site URL, checkout may fail (no payment callback URL can be built) unless users reach the panel over https through a trusted reverse proxy. Enter the publicly reachable site address, e.g. https://panel.example.com.',
   'settings.k148':
-    'Site URL format is invalid: enter a bare http(s) address with a host, e.g. https://panel.example.com (no path, query, or credentials).',
+    'Site URL format is invalid: enter an http(s) address, optionally with a frontend entry path (letters, digits and -._~ only), no query or credentials, e.g. https://panel.example.com/app/.',
   'settings.k149': 'Enable captcha for admin login',
   'settings.k150': 'Login page background (mobile)',
   'settings.k151': 'Follows user captcha',
@@ -1441,6 +1446,20 @@ export const en: Record<string, string> = {
   'settings.k185':
     'Dedicated domain for Telegram callbacks, e.g. https://hook.example.com; leave empty to use the site URL (app_url). Click "Register Webhook" after changing it.',
 
+  'settings.k186':
+    'May include a frontend entry path, e.g. https://panel.example.com/app/ (hash-routed theme). Human links (mail, payment return, register) carry the path; machine callbacks (payment notify, bot webhook, subscription) use only the origin.',
+  'settings.k187': 'IP brute-force ban',
+  'settings.k188': 'Temporarily blocks an IP from the whole panel after backend-path probing (guessing the admin secure path, scanning APIs) or email/password login failures reach the threshold. Payment notify, bot webhook and node APIs are unaffected. Off by default; whitelist your own IP before enabling so you do not lock yourself out (shared egress IPs can affect other users on the same address).',
+  'settings.k189': 'Probe threshold (hits)',
+  'settings.k190': 'Probes inside the window that trigger a ban. Default 30.',
+  'settings.k191': 'Login failure threshold (hits)',
+  'settings.k192': 'Email/password login failures inside the window that trigger a ban. Default 20. Works alongside the per-account password lock.',
+  'settings.k193': 'Counting window (minutes)',
+  'settings.k194': 'Counter window. Default 10 minutes.',
+  'settings.k195': 'Ban duration (minutes)',
+  'settings.k196': 'Lifts automatically when it expires. Default 60 minutes.',
+  'settings.k197': 'IP whitelist',
+  'settings.k198': 'One IP or CIDR per line or comma-separated, e.g. 203.0.113.7 or 198.51.100.0/24. Whitelisted and private IPs are never banned.',
   'subscribeGuard.k001': 'Banned and subscription reset',
   'subscribeGuard.k002': 'Subscription reset',
   'subscribeGuard.k003': 'Alert only (no action taken)',

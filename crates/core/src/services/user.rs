@@ -30,8 +30,8 @@ use crate::models::{
 };
 use crate::redis_pool::RuntimeRedisCache;
 use crate::security::{
-    ensure_safe_outbound_url, escape_like_pattern, reject_forbidden_peer_addr,
-    sanitize_relative_redirect,
+    ensure_safe_outbound_url, escape_like_pattern, frontend_page_url, origin_url,
+    reject_forbidden_peer_addr, sanitize_relative_redirect,
 };
 use crate::services::admin_ops::normalize_commission_levels;
 use crate::services::cache_keys;
@@ -474,9 +474,14 @@ pub fn build_subscribe_url(
         }
     }
 
-    let Some(base) = app_url_setting
+    // Machine URL: app_url contributes its origin only (an entry
+    // path must not leak into subscription links).
+    let app_origin = app_url_setting
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(origin_url);
+    let Some(base) = app_origin
+        .as_deref()
         .or_else(|| request_origin.map(str::trim).filter(|s| !s.is_empty()))
     else {
         return Err(AppError::business(
@@ -1550,10 +1555,8 @@ impl UserCenterService {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
             .ok_or_else(|| AppError::business(400, 400, "System app_url is not configured"))?;
-        Ok(format!(
-            "{}/login?verify={code}&redirect={encoded_redirect}",
-            base.trim_end_matches('/')
-        ))
+        let route = format!("login?verify={code}&redirect={encoded_redirect}");
+        Ok(frontend_page_url(&base, &route, &route))
     }
 
     /// `GET /api/v1/user/getActiveSession`.
@@ -1983,6 +1986,18 @@ mod tests {
         assert_eq!(
             build_subscribe_url("tok123", None, None, Some("https://app.example.com/"), None)
                 .unwrap(),
+            "https://app.example.com/api/v1/client/subscribe?token=tok123"
+        );
+        // A path-bearing app_url contributes its origin only.
+        assert_eq!(
+            build_subscribe_url(
+                "tok123",
+                None,
+                None,
+                Some("https://app.example.com/app/"),
+                None
+            )
+            .unwrap(),
             "https://app.example.com/api/v1/client/subscribe?token=tok123"
         );
         // The validated request origin is the last resort before failing closed.

@@ -13,6 +13,7 @@ use crate::db::pg_kv_set_nx;
 use crate::error::{AppError, AppResult};
 use crate::models::{Order, Plan, PlanPeriod, Ticket, TicketMessage, User};
 use crate::redis_pool::RuntimeRedisCache;
+use crate::security::frontend_url;
 use crate::services::mail::{MailService, SendMailRequest};
 use crate::services::plan::validate_plan_purchase;
 use crate::services::random_hex_32;
@@ -1876,7 +1877,7 @@ impl AdminOpsService {
                 .unwrap_or_default();
             let mut vars = HashMap::new();
             vars.insert("name".to_string(), app_name.clone());
-            vars.insert("url".to_string(), app_url);
+            vars.insert("url".to_string(), frontend_url(&app_url));
             vars.insert(
                 "content".to_string(),
                 format!(

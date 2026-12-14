@@ -17,6 +17,7 @@ use crate::error::AppResult;
 use crate::models::User;
 use crate::models::{Order, PlanPeriod};
 use crate::payments::PaymentPayResult;
+use crate::security::origin_url;
 use crate::services::order::{OrderCheckoutRequest, OrderSaveRequest, OrderTopupRequest};
 use crate::services::random_hex_32;
 use crate::services::telegram_suite::notifications;
@@ -130,11 +131,12 @@ pub fn build_subscribe_url_from_parts(
     subscribe_path: &str,
     token: &str,
 ) -> String {
+    let app_origin = origin_url(app_url);
     let base = subscribe_url
         .split(',')
         .map(str::trim)
         .find(|s| !s.is_empty())
-        .unwrap_or_else(|| app_url.trim())
+        .unwrap_or_else(|| app_origin.trim())
         .trim_end_matches('/');
     let clean_path = subscribe_path.trim().trim_matches('/');
     if clean_path.is_empty() {

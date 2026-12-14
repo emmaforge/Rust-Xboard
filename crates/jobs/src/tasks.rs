@@ -1090,7 +1090,9 @@ impl ScheduledTasks {
             let mail_enabled = mail_enabled && !suite_reminder_mail;
             let tg_enabled = tg_enabled && !suite_reminder_tg;
             let app_name = self.settings.get_string("app_name", "XBoard").await?;
-            let app_url = self.settings.get_string("app_url", "").await?;
+            let app_url = xboard_core::security::frontend_url(
+                &self.settings.get_string("app_url", "").await?,
+            );
 
             let mut summary = RemindDispatchSummary::default();
             if !mail_enabled && !tg_enabled {

@@ -18,7 +18,7 @@ use utoipa::ToSchema;
 use crate::error::{AppError, AppResult};
 use crate::geo::lookup_geo;
 use crate::models::{Plan, Server, SubscribeTemplate, User};
-use crate::security::IpCidr;
+use crate::security::{IpCidr, frontend_url};
 use crate::services::plan::user_is_subscription_available;
 use crate::services::random_hex_32;
 use crate::services::risk::{
@@ -1753,7 +1753,8 @@ impl ClientService {
             .settings
             .get_opt_string("app_url")
             .await?
-            .filter(|s| !s.trim().is_empty());
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| frontend_url(&s));
         let sub_url_setting = self.settings.get_opt_string("subscribe_url").await?;
         let sub_path_setting = self.settings.get_opt_string("subscribe_path").await?;
         // R-L13: `build_subscribe_url` fails closed when no base is configured
@@ -1822,7 +1823,8 @@ impl ClientService {
             .settings
             .get_opt_string("app_url")
             .await?
-            .filter(|s| !s.trim().is_empty());
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| frontend_url(&s));
         let sub_url_setting = self.settings.get_opt_string("subscribe_url").await?;
         let sub_path_setting = self.settings.get_opt_string("subscribe_path").await?;
         // R-L13: see `prepare_subscription_head` — fail closed, no localhost fallback.
@@ -1900,10 +1902,12 @@ impl ClientService {
             .settings
             .get_string("app_description", "专业的网络加速服务")
             .await?;
-        let app_url = self
-            .settings
-            .get_string("app_url", "https://app.example.com")
-            .await?;
+        let app_url = frontend_url(
+            &self
+                .settings
+                .get_string("app_url", "https://app.example.com")
+                .await?,
+        );
         let logo = self
             .settings
             .get_string("logo", "https://example.com/logo.png")

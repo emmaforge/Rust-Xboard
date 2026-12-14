@@ -580,24 +580,38 @@ pub async fn ensure_safe_outbound_host(host: &str, port: u16, enforce_ssrf: bool
     Ok(())
 }
 
-/// Validates the admin-saved `app_url` site base URL (R3-L9): empty
-/// means "unset" and is allowed (the admin UI warns in place, and
-/// checkout fails closed without it unless the request arrives over
-/// https through a trusted proxy). A non-empty value must be a bare
-/// `http(s)://host` base URL — a scheme and a host, with no path
-/// (other than `/`), query, fragment or embedded credentials, because
-/// callers build links/callbacks by appending paths to it
-/// (`{app_url}/login?verify=…`, `{app_url}/api/…`).
+/// Validates the admin-saved `app_url` site base URL. Empty means
+/// "unset" and is allowed. A non-empty value must be an
+/// `http(s)://host[:port]` URL, optionally carrying a frontend entry
+/// path (e.g. `https://panel.example.com/app/` for a hash-routed
+/// SPA served under a sub-path). A path-bearing `app_url` is the
+/// human-facing frontend base: page links are built from it verbatim
+/// (see `frontend_page_url`), while machine callbacks derive only
+/// the origin (see `origin_url`), so the entry path can never leak
+/// into notify/webhook/subscribe URLs.
+///
+/// The path is validated on the RAW string with a strict allowlist
+/// (segments of `[A-Za-z0-9._~-]` joined by single `/`), because
+/// `Url::parse` normalizes away exactly the smuggling shapes that
+/// must be rejected: `..` / `.` segments collapse, backslashes are
+/// treated as slashes, and percent-encoded separators (`%2f`,
+/// `%5c`, `%2e%2e`) survive parsing only to be decoded downstream.
+/// Query, fragment and embedded credentials are rejected outright.
 ///
 /// Deliberately NOT the SSRF validator: `app_url` is never fetched
-/// outbound, so `http` (staging) and private/LAN hosts are legitimate
-/// here — the old `save_config` arm ran it through
-/// `validate_public_http_url(…, false)`, which rejected both and so
-/// blocked a staging `http://…` site URL from being saved at all.
+/// outbound, so `http` (staging) and private/LAN hosts are legitimate.
 pub fn validate_app_url(raw: &str) -> AppResult<()> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(());
+    }
+    if trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains('\\')
+    {
+        return Err(AppError::validation(
+            "app_url 格式不正确：应为合法的 http(s):// 地址，例如 https://panel.example.com",
+        ));
     }
     let parsed = Url::parse(trimmed).map_err(|_| {
         AppError::validation(
@@ -613,15 +627,88 @@ pub fn validate_app_url(raw: &str) -> AppResult<()> {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(AppError::validation("app_url 不允许包含内嵌凭据"));
     }
-    if !(parsed.path().is_empty() || parsed.path() == "/")
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(AppError::validation("app_url 不允许包含查询参数或锚点"));
+    }
+    // Raw-path allowlist (pre-normalization): everything after the
+    // authority. `?`/`#` anywhere already failed above via the parsed
+    // query/fragment checks, but an empty `?`/`#` parses to None, so
+    // reject those raw markers here too.
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err(AppError::validation("app_url 不允许包含查询参数或锚点"));
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let raw_path = match after_scheme.find('/') {
+        Some(idx) => &after_scheme[idx..],
+        None => "",
+    };
+    if raw_path.len() > 512 {
+        return Err(AppError::validation("app_url 路径过长"));
+    }
+    let inner = raw_path
+        .strip_prefix('/')
+        .unwrap_or(raw_path)
+        .strip_suffix('/')
+        .unwrap_or_else(|| raw_path.strip_prefix('/').unwrap_or(raw_path));
+    let segments: Vec<&str> = inner.split('/').collect();
+    let path_ok = !raw_path.contains("//")
+        && (raw_path.is_empty()
+            || raw_path == "/"
+            || segments.iter().all(|seg| {
+                !seg.is_empty()
+                    && *seg != "."
+                    && *seg != ".."
+                    && seg.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'-')
+                    })
+            }));
+    if !path_ok {
         return Err(AppError::validation(
-            "app_url 应为站点根地址，不含路径、查询参数或锚点",
+            "app_url 路径格式不正确：仅允许字母、数字与 -._~ 组成的路径段，例如 https://panel.example.com/app/",
         ));
     }
     Ok(())
+}
+
+/// Human-facing frontend base: the configured `app_url` verbatim
+/// (including any entry path), trimmed of whitespace/trailing slash.
+pub fn frontend_url(app_url: &str) -> String {
+    app_url.trim().trim_end_matches('/').to_string()
+}
+
+/// Machine-facing origin: scheme + host + port only, entry path
+/// stripped. Payment notify, Telegram webhook, subscription and
+/// node-install URLs must be built from this, never from a
+/// path-bearing `app_url`. Unparseable input falls back to the
+/// trimmed value (callers validate `app_url` on save).
+pub fn origin_url(app_url: &str) -> String {
+    let trimmed = app_url.trim();
+    if let Ok(parsed) = Url::parse(trimmed)
+        && matches!(parsed.scheme(), "http" | "https")
+        && parsed.host_str().is_some_and(|h| !h.is_empty())
+    {
+        return parsed.origin().ascii_serialization();
+    }
+    frontend_url(trimmed)
+}
+
+/// Builds a human-facing page link from `app_url`. A path-bearing
+/// `app_url` denotes a hash-routed SPA entry, so the link uses
+/// `{app_url}/#/{hash_route}`; a bare-origin `app_url` keeps the
+/// native frontend shape `{app_url}/{plain_route}`.
+pub fn frontend_page_url(app_url: &str, plain_route: &str, hash_route: &str) -> String {
+    let base = frontend_url(app_url);
+    let has_entry_path = Url::parse(&base)
+        .map(|u| !u.path().trim_matches('/').is_empty())
+        .unwrap_or(false);
+    if has_entry_path {
+        format!("{base}/#/{}", hash_route.trim_start_matches('/'))
+    } else {
+        format!("{base}/{}", plain_route.trim_start_matches('/'))
+    }
 }
 
 /// Validates a browser-loaded URL (P3-M1): the login background image
@@ -630,7 +717,7 @@ pub fn validate_app_url(raw: &str) -> AppResult<()> {
 /// staging/LAN `http://` image host is legitimate. Syntax-only:
 /// http(s) scheme, a host present, no embedded credentials; a path,
 /// query or fragment is fine (the background URL carries a path).
-/// Deliberately NOT `validate_app_url` (that rejects paths) and NOT
+/// Deliberately NOT `validate_app_url` (that restricts the path) and NOT
 /// `validate_public_http_url` (that demands https + a public host).
 /// Use only for browser-loaded URLs, never for server fetches.
 pub fn validate_browser_url(raw: &str) -> AppResult<()> {
@@ -1028,25 +1115,153 @@ mod tests {
         );
     }
 
-    /// R3-L9: `app_url` is a bare site base URL — scheme + host, no
-    /// path/query/fragment/credentials. Empty means "unset" and stays
-    /// allowed; `http` (staging) and private/LAN hosts are legitimate
-    /// here because the value is never fetched outbound.
+    /// `app_url`: bare origin or origin + frontend entry path.
+    /// Empty = unset; `http`/LAN legitimate (never fetched outbound).
+    /// The path allowlist must reject every smuggling shape that
+    /// `Url::parse` would normalize away or a downstream decoder
+    /// would resurrect.
     #[test]
-    fn app_url_validator_accepts_bare_base_and_rejects_the_rest() {
-        assert!(validate_app_url("").is_ok());
-        assert!(validate_app_url("   ").is_ok());
-        assert!(validate_app_url("https://panel.example.com").is_ok());
-        assert!(validate_app_url("https://panel.example.com/").is_ok());
-        assert!(validate_app_url("http://panel.example.com").is_ok());
-        assert!(validate_app_url("http://192.168.1.10:18080").is_ok());
-        assert!(validate_app_url("panel.example.com").is_err());
-        assert!(validate_app_url("ftp://panel.example.com").is_err());
-        assert!(validate_app_url("https://").is_err());
-        assert!(validate_app_url("https://panel.example.com/app").is_err());
-        assert!(validate_app_url("https://panel.example.com/?x=1").is_err());
-        assert!(validate_app_url("https://panel.example.com/#frag").is_err());
-        assert!(validate_app_url("https://user:pass@panel.example.com").is_err());
+    fn app_url_validator_accepts_origin_and_entry_path_rejects_smuggling() {
+        for ok in [
+            "",
+            "   ",
+            "https://panel.example.com",
+            "https://panel.example.com/",
+            "http://panel.example.com",
+            "http://192.168.1.10:18080",
+            "https://panel.example.com/app/",
+            "https://panel.example.com/app",
+            "https://panel.example.com/a-b_c.d~e/f2",
+            "http://127.0.0.1:7001/console/",
+        ] {
+            assert!(validate_app_url(ok).is_ok(), "should accept {ok:?}");
+        }
+        for bad in [
+            "panel.example.com",
+            "//panel.example.com/app/",
+            "ftp://panel.example.com",
+            "javascript:alert(1)",
+            "data:text/html;base64,PHNjcmlwdD4=",
+            "https://",
+            "https://panel.example.com/?x=1",
+            "https://panel.example.com/app/?x=1",
+            "https://panel.example.com/#frag",
+            "https://panel.example.com/app/#",
+            "https://panel.example.com/app/?",
+            "https://user:pass@panel.example.com",
+            "https://user@panel.example.com/app/",
+            // double slash / empty segment (protocol-relative smuggling)
+            "https://panel.example.com//evil.com",
+            "https://panel.example.com/app//x",
+            "https://panel.example.com/app//",
+            // dot segments, raw and encoded
+            "https://panel.example.com/../admin",
+            "https://panel.example.com/app/../api",
+            "https://panel.example.com/./app",
+            "https://panel.example.com/%2e%2e/admin",
+            "https://panel.example.com/%2E%2E%2fadmin",
+            // encoded separators / backslash
+            "https://panel.example.com/app%2f..%2fapi",
+            "https://panel.example.com/app%5capi",
+            "https://panel.example.com\\app",
+            "https://panel.example.com/app\\..\\api",
+            // whitespace / control / non-allowlist chars in path
+            "https://panel.example.com/kun kun",
+            "https://panel.example.com/app\u{0007}",
+            "https://panel.example.com/app@evil.com",
+            "https://panel.example.com/app:8080",
+            "https://panel.example.com/入口",
+        ] {
+            assert!(validate_app_url(bad).is_err(), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn app_url_helpers_split_frontend_and_origin() {
+        assert_eq!(
+            frontend_url(" https://panel.example.com/app/ "),
+            "https://panel.example.com/app"
+        );
+        assert_eq!(
+            origin_url("https://panel.example.com/app/"),
+            "https://panel.example.com"
+        );
+        assert_eq!(
+            origin_url("http://192.168.1.10:18080/console/"),
+            "http://192.168.1.10:18080"
+        );
+        assert_eq!(
+            origin_url("https://panel.example.com"),
+            "https://panel.example.com"
+        );
+        // Human links: entry path => hash route, bare origin => plain.
+        assert_eq!(
+            frontend_page_url(
+                "https://panel.example.com/app/",
+                "login?verify=abc",
+                "login?verify=abc"
+            ),
+            "https://panel.example.com/app/#/login?verify=abc"
+        );
+        assert_eq!(
+            frontend_page_url(
+                "https://panel.example.com",
+                "orders/T1",
+                "orders?trade_no=T1"
+            ),
+            "https://panel.example.com/orders/T1"
+        );
+        assert_eq!(
+            frontend_page_url(
+                "https://panel.example.com/app/",
+                "orders/T1",
+                "orders?trade_no=T1"
+            ),
+            "https://panel.example.com/app/#/orders?trade_no=T1"
+        );
+        assert_eq!(
+            frontend_page_url("https://panel.example.com/app/", "register", "register"),
+            "https://panel.example.com/app/#/register"
+        );
+        // Trailing slash or not, concatenation never doubles the slash:
+        // `frontend_url` trims trailing slashes and `origin_url` returns
+        // a bare origin serialization, so callers appending `/...` (or
+        // `/#/...`) always get exactly one separator.
+        for base in [
+            "https://panel.example.com/app",
+            "https://panel.example.com/app/",
+        ] {
+            assert_eq!(frontend_url(base), "https://panel.example.com/app");
+            assert_eq!(origin_url(base), "https://panel.example.com");
+            assert_eq!(
+                frontend_page_url(base, "login?verify=abc", "login?verify=abc"),
+                "https://panel.example.com/app/#/login?verify=abc"
+            );
+            assert_eq!(
+                frontend_page_url(base, "orders/T1", "orders?trade_no=T1"),
+                "https://panel.example.com/app/#/orders?trade_no=T1"
+            );
+            assert_eq!(
+                format!("{}/api/v1/guest/payment/notify/m/u", origin_url(base)),
+                "https://panel.example.com/api/v1/guest/payment/notify/m/u"
+            );
+        }
+        for base in ["https://panel.example.com", "https://panel.example.com/"] {
+            assert_eq!(frontend_url(base), "https://panel.example.com");
+            assert_eq!(origin_url(base), "https://panel.example.com");
+            assert_eq!(
+                frontend_page_url(base, "login?verify=abc", "login?verify=abc"),
+                "https://panel.example.com/login?verify=abc"
+            );
+            assert_eq!(
+                frontend_page_url(base, "orders/T1", "orders?trade_no=T1"),
+                "https://panel.example.com/orders/T1"
+            );
+            assert_eq!(
+                format!("{}/api/v1/guest/telegram/webhook", origin_url(base)),
+                "https://panel.example.com/api/v1/guest/telegram/webhook"
+            );
+        }
     }
 
     /// P3-M1: a browser-loaded URL (login background) is syntax-only —

@@ -11,6 +11,7 @@ use utoipa::ToSchema;
 
 use crate::error::AppResult;
 use crate::models::{Plan, PlanPeriod};
+use crate::security::frontend_url;
 use crate::services::DEFAULT_EMAIL_WHITELIST_SUFFIXES;
 use crate::settings::SettingService;
 
@@ -320,7 +321,11 @@ impl GuestService {
                 .settings
                 .get_opt_string("frontend_background_url_mobile")
                 .await?,
-            app_url: self.settings.get_opt_string("app_url").await?,
+            app_url: self
+                .settings
+                .get_opt_string("app_url")
+                .await?
+                .map(|s| frontend_url(&s)),
             logo: self.settings.get_opt_string("logo").await?,
             is_recaptcha: is_captcha,
         })

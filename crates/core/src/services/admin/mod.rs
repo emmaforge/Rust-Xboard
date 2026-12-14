@@ -31,8 +31,8 @@ use crate::plugins::info::{
 use crate::plugins::{PluginRegistry, can_uninstall_plugin, validate_plugin_config};
 use crate::redis_pool::{RedisCacheStatusDto, RuntimeRedisCache};
 use crate::security::{
-    csv_escape_safe, validate_app_url, validate_browser_url, validate_node_host,
-    validate_public_http_url,
+    csv_escape_safe, frontend_page_url, frontend_url, origin_url, validate_app_url,
+    validate_browser_url, validate_node_host, validate_public_http_url,
 };
 use crate::services::admin::dto::*;
 use crate::services::admin::payment_registry::{
@@ -438,6 +438,12 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "invite_force",
     "invite_gen_limit",
     "invite_never_expire",
+    "ip_ban_enable",
+    "ip_ban_login_threshold",
+    "ip_ban_minutes",
+    "ip_ban_probe_threshold",
+    "ip_ban_whitelist",
+    "ip_ban_window_minutes",
     // --- l ---
     "login_with_mail_link_enable",
     "logo",
@@ -937,6 +943,12 @@ impl AdminService {
                 "password_limit_enable": self.settings.get_bool("password_limit_enable", true).await?,
                 "password_limit_count": self.settings.get_i64("password_limit_count", 5).await?,
                 "password_limit_expire": self.settings.get_i64("password_limit_expire", 60).await?,
+                "ip_ban_enable": self.settings.get_bool(crate::services::ip_ban::IP_BAN_ENABLE_KEY, false).await?,
+                "ip_ban_probe_threshold": self.settings.get_i64(crate::services::ip_ban::IP_BAN_PROBE_THRESHOLD_KEY, crate::services::ip_ban::DEFAULT_PROBE_THRESHOLD).await?,
+                "ip_ban_login_threshold": self.settings.get_i64(crate::services::ip_ban::IP_BAN_LOGIN_THRESHOLD_KEY, crate::services::ip_ban::DEFAULT_LOGIN_THRESHOLD).await?,
+                "ip_ban_window_minutes": self.settings.get_i64(crate::services::ip_ban::IP_BAN_WINDOW_MINUTES_KEY, crate::services::ip_ban::DEFAULT_WINDOW_MINUTES).await?,
+                "ip_ban_minutes": self.settings.get_i64(crate::services::ip_ban::IP_BAN_MINUTES_KEY, crate::services::ip_ban::DEFAULT_BAN_MINUTES).await?,
+                "ip_ban_whitelist": self.settings.get_string(crate::services::ip_ban::IP_BAN_WHITELIST_KEY, "").await?,
                 "recaptcha_enable": self.settings.get_bool("captcha_enable", false).await?,
             },
             "subscribe_template": {
@@ -1095,10 +1107,18 @@ impl AdminService {
                 // https and rejected private/LAN hosts, so a staging
                 // `http://…` site URL could not be saved at all.
                 "app_url" => {
-                    if let Some(s) = v.as_str() {
-                        validate_app_url(s)?;
-                    }
-                    settings_batch.insert(k, v);
+                    // Canonical storage: no trailing slash, so raw
+                    // consumers (mail `url` var, guest config,
+                    // profile-web-page-url) can append `/...`
+                    // without ever producing a double slash.
+                    let stored = match v.as_str() {
+                        Some(s) => {
+                            validate_app_url(s)?;
+                            Value::String(frontend_url(s))
+                        }
+                        None => v,
+                    };
+                    settings_batch.insert(k, stored);
                 }
                 // P3-M1 + G-M2: these URLs are loaded/followed by the
                 // visitor's browser, not fetched by the server — see
@@ -1298,7 +1318,7 @@ impl AdminService {
             "content".to_string(),
             format!("This is {app_name} test email"),
         );
-        vars.insert("url".to_string(), app_url);
+        vars.insert("url".to_string(), frontend_url(&app_url));
 
         let error = self
             .mail
@@ -1438,7 +1458,7 @@ impl AdminService {
 
         let mut vars = HashMap::new();
         vars.insert("name".to_string(), app_name.clone());
-        vars.insert("url".to_string(), app_url.clone());
+        vars.insert("url".to_string(), frontend_url(&app_url));
         match req.name.as_str() {
             "verify" => {
                 vars.insert("code".to_string(), "123456".to_string());
@@ -1449,7 +1469,7 @@ impl AdminService {
             "mailLogin" => {
                 vars.insert(
                     "link".to_string(),
-                    format!("{app_url}/login?token=test-token"),
+                    frontend_page_url(&app_url, "login?token=test-token", "login?token=test-token"),
                 );
             }
             _ => {}
@@ -2765,7 +2785,8 @@ impl AdminService {
     ) -> AppResult<String> {
         let app_url = self.settings.get_string("app_url", "").await?;
         let panel_url = if !app_url.trim().is_empty() {
-            app_url.trim().trim_end_matches('/').to_string()
+            // Machine endpoint: origin only, no frontend entry path.
+            origin_url(&app_url)
         } else {
             fallback_origin
                 .map(str::trim)
@@ -3084,11 +3105,12 @@ impl AdminService {
             .get_string("app_url", "")
             .await
             .unwrap_or_default();
+        let app_origin = origin_url(&app_base);
         let base = sub_base
             .split(',')
             .map(str::trim)
             .find(|s| !s.is_empty())
-            .unwrap_or_else(|| app_base.trim())
+            .unwrap_or_else(|| app_origin.trim())
             .trim_end_matches('/');
         let sub_path = self
             .settings
@@ -3605,7 +3627,7 @@ impl AdminService {
                     let u = &rel.user;
                     let mut placeholders = HashMap::new();
                     placeholders.insert("app.name".to_string(), app_name.clone());
-                    placeholders.insert("app.url".to_string(), app_url.clone());
+                    placeholders.insert("app.url".to_string(), frontend_url(&app_url));
                     placeholders.insert("now".to_string(), now_str.clone());
                     placeholders.insert("user.id".to_string(), u.id.to_string());
                     placeholders.insert("user.email".to_string(), u.email.clone());
@@ -3638,7 +3660,7 @@ impl AdminService {
 
                     let mut tpl_vars = HashMap::new();
                     tpl_vars.insert("name".to_string(), app_name.clone());
-                    tpl_vars.insert("url".to_string(), app_url.clone());
+                    tpl_vars.insert("url".to_string(), frontend_url(&app_url));
                     tpl_vars.insert("content".to_string(), rendered_content);
 
                     SendMailRequest {
@@ -4559,7 +4581,8 @@ impl AdminService {
 
     pub async fn fetch_payments(&self) -> AppResult<Vec<AdminPaymentDto>> {
         let app_url = self.settings.get_string("app_url", "").await?;
-        let base_origin = app_url.trim().trim_end_matches('/');
+        let base_origin_owned = origin_url(&app_url);
+        let base_origin = base_origin_owned.trim_end_matches('/');
         let rows = self.store.list_payments().await?;
 
         Ok(rows

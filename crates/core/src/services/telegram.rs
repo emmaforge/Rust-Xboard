@@ -19,7 +19,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{Order, Payment, Plan, Ticket, User};
 use crate::plugins::is_enabled_or_default;
 use crate::redis_pool::RuntimeRedisCache;
-use crate::security::validate_public_http_url;
+use crate::security::{origin_url, validate_public_http_url};
 use crate::services::mail::MailService;
 use crate::services::order::OrderService;
 use crate::services::random_hex_32;
@@ -869,7 +869,8 @@ impl TelegramService {
         let base_url = if !custom_url.trim().is_empty() {
             Some(custom_url.trim().trim_end_matches('/').to_string())
         } else if !app_url.trim().is_empty() {
-            Some(app_url.trim().trim_end_matches('/').to_string())
+            // Machine callback: origin only, no frontend entry path.
+            Some(origin_url(&app_url))
         } else {
             None
         };
@@ -1737,11 +1738,12 @@ impl TelegramService {
             .get_string("app_url", "")
             .await
             .unwrap_or_default();
+        let app_origin = origin_url(&app_base);
         let base = sub_base
             .split(',')
             .map(str::trim)
             .find(|s| !s.is_empty())
-            .unwrap_or_else(|| app_base.trim())
+            .unwrap_or_else(|| app_origin.trim())
             .trim_end_matches('/');
         let sub_path = self
             .settings
