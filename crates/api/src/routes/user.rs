@@ -28,7 +28,7 @@ use xboard_core::services::ticket_image::TICKET_IMAGE_MAX_BYTES;
 use xboard_core::services::user::{
     ActiveSessionDto, ChangePasswordRequest, CheckLoginResponse, InviteDetailsQuery,
     InviteDetailsResponse, InviteFetchResponse, KnowledgeFetchQuery, KnowledgeFetchResponse,
-    NoticeFetchQuery, NoticeFetchResponse, RemoveSessionRequest, StripePublicKeyRequest,
+    NoticeDto, NoticeFetchQuery, NoticeFetchResponse, RemoveSessionRequest, StripePublicKeyRequest,
     TelegramBotInfoDto, TrafficLogDto, UserCommConfigDto, UserInfoDto, UserQuickLoginRequest,
     UserServerFetchResponse, UserSubscribeDto, UserTransferRequest, UserUpdateRequest,
 };
@@ -987,6 +987,24 @@ pub async fn notice_fetch(
     Ok(Json(res))
 }
 
+/// `GET /api/v1/user/notice/popup` — Announcement to pop up on login
+/// (admin-selected, latest by default, `null` when popup disabled).
+#[utoipa::path(
+    get,
+    path = "/api/v1/user/notice/popup",
+    tag = "Content",
+    responses(
+        (status = 200, description = "Login popup notice or null", body = ApiEnvelope<Option<NoticeDto>>)
+    )
+)]
+pub async fn notice_popup(
+    State(state): State<AppState>,
+    AuthUser(_user): AuthUser,
+) -> ApiResult<Json<ApiEnvelope<Option<NoticeDto>>>> {
+    let notice = state.user_center_service()?.fetch_popup_notice().await?;
+    Ok(ApiEnvelope::success(notice))
+}
+
 /// `GET /api/v1/user/knowledge/fetch` — Fetch knowledge base articles (grouped or single article).
 #[utoipa::path(
     get,
@@ -1162,6 +1180,7 @@ pub fn user_v1_openapi_router() -> OpenApiRouter<AppState> {
         .routes(routes!(ticket_withdraw))
         // Content, Stats, Comm, Telegram
         .routes(routes!(notice_fetch))
+        .routes(routes!(notice_popup))
         .routes(routes!(knowledge_fetch))
         .routes(routes!(knowledge_get_category))
         .routes(routes!(stat_get_traffic_log))

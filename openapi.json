@@ -1333,6 +1333,27 @@
         }
       }
     },
+    "/api/v1/user/notice/popup": {
+      "get": {
+        "tags": [
+          "Content"
+        ],
+        "summary": "`GET /api/v1/user/notice/popup` — Announcement to pop up on login\n(admin-selected, latest by default, `null` when popup disabled).",
+        "operationId": "notice_popup",
+        "responses": {
+          "200": {
+            "description": "Login popup notice or null",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_Option_NoticeDto"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/user/order/cancel": {
       "post": {
         "tags": [
@@ -8376,6 +8397,134 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiEnvelope_UserLoginLogPageDto"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/{secure_path}/system/ip-ban/ban": {
+      "post": {
+        "tags": [
+          "AdminSystem"
+        ],
+        "operationId": "ip_ban_manual_ban",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IpBanManualRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Manual ban created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_Value"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/{secure_path}/system/ip-ban/list": {
+      "get": {
+        "tags": [
+          "AdminSystem"
+        ],
+        "operationId": "ip_ban_list",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Currently banned IPs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_Value"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/{secure_path}/system/ip-ban/unban": {
+      "post": {
+        "tags": [
+          "AdminSystem"
+        ],
+        "operationId": "ip_ban_unban",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IpBanUnbanRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Ban lifted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_Value"
                 }
               }
             }
@@ -15450,6 +15599,74 @@
                 "type": "string"
               },
               "status": {
+                "type": "string"
+              },
+              "updated_at": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          },
+          "error": {},
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ApiEnvelope_Option_NoticeDto": {
+        "type": "object",
+        "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "data": {
+            "nullable": true,
+            "type": "object",
+            "required": [
+              "id",
+              "title",
+              "content",
+              "show",
+              "tags",
+              "created_at",
+              "updated_at"
+            ],
+            "properties": {
+              "content": {
+                "type": "string"
+              },
+              "created_at": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "img_url": {
+                "type": "string",
+                "nullable": true
+              },
+              "show": {
+                "type": "boolean"
+              },
+              "sort": {
+                "type": "integer",
+                "format": "int32",
+                "nullable": true
+              },
+              "tags": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "title": {
                 "type": "string"
               },
               "updated_at": {
@@ -23073,6 +23290,38 @@
           "invite_code": {
             "type": "string",
             "nullable": true
+          }
+        }
+      },
+      "IpBanManualRequest": {
+        "type": "object",
+        "required": [
+          "ip"
+        ],
+        "properties": {
+          "ip": {
+            "type": "string"
+          },
+          "minutes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Ban duration in minutes (default: configured ban minutes).",
+            "nullable": true
+          },
+          "note": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "IpBanUnbanRequest": {
+        "type": "object",
+        "required": [
+          "ip"
+        ],
+        "properties": {
+          "ip": {
+            "type": "string"
           }
         }
       },

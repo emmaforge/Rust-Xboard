@@ -199,6 +199,39 @@ export function ContentPage() {
       ),
   });
 
+  // Login popup notice selection lives in site config:
+  // -1 = latest visible (default), 0 = no popup, >0 = notice id.
+  const configQuery = useQuery({
+    queryKey: ['admin', 'config'],
+    queryFn: async () =>
+      unwrapEnvelope(
+        await apiClient.GET('/api/v2/{secure_path}/config/fetch', {
+          params: { path: adminPathParams() },
+        }),
+      ),
+  });
+  const popupNoticeId = (() => {
+    const site = (configQuery.data as Record<string, unknown> | undefined)?.site as
+      | Record<string, unknown>
+      | undefined;
+    const v = Number(site?.login_popup_notice_id ?? -1);
+    return Number.isFinite(v) ? v : -1;
+  })();
+  const savePopupMutation = useMutation({
+    mutationFn: async (id: number) =>
+      unwrapEnvelope(
+        await apiClient.POST('/api/v2/{secure_path}/config/save', {
+          params: { path: adminPathParams() },
+          body: { login_popup_notice_id: id },
+        }),
+      ),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'config'] });
+      toast.success(t('content.k002'));
+    },
+    onError: (err) => toast.error(err instanceof ApiRequestError ? err.message : t('nodeGroups.k003')),
+  });
+
   const docsQuery = useQuery({
     queryKey: ['admin', 'knowledge'],
     queryFn: async () => {
@@ -449,7 +482,23 @@ export function ContentPage() {
 
         {/* Announcements */}
         <TabsContent value="notices" className="space-y-4">
-          <div className="flex justify-end">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="space-y-1.5">
+              <Label>{t('content.k041')}</Label>
+              <Select
+                value={String(popupNoticeId)}
+                onChange={(e) => savePopupMutation.mutate(Number(e.target.value))}
+              >
+                <option value="-1">{t('content.k042')}</option>
+                <option value="0">{t('content.k043')}</option>
+                {notices.map((n) => (
+                  <option key={n.id} value={String(n.id)} disabled={!n.show}>
+                    {n.show ? n.title : `${n.title} (${t('content.k045')})`}
+                  </option>
+                ))}
+              </Select>
+              <p className="text-xs text-secondary">{t('content.k044')}</p>
+            </div>
             <Button type="button" onClick={() => openNoticeEditor(null)}>
               <Plus className="h-4 w-4" />
               <span>{t('content.k009')}</span>

@@ -952,6 +952,18 @@ async fn cmd_ticketnew(
 /// `TS-TICKET#id` marker and a "查看工单" button. Admins reply to the
 /// notification to handle the ticket. Dedupe key prevents double
 /// notifications from Telegram retries.
+/// Dedupe key for ticket create/reply admin notifications. The
+/// ticket message id makes successive replies on one ticket each
+/// notify, while retries of the same message collapse.
+pub fn ticket_notify_dedupe_key(is_new: bool, ticket_id: i64, message_id: i64) -> String {
+    let kind = if is_new {
+        "ticket.create"
+    } else {
+        "ticket.reply"
+    };
+    format!("{kind}:{ticket_id}:{message_id}")
+}
+
 pub async fn notify_ticket_to_admins(
     svc: &TelegramSuiteService,
     ticket_id: i64,
@@ -966,12 +978,15 @@ pub async fn notify_ticket_to_admins(
     }
     let (text, keyboard) =
         templates::ticket_notify_admin(ticket_id, &user.email, user.id, subject, body);
-    let kind = if is_new {
-        "ticket.create"
-    } else {
-        "ticket.reply"
-    };
-    let dedupe = format!("{kind}:{ticket_id}");
+    // Include the latest ticket message id so each user reply
+    // notifies again, while a retry of the same message still dedupes.
+    let message_id = store::latest_ticket_message(&svc.pool, ticket_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|m| m.id)
+        .unwrap_or(0);
+    let dedupe = ticket_notify_dedupe_key(is_new, ticket_id, message_id);
     svc.notify_admins(&text, &dedupe, Some(keyboard)).await?;
     Ok(())
 }
@@ -1301,6 +1316,24 @@ pub fn image_url_allowed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticket_notify_dedupe_key_includes_message_id() {
+        // Successive replies on one ticket each notify; a retry of
+        // the same message collapses to the same key.
+        assert_eq!(
+            ticket_notify_dedupe_key(true, 7, 100),
+            "ticket.create:7:100"
+        );
+        assert_eq!(
+            ticket_notify_dedupe_key(false, 7, 101),
+            "ticket.reply:7:101"
+        );
+        assert_ne!(
+            ticket_notify_dedupe_key(false, 7, 101),
+            ticket_notify_dedupe_key(false, 7, 102)
+        );
+    }
 
     #[test]
     fn photo_file_id_validation() {

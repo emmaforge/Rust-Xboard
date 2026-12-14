@@ -221,6 +221,12 @@ const subscribeRiskRoute = createRoute({
   component: lazyRouteComponent(() => import('@/pages/SubscribeRiskPage'), 'SubscribeRiskPage'),
 });
 
+const ipBanRoute = createRoute({
+  getParentRoute: () => adminLayoutRoute,
+  path: '/system/ip-ban',
+  component: lazyRouteComponent(() => import('@/pages/IpBanPage'), 'IpBanPage'),
+});
+
 const telegramSuiteRoute = createRoute({
   getParentRoute: () => adminLayoutRoute,
   path: '/system/telegram-suite',
@@ -254,6 +260,7 @@ const routeTree = rootRoute.addChildren([
     mailLogsRoute,
     subscribeGuardRoute,
     subscribeRiskRoute,
+    ipBanRoute,
     telegramSuiteRoute,
   ]),
 ]);

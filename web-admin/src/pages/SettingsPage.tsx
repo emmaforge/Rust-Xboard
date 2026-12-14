@@ -981,70 +981,6 @@ export function SettingsPage() {
             </div>
           </div>
 
-          {/* IP brute-force ban (ip_ban_*) */}
-          <div className="space-y-3 border-t border-border pt-4">
-            <div className="space-y-1">
-              <h3 className="text-sm font-semibold">{t('settings.k187')}</h3>
-              <p className="text-xs text-muted">{t('settings.k188')}</p>
-            </div>
-            <Switch
-              checked={asBool(formState.ip_ban_enable, false)}
-              onCheckedChange={(v) => setField('ip_ban_enable', v)}
-            />
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <div className="space-y-1.5">
-                <Label>{t('settings.k189')}</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  value={asStr(formState.ip_ban_probe_threshold, '30')}
-                  onChange={(e) => setField('ip_ban_probe_threshold', Number(e.target.value))}
-                />
-                <p className="text-xs text-muted">{t('settings.k190')}</p>
-              </div>
-              <div className="space-y-1.5">
-                <Label>{t('settings.k191')}</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  value={asStr(formState.ip_ban_login_threshold, '20')}
-                  onChange={(e) => setField('ip_ban_login_threshold', Number(e.target.value))}
-                />
-                <p className="text-xs text-muted">{t('settings.k192')}</p>
-              </div>
-              <div className="space-y-1.5">
-                <Label>{t('settings.k193')}</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  value={asStr(formState.ip_ban_window_minutes, '10')}
-                  onChange={(e) => setField('ip_ban_window_minutes', Number(e.target.value))}
-                />
-                <p className="text-xs text-muted">{t('settings.k194')}</p>
-              </div>
-              <div className="space-y-1.5">
-                <Label>{t('settings.k195')}</Label>
-                <Input
-                  type="number"
-                  min={1}
-                  value={asStr(formState.ip_ban_minutes, '60')}
-                  onChange={(e) => setField('ip_ban_minutes', Number(e.target.value))}
-                />
-                <p className="text-xs text-muted">{t('settings.k196')}</p>
-              </div>
-            </div>
-            <div className="space-y-1.5">
-              <Label>{t('settings.k197')}</Label>
-              <Textarea
-                rows={3}
-                placeholder={'203.0.113.7\n198.51.100.0/24'}
-                value={asStr(formState.ip_ban_whitelist)}
-                onChange={(e) => setField('ip_ban_whitelist', e.target.value)}
-              />
-              <p className="text-xs text-muted">{t('settings.k198')}</p>
-            </div>
-          </div>
-
           <TwoFactorSection />
 
           <div className="flex justify-end">
@@ -1075,12 +1011,6 @@ export function SettingsPage() {
                   'register_limit_by_ip_enable',
                   'register_limit_count',
                   'register_limit_expire',
-                  'ip_ban_enable',
-                  'ip_ban_probe_threshold',
-                  'ip_ban_login_threshold',
-                  'ip_ban_window_minutes',
-                  'ip_ban_minutes',
-                  'ip_ban_whitelist',
                 ])
               }
             >

@@ -5,10 +5,13 @@
 //! (chat id, message id, send time, delete time; **no message
 //! content**) and deleted by the every-minute
 //! `telegram-suite:chat-cleanup` job once `chat_cleanup_delay_seconds`
-//! (default 300 s) has passed. Registration scope: bot-sent messages
-//! everywhere, all private-chat messages, and — in groups — ONLY
+//! (default 300 s) has passed. Registration scope: passive
+//! conversation only — bot replies to user interaction, all
+//! private-chat messages, and — in groups — ONLY
 //! messages directed at the bot (commands, or replies to a bot
-//! message; R-M2). Ordinary group chatter between members is never
+//! message; R-M2). Proactive pushes (delivery outbox: ticket / node
+//! alert / payment / security notifications) are never registered.
+//! Ordinary group chatter between members is never
 //! registered, so the bot cannot delete strangers' messages.
 //!
 //! Hard limits, all honoured here rather than at the call sites:

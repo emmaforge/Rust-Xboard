@@ -157,6 +157,7 @@ pub async fn dispatch_suite_message(
                 ticket_id,
                 &text,
                 None,
+                message_id.unwrap_or(0),
             )
             .await?;
             return Ok(true);
@@ -186,6 +187,7 @@ pub async fn dispatch_suite_message(
                 ticket_id,
                 &body,
                 Some((file_id.clone(), chat_id, message_id.unwrap_or(0))),
+                message_id.unwrap_or(0),
             )
             .await?;
             return Ok(true);
@@ -240,6 +242,7 @@ pub async fn dispatch_suite_message(
                         ticket_id,
                         &body,
                         photo_ctx,
+                        message_id.unwrap_or(0),
                     )
                     .await?;
                     return Ok(true);
@@ -462,6 +465,7 @@ async fn dispatch_command(
 /// Admin reply to a ticket (via marker reply or the pending state):
 /// records the reply, notifies the ticket owner, and — for a photo
 /// reply — copies the photo to the owner.
+#[allow(clippy::too_many_arguments)]
 async fn reply_as_admin(
     svc: &TelegramSuiteService,
     chat_id: i64,
@@ -470,6 +474,7 @@ async fn reply_as_admin(
     ticket_id: i64,
     body: &str,
     photo: Option<(String, i64, i64)>,
+    incoming_message_id: i64,
 ) -> AppResult<()> {
     let Some(admin) = bound else {
         svc.reply(chat_id, &templates::no_permission()).await?;
@@ -496,7 +501,8 @@ async fn reply_as_admin(
             if let Some(owner) = store::find_user_by_id(&svc.pool, ticket.user_id).await?
                 && let Some(owner_tg) = owner.telegram_id
             {
-                let dedupe = format!("ticket:admin_reply:{ticket_id}:{sender_id}");
+                let dedupe =
+                    format!("ticket:admin_reply:{ticket_id}:{sender_id}:{incoming_message_id}");
                 let text = templates::ticket_admin_reply_to_user(ticket_id, body);
                 crate::services::telegram_suite::delivery::queue_telegram_text(
                     &svc.pool, owner_tg, &text, &dedupe, None,
@@ -514,12 +520,9 @@ async fn reply_as_admin(
                             86400,
                         )
                         .await?;
-                        let copied = svc.bot.copy_message(owner_tg, from_chat, message_id).await;
-                        if let Ok(id) = copied {
-                            svc.cleanup_registrar()
-                                .register_bot_message(owner_tg, id)
-                                .await;
-                        }
+                        // Proactive ticket notification: exempt from
+                        // chat auto-cleanup like the text above.
+                        let _ = svc.bot.copy_message(owner_tg, from_chat, message_id).await;
                     }
                 }
             }
@@ -554,12 +557,9 @@ async fn preview_user_photo_to_admins(
     }
     let _ = store::kv_set_expiring(&svc.pool, &photo_key, serde_json::json!("1"), 86400).await;
     let caption = format!("工单 #{ticket_id} 图片");
+    // Proactive admin notification: exempt from chat auto-cleanup.
     for admin_chat in svc.admin_chat_ids().await.unwrap_or_default() {
-        if let Ok(id) = svc.bot.send_photo(admin_chat, file_id, &caption).await {
-            svc.cleanup_registrar()
-                .register_bot_message(admin_chat, id)
-                .await;
-        }
+        let _ = svc.bot.send_photo(admin_chat, file_id, &caption).await;
     }
 }
 

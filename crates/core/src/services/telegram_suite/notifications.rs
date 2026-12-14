@@ -534,11 +534,10 @@ pub async fn run_reports(svc: &TelegramSuiteService) -> AppResult<()> {
     Ok(())
 }
 
-/// The every-minute delivery drain: outbox + group cleanup. Sent
-/// Telegram messages are registered for conversation auto-cleanup.
+/// The every-minute delivery drain: outbox + group cleanup. Outbox
+/// messages are proactive pushes and exempt from chat auto-cleanup.
 pub async fn run_delivery(svc: &TelegramSuiteService) -> AppResult<(i64, i64, i64)> {
     let mail = svc.mail.as_deref();
-    let registrar = svc.cleanup_registrar();
     let site_name = svc.site_name().await;
     let result = delivery::drain_batch(
         &svc.pool,
@@ -546,7 +545,6 @@ pub async fn run_delivery(svc: &TelegramSuiteService) -> AppResult<(i64, i64, i6
         mail,
         &site_name,
         delivery::DELIVERY_BATCH,
-        Some(&registrar),
     )
     .await?;
     let _ = crate::services::telegram_suite::engagement::drain_group_cleanup(svc).await;

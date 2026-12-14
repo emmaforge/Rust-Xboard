@@ -10,8 +10,10 @@ use axum::response::{IntoResponse, Response};
 use governor::clock::DefaultClock;
 use governor::state::keyed::DashMapStateStore;
 use governor::{Quota, RateLimiter};
+use xboard_core::db::{pg_kv_get, pg_kv_incr_with_ttl, pg_kv_set};
 use xboard_core::error::AppError;
 use xboard_core::security::resolve_real_client_ip;
+use xboard_core::services::ip_ban::{self, IpBanConfig};
 
 use crate::response::ApiError;
 use crate::state::AppState;
@@ -125,8 +127,43 @@ pub async fn api_rate_limit_middleware(
     )
     .unwrap_or_else(|| "local-inproc".to_string());
 
-    let path = req.uri().path();
-    if let Err(retry_secs) = state.rate_limiter.check_path(&ip_key, path) {
+    let path = req.uri().path().to_string();
+
+    // IP brute-force ban (防爆破), default off. Config comes from the
+    // cached settings store; the ban/counter state lives in PG
+    // `v2_ephemeral_kv`. Only consulted when enabled, so the disabled
+    // path costs one cached settings read. Machine callbacks
+    // (payment notify / Telegram webhook / node API) are exempt from
+    // both enforcement and probe counting.
+    let ip_ban_cfg = match &state.core {
+        Some(core) => IpBanConfig::load(&core.settings).await,
+        None => IpBanConfig::default(),
+    };
+    // Static shell assets skip ban enforcement/counting entirely:
+    // the API stays blocked for a banned IP, and asset floods must
+    // not each cost a ban-key DB lookup.
+    let is_static_asset = path.starts_with("/assets/")
+        || path.starts_with("/theme/")
+        || path.starts_with("/uploads/")
+        || path == "/favicon.ico";
+    let ip_ban_active = ip_ban_cfg.enabled
+        && !is_static_asset
+        && !ip_ban::is_exempt_path(&path)
+        && !ip_ban::is_exempt_ip(&ip_key, &ip_ban_cfg.whitelist);
+    if ip_ban_active
+        && let Some(core) = &state.core
+        && matches!(
+            pg_kv_get(&core.db, &ip_ban::ban_key(&ip_key)).await,
+            Ok(Some(_))
+        )
+    {
+        return ApiError(AppError::Forbidden(
+            "Your IP has been temporarily blocked due to suspicious activity.".to_string(),
+        ))
+        .into_response();
+    }
+
+    if let Err(retry_secs) = state.rate_limiter.check_path(&ip_key, &path) {
         let mut resp = ApiError(AppError::TooManyRequests(
             "Too many requests, please slow down".to_string(),
         ))
@@ -137,7 +174,90 @@ pub async fn api_rate_limit_middleware(
         return resp;
     }
 
-    next.run(req).await
+    let response = next.run(req).await;
+
+    // Probe accounting: wrong-admin-secure-path guesses
+    // (`/api/v2/{wrong}/...` 404) and scanner signatures accumulate
+    // toward the ban threshold inside the counting window. Ordinary
+    // user/client API 404s never count (see `ip_ban::is_probe`); the
+    // real secure path is only resolved for 404s under `/api/v2/`,
+    // the only shape that needs it to tell a guess from a correct-
+    // path typo.
+    let status = response.status().as_u16();
+    // Cheap pre-check with an empty secure path: legit segments and
+    // ordinary API 404s return false here, so resolving the secure
+    // path / app_url / subscribe path (settings reads) only happens
+    // for plausible probes. The real check below re-runs with the
+    // resolved values, which can only turn a candidate back off
+    // (correct secure path, theme entry, subscribe path).
+    let probe_candidate = ip_ban_active
+        && (status == 200 || status == 404)
+        && ip_ban::is_probe(&path, status, "", &[]);
+    let secure_path = if probe_candidate {
+        match &state.admin {
+            Some(admin) => admin.resolve_secure_path().await.unwrap_or_default(),
+            None => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    // Theme entry segment (from app_url path) and custom subscribe
+    // path are legitimate top-level segments, never guesses.
+    let mut extra_exempt: Vec<String> = Vec::new();
+    if probe_candidate && !path.starts_with("/api/") {
+        if let Some(core) = &state.core
+            && let Ok(app_url) = core.settings.get_string("app_url", "").await
+            && let Some(seg) = app_url
+                .split("://")
+                .nth(1)
+                .and_then(|rest| rest.split_once('/'))
+                .map(|(_, p)| {
+                    p.trim_matches('/')
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                })
+            && !seg.is_empty()
+        {
+            extra_exempt.push(seg);
+        }
+        if let Some(client) = &state.client
+            && let Ok(sp) = client.resolve_subscribe_path().await
+            && !sp.trim_matches('/').is_empty()
+        {
+            extra_exempt.push(sp.trim_matches('/').to_string());
+        }
+    }
+    let extra_refs: Vec<&str> = extra_exempt.iter().map(String::as_str).collect();
+    if ip_ban_active
+        && ip_ban::is_probe(&path, status, &secure_path, &extra_refs)
+        && let Some(core) = &state.core
+        && let Ok(count) = pg_kv_incr_with_ttl(
+            &core.db,
+            &ip_ban::probe_count_key(&ip_key),
+            ip_ban_cfg.window_ttl_secs(),
+        )
+        .await
+        && count >= ip_ban_cfg.probe_threshold
+    {
+        let rec = ip_ban::BanRecord::new(
+            ip_ban::BAN_REASON_PROBE,
+            count,
+            ip_ban_cfg.window_minutes,
+            "",
+        );
+        let _ = pg_kv_set(
+            &core.db,
+            &ip_ban::ban_key(&ip_key),
+            &rec.encode(),
+            ip_ban_cfg.ban_ttl_secs(),
+        )
+        .await;
+        tracing::warn!(ip = %ip_key, count, ban_minutes = ip_ban_cfg.ban_minutes, "IP banned: probe threshold reached");
+    }
+
+    response
 }
 
 #[cfg(test)]

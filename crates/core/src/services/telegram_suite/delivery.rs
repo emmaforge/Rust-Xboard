@@ -21,7 +21,6 @@ use tracing::warn;
 use crate::error::AppResult;
 use crate::services::mail::{MailService, SendMailRequest};
 use crate::services::telegram_suite::bot::SuiteBot;
-use crate::services::telegram_suite::cleanup::CleanupRegistrar;
 use crate::services::telegram_suite::store;
 
 pub const MAX_DELIVERY_ATTEMPTS: i64 = 3;
@@ -113,15 +112,18 @@ pub async fn record_skipped(
 /// Returns (sent, failed, skipped-as-exhausted). A row that fails its
 /// 3rd attempt is marked `failed` and never retried; a row that fails
 /// earlier stays `queued` for the next pass (the original's queue retry).
-/// A sent Telegram message is registered for auto-cleanup when
-/// `cleanup` is given (best-effort; `None` in unit tests).
+/// Sent Telegram messages are deliberately NOT registered for
+/// conversation auto-cleanup: everything in this outbox is a proactive
+/// push (ticket / node alert / payment / order-opened / security /
+/// reminder / broadcast), and auto-deleting it minutes later makes it
+/// look like the notification never arrived. Only passive conversation
+/// replies (direct `reply` helpers, incoming user messages) are cleaned.
 pub async fn drain_batch(
     pool: &PgPool,
     bot: &SuiteBot,
     mail: Option<&MailService>,
     site_name: &str,
     limit: i64,
-    cleanup: Option<&CleanupRegistrar>,
 ) -> AppResult<(i64, i64, i64)> {
     let rows = store::delivery_claim_batch(pool, limit).await?;
     let mut sent = 0i64;
@@ -138,15 +140,7 @@ pub async fn drain_batch(
                 let chat_id = row.recipient.parse::<i64>().unwrap_or(0);
                 let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
                 let options = payload.get("options").cloned();
-                match bot.send_text(chat_id, text, options).await {
-                    Ok(message_id) => {
-                        if let Some(registrar) = cleanup {
-                            registrar.register_bot_message(chat_id, message_id).await;
-                        }
-                        Ok(())
-                    }
-                    Err(e) => Err(e),
-                }
+                bot.send_text(chat_id, text, options).await.map(|_| ())
             }
             "email" => match mail {
                 Some(mail) => {

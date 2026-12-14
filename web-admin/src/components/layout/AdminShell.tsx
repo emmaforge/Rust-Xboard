@@ -3,7 +3,9 @@ import { cacheBranding, cachedBranding } from '@/lib/branding';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
+  Ban,
   BookOpen,
+  ChevronDown,
   Cpu,
   CreditCard,
   Download,
@@ -31,7 +33,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { Suspense, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { apiClient, getSecurePath, unwrapEnvelope } from '@/api/client';
 import { LanguageSwitcher } from '@/components/LanguageSwitcher';
 import { ThemeToggle } from '@/components/ThemeToggle';
@@ -66,10 +68,15 @@ const NAV_GROUPS: readonly NavGroup[] = [
     ],
   },
   {
-    label: 'shell.k007',
+    label: 'shell.k025',
     items: [
       { to: '/plans', label: 'shell.k008', icon: Package },
       { to: '/users', label: 'users.k040', icon: Users },
+    ],
+  },
+  {
+    label: 'shell.k026',
+    items: [
       { to: '/orders', label: 'shell.k009', icon: Receipt },
       { to: '/reconciliation', label: 'reconciliation.k001', icon: Scale },
       { to: '/marketing', label: 'shell.k010', icon: Gift },
@@ -77,21 +84,32 @@ const NAV_GROUPS: readonly NavGroup[] = [
     ],
   },
   {
-    label: 'shell.k012',
+    label: 'shell.k027',
     items: [
       { to: '/tickets', label: 'shell.k013', icon: MessageSquare },
-      { to: '/plugins', label: 'plugins.k005', icon: Puzzle },
       { to: '/content', label: 'shell.k014', icon: BookOpen },
       { to: '/themes', label: 'themes.k008', icon: Palette },
-      { to: '/updates', label: 'updates.k013', icon: Download },
-      { to: '/settings', label: 'settings.k010', icon: Settings },
-      { to: '/system', label: 'system.k006', icon: Activity },
-      { to: '/system/logs', label: 'systemLogs.k006', icon: ScrollText },
-      { to: '/system/login-logs', label: 'loginLogs.k008', icon: LogIn },
-      { to: '/system/mail-logs', label: 'mailLogs.k007', icon: Mail },
+      { to: '/system/telegram-suite', label: 'shell.k021', icon: Send },
+    ],
+  },
+  {
+    label: 'shell.k028',
+    items: [
       { to: '/system/subscribe-guard', label: 'shell.k015', icon: ShieldAlert },
       { to: '/system/subscribe-risk', label: 'shell.k020', icon: Flame },
-      { to: '/system/telegram-suite', label: 'shell.k021', icon: Send },
+      { to: '/system/ip-ban', label: 'shell.k030', icon: Ban },
+      { to: '/system/login-logs', label: 'loginLogs.k008', icon: LogIn },
+    ],
+  },
+  {
+    label: 'shell.k029',
+    items: [
+      { to: '/settings', label: 'settings.k010', icon: Settings },
+      { to: '/plugins', label: 'plugins.k005', icon: Puzzle },
+      { to: '/updates', label: 'updates.k013', icon: Download },
+      { to: '/system', label: 'system.k006', icon: Activity },
+      { to: '/system/logs', label: 'systemLogs.k006', icon: ScrollText },
+      { to: '/system/mail-logs', label: 'mailLogs.k007', icon: Mail },
     ],
   },
 ] as const;
@@ -101,6 +119,28 @@ export function AdminShell() {
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const [mobileOpen, setMobileOpen] = useState(false);
+  // Collapsed nav groups (original Xboard style), remembered across visits.
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => {
+    try {
+      const raw = localStorage.getItem('admin-nav-collapsed');
+      return new Set(raw ? (JSON.parse(raw) as string[]) : []);
+    } catch {
+      return new Set();
+    }
+  });
+  const toggleGroup = (label: string) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(label)) next.delete(label);
+      else next.add(label);
+      try {
+        localStorage.setItem('admin-nav-collapsed', JSON.stringify([...next]));
+      } catch {
+        // storage unavailable; collapse still works for this session
+      }
+      return next;
+    });
+  };
 
   const securePath = getSecurePath();
 
@@ -149,6 +189,14 @@ export function AdminShell() {
     return null;
   })();
 
+  useEffect(() => {
+    const activeGroup = NAV_GROUPS.find((g) => g.items.some((i) => isActive(i.to)));
+    if (activeGroup && collapsedGroups.has(activeGroup.label)) {
+      toggleGroup(activeGroup.label);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pathname]);
+
   const handleLogout = () => {
     logout();
     void navigate({ to: '/login' });
@@ -157,39 +205,64 @@ export function AdminShell() {
   const adminInitial = session?.email ? session.email.charAt(0).toUpperCase() : 'A';
 
   const renderNav = (onItemClick?: () => void) => (
-    <nav className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
-      {NAV_GROUPS.map((group) => (
-        <div key={group.label} className="space-y-1">
-          <div className="px-3.5 pb-0.5 text-xs font-medium text-muted">
-            {t(group.label)}
-          </div>
-          {group.items.map((item) => {
-            const Icon = item.icon;
-            const active = isActive(item.to);
-            return (
-              <Link
-                key={item.to}
-                to={item.to}
-                onClick={onItemClick}
+    <nav className="flex-1 space-y-4 overflow-y-auto px-3 py-4">
+      {NAV_GROUPS.map((group) => {
+        const collapsed = collapsedGroups.has(group.label);
+        return (
+          <div key={group.label}>
+            <button
+              type="button"
+              onClick={() => toggleGroup(group.label)}
+              aria-expanded={!collapsed}
+              className="flex w-full items-center justify-between rounded-lg px-3.5 py-1.5 text-[13px] font-bold tracking-wide text-foreground transition-colors hover:text-brand cursor-pointer"
+            >
+              <span>{t(group.label)}</span>
+              <ChevronDown
                 className={cn(
-                  'group relative flex items-center gap-2.5 rounded-xl px-3.5 py-2 text-sm font-semibold transition-[background-color,color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
-                  active
-                    ? 'bg-subtle text-foreground shadow-[inset_0_0_0_0.5px_rgba(0,0,0,0.04)]'
-                    : 'text-foreground hover:bg-subtle/85',
+                  'h-4 w-4 shrink-0 transition-transform duration-200',
+                  collapsed && '-rotate-90',
                 )}
-              >
-                <Icon
-                  className={cn(
-                    'h-4 w-4 shrink-0 transition-colors duration-180',
-                    active ? 'text-brand' : 'text-muted group-hover:text-foreground',
-                  )}
-                />
-                <span>{t(item.label)}</span>
-              </Link>
-            );
-          })}
-        </div>
-      ))}
+              />
+            </button>
+            <div
+              className={cn(
+                'grid transition-[grid-template-rows] duration-200 ease-out',
+                collapsed ? 'grid-rows-[0fr]' : 'grid-rows-[1fr]',
+              )}
+            >
+              <div className={cn('min-h-0 overflow-hidden', collapsed && 'invisible')} aria-hidden={collapsed}>
+                <div className="space-y-1 pt-1">
+                  {group.items.map((item) => {
+                    const Icon = item.icon;
+                    const active = isActive(item.to);
+                    return (
+                      <Link
+                        key={item.to}
+                        to={item.to}
+                        onClick={onItemClick}
+                        className={cn(
+                          'group relative flex items-center gap-2.5 rounded-xl px-3.5 py-2 text-sm font-semibold transition-[background-color,color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
+                          active
+                            ? 'bg-subtle text-foreground shadow-[inset_0_0_0_0.5px_rgba(0,0,0,0.04)]'
+                            : 'text-foreground hover:bg-subtle/85',
+                        )}
+                      >
+                        <Icon
+                          className={cn(
+                            'h-4 w-4 shrink-0 transition-colors duration-180',
+                            active ? 'text-brand' : 'text-muted group-hover:text-foreground',
+                          )}
+                        />
+                        <span>{t(item.label)}</span>
+                      </Link>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })}
     </nav>
   );
 

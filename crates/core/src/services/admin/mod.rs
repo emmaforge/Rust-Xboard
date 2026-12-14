@@ -445,6 +445,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "ip_ban_whitelist",
     "ip_ban_window_minutes",
     // --- l ---
+    "login_popup_notice_id",
     "login_with_mail_link_enable",
     "logo",
     // --- m ---
@@ -833,6 +834,8 @@ impl AdminService {
                 "currency": self.settings.get_string("currency", "CNY").await?,
                 "currency_symbol": self.settings.get_string("currency_symbol", "¥").await?,
                 "ticket_must_wait_reply": self.settings.get_bool("ticket_must_wait_reply", false).await?,
+                // Login popup notice: -1 = latest visible (default), 0 = no popup, >0 = that notice id.
+                "login_popup_notice_id": self.settings.get_i64("login_popup_notice_id", -1).await?,
                 "ticket_image_upload_enable": self
                     .settings
                     .get_bool(
@@ -943,12 +946,12 @@ impl AdminService {
                 "password_limit_enable": self.settings.get_bool("password_limit_enable", true).await?,
                 "password_limit_count": self.settings.get_i64("password_limit_count", 5).await?,
                 "password_limit_expire": self.settings.get_i64("password_limit_expire", 60).await?,
-                "ip_ban_enable": self.settings.get_bool("ip_ban_enable", false).await?,
-                "ip_ban_probe_threshold": self.settings.get_i64("ip_ban_probe_threshold", 30).await?,
-                "ip_ban_login_threshold": self.settings.get_i64("ip_ban_login_threshold", 20).await?,
-                "ip_ban_window_minutes": self.settings.get_i64("ip_ban_window_minutes", 10).await?,
-                "ip_ban_minutes": self.settings.get_i64("ip_ban_minutes", 60).await?,
-                "ip_ban_whitelist": self.settings.get_string("ip_ban_whitelist", "").await?,
+                "ip_ban_enable": self.settings.get_bool(crate::services::ip_ban::IP_BAN_ENABLE_KEY, false).await?,
+                "ip_ban_probe_threshold": self.settings.get_i64(crate::services::ip_ban::IP_BAN_PROBE_THRESHOLD_KEY, crate::services::ip_ban::DEFAULT_PROBE_THRESHOLD).await?,
+                "ip_ban_login_threshold": self.settings.get_i64(crate::services::ip_ban::IP_BAN_LOGIN_THRESHOLD_KEY, crate::services::ip_ban::DEFAULT_LOGIN_THRESHOLD).await?,
+                "ip_ban_window_minutes": self.settings.get_i64(crate::services::ip_ban::IP_BAN_WINDOW_MINUTES_KEY, crate::services::ip_ban::DEFAULT_WINDOW_MINUTES).await?,
+                "ip_ban_minutes": self.settings.get_i64(crate::services::ip_ban::IP_BAN_MINUTES_KEY, crate::services::ip_ban::DEFAULT_BAN_MINUTES).await?,
+                "ip_ban_whitelist": self.settings.get_string(crate::services::ip_ban::IP_BAN_WHITELIST_KEY, "").await?,
                 "recaptcha_enable": self.settings.get_bool("captcha_enable", false).await?,
             },
             "subscribe_template": {
@@ -1157,6 +1160,82 @@ impl AdminService {
                         }
                     }
                     settings_batch.insert(k, v);
+                }
+                // IP-ban numerics: an empty UI field must never persist
+                // as 0 (load() would clamp to 1 = ban on first probe).
+                "ip_ban_probe_threshold" | "ip_ban_login_threshold" => {
+                    let n = v
+                        .as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
+                    match n {
+                        Some(n) if (1..=10_000).contains(&n) => {
+                            settings_batch.insert(k, json!(n));
+                        }
+                        _ => {
+                            return Err(AppError::validation(format!("{k} 必须是 1-10000 的整数")));
+                        }
+                    }
+                }
+                "ip_ban_window_minutes" => {
+                    let n = v
+                        .as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
+                    match n {
+                        Some(n) if (1..=1_440).contains(&n) => {
+                            settings_batch.insert(k, json!(n));
+                        }
+                        _ => {
+                            return Err(AppError::validation(
+                                "ip_ban_window_minutes 必须是 1-1440 的整数",
+                            ));
+                        }
+                    }
+                }
+                "ip_ban_minutes" => {
+                    let n = v
+                        .as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
+                    match n {
+                        Some(n) if (1..=43_200).contains(&n) => {
+                            settings_batch.insert(k, json!(n));
+                        }
+                        _ => {
+                            return Err(AppError::validation(
+                                "ip_ban_minutes 必须是 1-43200 的整数",
+                            ));
+                        }
+                    }
+                }
+                "ip_ban_whitelist" => {
+                    if let Some(s) = v.as_str() {
+                        for entry in s
+                            .split([',', '\n', ';'])
+                            .map(str::trim)
+                            .filter(|e| !e.is_empty())
+                        {
+                            if crate::security::IpCidr::parse(entry).is_none() {
+                                return Err(AppError::validation(format!(
+                                    "ip_ban_whitelist 条目不合法：{entry}"
+                                )));
+                            }
+                        }
+                    }
+                    settings_batch.insert(k, v);
+                }
+                "login_popup_notice_id" => {
+                    let n = v
+                        .as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
+                    match n {
+                        Some(n) if n >= -1 => {
+                            settings_batch.insert(k, json!(n));
+                        }
+                        _ => {
+                            return Err(AppError::validation(
+                                "login_popup_notice_id 必须是 -1、0 或公告 ID",
+                            ));
+                        }
+                    }
                 }
                 _ => {
                     settings_batch.insert(k, v);

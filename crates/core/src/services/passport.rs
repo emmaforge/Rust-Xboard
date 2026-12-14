@@ -21,6 +21,7 @@ use crate::models::{Plan, User};
 use crate::security::{frontend_page_url, frontend_url, sanitize_relative_redirect};
 use crate::services::captcha::{CaptchaPayload, CaptchaService};
 use crate::services::guest::{get_email_whitelist_suffixes, plan_transfer_to_bytes};
+use crate::services::ip_ban::{self, IpBanConfig};
 use crate::services::mail::{MailService, SendMailRequest};
 use crate::services::two_factor::TwoFactorService;
 use crate::services::{
@@ -1136,6 +1137,37 @@ impl PassportService {
         let _ = self.store.record_login_attempt(&attempt).await;
     }
 
+    /// IP-ban accounting for one failed email/password login
+    /// (unknown email, wrong password, failed admin captcha).
+    /// Best-effort: cache failures never change the login outcome.
+    /// Coexists with the per-account `password_limit_*` lock and the
+    /// per-IP login rate limit; this layer additionally bans the IP
+    /// panel-wide once `ip_ban_login_threshold` failures land inside
+    /// the counting window (enforced by the API middleware).
+    async fn record_login_failure_for_ip_ban(&self, client_ip: Option<&str>) {
+        let Some(ip) = client_ip.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let cfg = IpBanConfig::load(&self.settings).await;
+        if !cfg.enabled || ip_ban::is_exempt_ip(ip, &cfg.whitelist) {
+            return;
+        }
+        if let Ok(count) = self
+            .store
+            .cache_incr_with_ttl(&ip_ban::login_fail_count_key(ip), cfg.window_ttl_secs())
+            .await
+            && count >= cfg.login_threshold
+        {
+            let rec =
+                ip_ban::BanRecord::new(ip_ban::BAN_REASON_LOGIN, count, cfg.window_minutes, "");
+            let _ = self
+                .store
+                .cache_set(&ip_ban::ban_key(ip), &rec.encode(), cfg.ban_ttl_secs())
+                .await;
+            tracing::warn!(ip = %ip, count, ban_minutes = cfg.ban_minutes, "IP banned: login failure threshold reached");
+        }
+    }
+
     /// 4. `POST /passport/auth/login` (`AuthController@login` + `LoginService::login`).
     pub async fn login(
         &self,
@@ -1260,6 +1292,7 @@ impl PassportService {
                 if let Some(ref ikey) = ip_err_key {
                     let _ = self.store.cache_incr_with_ttl(ikey, 900).await;
                 }
+                self.record_login_failure_for_ip_ban(client_ip).await;
                 return Err(e);
             }
         }
@@ -1270,6 +1303,7 @@ impl PassportService {
             if let Some(ref ikey) = ip_err_key {
                 let _ = self.store.cache_incr_with_ttl(ikey, 900).await;
             }
+            self.record_login_failure_for_ip_ban(client_ip).await;
             self.log_login_attempt(NewLoginAttempt {
                 user_id: None,
                 email: email.clone(),
@@ -1326,6 +1360,7 @@ impl PassportService {
             if let Some(ref ikey) = ip_err_key {
                 let _ = self.store.cache_incr_with_ttl(ikey, 900).await;
             }
+            self.record_login_failure_for_ip_ban(client_ip).await;
             self.log_login_attempt(NewLoginAttempt {
                 user_id: Some(user.id),
                 email: email.clone(),
@@ -1405,6 +1440,15 @@ impl PassportService {
         {
             let _ = self.store.cache_del(ikey).await;
         }
+        // Successful login clears the IP-ban failure counter so a
+        // legitimate user who finally typed it right starts fresh.
+        if let Some(ip) = client_ip.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = self
+                .store
+                .cache_del(&ip_ban::login_fail_count_key(ip))
+                .await;
+        }
+
         let auth_data = self.issue_auth_data(&user, client_ip, user_agent).await?;
         self.log_login_attempt(NewLoginAttempt {
             user_id: Some(user.id),
@@ -1464,6 +1508,7 @@ impl PassportService {
         let ok = two_factor.verify_login_code(user_id, &req.code).await?;
         let user = self.store.find_user_by_id(user_id).await?;
         if !ok {
+            self.record_login_failure_for_ip_ban(client_ip).await;
             self.log_login_attempt(NewLoginAttempt {
                 user_id: Some(user_id),
                 email: user.as_ref().map(|u| u.email.clone()).unwrap_or_default(),

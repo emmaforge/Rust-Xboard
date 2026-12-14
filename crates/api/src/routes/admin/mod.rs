@@ -1,5 +1,6 @@
 pub mod commerce;
 pub mod config;
+pub mod ip_ban;
 pub mod server;
 pub mod subscribe_guard;
 pub mod subscribe_risk;
@@ -311,6 +312,7 @@ pub async fn admin_secure_path_and_audit_middleware(
 pub fn admin_openapi_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .merge(config::router())
+        .merge(ip_ban::router())
         .merge(server::router())
         .merge(commerce::router())
         .merge(user_content::router())

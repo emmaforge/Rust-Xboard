@@ -671,6 +671,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/user/notice/popup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/user/notice/popup` — Announcement to pop up on login
+         *     (admin-selected, latest by default, `null` when popup disabled).
+         */
+        get: operations["notice_popup"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/user/order/cancel": {
         parameters: {
             query?: never;
@@ -3032,6 +3052,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v2/{secure_path}/system/ip-ban/ban": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ip_ban_manual_ban"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/{secure_path}/system/ip-ban/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ip_ban_list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/{secure_path}/system/ip-ban/unban": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["ip_ban_unban"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v2/{secure_path}/system/redisCache": {
         parameters: {
             query?: never;
@@ -5225,6 +5293,27 @@ export interface components {
                 reason?: string | null;
                 recipient: string;
                 status: string;
+                /** Format: int64 */
+                updated_at: number;
+            } | null;
+            error?: unknown;
+            message: string;
+            status: string;
+        };
+        /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
+        ApiEnvelope_Option_NoticeDto: {
+            data?: {
+                content: string;
+                /** Format: int64 */
+                created_at: number;
+                /** Format: int64 */
+                id: number;
+                img_url?: string | null;
+                show: boolean;
+                /** Format: int32 */
+                sort?: number | null;
+                tags: string[];
+                title: string;
                 /** Format: int64 */
                 updated_at: number;
             } | null;
@@ -7886,6 +7975,18 @@ export interface components {
         /** @description Request body for `POST /passport/comm/pv`. */
         InvitePvRequest: {
             invite_code?: string | null;
+        };
+        IpBanManualRequest: {
+            ip: string;
+            /**
+             * Format: int64
+             * @description Ban duration in minutes (default: configured ban minutes).
+             */
+            minutes?: number | null;
+            note?: string | null;
+        };
+        IpBanUnbanRequest: {
+            ip: string;
         };
         JackpotRow: {
             /** Format: int64 */
@@ -11179,6 +11280,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["NoticeFetchResponse"];
+                };
+            };
+        };
+    };
+    notice_popup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Login popup notice or null */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Option_NoticeDto"];
                 };
             };
         };
@@ -15376,6 +15497,83 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_UserLoginLogPageDto"];
+                };
+            };
+        };
+    };
+    ip_ban_manual_ban: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IpBanManualRequest"];
+            };
+        };
+        responses: {
+            /** @description Manual ban created */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Value"];
+                };
+            };
+        };
+    };
+    ip_ban_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Currently banned IPs */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Value"];
+                };
+            };
+        };
+    };
+    ip_ban_unban: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["IpBanUnbanRequest"];
+            };
+        };
+        responses: {
+            /** @description Ban lifted */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_Value"];
                 };
             };
         };

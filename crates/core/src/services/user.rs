@@ -325,6 +325,21 @@ impl From<&Notice> for NoticeDto {
     }
 }
 
+/// Pick the login-popup notice from visible notices (already in
+/// display order): `0` = none, `>0` = that id with first-visible
+/// fallback, anything else = first visible.
+pub fn pick_popup_notice(rows: &[Notice], selected: i64) -> Option<&Notice> {
+    if selected == 0 {
+        return None;
+    }
+    if selected > 0
+        && let Some(found) = rows.iter().find(|n| n.id == selected)
+    {
+        return Some(found);
+    }
+    rows.first()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct NoticeFetchResponse {
     pub data: Vec<NoticeDto>,
@@ -659,6 +674,12 @@ pub trait UserCenterStore: Send + Sync {
         current: i64,
         page_size: i64,
     ) -> BoxFuture<'_, AppResult<(Vec<Notice>, i64)>>;
+
+    /// One visible notice by id (login-popup selection may point past
+    /// the first list page). Default: not found (test doubles).
+    fn find_visible_notice(&self, _id: i64) -> BoxFuture<'_, AppResult<Option<Notice>>> {
+        Box::pin(async { Ok(None) })
+    }
 
     fn find_visible_knowledge(&self, id: i64) -> BoxFuture<'_, AppResult<Option<Knowledge>>>;
     fn list_visible_knowledge(
@@ -1172,6 +1193,17 @@ impl UserCenterStore for PgRedisUserCenterStore {
             .await?;
 
             Ok((rows, total))
+        })
+    }
+
+    fn find_visible_notice(&self, id: i64) -> BoxFuture<'_, AppResult<Option<Notice>>> {
+        Box::pin(async move {
+            let row: Option<Notice> =
+                sqlx::query_as("SELECT * FROM v2_notice WHERE show = TRUE AND id = $1")
+                    .bind(id)
+                    .fetch_optional(&self.db)
+                    .await?;
+            Ok(row)
         })
     }
 
@@ -1733,6 +1765,25 @@ impl UserCenterService {
         })
     }
 
+    /// `GET /api/v1/user/notice/popup` — the announcement shown as a
+    /// popup on every login. Admin setting `login_popup_notice_id`:
+    /// `-1`/unset = first visible notice (default), `0` = no popup,
+    /// `>0` = that notice (falls back to first visible when the chosen
+    /// notice was hidden or deleted).
+    pub async fn fetch_popup_notice(&self) -> AppResult<Option<NoticeDto>> {
+        let selected = self.settings.get_i64("login_popup_notice_id", -1).await?;
+        if selected == 0 {
+            return Ok(None);
+        }
+        if selected > 0
+            && let Some(found) = self.store.find_visible_notice(selected).await?
+        {
+            return Ok(Some(NoticeDto::from(&found)));
+        }
+        let (rows, _) = self.store.list_notices(1, 100).await?;
+        Ok(pick_popup_notice(&rows, selected).map(NoticeDto::from))
+    }
+
     /// `GET /api/v1/user/knowledge/fetch`.
     pub async fn fetch_knowledge(
         &self,
@@ -2055,6 +2106,28 @@ mod tests {
         ));
         assert_eq!(dto.ip, "203.0.113.9");
         assert_eq!(dto.device, "iPhone · Safari");
+    }
+
+    #[test]
+    fn popup_notice_selection() {
+        let mk = |id: i64| Notice {
+            id,
+            sort: None,
+            title: format!("n{id}"),
+            content: String::new(),
+            show: true,
+            img_url: None,
+            tags: sqlx::types::Json(vec![]),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let rows = vec![mk(3), mk(2), mk(1)];
+        assert_eq!(pick_popup_notice(&rows, -1).map(|n| n.id), Some(3));
+        assert_eq!(pick_popup_notice(&rows, 0).map(|n| n.id), None);
+        assert_eq!(pick_popup_notice(&rows, 1).map(|n| n.id), Some(1));
+        // Chosen notice hidden/deleted: fall back to first visible.
+        assert_eq!(pick_popup_notice(&rows, 99).map(|n| n.id), Some(3));
+        assert_eq!(pick_popup_notice(&[], -1).map(|n| n.id), None);
     }
 
     #[test]
