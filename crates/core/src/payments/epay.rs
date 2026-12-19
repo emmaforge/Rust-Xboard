@@ -27,8 +27,10 @@ pub struct EpayGateway {
 /// `&`/`=` in every signed key/value on both sides so the canonical
 /// string always parses back to exactly the parameter set that was
 /// signed. Legitimate EPay values never need them: our `name` is the
-/// numeric trade_no, URLs we build carry no query string, and gateway
-/// callback fields (pid/trade_no/money/type/status) are plain tokens.
+/// numeric trade_no, `notify_url` carries no query string, the
+/// `return_url` query is stripped before signing (see
+/// `strip_url_query`), and gateway callback fields
+/// (pid/trade_no/money/type/status) are plain tokens.
 fn reject_canonical_injection<'a>(
     pairs: impl IntoIterator<Item = (&'a String, &'a String)>,
 ) -> AppResult<()> {
@@ -44,6 +46,22 @@ fn reject_canonical_injection<'a>(
         }
     }
     Ok(())
+}
+
+/// Drop any query string from a URL we are about to sign. The human
+/// return link on an entry-path site is a hash route carrying
+/// `?trade_no=...`, whose `=` would trip `reject_canonical_injection`
+/// and make every EPay checkout fail. The trade number is not needed
+/// for the return landing (the orders list is), and stripping is
+/// strictly safer than relaxing the guard: what gets signed is
+/// exactly the query-free URL the gateway redirects to. Handles both
+/// a real query (`/orders?trade_no=1`) and a hash-route query
+/// (`/#/orders?trade_no=1`); a fragment without a query is kept.
+fn strip_url_query(url: &str) -> String {
+    match url.split_once('?') {
+        Some((head, _)) => head.to_string(),
+        None => url.to_string(),
+    }
 }
 
 impl EpayGateway {
@@ -151,7 +169,7 @@ impl PaymentGateway for EpayGateway {
             params.insert("notify_url".to_string(), ctx.notify_url.clone());
             params.insert("out_trade_no".to_string(), ctx.trade_no.clone());
             params.insert("pid".to_string(), pid);
-            params.insert("return_url".to_string(), ctx.return_url.clone());
+            params.insert("return_url".to_string(), strip_url_query(&ctx.return_url));
 
             if let Some(pay_type) = config_str(config, "type") {
                 params.insert("type".to_string(), pay_type.to_string());

@@ -210,6 +210,31 @@ async fn epay_signing_oracle_canonical_injection_rejected() {
 }
 
 #[tokio::test]
+async fn epay_pay_entry_path_return_url_query_stripped() {
+    // Regression: on an entry-path site the human return link is a
+    // hash route carrying `?trade_no=...`; its `=` must not trip the
+    // signing-oracle guard and break every EPay checkout. The query
+    // is stripped before signing, landing on the orders list.
+    let reg = PaymentGatewayRegistry::with_default_client().unwrap();
+    let gw = reg.resolve("EPay").unwrap();
+    let cfg = json!({
+        "url": "https://epay.example.com",
+        "pid": "10086",
+        "key": "epay_secret_key_xyz",
+        "type": "alipay"
+    });
+
+    let mut ctx = sample_ctx("ORD-EPAY-03", 1990);
+    ctx.return_url = "https://panel.example.com/entry/#/orders?trade_no=ORD-EPAY-03".to_string();
+    let pay = gw.pay(&ctx, &cfg).await.unwrap();
+    let url = pay.data.as_str().unwrap();
+    // return_url is form-encoded in the redirect; the stripped form
+    // keeps the hash route and drops the trade_no query entirely.
+    assert!(url.contains("return_url=https%3A%2F%2Fpanel.example.com%2Fentry%2F%23%2Forders"));
+    assert!(!url.contains("trade_no%3D"));
+}
+
+#[tokio::test]
 async fn alipay_f2f_rsa2_sign_precreate_and_verify_notify() {
     // Generate real RSA keypair in pure Rust (zero openssl-sys)
     let private_key = PrivateKey::generate();
