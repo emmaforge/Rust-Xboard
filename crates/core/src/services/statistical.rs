@@ -196,6 +196,10 @@ pub struct DashboardAggregateSnapshot {
     pub active_users: i64,
     pub online_users: i64,
     pub online_devices: i64,
+    /// Nodes with a fresh runtime heartbeat (same 300s window as the
+    /// nodes page `available_status`); unioned with live WS connections
+    /// by the service layer.
+    pub online_node_ids: Vec<i64>,
     pub ticket_pending_total: i64,
     pub commission_pending_total: i64,
     pub today_traffic: TrafficSummaryDto,
@@ -426,9 +430,17 @@ impl StatisticalStore for PgStatisticalStore {
             let cur_month_start = start_of_month_cst(now);
             let last_month_start = subtract_months_start_cst(cur_month_start, 1);
             let two_months_start = subtract_months_start_cst(cur_month_start, 2);
-            let online_cutoff = now - Duration::seconds(600);
+            // One online window for users/devices/nodes, matching the
+            // device-table TTL and the nodes page `available_status`
+            // check interval. The old dashboard mixed three clocks:
+            // users/devices from `v2_user.t` (last traffic, 600s) plus
+            // the throttled `online_count` column, nodes from live WS
+            // connections only — so the three numbers never agreed with
+            // each other or with the users/nodes pages.
+            let online_cutoff = now - Duration::seconds(300);
+            let online_cutoff_ts = now.timestamp() - 300;
 
-            // Batch 1 (3 independent read queries executed concurrently to cut wall-clock latency)
+            // Batch 1 (independent read queries executed concurrently to cut wall-clock latency)
             let order_income_fut = sqlx::query_as::<_, (i64, i64, i64, i64, i64)>(
                 r#"
                 SELECT
@@ -468,23 +480,47 @@ impl StatisticalStore for PgStatisticalStore {
             .bind(two_months_start)
             .fetch_one(&self.db);
 
-            let user_summary_fut = sqlx::query_as::<_, (i64, i64, i64, i64, i64, i64)>(
+            let user_summary_fut = sqlx::query_as::<_, (i64, i64, i64, i64)>(
                 r#"
                 SELECT
                     COUNT(*) FILTER (WHERE created_at >= $1 AND created_at < $2)::BIGINT,
                     COUNT(*) FILTER (WHERE created_at >= $3 AND created_at < $1)::BIGINT,
                     COUNT(*)::BIGINT,
-                    COUNT(*) FILTER (WHERE expired_at IS NULL OR expired_at >= $2)::BIGINT,
-                    COUNT(*) FILTER (WHERE t >= $4)::BIGINT,
-                    COALESCE(SUM(online_count) FILTER (WHERE t >= $4), 0)::BIGINT
+                    COUNT(*) FILTER (WHERE expired_at IS NULL OR expired_at >= $2)::BIGINT
                 FROM v2_user
                 "#,
             )
             .bind(cur_month_start)
             .bind(now)
             .bind(last_month_start)
-            .bind(online_cutoff)
             .fetch_one(&self.db);
+
+            // Online users/devices come from the same device table (and
+            // canonicalization) as per-user device counts: a user is
+            // online iff they have a countable device row inside the TTL,
+            // devices are per-user canonical IPs with dual-stack pairing.
+            let device_rows_fut = sqlx::query_as::<_, (i64, String)>(
+                r#"
+                SELECT DISTINCT user_id, ip
+                FROM v2_user_node_device
+                WHERE last_seen_at >= $1
+                "#,
+            )
+            .bind(online_cutoff)
+            .fetch_all(&self.db);
+
+            // Online nodes: fresh runtime heartbeat (HTTP report or WS),
+            // not WS connections alone — HTTP-only nodes are online too.
+            let online_node_ids_fut = sqlx::query_scalar::<_, i64>(
+                r#"
+                SELECT server_id
+                FROM v2_server_runtime_state
+                WHERE last_check_at > $1 OR ws_alive_until > $2
+                "#,
+            )
+            .bind(online_cutoff_ts)
+            .bind(now)
+            .fetch_all(&self.db);
 
             let (
                 (
@@ -499,15 +535,40 @@ impl StatisticalStore for PgStatisticalStore {
                     last_month_commission_payout,
                     two_months_ago_commission_payout,
                 ),
-                (
-                    current_month_new_users,
-                    last_month_new_users,
-                    total_users,
-                    active_users,
-                    online_users,
-                    online_devices,
-                ),
-            ) = tokio::try_join!(order_income_fut, commission_payout_fut, user_summary_fut)?;
+                (current_month_new_users, last_month_new_users, total_users, active_users),
+                device_rows,
+                online_node_ids,
+            ) = tokio::try_join!(
+                order_income_fut,
+                commission_payout_fut,
+                user_summary_fut,
+                device_rows_fut,
+                online_node_ids_fut
+            )?;
+
+            // Per-user canonical IP sets, counted with the same
+            // dual-stack pairing as per-user device counts (one
+            // device's v4+v6 pair is one device), so the dashboard
+            // total agrees with the users page instead of counting
+            // raw addresses.
+            let mut online_ips_by_user: std::collections::BTreeMap<
+                i64,
+                std::collections::BTreeSet<String>,
+            > = std::collections::BTreeMap::new();
+            for (uid, ip) in &device_rows {
+                if let Some(norm) = crate::services::device::canonical_device_ip(ip) {
+                    online_ips_by_user.entry(*uid).or_default().insert(norm);
+                }
+            }
+            let online_users = i64::try_from(online_ips_by_user.len()).unwrap_or(0);
+            let online_devices: i64 = online_ips_by_user
+                .values()
+                .map(|ips| {
+                    i64::from(crate::services::device::dual_stack_device_count(
+                        ips.iter().map(String::as_str),
+                    ))
+                })
+                .sum();
 
             // Batch 2 (remaining 3 independent read queries executed concurrently)
             let ticket_pending_fut = sqlx::query_scalar::<_, i64>(
@@ -569,6 +630,7 @@ impl StatisticalStore for PgStatisticalStore {
                 active_users,
                 online_users,
                 online_devices,
+                online_node_ids,
                 ticket_pending_total,
                 commission_pending_total,
                 today_traffic: TrafficSummaryDto {
@@ -1075,11 +1137,21 @@ impl StatisticalService {
             })
     }
 
+    /// Online nodes = fresh runtime heartbeat (snapshot, HTTP or WS)
+    /// union live WS connections (a just-connected node may not have
+    /// flushed its runtime row yet). Counting WS alone under-reported
+    /// every HTTP-reporting node.
+    fn online_node_count(&self, snap: &DashboardAggregateSnapshot) -> i64 {
+        let mut ids: std::collections::BTreeSet<i64> =
+            snap.online_node_ids.iter().copied().collect();
+        ids.extend(self.node_registry.connected_node_ids());
+        i64::try_from(ids.len()).unwrap_or(0)
+    }
+
     /// `GET /stat/getOverride`
     pub async fn get_override(&self) -> AppResult<StatOverrideResponse> {
         let snap = self.load_cached_dashboard_snapshot().await?;
-        let online_nodes =
-            i64::try_from(self.node_registry.connected_node_ids().len()).unwrap_or(0);
+        let online_nodes = self.online_node_count(&snap);
 
         Ok(StatOverrideResponse {
             month_income: snap.current_month_income,
@@ -1102,8 +1174,7 @@ impl StatisticalService {
     /// `GET /stat/getStats`
     pub async fn get_stats(&self) -> AppResult<StatDashboardResponse> {
         let snap = self.load_cached_dashboard_snapshot().await?;
-        let online_nodes =
-            i64::try_from(self.node_registry.connected_node_ids().len()).unwrap_or(0);
+        let online_nodes = self.online_node_count(&snap);
 
         Ok(StatDashboardResponse {
             today_income: snap.today_income,

@@ -23,32 +23,130 @@ const DEVICE_REDIS_CACHE_TTL_SECS: u64 = 45;
 const DEVICE_LOCAL_CACHE_TTL_SECS: u64 = 3;
 const DB_THROTTLE_SECS: u64 = 10;
 
-/// Strips `:port` suffix from IPv4 (`"1.2.3.4:12345"` -> `"1.2.3.4"`) and bracketed IPv6
-/// (`"[2001:db8::1]:443"` -> `"2001:db8::1"`), matching `DeviceStateService::normalizeIP`.
-pub fn normalize_device_ip(raw: &str) -> String {
+/// Canonical device identity for a reported source IP, or `None` when the
+/// address must not count as a device:
+///
+/// - `:port` suffixes are stripped (`"1.2.3.4:12345"`, `"[2001:db8::1]:443"`);
+/// - IPv4-mapped/compatible IPv6 folds back to IPv4
+///   (`"::ffff:1.2.3.4"` -> `"1.2.3.4"`), so the same device reported in
+///   either form is one device;
+/// - IPv6 folds to its /64 network, so privacy-address rotation within one
+///   subscriber prefix stays one device (matching node-side counting);
+/// - loopback / private / link-local / CGNAT / unspecified / multicast /
+///   broadcast sources return `None`: they are the node machine itself
+///   (local tcping/health-check probes using a real user credential showed
+///   up as a phantom `127.0.0.1` device) or a shared gateway, never a
+///   user device;
+/// - unparseable strings return `None` instead of counting as a device.
+pub fn canonical_device_ip(raw: &str) -> Option<String> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix('[')
+    let host = if let Some(rest) = trimmed.strip_prefix('[')
         && let Some((ipv6, port_str)) = rest.rsplit_once("]:")
         && !port_str.is_empty()
         && port_str.bytes().all(|b| b.is_ascii_digit())
     {
-        return ipv6.to_string();
-    }
-
-    // IPv4:port (exactly one colon and valid dotted quad prefix)
-    if let Some((ip_part, port_part)) = trimmed.rsplit_once(':')
+        ipv6
+    } else if let Some((ip_part, port_part)) = trimmed.rsplit_once(':')
         && !ip_part.contains(':')
-        && ip_part.split('.').count() == 4
-        && ip_part
-            .split('.')
-            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+        && ip_part.parse::<Ipv4Addr>().is_ok()
         && !port_part.is_empty()
         && port_part.bytes().all(|b| b.is_ascii_digit())
     {
-        return ip_part.to_string();
+        ip_part
+    } else {
+        trimmed
+    };
+    // Strip an IPv6 zone id (`fe80::1%eth0`); the address itself decides.
+    let host = host.split('%').next().unwrap_or(host);
+
+    fn countable_v4(ip: Ipv4Addr) -> Option<String> {
+        let o = ip.octets();
+        let cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+        if ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            || ip.is_broadcast()
+            || cgnat
+        {
+            None
+        } else {
+            Some(ip.to_string())
+        }
     }
 
-    trimmed.to_string()
+    match host.parse::<IpAddr>().ok()? {
+        IpAddr::V4(ip) => countable_v4(ip),
+        IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return countable_v4(v4);
+            }
+            let seg = ip.segments();
+            if seg[..6] == [0; 6] && seg[6..] != [0, 0] && seg[6..] != [0, 1] {
+                // Deprecated IPv4-compatible form `::1.2.3.4`.
+                let v4 = Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    seg[6] as u8,
+                    (seg[7] >> 8) as u8,
+                    seg[7] as u8,
+                );
+                return countable_v4(v4);
+            }
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+            {
+                return None;
+            }
+            let network = Ipv6Addr::from([seg[0], seg[1], seg[2], seg[3], 0, 0, 0, 0]);
+            Some(network.to_string())
+        }
+    }
+}
+
+/// Backwards-compatible wrapper: canonical device IP, or `""` when the
+/// reported address must not count as a device (see [`canonical_device_ip`]).
+pub fn normalize_device_ip(raw: &str) -> String {
+    canonical_device_ip(raw).unwrap_or_default()
+}
+
+/// Device count for a set of canonical device IPs, pairing dual-stack
+/// addresses: one physical device on a dual-stack network shows up as
+/// one IPv4 address plus one IPv6 /64, and counting both made ordinary
+/// users trip a 3-device limit with 3 real devices (one of them
+/// dual-stack counted twice). IP data alone cannot prove which IPv4
+/// and IPv6 addresses belong to the same device, so this is a bounded
+/// heuristic, not an identity claim:
+///
+/// - IPv4 and IPv6 addresses pair up one-to-one, so the count is
+///   `max(v4_count, v6_count)` (1 v4 + 1 v6 = 1 device,
+///   3 v4 + 1 v6 = 3, 2 v4 + 2 v6 = 2);
+/// - the count never drops below the larger single-stack count, so
+///   single-stack sharing is unaffected (3 distinct IPv4 devices
+///   still count 3) and at most half the addresses can ever be
+///   discounted — exploiting it needs genuinely opposite-stack
+///   devices, not just more devices;
+/// - inputs must already be canonical ([`canonical_device_ip`]
+///   output, deduplicated): IPv6 entries contain `:` and are /64
+///   networks, IPv4 entries do not. The same rule is implemented in
+///   the node-side gates (xbnode sing-box/xray, Aerion) so panel
+///   display, alerts, `alivelist`, and node admission agree.
+pub fn dual_stack_device_count<'a>(canonical_ips: impl IntoIterator<Item = &'a str>) -> u32 {
+    let mut v4 = 0u32;
+    let mut v6 = 0u32;
+    for ip in canonical_ips {
+        if ip.contains(':') {
+            v6 = v6.saturating_add(1);
+        } else {
+            v4 = v4.saturating_add(1);
+        }
+    }
+    v4.max(v6)
 }
 
 /// Storage backend for cross-node user device tracking (`v2_user_node_device` + optional Redis read cache).
@@ -173,7 +271,7 @@ pub struct PgRedisDeviceStore {
     db: PgPool,
     redis: RuntimeRedisCache,
     local_cache: Cache<i64, HashMap<String, i64>>,
-    db_sync_throttle: Cache<i64, ()>,
+    db_sync_throttle: Cache<i64, u32>,
 }
 
 impl PgRedisDeviceStore {
@@ -626,8 +724,14 @@ impl DeviceStore for PgRedisDeviceStore {
             let mut allowed_uids = Vec::with_capacity(deduped.len());
             let mut allowed_cnts = Vec::with_capacity(deduped.len());
             for (uid, cnt) in deduped {
-                if self.db_sync_throttle.get(&uid).await.is_none() {
-                    self.db_sync_throttle.insert(uid, ()).await;
+                // Throttle repeat/increasing syncs, but a DECREASE (device
+                // disconnect, empty-alive clear, IP switch) must land
+                // immediately: otherwise `online_count` keeps showing the
+                // old peak until some later report, and over-limit alerts
+                // fire for users who already disconnected.
+                let prev = self.db_sync_throttle.get(&uid).await;
+                if prev.is_none_or(|prev| cnt < prev) {
+                    self.db_sync_throttle.insert(uid, cnt).await;
                     allowed_uids.push(uid);
                     allowed_cnts.push(i32::try_from(cnt).unwrap_or(i32::MAX));
                 }
@@ -848,32 +952,36 @@ impl DeviceStateService {
     }
 
     fn normalize_ip_slice(raw_ips: &[String]) -> Vec<String> {
+        // Dedupe/canonicalize BEFORE the 64-device cap: truncating the raw
+        // list first let 64 copies of one address (or 64 loopback probes)
+        // crowd out real devices. The raw scan itself stays bounded.
         let mut deduped = BTreeSet::new();
-        for ip in raw_ips.iter().take(64) {
-            let norm = normalize_device_ip(ip);
-            if !norm.is_empty()
-                && norm.len() <= 64
-                && !norm
-                    .bytes()
-                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        for ip in raw_ips.iter().take(1024) {
+            if ip.len() <= 64
+                && let Some(norm) = canonical_device_ip(ip)
             {
                 deduped.insert(norm);
             }
         }
-        deduped.into_iter().collect()
+        deduped.into_iter().take(64).collect()
     }
 
     fn count_active_ips(entries: &HashMap<String, i64>, now_ts: i64) -> u32 {
+        // Canonicalize on read too, so rows stored before this normalization
+        // existed (full IPv6, `::ffff:` forms, loopback probes) dedupe and
+        // filter correctly without a data migration.
         let mut unique_ips = BTreeSet::new();
         for (field, &ts) in entries {
             if now_ts.saturating_sub(ts) <= DEVICE_TTL_SECS
                 && let Some((_, ip)) = field.split_once(':')
-                && !ip.is_empty()
+                && let Some(norm) = canonical_device_ip(ip)
             {
-                unique_ips.insert(ip);
+                unique_ips.insert(norm);
             }
         }
-        u32::try_from(unique_ips.len()).unwrap_or(u32::MAX)
+        // Dual-stack pairing: one device's v4+v6 pair is one device
+        // (see `dual_stack_device_count` for the bounded heuristic).
+        dual_stack_device_count(unique_ips.iter().map(String::as_str))
     }
 
     /// Deduplicated active IP count across all nodes within the 300s TTL window.
@@ -922,9 +1030,9 @@ impl DeviceStateService {
             for (field, &ts) in entries {
                 if now_ts.saturating_sub(ts) <= DEVICE_TTL_SECS
                     && let Some((_, ip)) = field.split_once(':')
-                    && !ip.is_empty()
+                    && let Some(norm) = canonical_device_ip(ip)
                 {
-                    ips.insert(ip.to_string());
+                    ips.insert(norm);
                 }
             }
             if !ips.is_empty() {
@@ -1084,5 +1192,136 @@ mod tests {
         assert_eq!(affected.len(), 10);
         assert_eq!(store.clear_batch_calls.load(Ordering::SeqCst), 1);
         assert_eq!(store.inner.online_counts.get(&1).map(|v| *v), Some(0));
+    }
+
+    #[test]
+    fn canonical_device_ip_filters_phantoms_and_folds_forms() {
+        // Node-local probes / gateways never count as a device.
+        for raw in [
+            "127.0.0.1",
+            "127.0.0.1:51000",
+            "::1",
+            "[::1]:443",
+            "10.0.0.5",
+            "172.16.1.2",
+            "192.168.1.1",
+            "169.254.1.1",
+            "100.64.1.1",
+            "0.0.0.0",
+            "fd00::1",
+            "fe80::1%eth0",
+            "::ffff:127.0.0.1",
+            "not-an-ip",
+            "",
+        ] {
+            assert_eq!(canonical_device_ip(raw), None, "{raw}");
+        }
+        // Same device in different forms folds to one identity.
+        assert_eq!(
+            canonical_device_ip("198.51.100.7:54321").as_deref(),
+            Some("198.51.100.7")
+        );
+        assert_eq!(
+            canonical_device_ip("::ffff:198.51.100.7").as_deref(),
+            Some("198.51.100.7")
+        );
+        // IPv6 privacy rotation within one /64 is one device.
+        assert_eq!(
+            canonical_device_ip("[2001:db8:1:2:3:4:5:6]:443").as_deref(),
+            Some("2001:db8:1:2::")
+        );
+        assert_eq!(
+            canonical_device_ip("2001:db8:1:2:aaaa:bbbb:cccc:dddd").as_deref(),
+            Some("2001:db8:1:2::")
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_probe_does_not_inflate_online_count() {
+        let store = Arc::new(InMemoryDeviceStore::default());
+        let svc = DeviceStateService::new(store.clone());
+        svc.set_devices_batch(
+            10,
+            &[(
+                1,
+                vec![
+                    "127.0.0.1".to_string(),
+                    "198.51.100.7".to_string(),
+                    "::ffff:198.51.100.7".to_string(),
+                    "2001:db8:1:2::1".to_string(),
+                    "2001:db8:1:2::2".to_string(),
+                ],
+            )],
+        )
+        .await
+        .unwrap();
+        // 1 IPv4 + 1 IPv6 /64 = one dual-stack device, not two.
+        assert_eq!(svc.get_device_count(1).await.unwrap(), 1);
+        assert_eq!(store.online_counts.get(&1).map(|v| *v), Some(1));
+    }
+
+    #[test]
+    fn dual_stack_pairing_counts_one_device_per_v4_v6_pair() {
+        let count = |ips: &[&str]| dual_stack_device_count(ips.iter().copied());
+        assert_eq!(count(&[]), 0);
+        assert_eq!(count(&["198.51.100.1"]), 1);
+        assert_eq!(count(&["2001:db8:1:2::"]), 1);
+        // One dual-stack device.
+        assert_eq!(count(&["198.51.100.1", "2001:db8:1:2::"]), 1);
+        // Three devices, one dual-stack: the reported over-limit case.
+        assert_eq!(
+            count(&[
+                "198.51.100.1",
+                "198.51.100.2",
+                "198.51.100.3",
+                "2001:db8:1:2::"
+            ]),
+            3
+        );
+        // Two dual-stack devices.
+        assert_eq!(
+            count(&[
+                "198.51.100.1",
+                "198.51.100.2",
+                "2001:db8:1:2::",
+                "2001:db8:3:4::"
+            ]),
+            2
+        );
+        // Single-stack sharing is unaffected: no discount without the
+        // opposite stack, and the count never drops below the larger
+        // single-stack count.
+        assert_eq!(count(&["198.51.100.1", "198.51.100.2", "198.51.100.3"]), 3);
+        assert_eq!(count(&["2001:db8:1::", "2001:db8:2::", "2001:db8:3::"]), 3);
+        assert_eq!(
+            count(&[
+                "198.51.100.1",
+                "2001:db8:1::",
+                "2001:db8:2::",
+                "2001:db8:3::"
+            ]),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn dual_stack_device_across_nodes_counts_once() {
+        // Same device: IPv4 on one node, IPv6 on another (the prod
+        // shape that tripped the alerts).
+        let store = Arc::new(InMemoryDeviceStore::default());
+        let svc = DeviceStateService::new(store.clone());
+        svc.set_devices_batch(10, &[(1, vec!["198.51.100.7".to_string()])])
+            .await
+            .unwrap();
+        svc.set_devices_batch(11, &[(1, vec!["2001:db8:1:2::1".to_string()])])
+            .await
+            .unwrap();
+        assert_eq!(svc.get_device_count(1).await.unwrap(), 1);
+        assert_eq!(store.online_counts.get(&1).map(|v| *v), Some(1));
+        // A second IPv4-only device makes two.
+        svc.set_devices_batch(12, &[(1, vec!["198.51.100.8".to_string()])])
+            .await
+            .unwrap();
+        assert_eq!(svc.get_device_count(1).await.unwrap(), 2);
     }
 }

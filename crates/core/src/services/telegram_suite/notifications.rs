@@ -31,7 +31,9 @@ use crate::error::AppResult;
 use crate::models::{Order, User};
 use crate::services::telegram_suite::delivery;
 use crate::services::telegram_suite::reports;
-use crate::services::telegram_suite::service::{TelegramSuiteService, cst_now, date_range_unix};
+use crate::services::telegram_suite::service::{
+    TelegramSuiteService, cst_now, cst_today_string, date_range_unix,
+};
 use crate::services::telegram_suite::store;
 use crate::services::telegram_suite::templates;
 
@@ -158,7 +160,7 @@ pub async fn notify_telegram_unbound(
         &svc.pool,
         old_telegram_id,
         &text,
-        &format!("security:{}:unbind:old", user.id),
+        &format!("security:{}:{}:unbind:old", user.id, cst_today_string()),
         None,
     )
     .await;
@@ -188,7 +190,11 @@ pub async fn notify_admin_user_updated(
             &old.email,
             "账号安全提醒：邮箱已变更",
             "账号邮箱已被管理员修改；如非本人操作，请立即联系管理员。",
-            &format!("security:{}:email-change:mail", old.id),
+            &format!(
+                "security:{}:{}:email-change:mail",
+                old.id,
+                cst_today_string()
+            ),
         )
         .await;
     }
@@ -201,7 +207,7 @@ pub async fn notify_admin_user_updated(
             &svc.pool,
             old_tg,
             &text,
-            &format!("security:{}:tg-change:old", old.id),
+            &format!("security:{}:{}:tg-change:old", old.id, cst_today_string()),
             None,
         )
         .await;
@@ -419,9 +425,10 @@ pub async fn run_alerts(svc: &TelegramSuiteService) -> AppResult<()> {
         let key = format!("alert:device:{uid}:{hour}");
         if store::kv_get(&svc.pool, &key).await?.is_none() {
             store::kv_set(&svc.pool, &key, "1").await?;
+            // Admin-only alert: full email so the admin can identify
+            // the user (masked `1***@q***` was unactionable).
             lines.push(format!(
-                "设备超限：{} 在线 {online} 台 / 限制 {limit} 台",
-                templates::mask_email(email)
+                "设备超限：{email} 在线 {online} 台 / 限制 {limit} 台"
             ));
         }
     }
@@ -469,7 +476,7 @@ pub async fn run_alerts(svc: &TelegramSuiteService) -> AppResult<()> {
                 store::kv_set(&svc.pool, &key, "1").await?;
                 let name = store::find_user_by_id(&svc.pool, *uid)
                     .await?
-                    .map(|u| templates::mask_email(&u.email))
+                    .map(|u| u.email)
                     .unwrap_or_else(|| format!("用户 #{uid}"));
                 lines.push(format!(
                     "单日流量异常：{name} 今日已用 {} GB（阈值 {} GB）",

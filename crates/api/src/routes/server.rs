@@ -1119,9 +1119,9 @@ async fn v2_report(
         .process_traffic_typed(node, typed, reported_count, batch_id.as_deref())
         .await?;
 
-    if let Some(ref alive) = payload.alive
-        && !alive.is_empty()
-    {
+    // `alive: {}` is meaningful (node idle -> clear its device rows);
+    // only a missing `alive` field means "unchanged, do not touch".
+    if let Some(ref alive) = payload.alive {
         svc.process_alive(node, alive).await?;
     }
 

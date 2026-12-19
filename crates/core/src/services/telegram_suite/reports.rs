@@ -299,9 +299,9 @@ async fn cmd_alerts(svc: &TelegramSuiteService, chat_id: i64) -> AppResult<()> {
     let mut samples: Vec<String> = bad_names;
     for (uid, email, online, limit) in device.iter().take(3) {
         let _ = uid;
+        // Admin-only overview: full email, same as the anomaly alert.
         samples.push(format!(
-            "设备超限：{} 在线 {online} 台 / 限制 {limit} 台",
-            templates::mask_email(email)
+            "设备超限：{email} 在线 {online} 台 / 限制 {limit} 台"
         ));
     }
     let (text, keyboard) = templates::alerts_overview(

@@ -2635,6 +2635,18 @@ impl ServerNodeService {
         alive_map: &BTreeMap<String, Vec<String>>,
     ) -> AppResult<()> {
         let node_groups = extract_server_group_ids(node);
+        // An explicitly empty alive map is a real snapshot ("nobody is
+        // online on this node"), not a missing field: clear the node's
+        // device rows immediately instead of letting stale IPs linger for
+        // the full TTL and inflate device counts. Callers only invoke
+        // this when the node actually sent an alive field.
+        if alive_map.is_empty() {
+            self.devices.clear_all_node_devices(node.id).await?;
+            if !node_groups.is_empty() {
+                self.broadcast_device_sync_for_groups(&node_groups).await?;
+            }
+            return Ok(());
+        }
         if node_groups.is_empty() {
             return Ok(());
         }
@@ -3414,8 +3426,11 @@ mod tests {
     fn ipv4_and_ipv6_port_stripping_works() {
         assert_eq!(normalize_device_ip("198.51.100.7:54321"), "198.51.100.7");
         assert_eq!(normalize_device_ip("198.51.100.7"), "198.51.100.7");
-        assert_eq!(normalize_device_ip("[2001:db8::1]:443"), "2001:db8::1");
-        assert_eq!(normalize_device_ip("2001:db8::1"), "2001:db8::1");
+        // IPv6 folds to its /64 device identity.
+        assert_eq!(normalize_device_ip("[2001:db8::1]:443"), "2001:db8::");
+        assert_eq!(normalize_device_ip("2001:db8::1"), "2001:db8::");
+        // Node-local probes never count as a device.
+        assert_eq!(normalize_device_ip("127.0.0.1"), "");
     }
 
     #[test]

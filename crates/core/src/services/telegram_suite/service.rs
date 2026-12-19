@@ -263,7 +263,15 @@ impl TelegramSuiteService {
         let site = self.site_name().await;
         let when = templates::fmt_datetime(store::now_unix());
         let text = templates::security_notice(&user.email, event, detail);
-        let dedupe = format!("security:{}:{}", user.id, event_hash(event, detail));
+        // Detail carries old→new values, and the CST date scopes dedupe
+        // to one day: retries of the same event dedupe, a later repeat
+        // of the same change notifies again.
+        let dedupe = format!(
+            "security:{}:{}:{}",
+            user.id,
+            cst_today_string(),
+            event_hash(event, detail)
+        );
         if cfg.security_tg {
             if let Some(tg) = user.telegram_id {
                 delivery::queue_telegram_text(
@@ -457,7 +465,7 @@ impl TelegramSuiteService {
         };
         let detail = format!("管理员修改了账号信息：{}", changes.join("、"));
         let _ = self.security_notice(&new, "账号信息变更", &detail).await;
-        if changes.iter().any(|c| c == "邮箱")
+        if changes.iter().any(|c| c.starts_with("邮箱"))
             && let Some(old_email) = old_email
             && old_email != new.email
         {
@@ -466,7 +474,10 @@ impl TelegramSuiteService {
                 &old_email,
                 "账号安全提醒：邮箱已变更",
                 "账号邮箱已被管理员修改；如非本人操作，请立即联系管理员。",
-                &format!("security:{user_id}:email-change:mail"),
+                &format!(
+                    "security:{user_id}:{}:email-change:mail",
+                    cst_today_string()
+                ),
             )
             .await;
         }
@@ -665,6 +676,26 @@ pub fn parse_week_arg(arg: &str) -> Option<(NaiveDate, NaiveDate)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_hash_distinguishes_values() {
+        let a = event_hash(
+            "账号信息变更",
+            "管理员修改了账号信息：设备限制（3 台 → 5 台）",
+        );
+        let b = event_hash(
+            "账号信息变更",
+            "管理员修改了账号信息：设备限制（5 台 → 3 台）",
+        );
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            event_hash(
+                "账号信息变更",
+                "管理员修改了账号信息：设备限制（3 台 → 5 台）"
+            )
+        );
+    }
 
     #[test]
     fn week_key_and_range() {

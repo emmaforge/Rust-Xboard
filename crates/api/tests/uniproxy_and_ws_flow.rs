@@ -538,7 +538,8 @@ async fn uniproxy_etag_304_rate_push_and_alivelist_contracts_match_v2bx_and_xray
         assert_eq!(srv_tot, (1000, 2000));
     }
 
-    // 5. POST alive deduplicates same IP with different source ports -> alivelist reports 2 unique IPs
+    // 5. POST alive deduplicates same IP with different source ports, and
+    // dual-stack pairing counts one device's v4+v6 as one -> alivelist reports 1
     let alive_post = app
         .clone()
         .oneshot(
@@ -571,7 +572,7 @@ async fn uniproxy_etag_304_rate_push_and_alivelist_contracts_match_v2bx_and_xray
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(populated_alive["alive"]["101"], 2);
+    assert_eq!(populated_alive["alive"]["101"], 1);
 
     // 6. V2 handshake & machine nodes list
     let hs_res = app

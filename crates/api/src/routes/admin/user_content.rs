@@ -142,16 +142,29 @@ pub async fn user_update(
     let ok = state.admin_service()?.update_user(&req).await?;
     if ok && let Some(old) = old {
         let mut changes: Vec<String> = Vec::new();
-        if req.email.as_ref().is_some_and(|e| e != &old.email) {
-            changes.push("邮箱".to_string());
+        if let Some(e) = &req.email
+            && e != &old.email
+        {
+            changes.push(format!("邮箱（{} → {}）", old.email, e));
         }
-        if req.banned.is_some_and(|b| b != old.banned) {
-            changes.push("封禁状态".to_string());
+        if let Some(b) = req.banned
+            && b != old.banned
+        {
+            let label = |v: bool| if v { "已封禁" } else { "未封禁" };
+            changes.push(format!("封禁状态（{} → {}）", label(old.banned), label(b)));
         }
         if let Some(d) = &req.device_limit
             && *d != old.device_limit
         {
-            changes.push("设备限制".to_string());
+            let label = |v: Option<i32>| match v {
+                Some(n) if n > 0 => format!("{n} 台"),
+                _ => "不限制".to_string(),
+            };
+            changes.push(format!(
+                "设备限制（{} → {}）",
+                label(old.device_limit),
+                label(*d)
+            ));
         }
         if !changes.is_empty()
             && let Ok(tg) = state.telegram_service()

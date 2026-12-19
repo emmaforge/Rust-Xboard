@@ -305,7 +305,7 @@ pub fn is_protected_config_key(key: &str) -> bool {
 /// error naming the unknown key(s), instead of silently persisting it as
 /// an unread junk row in the settings store (the old open fallback).
 ///
-/// Coverage (187 keys, verified against the code at HEAD `a08664d`):
+/// Coverage (195 keys, verified against the code at HEAD `a08664d`):
 /// - every key `fetch_config` exposes (all admin Settings sections),
 /// - every key the admin UI sends (`SettingsPage.tsx` save payloads,
 ///   including `admin_captcha_enable`),
@@ -441,6 +441,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "ip_ban_enable",
     "ip_ban_login_threshold",
     "ip_ban_minutes",
+    "ip_ban_node_key_threshold",
     "ip_ban_probe_threshold",
     "ip_ban_whitelist",
     "ip_ban_window_minutes",
@@ -949,6 +950,7 @@ impl AdminService {
                 "ip_ban_enable": self.settings.get_bool(crate::services::ip_ban::IP_BAN_ENABLE_KEY, false).await?,
                 "ip_ban_probe_threshold": self.settings.get_i64(crate::services::ip_ban::IP_BAN_PROBE_THRESHOLD_KEY, crate::services::ip_ban::DEFAULT_PROBE_THRESHOLD).await?,
                 "ip_ban_login_threshold": self.settings.get_i64(crate::services::ip_ban::IP_BAN_LOGIN_THRESHOLD_KEY, crate::services::ip_ban::DEFAULT_LOGIN_THRESHOLD).await?,
+                "ip_ban_node_key_threshold": self.settings.get_i64(crate::services::ip_ban::IP_BAN_NODE_KEY_THRESHOLD_KEY, crate::services::ip_ban::DEFAULT_NODE_KEY_THRESHOLD).await?,
                 "ip_ban_window_minutes": self.settings.get_i64(crate::services::ip_ban::IP_BAN_WINDOW_MINUTES_KEY, crate::services::ip_ban::DEFAULT_WINDOW_MINUTES).await?,
                 "ip_ban_minutes": self.settings.get_i64(crate::services::ip_ban::IP_BAN_MINUTES_KEY, crate::services::ip_ban::DEFAULT_BAN_MINUTES).await?,
                 "ip_ban_whitelist": self.settings.get_string(crate::services::ip_ban::IP_BAN_WHITELIST_KEY, "").await?,
@@ -1163,7 +1165,9 @@ impl AdminService {
                 }
                 // IP-ban numerics: an empty UI field must never persist
                 // as 0 (load() would clamp to 1 = ban on first probe).
-                "ip_ban_probe_threshold" | "ip_ban_login_threshold" => {
+                "ip_ban_probe_threshold"
+                | "ip_ban_login_threshold"
+                | "ip_ban_node_key_threshold" => {
                     let n = v
                         .as_i64()
                         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
@@ -2464,8 +2468,17 @@ impl AdminService {
                     now,
                 );
                 AdminServerDto {
-                    is_online: online_ids.contains(&s.id),
-                    online_user_count: runtime.and_then(|r| r.online_user_count),
+                    // Online = live WS connection OR fresh heartbeat
+                    // (available_status > 0); WS alone marked every
+                    // HTTP-reporting node offline.
+                    is_online: online_ids.contains(&s.id) || available_status > 0,
+                    // A stale runtime row keeps its last online_user_count
+                    // forever; an offline node has no online users.
+                    online_user_count: if available_status > 0 {
+                        runtime.and_then(|r| r.online_user_count)
+                    } else {
+                        Some(0)
+                    },
                     load_status: runtime.and_then(|r| r.load_status.clone()),
                     metrics: runtime.and_then(|r| r.metrics.clone()),
                     last_check_at: runtime.and_then(|r| r.last_check_at),

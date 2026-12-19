@@ -17,6 +17,35 @@ pub struct EpayGateway {
     enforce_ssrf: bool,
 }
 
+/// EPay canonicalisation is raw `k=v&k=v` + secret (protocol-fixed, cannot
+/// be changed without breaking gateway interop). That encoding is
+/// ambiguous: a value containing `&`/`=` lets one signed string be
+/// re-parsed as a different parameter set — the classic signing-oracle
+/// attack where a checkout signature (steered via an injected
+/// `return_url`/`notify_url`, e.g. Referer/Host injection in the PHP
+/// original) is replayed as a forged `TRADE_SUCCESS` callback. Reject
+/// `&`/`=` in every signed key/value on both sides so the canonical
+/// string always parses back to exactly the parameter set that was
+/// signed. Legitimate EPay values never need them: our `name` is the
+/// numeric trade_no, URLs we build carry no query string, and gateway
+/// callback fields (pid/trade_no/money/type/status) are plain tokens.
+fn reject_canonical_injection<'a>(
+    pairs: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> AppResult<()> {
+    for (k, v) in pairs {
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || v.contains('&')
+            || v.contains('=')
+        {
+            return Err(AppError::business(422, 422, "verify error"));
+        }
+    }
+    Ok(())
+}
+
 impl EpayGateway {
     pub fn new() -> Self {
         Self {
@@ -128,6 +157,9 @@ impl PaymentGateway for EpayGateway {
                 params.insert("type".to_string(), pay_type.to_string());
             }
 
+            // Signing-oracle guard: never sign an ambiguous canonical
+            // string (see `reject_canonical_injection`).
+            reject_canonical_injection(params.iter())?;
             let sign_payload = format!("{}{secret}", join_raw_sorted(&params));
             let sign = md5_hex(sign_payload.as_bytes());
             params.insert("sign".to_string(), sign);
@@ -192,6 +224,7 @@ impl PaymentGateway for EpayGateway {
                 return Err(AppError::business(422, 422, "verify error"));
             }
 
+            reject_canonical_injection(params.iter())?;
             let sign_payload = format!("{}{secret}", join_raw_sorted(&params));
             let expected_sign = md5_hex(sign_payload.as_bytes());
 

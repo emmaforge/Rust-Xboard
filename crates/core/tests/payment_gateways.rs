@@ -149,6 +149,66 @@ async fn epay_pay_and_verify_notify_roundtrip() {
     );
 }
 
+/// Signing-oracle / canonical-injection regression: EPay signs raw
+/// `k=v&k=v` + secret, so a checkout field containing `&trade_status=...`
+/// (the PHP original steered `return_url` from the Referer host) would
+/// produce a signature replayable as a forged TRADE_SUCCESS callback.
+/// `pay` must refuse to sign such a string, and `verify_notify` must
+/// refuse parameter sets whose values contain `&`/`=` even when the
+/// signature is valid for that exact canonical string.
+#[tokio::test]
+async fn epay_signing_oracle_canonical_injection_rejected() {
+    let reg = PaymentGatewayRegistry::with_default_client().unwrap();
+    let gw = reg.resolve("EPay").unwrap();
+    let cfg = json!({
+        "url": "https://epay.example.com",
+        "pid": "10086",
+        "key": "epay_secret_key_xyz",
+        "type": "alipay"
+    });
+
+    // Injected return_url: pay must fail closed, never emit a signature.
+    let mut ctx = sample_ctx("ORD-EPAY-02", 1990);
+    ctx.return_url =
+        "https://evil.example&trade_status=TRADE_SUCCESS&trade_no=FORGED/orders/ORD-EPAY-02"
+            .to_string();
+    assert!(gw.pay(&ctx, &cfg).await.is_err());
+
+    // Injected notify_url likewise.
+    let mut ctx = sample_ctx("ORD-EPAY-02", 1990);
+    ctx.notify_url = "https://panel.example.com/notify&money=0.01".to_string();
+    assert!(gw.pay(&ctx, &cfg).await.is_err());
+
+    // Callback whose value embeds a second parameter, signed correctly
+    // for that ambiguous canonical string: still rejected.
+    let mut params = BTreeMap::from([
+        ("pid".to_string(), "10086".to_string()),
+        ("trade_no".to_string(), "EPAY_CB_1000".to_string()),
+        ("out_trade_no".to_string(), "ORD-EPAY-02".to_string()),
+        ("type".to_string(), "alipay".to_string()),
+        (
+            "name".to_string(),
+            "x&trade_status=TRADE_SUCCESS".to_string(),
+        ),
+        ("money".to_string(), "19.90".to_string()),
+        ("trade_status".to_string(), "TRADE_SUCCESS".to_string()),
+    ]);
+    let sign = md5_hex(format!("{}epay_secret_key_xyz", join_raw_sorted(&params)).as_bytes());
+    params.insert("sign".to_string(), sign);
+    params.insert("sign_type".to_string(), "MD5".to_string());
+    assert!(
+        gw.verify_notify(
+            &NotifyRequest {
+                query: params,
+                ..Default::default()
+            },
+            &cfg,
+        )
+        .await
+        .is_err()
+    );
+}
+
 #[tokio::test]
 async fn alipay_f2f_rsa2_sign_precreate_and_verify_notify() {
     // Generate real RSA keypair in pure Rust (zero openssl-sys)
