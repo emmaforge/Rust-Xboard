@@ -441,6 +441,7 @@ const KNOWN_CONFIG_KEYS: &[&str] = &[
     "ip_ban_enable",
     "ip_ban_login_threshold",
     "ip_ban_minutes",
+    "ip_ban_node_key_threshold",
     "ip_ban_probe_threshold",
     "ip_ban_whitelist",
     "ip_ban_window_minutes",
@@ -949,6 +950,7 @@ impl AdminService {
                 "ip_ban_enable": self.settings.get_bool(crate::services::ip_ban::IP_BAN_ENABLE_KEY, false).await?,
                 "ip_ban_probe_threshold": self.settings.get_i64(crate::services::ip_ban::IP_BAN_PROBE_THRESHOLD_KEY, crate::services::ip_ban::DEFAULT_PROBE_THRESHOLD).await?,
                 "ip_ban_login_threshold": self.settings.get_i64(crate::services::ip_ban::IP_BAN_LOGIN_THRESHOLD_KEY, crate::services::ip_ban::DEFAULT_LOGIN_THRESHOLD).await?,
+                "ip_ban_node_key_threshold": self.settings.get_i64(crate::services::ip_ban::IP_BAN_NODE_KEY_THRESHOLD_KEY, crate::services::ip_ban::DEFAULT_NODE_KEY_THRESHOLD).await?,
                 "ip_ban_window_minutes": self.settings.get_i64(crate::services::ip_ban::IP_BAN_WINDOW_MINUTES_KEY, crate::services::ip_ban::DEFAULT_WINDOW_MINUTES).await?,
                 "ip_ban_minutes": self.settings.get_i64(crate::services::ip_ban::IP_BAN_MINUTES_KEY, crate::services::ip_ban::DEFAULT_BAN_MINUTES).await?,
                 "ip_ban_whitelist": self.settings.get_string(crate::services::ip_ban::IP_BAN_WHITELIST_KEY, "").await?,
@@ -1164,7 +1166,8 @@ impl AdminService {
                 // IP-ban numerics: an empty UI field must never persist
                 // as 0 (load() would clamp to 1 = ban on first probe).
                 "ip_ban_probe_threshold"
-                | "ip_ban_login_threshold" => {
+                | "ip_ban_login_threshold"
+                | "ip_ban_node_key_threshold" => {
                     let n = v
                         .as_i64()
                         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));

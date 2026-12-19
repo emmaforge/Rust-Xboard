@@ -10,7 +10,7 @@ use axum::response::{IntoResponse, Response};
 use governor::clock::DefaultClock;
 use governor::state::keyed::DashMapStateStore;
 use governor::{Quota, RateLimiter};
-use xboard_core::db::{pg_kv_get, pg_kv_incr_with_ttl, pg_kv_set};
+use xboard_core::db::{pg_kv_del, pg_kv_get, pg_kv_incr_with_ttl, pg_kv_set};
 use xboard_core::error::AppError;
 use xboard_core::security::resolve_real_client_ip;
 use xboard_core::services::ip_ban::{self, IpBanConfig};
@@ -133,8 +133,10 @@ pub async fn api_rate_limit_middleware(
     // cached settings store; the ban/counter state lives in PG
     // `v2_ephemeral_kv`. Only consulted when enabled, so the disabled
     // path costs one cached settings read. Machine callbacks
-    // (payment notify / Telegram webhook / node API) are exempt from
-    // both enforcement and probe counting.
+    // (payment notify / Telegram webhook) are exempt from panel-ban
+    // enforcement and probe counting; node API paths are exempt from
+    // the panel ban too but carry their own wrong-key counter/ban
+    // (node paths only, see `ip_ban::is_node_key_failure`).
     let ip_ban_cfg = match &state.core {
         Some(core) => IpBanConfig::load(&core.settings).await,
         None => IpBanConfig::default(),
@@ -154,6 +156,25 @@ pub async fn api_rate_limit_middleware(
         && let Some(core) = &state.core
         && matches!(
             pg_kv_get(&core.db, &ip_ban::ban_key(&ip_key)).await,
+            Ok(Some(_))
+        )
+    {
+        return ApiError(AppError::Forbidden(
+            "Your IP has been temporarily blocked due to suspicious activity.".to_string(),
+        ))
+        .into_response();
+    }
+    // Node-key ban enforcement: only node paths, only its own ban
+    // key. Checked before the handler so a banned IP's further
+    // attempts neither reach auth nor re-count (no self-extending
+    // ban). Whitelisted/private IPs are never counted or banned.
+    let node_key_active = ip_ban_cfg.enabled
+        && ip_ban::is_node_path(&path)
+        && !ip_ban::is_exempt_ip(&ip_key, &ip_ban_cfg.whitelist);
+    if node_key_active
+        && let Some(core) = &state.core
+        && matches!(
+            pg_kv_get(&core.db, &ip_ban::node_key_ban_key(&ip_key)).await,
             Ok(Some(_))
         )
     {
@@ -184,6 +205,40 @@ pub async fn api_rate_limit_middleware(
     // the only shape that needs it to tell a guess from a correct-
     // path typo.
     let status = response.status().as_u16();
+    // Node-key accounting: wrong node/machine keys (401/403 on node
+    // paths) accumulate toward `ip_ban_node_key_threshold` inside
+    // the counting window; a successful node request clears the
+    // counter so a node with one stale endpoint but otherwise
+    // correct reporting never bans itself.
+    if node_key_active && let Some(core) = &state.core {
+        if ip_ban::is_node_key_failure(&path, status) {
+            if let Ok(count) = pg_kv_incr_with_ttl(
+                &core.db,
+                &ip_ban::node_key_fail_count_key(&ip_key),
+                ip_ban_cfg.window_ttl_secs(),
+            )
+            .await
+                && count >= ip_ban_cfg.node_key_threshold
+            {
+                let rec = ip_ban::BanRecord::new(
+                    ip_ban::BAN_REASON_NODE_KEY,
+                    count,
+                    ip_ban_cfg.window_minutes,
+                    "",
+                );
+                let _ = pg_kv_set(
+                    &core.db,
+                    &ip_ban::node_key_ban_key(&ip_key),
+                    &rec.encode(),
+                    ip_ban_cfg.ban_ttl_secs(),
+                )
+                .await;
+                tracing::warn!(ip = %ip_key, count, ban_minutes = ip_ban_cfg.ban_minutes, "IP banned from node API: wrong node key threshold reached");
+            }
+        } else if ip_ban::is_node_key_success(&path, status) {
+            let _ = pg_kv_del(&core.db, &ip_ban::node_key_fail_count_key(&ip_key)).await;
+        }
+    }
     // Cheap pre-check with an empty secure path: legit segments and
     // ordinary API 404s return false here, so resolving the secure
     // path / app_url / subscribe path (settings reads) only happens

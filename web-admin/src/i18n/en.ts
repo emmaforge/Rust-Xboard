@@ -1455,7 +1455,7 @@ export const en: Record<string, string> = {
   'settings.k186':
     'May include a frontend entry path, e.g. https://panel.example.com/app/ (hash-routed theme). Human links (mail, payment return, register) carry the path; machine callbacks (payment notify, bot webhook, subscription) use only the origin.',
   'settings.k187': 'IP brute-force ban',
-  'settings.k188': 'Temporarily blocks an IP from the panel backend (the theme page itself stays reachable) after admin-secure-path guessing (/api/v2/{wrong-path}/... returning 404), scanner-signature paths (e.g. /.env, wp-login), or email/password login failures reach the threshold. Ordinary user-API 404s (e.g. old clients calling removed endpoints) never count. Payment notify, bot webhook and node APIs are unaffected. Off by default; whitelist your own IP before enabling so you do not lock yourself out (shared egress IPs can affect other users on the same address).',
+  'settings.k188': 'Temporarily blocks an IP from the panel backend (the theme page itself stays reachable) after admin-secure-path guessing (/api/v2/{wrong-path}/... returning 404), scanner-signature paths (e.g. /.env, wp-login), or email/password login failures reach the threshold. Ordinary user-API 404s (e.g. old clients calling removed endpoints) never count. Payment notify and bot webhook are unaffected; wrong node keys are counted separately and reaching the node-key threshold blocks only that IP from the node API, never the panel or payments. A successful node request clears the wrong-key counter. Off by default; whitelist your own IP before enabling so you do not lock yourself out (shared egress IPs can affect other users on the same address).',
   'settings.k189': 'Probe threshold (hits)',
   'settings.k190': 'Admin-path guesses (wrong-path 404s) plus scanner-signature hits inside the window that trigger a ban. Default 30. Ordinary API 404s never count.',
   'settings.k191': 'Login failure threshold (hits)',
@@ -1487,6 +1487,9 @@ export const en: Record<string, string> = {
   'settings.k218': 'Banned',
   'settings.k219': 'Unbanned',
   'settings.k220': 'Refresh',
+  'settings.k221': 'Wrong node key threshold (hits)',
+  'settings.k222': 'Wrong node/machine keys inside the window (node API answering 401/403) that block the IP from the node API only. Default 30. One successful node request clears the counter; after fixing a token, lift the ban from the blacklist log.',
+  'settings.k223': 'Wrong node key',
   'subscribeGuard.k001': 'Banned and subscription reset',
   'subscribeGuard.k002': 'Subscription reset',
   'subscribeGuard.k003': 'Alert only (no action taken)',

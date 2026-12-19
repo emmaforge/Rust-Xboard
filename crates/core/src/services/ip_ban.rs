@@ -1,7 +1,10 @@
-//! IP brute-force ban (防爆破): probe-path scanning and repeated
-//! email/password login failures accumulate per-IP counters; reaching
-//! the configured threshold bans the IP panel-wide for a configured
-//! duration.
+//! IP brute-force ban (防爆破): probe-path scanning, repeated
+//! email/password login failures, and repeated wrong node/machine
+//! keys accumulate per-IP counters; reaching the configured
+//! threshold bans the IP for a configured duration. Probe/login bans
+//! cover the panel backend; a node-key ban covers only the node API
+//! (see below), so a misconfigured node cannot lock its egress IP
+//! out of the whole panel.
 //!
 //! Storage is PostgreSQL `v2_ephemeral_kv` (same store as the existing
 //! login failure counters), so bans survive restarts and Redis
@@ -17,10 +20,16 @@
 //! - An admin-managed whitelist (IP or CIDR, comma/newline separated)
 //!   is never banned and never counted — the operator whitelists
 //!   their own address before enabling.
-//! - Machine callbacks are exempt from both counting and enforcement:
-//!   payment notify, Telegram webhook, node server API/WS, health.
-//!   Banning a payment gateway's shared egress or a node must never
-//!   break crediting or node reporting.
+//! - Machine callbacks are exempt from probe counting and panel-ban
+//!   enforcement: payment notify, Telegram webhook, node server
+//!   API/WS, health. Banning a payment gateway's shared egress must
+//!   never break crediting. The node API has its own wrong-key
+//!   counter instead: 401/403 answers on node paths accumulate, a
+//!   successful node request clears the counter (a node with one
+//!   stale endpoint but otherwise-correct reporting never bans
+//!   itself), and reaching the threshold blocks only node paths for
+//!   that IP — payment/TG/panel stay reachable, and the ban shows in
+//!   the blacklist log for one-click unban after a token fix.
 //! - The IP used is the existing trusted-proxy real-client-IP
 //!   resolution (`resolve_real_client_ip`): `CF-Connecting-IP` /
 //!   `X-Forwarded-For` are only honoured behind trusted proxies, so a
@@ -34,12 +43,14 @@ use crate::settings::SettingService;
 pub const IP_BAN_ENABLE_KEY: &str = "ip_ban_enable";
 pub const IP_BAN_PROBE_THRESHOLD_KEY: &str = "ip_ban_probe_threshold";
 pub const IP_BAN_LOGIN_THRESHOLD_KEY: &str = "ip_ban_login_threshold";
+pub const IP_BAN_NODE_KEY_THRESHOLD_KEY: &str = "ip_ban_node_key_threshold";
 pub const IP_BAN_WINDOW_MINUTES_KEY: &str = "ip_ban_window_minutes";
 pub const IP_BAN_MINUTES_KEY: &str = "ip_ban_minutes";
 pub const IP_BAN_WHITELIST_KEY: &str = "ip_ban_whitelist";
 
 pub const DEFAULT_PROBE_THRESHOLD: i64 = 30;
 pub const DEFAULT_LOGIN_THRESHOLD: i64 = 20;
+pub const DEFAULT_NODE_KEY_THRESHOLD: i64 = 30;
 pub const DEFAULT_WINDOW_MINUTES: i64 = 10;
 pub const DEFAULT_BAN_MINUTES: i64 = 60;
 
@@ -48,6 +59,7 @@ pub struct IpBanConfig {
     pub enabled: bool,
     pub probe_threshold: i64,
     pub login_threshold: i64,
+    pub node_key_threshold: i64,
     pub window_minutes: i64,
     pub ban_minutes: i64,
     pub whitelist: Vec<IpCidr>,
@@ -59,6 +71,7 @@ impl Default for IpBanConfig {
             enabled: false,
             probe_threshold: DEFAULT_PROBE_THRESHOLD,
             login_threshold: DEFAULT_LOGIN_THRESHOLD,
+            node_key_threshold: DEFAULT_NODE_KEY_THRESHOLD,
             window_minutes: DEFAULT_WINDOW_MINUTES,
             ban_minutes: DEFAULT_BAN_MINUTES,
             whitelist: Vec::new(),
@@ -88,6 +101,11 @@ impl IpBanConfig {
             .await
             .unwrap_or(DEFAULT_LOGIN_THRESHOLD)
             .clamp(1, 10_000);
+        let node_key_threshold = settings
+            .get_i64(IP_BAN_NODE_KEY_THRESHOLD_KEY, DEFAULT_NODE_KEY_THRESHOLD)
+            .await
+            .unwrap_or(DEFAULT_NODE_KEY_THRESHOLD)
+            .clamp(1, 10_000);
         let window_minutes = settings
             .get_i64(IP_BAN_WINDOW_MINUTES_KEY, DEFAULT_WINDOW_MINUTES)
             .await
@@ -106,6 +124,7 @@ impl IpBanConfig {
             enabled,
             probe_threshold,
             login_threshold,
+            node_key_threshold,
             window_minutes,
             ban_minutes,
             whitelist: parse_whitelist(&whitelist_raw),
@@ -158,6 +177,39 @@ pub fn probe_count_key(ip: &str) -> String {
 
 pub fn login_fail_count_key(ip: &str) -> String {
     format!("IP_BAN_LOGIN_FAIL_COUNT_{}", normalize_ip_for_ban(ip))
+}
+
+pub fn node_key_fail_count_key(ip: &str) -> String {
+    format!("IP_BAN_NODE_KEY_FAIL_COUNT_{}", normalize_ip_for_ban(ip))
+}
+
+/// Node-API-only ban key: separate from the panel-wide [`ban_key`]
+/// so a wrong-key ban never blocks panel/payment/TG traffic from
+/// the same egress IP.
+pub fn node_key_ban_key(ip: &str) -> String {
+    format!("IP_BAN_NODE_KEY_{}", normalize_ip_for_ban(ip))
+}
+
+/// Node server API / WS paths — the only paths the node-key counter
+/// counts and the node-key ban enforces on.
+pub fn is_node_path(path: &str) -> bool {
+    path.starts_with("/api/v1/server/") || path.starts_with("/api/v2/server/") || path == "/ws"
+}
+
+/// Whether a finished node-path response is a wrong-key failure:
+/// node/machine auth answers 401 (wrong/missing token) or 403
+/// (disabled machine). Validation 400s (missing machine_id etc.),
+/// 404s (unknown endpoint) and 429s never count — they are not key
+/// guessing.
+pub fn is_node_key_failure(path: &str, status: u16) -> bool {
+    is_node_path(path) && (status == 401 || status == 403)
+}
+
+/// Whether a finished node-path response proves a correct key and
+/// clears the wrong-key counter (2xx, 304 config-not-modified, 101
+/// WS upgrade).
+pub fn is_node_key_success(path: &str, status: u16) -> bool {
+    is_node_path(path) && ((200..300).contains(&status) || status == 304 || status == 101)
 }
 
 /// IPs that must never be banned or counted: unparseable, loopback,
@@ -353,6 +405,7 @@ pub fn is_probe(
 /// Ban trigger reasons stored in the ban record.
 pub const BAN_REASON_PROBE: &str = "probe";
 pub const BAN_REASON_LOGIN: &str = "login";
+pub const BAN_REASON_NODE_KEY: &str = "node_key";
 pub const BAN_REASON_MANUAL: &str = "manual";
 
 /// Metadata stored as the ban key's value (JSON). Legacy bans written
@@ -360,7 +413,7 @@ pub const BAN_REASON_MANUAL: &str = "manual";
 /// string; [`decode_ban_record`] still reads those.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BanRecord {
-    /// `probe` | `login` | `manual`
+    /// `probe` | `login` | `node_key` | `manual`
     pub reason: String,
     /// Trigger count inside the window (0 for manual bans).
     #[serde(default)]
@@ -407,6 +460,7 @@ pub fn decode_ban_record(raw: &str) -> BanRecord {
     BanRecord {
         reason: match raw {
             BAN_REASON_LOGIN => BAN_REASON_LOGIN.to_string(),
+            BAN_REASON_NODE_KEY => BAN_REASON_NODE_KEY.to_string(),
             BAN_REASON_MANUAL => BAN_REASON_MANUAL.to_string(),
             _ => BAN_REASON_PROBE.to_string(),
         },
@@ -459,6 +513,7 @@ pub async fn list_bans(
          WHERE substr(key, 1, 7) = 'IP_BAN_' \
            AND substr(key, 1, 18) <> 'IP_BAN_PROBE_COUNT' \
            AND substr(key, 1, 23) <> 'IP_BAN_LOGIN_FAIL_COUNT' \
+           AND substr(key, 1, 27) <> 'IP_BAN_NODE_KEY_FAIL_COUNT_' \
            AND expires_at > NOW() \
          ORDER BY expires_at DESC LIMIT $1",
     )
@@ -470,7 +525,10 @@ pub async fn list_bans(
         .map(|(key, value, expires)| {
             let rec = decode_ban_record(&value);
             BanListEntry {
-                ip: key.trim_start_matches("IP_BAN_").to_string(),
+                ip: key
+                    .strip_prefix("IP_BAN_NODE_KEY_")
+                    .unwrap_or_else(|| key.trim_start_matches("IP_BAN_"))
+                    .to_string(),
                 reason: rec.reason,
                 count: rec.count,
                 window_minutes: rec.window_minutes,
@@ -499,10 +557,15 @@ pub async fn manual_ban(
 pub async fn unban(pool: &sqlx::PgPool, normalized_ip: &str) -> crate::error::AppResult<bool> {
     let existed = crate::db::pg_kv_get(pool, &ban_key(normalized_ip))
         .await?
-        .is_some();
+        .is_some()
+        || crate::db::pg_kv_get(pool, &node_key_ban_key(normalized_ip))
+            .await?
+            .is_some();
     crate::db::pg_kv_del(pool, &ban_key(normalized_ip)).await?;
+    crate::db::pg_kv_del(pool, &node_key_ban_key(normalized_ip)).await?;
     crate::db::pg_kv_del(pool, &probe_count_key(normalized_ip)).await?;
     crate::db::pg_kv_del(pool, &login_fail_count_key(normalized_ip)).await?;
+    crate::db::pg_kv_del(pool, &node_key_fail_count_key(normalized_ip)).await?;
     Ok(existed)
 }
 
@@ -636,8 +699,43 @@ mod tests {
         assert!(!cfg.enabled);
         assert_eq!(cfg.probe_threshold, 30);
         assert_eq!(cfg.login_threshold, 20);
+        assert_eq!(cfg.node_key_threshold, 30);
         assert_eq!(cfg.ban_minutes, 60);
     }
+    #[test]
+    fn node_key_failure_and_success_classification() {
+        // Wrong-key answers on node paths count.
+        assert!(is_node_key_failure("/api/v2/server/config", 403));
+        assert!(is_node_key_failure("/api/v1/server/UniProxy/alive", 401));
+        assert!(is_node_key_failure("/api/v2/server/machine/nodes", 403));
+        assert!(is_node_key_failure("/ws", 401));
+        // Non-auth statuses never count: missing-param validation,
+        // unknown endpoint, rate limit, server error.
+        assert!(!is_node_key_failure("/api/v2/server/machine/nodes", 400));
+        assert!(!is_node_key_failure("/api/v2/server/nope", 404));
+        assert!(!is_node_key_failure("/api/v2/server/config", 429));
+        assert!(!is_node_key_failure("/api/v2/server/config", 500));
+        // Auth failures off node paths are not node-key failures.
+        assert!(!is_node_key_failure("/api/v1/passport/auth/login", 401));
+        assert!(!is_node_key_failure("/api/v1/guest/payment/notify/x", 403));
+        // Success shapes clear the counter; failures do not.
+        assert!(is_node_key_success("/api/v2/server/report", 200));
+        assert!(is_node_key_success("/api/v2/server/config", 304));
+        assert!(is_node_key_success("/ws", 101));
+        assert!(!is_node_key_success("/api/v2/server/config", 403));
+        assert!(!is_node_key_success("/api/v1/user/info", 200));
+        // Ban/count keys are distinct from the panel ban and each other.
+        assert_eq!(
+            node_key_ban_key("203.0.113.7"),
+            "IP_BAN_NODE_KEY_203.0.113.7"
+        );
+        assert_ne!(node_key_ban_key("203.0.113.7"), ban_key("203.0.113.7"));
+        assert_ne!(
+            node_key_fail_count_key("203.0.113.7"),
+            node_key_ban_key("203.0.113.7")
+        );
+    }
+
     #[test]
     fn ban_record_roundtrip_and_legacy_decode() {
         let rec = BanRecord::new(BAN_REASON_PROBE, 30, 10, "");
@@ -648,6 +746,7 @@ mod tests {
         assert!(decoded.banned_at > 0);
         // Legacy bare-reason values still read.
         assert_eq!(decode_ban_record("login").reason, "login");
+        assert_eq!(decode_ban_record("node_key").reason, "node_key");
         assert_eq!(decode_ban_record("probe").reason, "probe");
         assert_eq!(decode_ban_record("garbage").reason, "probe");
     }

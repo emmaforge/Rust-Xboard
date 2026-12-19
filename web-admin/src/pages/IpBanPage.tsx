@@ -86,6 +86,7 @@ export function IpBanPage() {
       payload.ip_ban_enable = asBool(formState.ip_ban_enable, false);
       payload.ip_ban_probe_threshold = num('ip_ban_probe_threshold', 30, 10000);
       payload.ip_ban_login_threshold = num('ip_ban_login_threshold', 20, 10000);
+      payload.ip_ban_node_key_threshold = num('ip_ban_node_key_threshold', 30, 10000);
       payload.ip_ban_window_minutes = num('ip_ban_window_minutes', 10, 1440);
       payload.ip_ban_minutes = num('ip_ban_minutes', 60, 43200);
       payload.ip_ban_whitelist = asStr(formState.ip_ban_whitelist);
@@ -140,6 +141,16 @@ export function IpBanPage() {
               onChange={(e) => setField('ip_ban_login_threshold', Number(e.target.value))}
             />
             <p className="text-xs text-muted">{t('settings.k192')}</p>
+          </div>
+          <div className="space-y-1.5">
+            <Label>{t('settings.k221')}</Label>
+            <Input
+              type="number"
+              min={1}
+              value={asStr(formState.ip_ban_node_key_threshold, '30')}
+              onChange={(e) => setField('ip_ban_node_key_threshold', Number(e.target.value))}
+            />
+            <p className="text-xs text-muted">{t('settings.k222')}</p>
           </div>
           <div className="space-y-1.5">
             <Label>{t('settings.k193')}</Label>
@@ -207,7 +218,12 @@ function fmtTime(epoch: number): string {
 
 function reasonText(e: BanEntry): string {
   if (e.reason === 'manual') return e.note || t('settings.k215');
-  const label = e.reason === 'login' ? t('settings.k214') : t('settings.k213');
+  const label =
+    e.reason === 'login'
+      ? t('settings.k214')
+      : e.reason === 'node_key'
+        ? t('settings.k223')
+        : t('settings.k213');
   if (e.count > 0 && e.window_minutes > 0) {
     return `${e.window_minutes} ${t('settings.k216')} ${label} ${e.count} ${t('settings.k217')}`;
   }
