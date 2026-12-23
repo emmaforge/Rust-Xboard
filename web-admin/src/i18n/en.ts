@@ -743,7 +743,7 @@ export const en: Record<string, string> = {
   'nodeForm.k161': 'Upstream Bandwidth',
   'nodeForm.k162': 'Downstream Bandwidth',
   'nodeForm.k163': 'TCP Brutal is a two-sided acceleration algorithm; set bandwidth to 80%-90% of the machine actual bandwidth. BBR is disabled while it is on.',
-  'nodeForm.k164': 'Multiplex is only supported by VMess / VLESS / Trojan / Mieru',
+  'nodeForm.k164': 'Multiplex is only supported by VMess / VLESS / Trojan',
   'nodeForm.k165': 'Dynamic Rate',
   'nodeForm.k166': 'Enable Dynamic Rate',
   'nodeForm.k167': 'Set different rate multipliers per time window',

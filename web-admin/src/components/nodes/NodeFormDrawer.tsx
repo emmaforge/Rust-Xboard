@@ -253,7 +253,9 @@ const nodeFormSchema = z.object({
   mieruTransport: z.string(),
   mieruTrafficPattern: z.string(),
 
-  // Multiplex (VMess / VLESS / Trojan / Mieru) — original `multiplex` block.
+  // Multiplex (VMess / VLESS / Trojan) — original `multiplex` block.
+  // Mieru multiplexes natively and neither the node config nor the
+  // subscription renderers carry sing-mux for it, so it is not offered.
   muxEnabled: z.boolean(),
   muxProtocol: z.string(),
   muxMaxConnections: z.coerce.number<number>().int().min(0),
@@ -1125,7 +1127,7 @@ function serializeProtocolSettings(
         }
       : { ...readObj(prevEch), enabled: false };
 
-  // Original `multiplex` block (VMess / VLESS / Trojan / Mieru only). When
+  // Original `multiplex` block (VMess / VLESS / Trojan only). When
   // disabled the key is removed so a stale enabled block never survives an
   // edit; renderers + node config already consume it.
   const applyMultiplex = (target: Record<string, unknown>) => {
@@ -1376,7 +1378,7 @@ function serializeProtocolSettings(
 
     case 'mieru':
       return applyFinalmask(
-        applyMultiplex({
+        dropMultiplex({
           ...base,
           transport: v.mieruTransport.trim().toUpperCase() === 'UDP' ? 'UDP' : 'TCP',
           traffic_pattern: v.mieruTrafficPattern.trim(),
@@ -1730,10 +1732,7 @@ export function NodeFormDrawer({
     serverType === 'anytls' ||
     ((serverType === 'socks' || serverType === 'http') && tlsMode === 1);
   const supportsMultiplex =
-    serverType === 'vmess' ||
-    serverType === 'vless' ||
-    serverType === 'trojan' ||
-    serverType === 'mieru';
+    serverType === 'vmess' || serverType === 'vless' || serverType === 'trojan';
   const supportsReality =
     (serverType === 'vless' || serverType === 'trojan') && tlsMode === 2;
 

@@ -544,7 +544,7 @@ export const zh = {
   "nodeForm.k161": "上行带宽",
   "nodeForm.k162": "下行带宽",
   "nodeForm.k163": "TCP Brutal 是双边加速算法，建议带宽设为机器实际带宽的 80%-90%，开启后 BBR 将失效。",
-  "nodeForm.k164": "仅 VMess / VLESS / Trojan / Mieru 支持多路复用",
+  "nodeForm.k164": "仅 VMess / VLESS / Trojan 支持多路复用",
   "nodeForm.k165": "动态倍率配置",
   "nodeForm.k166": "启用动态倍率",
   "nodeForm.k167": "根据时间段设置不同的倍率乘数",
