@@ -240,3 +240,30 @@ table :focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
   input, select, textarea, [contenteditable="true"], button[role="combobox"] { font-size: 16px !important; }
 }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+
+/* ============================================================
+   Mobile input lag fix (2026-12-26): node edit drawer typing
+   was very laggy on phones. Cause: the full-screen drawer,
+   its overlay and the sticky footer bar all carried
+   backdrop-filter blur(14px)+saturate, so every keystroke
+   repaint forced WebKit to recompute the blur over the page
+   behind. On touch / small screens these
+   surfaces are solid instead: no backdrop recompute,
+   same colours, desktop keeps the glass.
+   ============================================================ */
+@media (hover: none), (max-width: 767px) {
+  .xb-glass {
+    background-color: var(--bg) !important;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .xb-dialog-pop, .xb-menu-pop { background-color: var(--surface) !important; }
+  .xb-overlay {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  /* full-width drawer needs no drop shadow on a phone */
+  .xb-drawer-pop { box-shadow: none; }
+  /* no per-keystroke transition repaint inside dialogs/drawers */
+  [role="dialog"] :is(input, select, textarea) { transition: none; }
+}

@@ -1,7 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Eye, EyeOff, KeyRound, Plus, Sparkles, X } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { Dices, Eye, EyeOff, KeyRound, Plus, Sparkles, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
 import { useForm, useFieldArray } from 'react-hook-form';
 import { z } from 'zod';
 import {
@@ -30,6 +30,7 @@ import {
 } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
 import { generateRandomHex, generateRealityKeyPair } from '@/lib/x25519';
+import { generateTransportPath } from '@/lib/transport-path';
 import { protocolColor } from '@/lib/protocols';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
@@ -147,6 +148,22 @@ const TRANSPORT_TEMPLATES: TransportTemplate[] = [
     values: { wsPath: '/xhttp', wsHost: '', xhttpMode: 'stream-up', xhttpExtraText: '' },
   },
 ];
+
+/** Small "随机生成" action shown beside a path label; fills the field with a
+ * website-looking random path (see lib/transport-path). Sits in the label
+ * row so the input keeps its full width for the generated path. */
+function RandomPathButton({ onGenerate }: { onGenerate: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onGenerate}
+      className="inline-flex shrink-0 cursor-pointer items-center gap-1 text-xs font-medium text-brand transition-colors hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/35 rounded-md px-1 py-0.5 -my-0.5"
+    >
+      <Dices className="h-3.5 w-3.5" aria-hidden="true" />
+      {t('nodeForm.k108')}
+    </button>
+  );
+}
 
 const nodeFormSchema = z.object({
   serverType: z.enum([
@@ -1446,10 +1463,26 @@ export function NodeFormDrawer({
     defaultValues: buildDefaultValues(editingNode),
   });
 
+  // Only whether certDnsEnv is non-empty matters for masking. Tracking the
+  // boolean (instead of form.watch('certDnsEnv')) avoids re-rendering this
+  // whole 3000-line form on every keystroke in that textarea.
+  const [certDnsEnvHasValue, setCertDnsEnvHasValue] = useState(false);
+  const certDnsEnvHasValueRef = useRef(false);
+  const updateCertDnsEnvHasValue = (hasValue: boolean) => {
+    if (certDnsEnvHasValueRef.current !== hasValue) {
+      certDnsEnvHasValueRef.current = hasValue;
+      setCertDnsEnvHasValue(hasValue);
+    }
+  };
+
   useEffect(() => {
     if (open) {
-      form.reset(buildDefaultValues(editingNode));
+      const defaults = buildDefaultValues(editingNode);
+      form.reset(defaults);
+      updateCertDnsEnvHasValue(Boolean(defaults.certDnsEnv));
     }
+    // updateCertDnsEnvHasValue is stable in effect (ref-guarded setState)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingNode, form, open]);
 
   const serverType = form.watch('serverType');
@@ -1500,7 +1533,6 @@ export function NodeFormDrawer({
   const brutalEnabled = form.watch('brutalEnabled');
   const certMode = form.watch('certMode');
   const certDnsProvider = form.watch('certDnsProvider');
-  const certDnsEnvText = form.watch('certDnsEnv');
   // dns_env holds provider secrets: masked by default (CSS text-security),
   // eye toggle reveals the plaintext for editing. The form value itself
   // is untouched either way.
@@ -2180,15 +2212,25 @@ export function NodeFormDrawer({
                     network === 'xhttp') && (
                     <>
                       <div className="space-y-1.5">
-                        <Label>{t('nodeForm.k052')}</Label>
-                        <Input placeholder="/ws" className="font-mono" {...form.register('wsPath')} />
+                        <div className="flex items-center justify-between gap-2">
+                          <Label>{t('nodeForm.k052')}</Label>
+                          <RandomPathButton
+                            onGenerate={() =>
+                              form.setValue('wsPath', generateTransportPath(), {
+                                shouldDirty: true,
+                                shouldTouch: true,
+                              })
+                            }
+                          />
+                        </div>
+                        <Input placeholder="/assets/a1b2c3d4e5f6" className="font-mono" autoCapitalize="off" autoCorrect="off" spellCheck={false} {...form.register('wsPath')} />
                       </div>
                       <div className="space-y-1.5">
                         <Label>{t('nodeForm.k053')}</Label>
                         <Input
                           placeholder="cdn.example.com"
                           className="font-mono"
-                          {...form.register('wsHost')}
+                          autoCapitalize="off" autoCorrect="off" spellCheck={false} {...form.register('wsHost')}
                         />
                       </div>
                     </>
@@ -2224,15 +2266,25 @@ export function NodeFormDrawer({
                             <Input
                               placeholder="www.example.com"
                               className="font-mono"
-                              {...form.register('tcpHttpHost')}
+                              autoCapitalize="off" autoCorrect="off" spellCheck={false} {...form.register('tcpHttpHost')}
                             />
                           </div>
                           <div className="space-y-1.5">
-                            <Label>{t('nodeForm.k218')}</Label>
+                            <div className="flex items-center justify-between gap-2">
+                              <Label>{t('nodeForm.k218')}</Label>
+                              <RandomPathButton
+                                onGenerate={() =>
+                                  form.setValue('tcpHttpPath', generateTransportPath(), {
+                                    shouldDirty: true,
+                                    shouldTouch: true,
+                                  })
+                                }
+                              />
+                            </div>
                             <Input
                               placeholder="/"
                               className="font-mono"
-                              {...form.register('tcpHttpPath')}
+                              autoCapitalize="off" autoCorrect="off" spellCheck={false} {...form.register('tcpHttpPath')}
                             />
                           </div>
                           <div className="space-y-1.5">
@@ -2861,7 +2913,7 @@ export function NodeFormDrawer({
                           rows={2}
                           className="font-mono text-xs"
                           style={
-                            !certDnsEnvVisible && certDnsEnvText
+                            !certDnsEnvVisible && certDnsEnvHasValue
                               ? ({
                                   WebkitTextSecurity: 'disc',
                                 } as React.CSSProperties)
@@ -2870,7 +2922,10 @@ export function NodeFormDrawer({
                           placeholder={
                             DNS_PROVIDER_ENV_VARS[certDnsProvider] ?? 'KEY=VALUE'
                           }
-                          {...form.register('certDnsEnv')}
+                          {...form.register('certDnsEnv', {
+                            onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) =>
+                              updateCertDnsEnvHasValue(Boolean(e.target.value)),
+                          })}
                         />
                       </div>
                     </>
