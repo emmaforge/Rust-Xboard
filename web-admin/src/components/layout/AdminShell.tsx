@@ -43,7 +43,7 @@ import { cn } from '@/lib/utils';
 import { useAdminAuth } from '@/providers/auth';
 
 interface NavGroup {
-  label: string;
+  label?: string;
   items: {
     to: string;
     label: string;
@@ -55,7 +55,6 @@ interface NavGroup {
 // language re-renders the nav.
 const NAV_GROUPS: readonly NavGroup[] = [
   {
-    label: 'shell.k001',
     items: [{ to: '/dashboard', label: 'shell.k002', icon: LayoutDashboard }],
   },
   {
@@ -182,7 +181,7 @@ export function AdminShell() {
     for (const group of NAV_GROUPS) {
       for (const item of group.items) {
         if (isActive(item.to)) {
-          return { groupLabel: t(group.label), itemLabel: t(item.label) };
+          return { groupLabel: group.label ? t(group.label) : null, itemLabel: t(item.label) };
         }
       }
     }
@@ -191,7 +190,7 @@ export function AdminShell() {
 
   useEffect(() => {
     const activeGroup = NAV_GROUPS.find((g) => g.items.some((i) => isActive(i.to)));
-    if (activeGroup && collapsedGroups.has(activeGroup.label)) {
+    if (activeGroup?.label && collapsedGroups.has(activeGroup.label)) {
       toggleGroup(activeGroup.label);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -207,14 +206,16 @@ export function AdminShell() {
   const renderNav = (onItemClick?: () => void) => (
     <nav className="flex-1 space-y-4 overflow-y-auto px-3 py-4">
       {NAV_GROUPS.map((group) => {
-        const collapsed = collapsedGroups.has(group.label);
+        const groupKey = group.label ?? group.items[0].to;
+        const collapsed = !!group.label && collapsedGroups.has(group.label);
         return (
-          <div key={group.label}>
+          <div key={groupKey}>
+            {group.label && (
             <button
               type="button"
-              onClick={() => toggleGroup(group.label)}
+              onClick={() => toggleGroup(group.label!)}
               aria-expanded={!collapsed}
-              className="flex w-full items-center justify-between rounded-lg px-3.5 py-1.5 text-[13px] font-bold tracking-wide text-foreground transition-colors hover:text-brand cursor-pointer"
+              className="flex h-12 w-full items-center justify-between rounded-lg px-3.5 py-1.5 text-[20px] font-extrabold tracking-wide text-foreground transition-colors hover:text-brand cursor-pointer"
             >
               <span>{t(group.label)}</span>
               <ChevronDown
@@ -224,6 +225,7 @@ export function AdminShell() {
                 )}
               />
             </button>
+            )}
             <div
               className={cn(
                 'grid transition-[grid-template-rows] duration-200 ease-out',
@@ -383,8 +385,8 @@ export function AdminShell() {
             </span>
             {activeEntry && (
               <div className="hidden lg:flex items-center gap-2 text-sm">
-                <span className="text-muted">{activeEntry.groupLabel}</span>
-                <span className="text-muted">/</span>
+                {activeEntry.groupLabel && <span className="text-muted">{activeEntry.groupLabel}</span>}
+                {activeEntry.groupLabel && <span className="text-muted">/</span>}
                 <span className="font-semibold text-foreground">{activeEntry.itemLabel}</span>
               </div>
             )}
