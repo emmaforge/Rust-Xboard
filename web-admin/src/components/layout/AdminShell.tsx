@@ -244,6 +244,7 @@ export function AdminShell() {
                         onClick={onItemClick}
                         className={cn(
                           'group relative flex items-center gap-2.5 rounded-xl px-3.5 py-2 text-sm font-semibold transition-[background-color,color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
+                          item.to === '/dashboard' && 'h-12 text-[20px] font-extrabold tracking-wide',
                           active
                             ? 'bg-subtle text-foreground shadow-[inset_0_0_0_0.5px_rgba(0,0,0,0.04)]'
                             : 'text-foreground hover:bg-subtle/85',
@@ -251,7 +252,7 @@ export function AdminShell() {
                       >
                         <Icon
                           className={cn(
-                            'h-4 w-4 shrink-0 transition-colors duration-180',
+                            item.to === '/dashboard' ? 'h-5 w-5 shrink-0 transition-colors duration-180' : 'h-4 w-4 shrink-0 transition-colors duration-180',
                             active ? 'text-brand' : 'text-muted group-hover:text-foreground',
                           )}
                         />
