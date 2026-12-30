@@ -8,6 +8,10 @@ on:
     branches:
       - main
   workflow_dispatch:
+  # Weekly supply-chain re-check even without pushes: new advisories
+  # against unchanged lockfiles must surface on their own.
+  schedule:
+    - cron: "17 3 * * 1"
 
 permissions:
   contents: read
@@ -25,7 +29,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Ensure native build tools
         run: |
@@ -35,12 +41,39 @@ jobs:
           fi
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: clippy
+          # M55: exact toolchain, matching rust-toolchain.toml.
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Deploy consistency + shellcheck (L44)
+        run: |
+          bash tools/check-deploy-consistency.sh
+          # Round-25 F25-P2-1 (`round25_polkit_ci_independent`):
+          # pre-agreed option (2) -- independent checker reads the
+          # shipped polkit rule directly (both units, all verbs),
+          # not via the Rust fixture/helper/parser.
+          python3 tools/check-polkit-rule.py
+          python3 tools/check-polkit-rule.py --self-test
+          # F-H1/F-M10: shellcheck cannot see calls to undefined
+          # functions (that is how host install.sh shipped broken).
+          python3 tools/check-shell-functions.py
+          shellcheck -S warning deploy/host/install.sh deploy/host/xboard-backup.sh tools/seed-staging/run-seed.sh tools/check-deploy-consistency.sh
+          bash -n deploy/host/install.sh deploy/host/xboard-backup.sh tools/seed-staging/run-seed.sh
+
+      # Round-9 F9-P2-2: openapi.json must match the DTOs exactly
+      # (the hardcoded-field gate in check-deploy is only a subset).
+      - name: OpenAPI spec is up to date
+        run: |
+          cargo run --locked -q --bin export-openapi > /tmp/openapi.json
+          diff -u openapi.json /tmp/openapi.json
+
+      - name: Format check
+        run: cargo fmt --all -- --check
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -48,6 +81,12 @@ jobs:
       - name: Run Workspace Tests
         run: cargo test --workspace --locked
 
+      - name: Polkit fixture ran exactly once (round18)
+        run: |
+          out="$(cargo test --locked -p xboard-core --lib db::tests::shipped_polkit_rule_file_grants_round14 -- --exact 2>&1)"
+          echo "$out"
+          echo "$out" | grep -q 'running 1 test'
+          echo "$out" | grep -q '1 passed'
   frontend:
     name: Frontend (${{ matrix.app }})
     runs-on: ubuntu-24.04
@@ -59,17 +98,19 @@ jobs:
           - web-admin
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
         with:
-          version: 12
+          version: 12.10.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
+          node-version-file: .nvmrc
           cache: pnpm
           cache-dependency-path: ${{ matrix.app }}/pnpm-lock.yaml
 
@@ -77,9 +118,19 @@ jobs:
         working-directory: ${{ matrix.app }}
         run: pnpm install --frozen-lockfile
 
+      - name: pnpm audit (known CVEs in pnpm-lock.yaml)
+        working-directory: ${{ matrix.app }}
+        run: pnpm audit --audit-level=high
+
       - name: Generate OpenAPI types
         working-directory: ${{ matrix.app }}
         run: pnpm run gen:api
+
+      # F-M10: a stale committed schema must fail CI, not silently
+      # regenerate-and-pass.
+      - name: OpenAPI schema is up to date
+        working-directory: ${{ matrix.app }}
+        run: git diff --exit-code -- src/api/schema.d.ts
 
       - name: Typecheck
         working-directory: ${{ matrix.app }}
@@ -88,3 +139,68 @@ jobs:
       - name: Build production bundle
         working-directory: ${{ matrix.app }}
         run: pnpm build
+
+      - name: Frontend unit tests (web-user)
+        if: matrix.app == 'web-user'
+        working-directory: ${{ matrix.app }}
+        run: pnpm test
+
+  i18n:
+    name: i18n completeness
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Check locale key completeness
+        run: node tools/check-i18n.mjs
+
+  supply-chain:
+    name: cargo audit + deny (M55)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit / cargo-deny (pinned action)
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          # F-M10: pinned tool versions (bump deliberately).
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+
+      - name: cargo audit (known CVEs in Cargo.lock)
+        run: cargo audit --deny warnings
+
+      - name: cargo deny (licenses / bans / sources)
+        run: cargo deny check advisories licenses bans sources
+
+  migrate-python:
+    name: Migrate tools (Python)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # F-M10: the migrate exporter/verifier tests never ran in CI.
+      - name: Install test dependency (bcrypt for admin-override tests)
+        # Pinned: an unpinned test dependency is a supply-chain input.
+        run: python3 -m pip install 'bcrypt==4.2.1'
+
+      - name: Exporter tests
+        run: python3 -m unittest discover -s tools/migrate/tests -v
+
+      - name: Verifier tests
+        run: python3 tools/migrate/test_verify.py
