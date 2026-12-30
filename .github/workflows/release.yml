@@ -238,7 +238,7 @@ jobs:
         run: tar -czf frontend-dist.tar.gz web-user/dist web-admin/dist
 
       - name: Upload frontend dist artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: frontend-dist
           path: frontend-dist.tar.gz
@@ -522,7 +522,7 @@ jobs:
           ls -lh "release-out/${bundle}.tar.gz"
 
       - name: Upload release archive artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.arch }}
           path: release-out/*.tar.gz
