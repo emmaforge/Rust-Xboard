@@ -16,8 +16,16 @@ on:
         type: boolean
         default: false
 
+# H11: least privilege -- only the publish job may write contents.
 permissions:
-  contents: write
+  contents: read
+
+# F-M3: one release run per tag at a time; two runs for the same tag
+# must not race to overwrite each other's signed assets.
+concurrency:
+  # Same group for tag-push and dispatch of the same version.
+  group: release-${{ trim(inputs.tag) || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,12 +38,19 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
       - name: Determine tag and prerelease flag
         id: meta
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
@@ -54,40 +69,168 @@ jobs:
             prerelease="true"
           fi
 
+          # H11: tag must equal the workspace Cargo version, so a
+          # mistyped tag can never publish mismatched binaries that
+          # the self-updater would compare against the wrong version.
+          cargo_version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [ "${tag}" != "v${cargo_version}" ]; then
+            echo "::error::Release tag ${tag} does not match Cargo.toml version v${cargo_version}"
+            exit 1
+          fi
+
+          # F-M3: workflow_dispatch may only release from main, and
+          # never re-publish an existing release/tag from different
+          # code. A same-version rebuild with different code must go
+          # through a version bump, not a silent asset replacement.
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::workflow_dispatch releases must run from main (got ${GITHUB_REF})"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            tag_sha="$(git rev-list -n 1 "${tag}")"
+            if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag ${tag} already exists at ${tag_sha}, not ${GITHUB_SHA}; refusing to re-release different code under the same version"
+              exit 1
+            fi
+          fi
+          # Fail closed: only a definitive "release not found" lets
+          # us proceed; auth/network errors must not read as absent.
+          if gh_out="$(gh release view "${tag}" 2>&1)"; then
+            echo "::error::Release ${tag} already exists; refusing to overwrite its signed assets (delete it deliberately first if this is intended)"
+            exit 1
+          elif ! printf '%s' "$gh_out" | grep -qi 'release not found'; then
+            echo "::error::Could not verify whether release ${tag} exists: ${gh_out}"
+            exit 1
+          fi
+
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "prerelease=${prerelease}" >> "${GITHUB_OUTPUT}"
+
+  test:
+    name: Test gate (must pass before any release build)
+    runs-on: ubuntu-24.04
+    needs: prepare
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Ensure native build tools
+        run: |
+          if ! command -v cmake >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake pkg-config
+          fi
+
+      - name: Setup Rust toolchain (pinned, rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+
+      - name: Deploy consistency + shell function completeness
+        run: |
+          bash tools/check-deploy-consistency.sh
+          # Round-25 F25-P2-1 (`round25_polkit_ci_independent`):
+          # pre-agreed option (2) -- independent checker reads the
+          # shipped polkit rule directly (both units, all verbs),
+          # not via the Rust fixture/helper/parser.
+          python3 tools/check-polkit-rule.py
+          python3 tools/check-polkit-rule.py --self-test
+          python3 tools/check-shell-functions.py
+          shellcheck -S warning deploy/host/install.sh deploy/host/xboard-backup.sh tools/seed-staging/run-seed.sh tools/check-deploy-consistency.sh
+
+      # Round-10 F10-P2-5: same openapi drift gate as CI.
+      - name: OpenAPI spec is up to date
+        run: |
+          cargo run --locked -q --bin export-openapi > /tmp/openapi.json
+          diff -u openapi.json /tmp/openapi.json
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Polkit fixture ran exactly once (round18)
+        run: |
+          out="$(cargo test --locked -p xboard-core --lib db::tests::shipped_polkit_rule_file_grants_round14 -- --exact 2>&1)"
+          echo "$out"
+          echo "$out" | grep -q 'running 1 test'
+          echo "$out" | grep -q '1 passed'
+      # Release gate includes supply-chain + Python migrate tests,
+      # not only Rust: a release must not ship on a red audit.
+      - name: Install cargo-audit / cargo-deny (pinned action)
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2
+        with:
+          tool: cargo-audit@0.23.0,cargo-deny@0.22.3
+
+      - name: cargo audit + deny
+        run: |
+          cargo audit --deny warnings
+          cargo deny check advisories licenses bans sources
+
+      - name: Migrate tools (Python) tests
+        run: |
+          python3 -m pip install 'bcrypt==4.2.1'
+          python3 -m unittest discover -s tools/migrate/tests -v
+          python3 tools/migrate/test_verify.py
+
+      - name: Setup Node.js (pinned .nvmrc, same as CI i18n job)
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: i18n completeness
+        run: node tools/check-i18n.mjs
 
   build-frontend:
     name: Build Frontend Assets
     runs-on: ubuntu-24.04
-    needs: prepare
+    needs: [prepare, test]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@f40ffcd9367d9f12939873eb1018b921a783ffaa # v4
         with:
-          version: 12
+          version: 12.10.0
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: "22"
+          node-version-file: .nvmrc
 
       - name: Build web-user
         working-directory: web-user
         run: |
           pnpm install --frozen-lockfile
+          pnpm audit --audit-level=high
           pnpm run gen:api
+          git diff --exit-code -- src/api/schema.d.ts
           pnpm run typecheck
+          pnpm test
           pnpm build
 
       - name: Build web-admin
         working-directory: web-admin
         run: |
           pnpm install --frozen-lockfile
+          pnpm audit --audit-level=high
           pnpm run gen:api
+          git diff --exit-code -- src/api/schema.d.ts
           pnpm run typecheck
           pnpm build
 
@@ -95,18 +238,19 @@ jobs:
         run: tar -czf frontend-dist.tar.gz web-user/dist web-admin/dist
 
       - name: Upload frontend dist artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: frontend-dist
           path: frontend-dist.tar.gz
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   build-backend:
     name: Build Release Archive (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     needs:
       - prepare
+      - test
       - build-frontend
     strategy:
       fail-fast: false
@@ -118,7 +262,9 @@ jobs:
             runner: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Ensure native build tools
         run: |
@@ -127,11 +273,13 @@ jobs:
             sudo apt-get install -y --no-install-recommends cmake pkg-config
           fi
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust toolchain (pinned, rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           prefix-key: release-${{ matrix.arch }}
 
@@ -142,7 +290,7 @@ jobs:
         run: strip target/release/xboard-api target/release/xboard-cli
 
       - name: Download frontend dist archive
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: frontend-dist
           path: .
@@ -162,38 +310,244 @@ jobs:
           chmod +x "staging/${bundle}/xboard-api" "staging/${bundle}/xboard-cli"
 
           tar -xzf frontend-dist.tar.gz -C "staging/${bundle}"
-          cp -r migrations "staging/${bundle}/migrations"
-          cp -r rules "staging/${bundle}/rules"
-          cp -r deploy "staging/${bundle}/deploy"
+          # Round-14 F14-P2-9: allowlist copy, never whole
+          # directories -- a stray/planted file under
+          # migrations/, rules/ or deploy/ must not ship.
+          mkdir -p "staging/${bundle}/migrations" "staging/${bundle}/rules" \
+                   "staging/${bundle}/deploy/host"
+          cp migrations/*.sql "staging/${bundle}/migrations/"
+          for f in rules/app.clash.yaml rules/default.clash.yaml \
+                   rules/default.sing-box.json rules/default.surfboard.conf \
+                   rules/default.surge.conf; do
+            cp "$f" "staging/${bundle}/rules/"
+          done
+          for f in deploy/host/Caddyfile deploy/host/NOTES-postgres-redis.md \
+                   deploy/host/env.example deploy/host/install.sh \
+                   deploy/host/logrotate-xboard deploy/host/nginx.conf \
+                   deploy/host/polkit-49-xboard-api-restart.rules \
+                   deploy/host/xboard-api.service \
+                   deploy/host/xboard-backup-failure.service \
+                   deploy/host/xboard-backup.service \
+                   deploy/host/xboard-backup.sh \
+                   deploy/host/xboard-backup.timer \
+                   deploy/host/xboard-migrate.service; do
+            cp "$f" "staging/${bundle}/deploy/host/"
+          done
           cp README.md LICENSE "staging/${bundle}/"
-          chmod +x "staging/${bundle}/deploy/host/install.sh" "staging/${bundle}/deploy/postgres/01-init-roles.sh"
+          # Round-9 F9-P2-7: docs ship in the bundle (install.sh
+          # points operators at docs/*.md on the host).
+          mkdir -p "staging/${bundle}/docs"
+          cp docs/host-deployment.md docs/self-update.md docs/migration-operations.md "staging/${bundle}/docs/"
+          # Bundle content assertion: every operator-required file
+          # must be present before the tarball is made.
+          for req in xboard-api xboard-cli migrations rules \
+                     deploy/host/install.sh deploy/host/xboard-api.service \
+                     deploy/host/xboard-migrate.service \
+                     deploy/host/xboard-backup.sh \
+                     deploy/host/xboard-backup.service \
+                     deploy/host/xboard-backup.timer \
+                     deploy/host/xboard-backup-failure.service \
+                     deploy/host/logrotate-xboard \
+                     web-user/dist/index.html web-admin/dist/index.html \
+                     deploy/host/polkit-49-xboard-api-restart.rules \
+                     deploy/host/env.example deploy/host/nginx.conf \
+                     deploy/host/Caddyfile docs/host-deployment.md \
+                     docs/self-update.md docs/migration-operations.md \
+                     README.md LICENSE; do
+            # Round-11 F11-P2-6: non-empty, not just present --
+            # an emptied backup script/unit/index passes -e.
+            if [ -d "staging/${bundle}/${req}" ]; then
+              [ -n "$(ls -A "staging/${bundle}/${req}")" ] || { echo "bundle empty dir ${req}" >&2; exit 1; }
+            else
+              # Round-12 F12-P2-1: test -s follows symlinks; a
+              # planted link / 1-byte index.html must not pass.
+              [ ! -L "staging/${bundle}/${req}" ] || { echo "bundle symlink ${req}" >&2; exit 1; }
+              test -s "staging/${bundle}/${req}" || { echo "bundle missing/empty ${req}" >&2; exit 1; }
+              case "${req}" in
+                */dist/index.html)
+                  [ "$(stat -c %s "staging/${bundle}/${req}")" -gt 200 ] || { echo "bundle index.html suspiciously small ${req}" >&2; exit 1; } ;;
+              esac
+            fi
+          done
+          # Round-10 F10-P2-5: bundle migration set must equal
+          # the repo set (known-version gate lives in
+          # check-deploy-consistency.sh, run in the test job).
+          python3 - "$bundle" <<'PYEOF'
+          import pathlib, sys
+          bundle = sys.argv[1]
+          repo = {p.name for p in pathlib.Path("migrations").glob("*.sql")}
+          empty = [p.name for p in pathlib.Path(f"staging/{bundle}/migrations").glob("*.sql") if p.stat().st_size == 0]
+          if empty:
+              print(f"bundle migrations empty: {sorted(empty)}", file=sys.stderr)
+              sys.exit(1)
+          # Round-13 F13-P2-2: anchored directive markers, not
+          # comment substrings (same口径 as check-deploy).
+          import re
+          for rel, marker_re in (("deploy/host/xboard-backup.sh", r"(?m)^[^#\n]*\bpg_dump\b"),
+                              ("deploy/host/xboard-migrate.service", r"(?m)^ExecStart="),
+                              ("deploy/host/xboard-backup.service", r"(?m)^ExecStart="),
+                              ("deploy/host/xboard-backup.timer", r"(?m)^OnCalendar="),
+                              ("deploy/host/xboard-backup-failure.service", r"(?m)^ExecStart="),
+                              ("deploy/host/env.example", r"(?m)^DATABASE_URL="),
+                              ("deploy/host/nginx.conf", r"(?m)^\s*proxy_pass\b"),
+                              ("deploy/host/Caddyfile", r"(?m)^\s*reverse_proxy\b")):
+              if not re.search(marker_re, pathlib.Path(f"staging/{bundle}/{rel}").read_text(errors="replace")):
+                  print(f"bundle {rel} lacks marker {marker_re}", file=sys.stderr)
+                  sys.exit(1)
+          shipped = {p.name for p in pathlib.Path(f"staging/{bundle}/migrations").glob("*.sql")}
+          if repo != shipped:
+              print(f"bundle migrations differ: missing={sorted(repo-shipped)} extra={sorted(shipped-repo)}", file=sys.stderr)
+              sys.exit(1)
+          if len(shipped) < 37:
+              print(f"bundle migrations {len(shipped)} < 37", file=sys.stderr)
+              sys.exit(1)
+          # Round-14 F14-P2-9: no extra files in the allowlisted
+          # dirs (frontend dist trees are build output, exempt).
+          root = pathlib.Path(f"staging/{bundle}")
+          allowed = {
+              "migrations": {p.name for p in pathlib.Path("migrations").glob("*.sql")},
+              "rules": {"app.clash.yaml", "default.clash.yaml",
+                        "default.sing-box.json", "default.surfboard.conf",
+                        "default.surge.conf"},
+              "deploy/host": {"Caddyfile", "NOTES-postgres-redis.md",
+                              "env.example", "install.sh", "logrotate-xboard",
+                              "nginx.conf",
+                              "polkit-49-xboard-api-restart.rules",
+                              "xboard-api.service",
+                              "xboard-backup-failure.service",
+                              "xboard-backup.service", "xboard-backup.sh",
+                              "xboard-backup.timer", "xboard-migrate.service"},
+          }
+          for rel, names in allowed.items():
+              got = {p.name for p in (root / rel).iterdir()}
+              if got != names:
+                  print(f"bundle {rel} file set differs: extra={sorted(got-names)} missing={sorted(names-got)}", file=sys.stderr)
+                  sys.exit(1)
+          PYEOF
+          # F-M3: bundle contract (update_apply.rs header) includes
+          # the operator files; they were missing from the tarball.
+          # Round-3 P0-5: host/systemd only -- no Docker operator
+          # files in the bundle (Docker installer/compose removed).
+          chmod +x "staging/${bundle}/deploy/host/install.sh"
+          # F15-P2-6 (`round15_release_arch_assert`): ELF machine
+          # of both binaries must match the matrix arch, the
+          # native binary must report the tag version, bundle
+          # root/docs file sets are exact, dist has no symlink
+          # or executable files.
+          # F16-P2-8 (`round16_release_exact_assert`): exact
+          # version (0.3.1 is a substring of 0.3.10), ELF
+          # class/data/interpreter, both binaries.
+          case "${ARCH}" in
+            linux-amd64)
+              want_machine="Advanced Micro Devices X86-64"
+              want_interp="/lib64/ld-linux-x86-64.so.2" ;;
+            linux-arm64)
+              want_machine="AArch64"
+              want_interp="/lib/ld-linux-aarch64.so.1" ;;
+            *) echo "unknown arch ${ARCH}" >&2; exit 1 ;;
+          esac
+          for bin in xboard-api xboard-cli; do
+            hdr="$(readelf -h "staging/${bundle}/${bin}")"
+            machine="$(printf '%s\n' "${hdr}" | sed -n 's/.*Machine:[[:space:]]*//p')"
+            class="$(printf '%s\n' "${hdr}" | sed -n 's/.*Class:[[:space:]]*//p')"
+            data="$(printf '%s\n' "${hdr}" | sed -n 's/.*Data:[[:space:]]*//p')"
+            interp="$(readelf -l "staging/${bundle}/${bin}" | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')"
+            if [ "${machine}" != "${want_machine}" ]; then
+              echo "bundle ${bin} machine '${machine}' != '${want_machine}' for ${ARCH}" >&2
+              exit 1
+            fi
+            if [ "${class}" != "ELF64" ]; then
+              echo "bundle ${bin} class '${class}' != ELF64" >&2; exit 1
+            fi
+            case "${data}" in
+              "2's complement, little endian") ;;
+              *) echo "bundle ${bin} data '${data}' is not little endian" >&2; exit 1 ;;
+            esac
+            if [ "${interp}" != "${want_interp}" ]; then
+              echo "bundle ${bin} interpreter '${interp}' != '${want_interp}' for ${ARCH}" >&2
+              exit 1
+            fi
+            ver_out="$("staging/${bundle}/${bin}" --version)"
+            if [ "${ver_out}" != "${bin} ${RELEASE_TAG#v}" ]; then
+              echo "${bin} --version '${ver_out}' != '${bin} ${RELEASE_TAG#v}'" >&2
+              exit 1
+            fi
+            # F17-P2-7 (`round17_release_glibc_ceiling`): docs
+            # promise Debian 12 (glibc 2.36); a binary built on
+            # a newer runner silently requiring GLIBC_2.38/2.39
+            # will not start there. Fail the release until the
+            # builder glibc is at/below the documented floor.
+            glibc_max="$(readelf --version-info "staging/${bundle}/${bin}" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)"
+            if [ -n "${glibc_max}" ] && [ "$(printf '%s\n2.36\n' "${glibc_max}" | sort -V | tail -n 1)" != "2.36" ]; then
+              echo "${bin} requires GLIBC_${glibc_max} > 2.36 (Debian 12 floor in docs/host-deployment.md)" >&2
+              exit 1
+            fi
+          done
+          python3 - "$bundle" <<'PYEOF'
+          import os, pathlib, sys
+          root = pathlib.Path(f"staging/{sys.argv[1]}")
+          root_names = {p.name for p in root.iterdir()}
+          want_root = {"xboard-api", "xboard-cli", "web-user", "web-admin",
+                       "migrations", "rules", "deploy", "docs",
+                       "README.md", "LICENSE"}
+          if root_names != want_root:
+              print(f"bundle root differs: extra={sorted(root_names-want_root)} missing={sorted(want_root-root_names)}", file=sys.stderr)
+              sys.exit(1)
+          doc_names = {p.name for p in (root / "docs").iterdir()}
+          want_docs = {"host-deployment.md", "self-update.md", "migration-operations.md"}
+          if doc_names != want_docs:
+              print(f"bundle docs differs: extra={sorted(doc_names-want_docs)} missing={sorted(want_docs-doc_names)}", file=sys.stderr)
+              sys.exit(1)
+          # F16-P2-8: extra-file assertion covers the whole
+          # web-*/deploy trees, not only bundle root/docs.
+          for rel, want in (("web-user", {"dist"}),
+                            ("web-admin", {"dist"}),
+                            ("deploy", {"host"})):
+              got = {p.name for p in (root / rel).iterdir()}
+              if got != want:
+                  print(f"bundle {rel} differs: extra={sorted(got-want)} missing={sorted(want-got)}", file=sys.stderr)
+                  sys.exit(1)
+          for dist in ("web-user/dist", "web-admin/dist"):
+              for dirpath, dirnames, filenames in os.walk(root / dist):
+                  for name in dirnames + filenames:
+                      fp = pathlib.Path(dirpath) / name
+                      if fp.is_symlink():
+                          print(f"bundle dist symlink {fp}", file=sys.stderr); sys.exit(1)
+                      if fp.is_file() and os.access(fp, os.X_OK):
+                          print(f"bundle dist executable {fp}", file=sys.stderr); sys.exit(1)
+          PYEOF
 
           mkdir -p release-out
           tar -C staging -czf "release-out/${bundle}.tar.gz" "${bundle}"
           ls -lh "release-out/${bundle}.tar.gz"
 
       - name: Upload release archive artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-${{ matrix.arch }}
           path: release-out/*.tar.gz
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
+    # H11: the ONLY job with write access (creates the release).
+    permissions:
+      contents: write
     needs:
       - prepare
+      - test
       - build-backend
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Download all release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist-release
           pattern: release-*
@@ -201,7 +555,18 @@ jobs:
 
       - name: Generate SHA256SUMS.txt
         working-directory: dist-release
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
+          set -euo pipefail
+          # Round-14 F14-P2-9: asset set must be exactly the two
+          # arch tarballs before anything is signed/published.
+          expected="$(printf 'xboard-rust-%s-linux-amd64.tar.gz\nxboard-rust-%s-linux-arm64.tar.gz\n' "$RELEASE_TAG" "$RELEASE_TAG" | sort)"
+          actual="$(ls -1 *.tar.gz | sort)"
+          if [ "$actual" != "$expected" ]; then
+            echo "::error::release asset set differs. expected: $expected actual: $actual" >&2
+            exit 1
+          fi
           sha256sum *.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -274,6 +639,13 @@ jobs:
                   der = bytes.fromhex(compact)
               else:
                   der = base64.b64decode(compact)
+              # A bare 32-byte seed (or 64-byte seed+pubkey) is not
+              # DER: wrap it in the PKCS#8 prefix instead of emitting
+              # an invalid PEM that openssl rejects confusingly.
+              if len(der) == 32:
+                  der = bytes.fromhex("302e020100300506032b657004220420") + der
+              elif len(der) == 64:
+                  der = bytes.fromhex("302e020100300506032b657004220420") + der[:32]
               emit_pem(der)
           PYEOF
           chmod 600 "${keydir}/signing-key.pem"
@@ -299,6 +671,18 @@ jobs:
           openssl pkey -in "${keydir}/signing-key.pem" -pubout -outform DER \
             | tail -c 32 | od -An -tx1 -v | tr -d ' \n' > UPDATE_SIGNING_PUBLIC_KEY
           echo "UPDATE_SIGNING_PUBLIC_KEY=$(cat UPDATE_SIGNING_PUBLIC_KEY)"
+
+          # Round-5 U6 (F5-03): the derived public key MUST equal the
+          # compiled-in trust anchor. A wrong/rotated-half secret
+          # otherwise publishes green and every panel self-update
+          # verification fails forever (assets cannot be replaced).
+          compiled_key="$(grep -A1 'pub const DEFAULT_UPDATE_SIGNING_PUBLIC_KEY' ../crates/core/src/services/update.rs | grep -oE '[0-9a-fA-F]{64}' | head -n1 | tr '[:upper:]' '[:lower:]')"
+          derived_key="$(cat UPDATE_SIGNING_PUBLIC_KEY | tr '[:upper:]' '[:lower:]')"
+          if [ -z "${compiled_key}" ] || [ "${compiled_key}" != "${derived_key}" ]; then
+            echo "::error::Signing key does not match compiled-in DEFAULT_UPDATE_SIGNING_PUBLIC_KEY (compiled=${compiled_key:-<not found>} derived=${derived_key}). Refusing to publish a release panels cannot verify."
+            exit 1
+          fi
+          echo "Signing key matches compiled-in public key OK"
 
           # Verify the signature in this same step, before anything is
           # published, so a bad signature can never reach a release.
@@ -342,7 +726,7 @@ jobs:
           sed -i "s|__REPO__|${repo_lower}|g; s|__TAG__|${RELEASE_TAG}|g" release-notes.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: Rust-Xboard ${{ needs.prepare.outputs.tag }}
