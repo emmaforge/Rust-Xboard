@@ -183,7 +183,7 @@ first release is cut.
 3. **Preflight** — free disk ≥ 3× tarball + 64 MiB (engine rule);
    `pg_dump` runnable.
 4. **PG backup FIRST** — `pg_dump --format=custom` to
-   `<UPDATE_DIR>/backup/<tag>/db-backup.dump`, via the engine's command
+   `<UPDATE_DIR>/backup/<tag>-<timestamp>-<pid>/db-backup.dump`, via the engine's command
    builder. The password travels via `PGPASSWORD`, never on the command
    line. A missing/failed backup fails the apply CLOSED — no backup, no
    update.
@@ -204,13 +204,18 @@ first release is cut.
    version. The marker is kept in step by the updater and restored on
    rollback. Swapped
    set: `xboard-api`, `xboard-cli`, `web-user/dist`, `web-admin/dist`,
-   `migrations/`. `rules/` is compile-time embedded, `deploy/` is
-   first-boot-only, operator files are never touched.
+   `migrations/`, plus optional `deploy/host/` templates and
+   `bin/xboard-backup.sh` when the bundle carries them. `rules/` is
+   compile-time embedded; systemd units/polkit under /etc are NOT
+   updated by self-update (install.sh owns them) -- the rollback
+   acceptance marker is read directly by the migration code, so an
+   old unit cannot strand a rollback.
 7. **Migrations AFTER the swap** — the NEW `xboard-cli __run-migrations`
    (hidden internal subcommand) runs `sqlx migrate run` with the new
    binary's embedded migrations. A migration failure rolls back BEFORE the
-   API is restarted. (The API also runs migrations on startup as a
-   backstop.)
+   API is restarted. (Host layout: the API unit sets
+   RUN_MIGRATIONS=false; the xboard-migrate oneshot runs migrations
+   before every API start.)
 8. **Restart** — per strategy (§2). The API is never killed before the
    swap is complete and verified.
 9. **Health gate** — poll `/api/v1/health`, 120 s, require 3 consecutive
@@ -245,7 +250,7 @@ first release is cut.
   refused ("already rolled back"); the previous apply's record is
   preserved as `apply-<tag>.json` before a new apply overwrites
   `apply.json`, so the first (failed) apply's rollback record survives a
-  second apply. Old `backup/<tag>/` trees are pruned at the start of each
+  second apply. Old `backup/<tag>-<timestamp>-<pid>/` trees are pruned at the start of each
   apply, keeping the 3 most recent plus the one the current `apply.json`
   references.
 
@@ -274,8 +279,30 @@ depends on it.
 | `apply` fails: pg_dump missing/failed | `postgresql-client` absent, DB unreachable, wrong credentials | Install `postgresql-client` (`apt install postgresql-client`) so `pg_dump` is on PATH for the update user, then check `DATABASE_URL`/`MIGRATION_DATABASE_URL` and DB health |
 | `apply` fails: migration failed | New migration errors against the live DB | The updater already rolled back before restarting. Inspect the migration error in the CLI output; fix the migration in a new release — do not hand-edit the DB |
 | `apply` fails: health gate | New binary crashes / never serves / flaps | The updater already rolled back. Check `journalctl -u xboard-api` (systemd mode) or `<UPDATE_DIR>/xboard-api.log` (direct mode); confirm the old version is healthy (`update status`) |
-| `RolledBack` but panel still down | Rollback restored the old binary but the health gate still fails | **Manual recovery:** check `journalctl -u xboard-api`; verify the old binary is in `/opt/xboard-rust/bin`; check the DB is reachable; restore the PG backup by hand only if the migration was not backwards-compatible: `pg_restore --clean --if-exists -d <db> <UPDATE_DIR>/backup/<tag>/db-backup.dump` |
+| `RolledBack` but panel still down | Rollback restored the old binary but the health gate still fails | **Manual recovery:** check `journalctl -u xboard-api`; verify the old binary is in `/opt/xboard-rust/bin`; check the DB is reachable; restore the PG backup by hand only if the migration was not backwards-compatible: `pg_restore --clean --if-exists -d <db> <UPDATE_DIR>/backup/<tag>-<timestamp>-<pid>/db-backup.dump`; if the journal shows unknown-applied refusal, write the marker `data/migrate-allow-unknown.env` (`MIGRATION_ALLOW_UNKNOWN_APPLIED=1`, 0600, xboard-owned), `systemctl reset-failed xboard-api xboard-migrate.service`, then restart (see docs/migration-operations.md) |
+| Panel down after rollback, journal shows polkit/`reset-failed` denied | Pure self-update machines never refresh `/etc/polkit-1/rules.d/49-xboard-api-restart.rules`; rules installed before round 8 lack the `reset-failed` verb for `xboard-api`/`xboard-migrate` | As root, refresh the rule from the install tree: `install -m 0644 /opt/xboard-rust/deploy/host/polkit-49-xboard-api-restart.rules /etc/polkit-1/rules.d/49-xboard-api-restart.rules` (or re-run `install.sh`), then `systemctl reset-failed xboard-api xboard-migrate.service && systemctl restart xboard-api`. The updater self-checks and warns with this command when the installed rule is stale |
 | `update rollback` says "nothing to roll back to" | No swap recorded in `apply.json` (apply never reached the swap, or state was wiped) | Nothing to restore — the install tree was never modified. If the panel is down for another reason, diagnose it directly |
+
+## 6b. Single-instance constraint + marker clearing
+
+**One panel process per database (round-8 B8-P1-2).** The production
+shape is a single host/systemd instance. In-process state (node
+registry watermarks, device-sync coalescing, notification dedupe)
+does not coordinate across processes, so a second instance against
+the same DB will corrupt those views. At startup the API takes a
+Postgres session advisory lock (`xboard-single-instance`); if
+another instance holds it, the new process logs a loud warning and
+`multi_instance_detected` shows in Admin → Updates / update status.
+It deliberately does **not** fail closed: a rolling restart briefly
+overlaps old and new processes, and bricking the new one would be
+worse than warning. If you see the warning outside a restart
+window, stop the extra instance.
+
+**Marker clearing (round-8 F8-P1-3).** A successful apply clears
+`data/migrate-allow-unknown.env` only after verifying every applied
+migration is embedded in the target version. Rolling forward to an
+intermediate version keeps the marker (status shows it) instead of
+bricking the next start.
 
 ## 7. Staging checklist (before enabling on production)
 
@@ -309,7 +336,7 @@ depends on it.
      apply from Admin → Updates, not just the CLI. The detached updater
      runs `systemctl restart xboard-api` as the `xboard` user; only the
      UI-triggered apply proves the installed polkit rule
-     (`deploy/host/polkit-49-xboard-api-restart.rules` / `.pkla`)
+     (`deploy/host/polkit-49-xboard-api-restart.rules`; polkit ≥ 0.106 required)
      authorises it.
    - **Reboot survival:** `systemctl restart xboard-api` **and a full
      host reboot** both leave the self-updated panel healthy. Any
@@ -363,3 +390,28 @@ depends on it.
 - `crates/core/src/services/update.rs` — engine (Worker A).
 - `deploy/host/` — systemd unit, host install script, env template,
   reverse-proxy examples, and polkit rules.
+
+
+## Security gates (batch 4, 2026-12-28)
+
+- **Step-up (H12):** `update/execute` and `update/rollback` require the
+  admin password re-entered in the request body, plus a TOTP/recovery
+  code when that admin has 2FA enabled. A stolen session token alone
+  cannot trigger an update. Credentials are never logged or audited.
+- **Anti-downgrade:** targets must be strictly newer than the running
+  version at every entry point (admin API, CLI download, engine
+  download); prerelease targets require `UPDATE_ALLOW_PRERELEASE=1`.
+- **Host allowlist:** `UPDATE_API_BASE_URL` must be https on
+  `api.github.com` (loopback http is a test-only exception); asset
+  downloads and every redirect hop must stay on the GitHub release
+  host allowlist. Overriding the embedded signing key additionally
+  requires `UPDATE_ALLOW_SIGNING_KEY_OVERRIDE=1`.
+- **Stopped migration + version gate (M50):** apply stops the API
+  before running migrations and the health gate requires the new
+  version string in `/api/v1/health`. On migration/health failure the
+  binaries roll back; the database is restored only with explicit
+  `--restore-db` (expand-then-contract default), and the log says so.
+- **Backups (H13):** pre-update dumps are 0600 in a 0700 tree, verified
+  with `pg_restore --list` before the swap, and restores run
+  `--single-transaction --exit-on-error`. Scheduled/off-site backups:
+  `deploy/host/xboard-backup.{sh,service,timer}`.

@@ -94,12 +94,8 @@ impl PaymentGateway for CoinPaymentsGateway {
             let currency = require_config_str(config, "coinpayments_currency")?;
 
             let success_url = match Url::parse(&ctx.return_url) {
-                Ok(parsed) => match (parsed.host_str(), parsed.port()) {
-                    (Some(host), Some(port)) => format!("{}://{host}:{port}", parsed.scheme()),
-                    (Some(host), None) => format!("{}://{host}", parsed.scheme()),
-                    _ => ctx.return_url.clone(),
-                },
-                Err(_) => ctx.return_url.clone(),
+                Ok(parsed) if parsed.host_str().is_some() => parsed.origin().ascii_serialization(),
+                _ => ctx.return_url.clone(),
             };
 
             let mut params = BTreeMap::new();
@@ -120,6 +116,7 @@ impl PaymentGateway for CoinPaymentsGateway {
 
             Ok(PaymentPayResult {
                 pay_type: 1,
+                payable_cents: None,
                 data: json!(format!(
                     "https://www.coinpayments.net/index.php?{}",
                     encode_form_sorted(&params)
@@ -138,7 +135,23 @@ impl PaymentGateway for CoinPaymentsGateway {
             let ipn_secret = require_config_str(config, "coinpayments_ipn_secret")?;
             let expected_currency = require_config_str(config, "coinpayments_currency")?;
 
-            let params = req.merged_params();
+            // T4/P1-1: settlement params must be exactly the signed
+            // data. Query params are unsigned and never participate.
+            // Raw body (real IPN) is parsed strictly: duplicate fields
+            // are rejected so signed bytes and parsed map cannot
+            // diverge. Form-only fallback (no raw body) uses form
+            // alone, still never query.
+            let params = if !req.raw_body.is_empty() {
+                let mut m = BTreeMap::new();
+                for (k, v) in url::form_urlencoded::parse(&req.raw_body) {
+                    if m.insert(k.into_owned(), v.into_owned()).is_some() {
+                        return Err(AppError::business(400, 400, "Duplicate IPN field"));
+                    }
+                }
+                m
+            } else {
+                req.form.clone()
+            };
             if params.get("merchant").map(String::as_str) != Some(merchant_id) {
                 return Err(AppError::business(
                     400,

@@ -199,7 +199,7 @@ pub async fn notify_admin_user_updated(
         .await;
     }
     if changes.contains(&"telegram_id")
-        && let Some(old_tg) = old.telegram_id
+        && let Some(old_tg) = old.telegram_id.filter(|&tg| tg > 0)
     {
         let text =
             templates::security_notice(&old.email, "Telegram 已解绑", "账号已解绑原 Telegram。");
@@ -279,22 +279,26 @@ pub async fn notify_ban_changed(
 
 pub async fn execute_testmail(svc: &TelegramSuiteService, admin: &User) -> AppResult<String> {
     let cfg = svc.config().await;
+    let site = svc.site_name().await;
+    let when = templates::fmt_datetime(store::now_unix());
     let subject = cfg
         .security_mail_subject
-        .replace("{{site}}", &svc.site_name().await)
+        .replace("{{site}}", &site)
         .replace("{{event}}", "测试邮件")
         .replace("{{email}}", &admin.email)
         .replace("{{detail}}", "这是一封 Telegram 增强套件发送的测试邮件。")
-        .replace("{{time}}", &templates::fmt_datetime(store::now_unix()))
-        .replace('\n', " ");
+        .replace("{{time}}", &when)
+        .replace(['\n', '\r'], " ");
     let html = cfg
         .security_mail_html
-        .replace("{{site}}", &svc.site_name().await)
+        .replace("{{site}}", &templates::esc(&site))
         .replace("{{event}}", "测试邮件")
-        .replace("{{email}}", &admin.email)
+        .replace("{{email}}", &templates::esc(&admin.email))
         .replace("{{detail}}", "这是一封 Telegram 增强套件发送的测试邮件。")
-        .replace("{{time}}", &templates::fmt_datetime(store::now_unix()));
-    let key = format!("testmail:{}:{}", admin.id, cst_now().format("%Y-%m-%d"));
+        .replace("{{time}}", &templates::esc(&when));
+    // R7/E-M27: every testmail actually queues (old per-day dedupe
+    // silently swallowed repeats while replying "queued").
+    let key = format!("testmail:{}:{}", admin.id, crate::services::random_hex_32());
     delivery::queue_email(&svc.pool, &admin.email, &subject, &html, &key).await?;
     svc.audit(
         Some(admin.telegram_id.unwrap_or(0)),
@@ -320,73 +324,133 @@ pub async fn run_reminders(svc: &TelegramSuiteService) -> AppResult<()> {
     }
     let now = store::now_unix();
     let today = cst_now().format("%Y-%m-%d").to_string();
+    // Round-8 E8-P2-2: keyset pages + batch prefs (was: whole
+    // table in memory + one prefs query per user + the traffic
+    // query run twice, once per threshold).
+    const PAGE: i64 = 500;
 
     // Expiry reminders.
-    let expiring = store::users_expiring_between(&svc.pool, now, now + 7 * 86400).await?;
-    for user in expiring {
-        let Some(expired_at) = user.expired_at else {
-            continue;
-        };
-        let days_left = ((expired_at.timestamp() - now) as f64 / 86400.0).ceil() as i64;
-        if ![1, 3, 7].contains(&days_left) {
-            continue;
+    let mut after_id = 0i64;
+    loop {
+        let expiring =
+            store::users_expiring_between_page(&svc.pool, now, now + 7 * 86400, after_id, PAGE)
+                .await?;
+        if expiring.is_empty() {
+            break;
         }
-        let prefs = store::prefs_get(&svc.pool, user.id).await?;
-        if !prefs.expire_enabled {
-            continue;
-        }
-        let Some(tg) = user.telegram_id else {
-            continue;
-        };
-        let text = templates::reminder_expire(days_left, expired_at.timestamp());
-        let key = format!(
-            "reminder:expire:{}:{}",
-            user.id,
-            expired_at.format("%Y-%m-%d")
-        );
-        delivery::queue_telegram_text(&svc.pool, tg, &text, &key, None).await?;
-        if cfg.reminder_email {
-            delivery::queue_email(
-                &svc.pool,
-                &user.email,
-                "订阅即将到期",
-                &text,
-                &format!("{key}:mail"),
-            )
-            .await?;
+        after_id = expiring.last().map(|u| u.id).unwrap_or(after_id);
+        let ids: Vec<i64> = expiring.iter().map(|u| u.id).collect();
+        let prefs_map = store::prefs_get_many(&svc.pool, &ids).await?;
+        for user in expiring {
+            let Some(expired_at) = user.expired_at else {
+                continue;
+            };
+            let days_left = ((expired_at.timestamp() - now) as f64 / 86400.0).ceil() as i64;
+            // R7/E-M27: bucket by the nearest threshold at-or-above
+            // the remaining days (missed day still sends late).
+            let bucket = match days_left {
+                1 => 1,
+                2..=3 => 3,
+                4..=7 => 7,
+                _ => continue,
+            };
+            if prefs_map.get(&user.id).is_some_and(|p| !p.expire_enabled) {
+                continue;
+            }
+            let text = templates::reminder_expire(days_left, expired_at.timestamp());
+            let key = format!(
+                "reminder:expire:{}:{}:{}",
+                user.id,
+                expired_at.format("%Y-%m-%d"),
+                bucket
+            );
+            if let Some(tg) = user.telegram_id.filter(|&tg| tg > 0)
+                && let Err(err) =
+                    delivery::queue_telegram_text(&svc.pool, tg, &text, &key, None).await
+            {
+                tracing::warn!(user_id = user.id, error = %err, "reminder queue failed; continuing");
+            }
+            if cfg.reminder_email
+                && let Err(err) = delivery::queue_email(
+                    &svc.pool,
+                    &user.email,
+                    "订阅即将到期",
+                    &tg_html_to_email_html(&text),
+                    &format!("{key}:mail"),
+                )
+                .await
+            {
+                tracing::warn!(user_id = user.id, error = %err, "reminder email queue failed; continuing");
+            }
         }
     }
 
-    // Traffic reminders (80% then 95%).
-    for threshold in [80.0, 95.0] {
-        let users = store::users_over_traffic_threshold(&svc.pool, threshold).await?;
+    // Traffic reminders: one >=80% pass, bucket 95 vs 80 in memory.
+    let mut after_id = 0i64;
+    loop {
+        let users =
+            store::users_over_traffic_threshold_page(&svc.pool, 80.0, after_id, PAGE).await?;
+        if users.is_empty() {
+            break;
+        }
+        after_id = users.last().map(|u| u.id).unwrap_or(after_id);
+        let ids: Vec<i64> = users.iter().map(|u| u.id).collect();
+        let prefs_map = store::prefs_get_many(&svc.pool, &ids).await?;
         for user in users {
-            let prefs = store::prefs_get(&svc.pool, user.id).await?;
-            if !prefs.traffic_enabled {
+            if prefs_map.get(&user.id).is_some_and(|p| !p.traffic_enabled) {
                 continue;
             }
-            let Some(tg) = user.telegram_id else {
-                continue;
-            };
-            let pct = (user.u + user.d) as f64 / user.transfer_enable as f64 * 100.0;
-            let remaining =
-                templates::fmt_gb(user.transfer_enable.saturating_sub(user.u + user.d).max(0));
-            let text = templates::reminder_traffic(pct, threshold as i64, &remaining);
-            let key = format!("reminder:traffic:{}:{}:{today}", user.id, threshold as i64);
-            delivery::queue_telegram_text(&svc.pool, tg, &text, &key, None).await?;
-            if cfg.reminder_email {
-                delivery::queue_email(
+            let pct = user.u.saturating_add(user.d) as f64 / user.transfer_enable as f64 * 100.0;
+            let threshold = if pct >= 95.0 { 95 } else { 80 };
+            let remaining = templates::fmt_gb(
+                user.transfer_enable
+                    .saturating_sub(user.u.saturating_add(user.d))
+                    .max(0),
+            );
+            let text = templates::reminder_traffic(pct, threshold, &remaining);
+            let key = format!("reminder:traffic:{}:{}:{today}", user.id, threshold);
+            if let Some(tg) = user.telegram_id.filter(|&tg| tg > 0)
+                && let Err(err) =
+                    delivery::queue_telegram_text(&svc.pool, tg, &text, &key, None).await
+            {
+                tracing::warn!(user_id = user.id, error = %err, "reminder queue failed; continuing");
+            }
+            if cfg.reminder_email
+                && let Err(err) = delivery::queue_email(
                     &svc.pool,
                     &user.email,
                     "流量使用提醒",
-                    &text,
+                    &tg_html_to_email_html(&text),
                     &format!("{key}:mail"),
                 )
-                .await?;
+                .await
+            {
+                tracing::warn!(user_id = user.id, error = %err, "reminder email queue failed; continuing");
             }
         }
     }
     Ok(())
+}
+
+/// R7/E-M27: reminder email body must not carry raw Telegram HTML
+/// (tags/entities render literally or break). Strip tags, unescape
+/// the common entities, then re-escape for email HTML with <br>.
+fn tg_html_to_email_html(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for ch in text.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => plain.push(ch),
+            _ => {}
+        }
+    }
+    let plain = plain
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&");
+    templates::esc(&plain).replace('\n', "<br>")
 }
 
 /// Renders the node-anomaly block of the alerts message: one
@@ -418,13 +482,17 @@ pub async fn run_alerts(svc: &TelegramSuiteService) -> AppResult<()> {
     let now = store::now_unix();
     let hour = cst_now().format("%Y-%m-%d-%H").to_string();
     let mut lines: Vec<String> = Vec::new();
+    // R7/E-M27: dedupe keys are written only AFTER the alert is
+    // queued; writing them first lost the whole hour's alert when
+    // notify_admins failed.
+    let mut pending_dedupe_keys: Vec<String> = Vec::new();
 
     // Device over-limit.
     let over = store::device_over_limit_users(&svc.pool).await?;
     for (uid, email, online, limit) in &over {
         let key = format!("alert:device:{uid}:{hour}");
         if store::kv_get(&svc.pool, &key).await?.is_none() {
-            store::kv_set(&svc.pool, &key, "1").await?;
+            pending_dedupe_keys.push(key.clone());
             // Admin-only alert: full email so the admin can identify
             // the user (masked `1***@q***` was unactionable).
             lines.push(format!(
@@ -439,7 +507,7 @@ pub async fn run_alerts(svc: &TelegramSuiteService) -> AppResult<()> {
     if offline > 0 || no_push > 0 {
         let key = format!("alert:nodes:{hour}");
         if store::kv_get(&svc.pool, &key).await?.is_none() {
-            store::kv_set(&svc.pool, &key, "1").await?;
+            pending_dedupe_keys.push(key.clone());
             lines.extend(node_alert_lines(total, ok, no_push, offline, &bad_names));
         }
     }
@@ -449,7 +517,7 @@ pub async fn run_alerts(svc: &TelegramSuiteService) -> AppResult<()> {
     if failed_jobs > 0 {
         let key = format!("alert:jobs:{hour}");
         if store::kv_get(&svc.pool, &key).await?.is_none() {
-            store::kv_set(&svc.pool, &key, "1").await?;
+            pending_dedupe_keys.push(key.clone());
             lines.push(format!("失败任务：最近 5 分钟 {failed_jobs} 个"));
         }
     }
@@ -459,7 +527,7 @@ pub async fn run_alerts(svc: &TelegramSuiteService) -> AppResult<()> {
     if denies > 0 {
         let key = format!("alert:risk:{hour}");
         if store::kv_get(&svc.pool, &key).await?.is_none() {
-            store::kv_set(&svc.pool, &key, "1").await?;
+            pending_dedupe_keys.push(key.clone());
             lines.push(format!("订阅风控拒绝：最近 5 分钟 {denies} 次"));
         }
     }
@@ -473,7 +541,7 @@ pub async fn run_alerts(svc: &TelegramSuiteService) -> AppResult<()> {
         for (uid, bytes) in &spike {
             let key = format!("alert:spike:{uid}:{hour}");
             if store::kv_get(&svc.pool, &key).await?.is_none() {
-                store::kv_set(&svc.pool, &key, "1").await?;
+                pending_dedupe_keys.push(key.clone());
                 let name = store::find_user_by_id(&svc.pool, *uid)
                     .await?
                     .map(|u| u.email)
@@ -492,7 +560,7 @@ pub async fn run_alerts(svc: &TelegramSuiteService) -> AppResult<()> {
     if delivery_failed > 0 {
         let key = format!("alert:delivery:{hour}");
         if store::kv_get(&svc.pool, &key).await?.is_none() {
-            store::kv_set(&svc.pool, &key, "1").await?;
+            pending_dedupe_keys.push(key.clone());
             lines.push(format!("通知投递失败：最近 5 分钟 {delivery_failed} 条"));
         }
     }
@@ -502,15 +570,26 @@ pub async fn run_alerts(svc: &TelegramSuiteService) -> AppResult<()> {
     if backlog > 0 {
         let key = format!("alert:backlog:{hour}");
         if store::kv_get(&svc.pool, &key).await?.is_none() {
-            store::kv_set(&svc.pool, &key, "1").await?;
+            pending_dedupe_keys.push(key.clone());
             lines.push(format!("投递积压：{backlog} 条通知等待超过 15 分钟"));
         }
     }
 
     if !lines.is_empty() {
         let text = templates::alert_message("异常告警", &lines, "排查：/admin alerts");
-        svc.notify_admins(&text, &format!("alert:batch:{hour}"), None)
+        // Round-6 V6 (E6-M5): batch dedupe carries a content
+        // hash -- a second, different batch in the same hour
+        // must not be swallowed by the first batch's key.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for b in text.bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        svc.notify_admins(&text, &format!("alert:batch:{hour}:{hash:016x}"), None)
             .await?;
+        for key in pending_dedupe_keys {
+            let _ = store::kv_set(&svc.pool, &key, "1").await;
+        }
     }
     Ok(())
 }

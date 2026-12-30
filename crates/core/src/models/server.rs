@@ -57,6 +57,38 @@ impl ServerType {
         };
         Self::from_str(canonical).map(Some)
     }
+
+    /// Round-14 D14-P2-2 (`canonical_storage_type_round14`):
+    /// storage form of a server type -- trim + ascii-lower +
+    /// alias folded to canonical (hysteria2->hysteria,
+    /// v2ray->vmess). Importer/save store this; consumption
+    /// faces ALSO recognize legacy alias rows (see
+    /// `alias_storage_types_round14`) until re-saved.
+    pub fn canonical_storage_type_round14(raw: &str) -> String {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hysteria2" => "hysteria".to_string(),
+            "v2ray" => "vmess".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    /// Stored type values that mean this canonical type
+    /// (canonical + legacy alias), for consumption-side lookup.
+    pub fn alias_storage_types_round14(&self) -> &'static [&'static str] {
+        match self {
+            Self::Hysteria => &["hysteria", "hysteria2"],
+            Self::Vmess => &["vmess", "v2ray"],
+            Self::Vless => &["vless"],
+            Self::Trojan => &["trojan"],
+            Self::Tuic => &["tuic"],
+            Self::Shadowsocks => &["shadowsocks"],
+            Self::Anytls => &["anytls"],
+            Self::Socks => &["socks"],
+            Self::Naive => &["naive"],
+            Self::Http => &["http"],
+            Self::Mieru => &["mieru"],
+        }
+    }
 }
 
 impl fmt::Display for ServerType {

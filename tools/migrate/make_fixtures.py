@@ -46,20 +46,30 @@ GROUPS = [
 
 PLANS = [
     {"id": 10, "group_id": 1, "transfer_enable": 100, "name": "Monthly 100G",
-     "month_price": 1000, "quarter_price": 2800, "year_price": 10000,
+     "month_price": 1000, "quarter_price": 2800, "half_year_price": None,
+     "year_price": 10000, "two_year_price": None, "three_year_price": None,
+     "onetime_price": None, "reset_price": None,
+     "speed_limit": None, "device_limit": None,
      "show": True, "sell": True, "renew": True, "sort": 1,
      "content": "Test plan", "tags": ["test"], "reset_traffic_method": 1,
      "capacity_limit": None, "created_at": T0, "updated_at": T0},
     # Unused plan: HIDDEN by the migration decision, not deleted.
     {"id": 11, "group_id": 1, "transfer_enable": 500, "name": "Old Unused Plan",
-     "month_price": 500, "show": False, "sell": False, "renew": True,
+     "month_price": 500, "quarter_price": None, "half_year_price": None,
+     "year_price": None, "two_year_price": None, "three_year_price": None,
+     "onetime_price": None, "reset_price": None, "content": None,
+     "speed_limit": None, "device_limit": None, "show": False, "sell": False, "renew": True,
      "sort": 2, "tags": [], "reset_traffic_method": None,
      "capacity_limit": None, "created_at": T0, "updated_at": T0},
     # Sentinel plan for orders whose plan was deleted on the original.
     # Id 0 is the fixed contract constant (Step 3 importer); the fixture
     # models the post-import state, so the row is present here.
     {"id": 0, "group_id": 1, "transfer_enable": 10,
-     "name": "已删除套餐", "month_price": 0, "show": False, "sell": False,
+     "name": "已删除套餐", "month_price": 0, "quarter_price": None,
+     "half_year_price": None, "year_price": None, "two_year_price": None,
+     "three_year_price": None, "onetime_price": None, "reset_price": None,
+     "content": None, "speed_limit": None, "device_limit": None,
+     "show": False, "sell": False,
      "renew": False, "sort": 99, "tags": [], "reset_traffic_method": None,
      "capacity_limit": 0, "created_at": T0, "updated_at": T0},
 ]
@@ -67,12 +77,12 @@ PLANS = [
 SERVERS = [
     {"id": 20, "type": "shadowsocks", "code": "ss-01", "parent_id": None,
      "machine_id": None, "group_ids": [1], "route_ids": [], "name": "Test Node",
-     "rate": "1.5", "host": "1.2.3.4", "port": "443", "server_port": 443,
+     "rate": "1.5", "rate_bps": None, "host": "1.2.3.4", "port": "443", "server_port": 443,
      "protocol_settings": {"method": "aes-256-gcm"}, "show": True,
      "enabled": True, "sort": 1, "created_at": T0, "updated_at": T0},
     {"id": 21, "type": "vless", "code": "vless-01", "parent_id": None,
      "machine_id": None, "group_ids": [1], "route_ids": [], "name": "Disabled Node",
-     "rate_bps": 10000, "host": "5.6.7.8", "port": 443, "server_port": 443,
+     "rate": None, "rate_bps": 10000, "parent_id": None, "host": "5.6.7.8", "port": 443, "server_port": 443,
      "protocol_settings": {}, "show": True, "enabled": False, "sort": 2,
      "created_at": T0, "updated_at": T0},
 ]
@@ -186,10 +196,16 @@ def main():
         "server_groups": [verify.transform_v1_row("server_groups", r) for r in GROUPS],
         "plans": [verify.transform_v1_row("plans", r) for r in PLANS],
         "servers": [verify.transform_v1_row("servers", r) for r in SERVERS],
-        "users": USERS,
-        "orders": ORDERS,
+        # JSONL kinds: canonical = post-normalize rows, exactly
+        # what load_bundle produces (debt defaults, manual_paid,
+        # coupon_limit_deducted derivation -- round-11).
+        "users": verify._normalize_v2_rows(
+            "users", [dict(r) for r in USERS]),
+        "orders": verify._normalize_v2_rows(
+            "orders", [dict(r) for r in ORDERS]),
         "stat_users": STAT_USERS,
     }
+    verify._mirror_order_coupon_deducted(canonical)
     kinds = {}
     for kind, fname in (("settings", "bundle.json"),
                         ("server_groups", "bundle.json"),

@@ -11,8 +11,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::DefaultBodyLimit;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header::{
     ACCEPT, AUTHORIZATION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, IF_NONE_MATCH, REFERRER_POLICY,
     X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
@@ -64,6 +63,10 @@ pub struct HealthStatus {
     /// always builds its state from `CoreContext`, so a production
     /// health check always exercises the database).
     pub database: &'static str,
+    /// Running release version (M50: the self-update health gate
+    /// requires the NEW version to answer, so an old process still
+    /// serving 200 cannot pass the gate).
+    pub version: &'static str,
 }
 
 /// Liveness + dependency health for the update health gate and the
@@ -93,12 +96,30 @@ pub async fn health_handler(
 ) -> (StatusCode, axum::Json<ApiEnvelope<HealthStatus>>) {
     match &state.core {
         Some(core) => {
-            let db_ok = tokio::time::timeout(
-                Duration::from_secs(2),
-                sqlx::query("SELECT 1").execute(&core.db),
-            )
-            .await
-            .is_ok_and(|r| r.is_ok());
+            // L19: cache the probe 5s so health checks cannot hammer the DB.
+            static CACHE: std::sync::Mutex<Option<(std::time::Instant, bool)>> =
+                std::sync::Mutex::new(None);
+            let cached = CACHE
+                .lock()
+                .ok()
+                .and_then(|c| *c)
+                .filter(|(at, _)| at.elapsed() < Duration::from_secs(5))
+                .map(|(_, ok)| ok);
+            let db_ok = match cached {
+                Some(ok) => ok,
+                None => {
+                    let ok = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        sqlx::query("SELECT 1").execute(&core.db),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+                    if let Ok(mut c) = CACHE.lock() {
+                        *c = Some((std::time::Instant::now(), ok));
+                    }
+                    ok
+                }
+            };
             if db_ok {
                 (
                     StatusCode::OK,
@@ -106,6 +127,7 @@ pub async fn health_handler(
                         service: "xboard-api",
                         status: "ok",
                         database: "ok",
+                        version: env!("CARGO_PKG_VERSION"),
                     }),
                 )
             } else {
@@ -113,13 +135,15 @@ pub async fn health_handler(
                     StatusCode::SERVICE_UNAVAILABLE,
                     axum::Json(ApiEnvelope {
                         status: "error",
-                        message: "database unavailable".to_string(),
+                        message: "service unavailable".to_string(),
                         data: Some(HealthStatus {
                             service: "xboard-api",
                             status: "degraded",
                             database: "unavailable",
+                            version: env!("CARGO_PKG_VERSION"),
                         }),
                         error: None,
+                        code: Some(500000),
                     }),
                 )
             }
@@ -130,6 +154,7 @@ pub async fn health_handler(
                 service: "xboard-api",
                 status: "ok",
                 database: "unknown",
+                version: env!("CARGO_PKG_VERSION"),
             }),
         ),
     }
@@ -496,7 +521,24 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
         ))
-        .layer(GlobalConcurrencyLimitLayer::new(max_concurrency))
+        // T5/P1-8: try-acquire, never queue unboundedly outside
+        // the timeout layer. Excess load gets an immediate 503.
+        .layer(middleware::from_fn({
+            let sem = Arc::new(tokio::sync::Semaphore::new(max_concurrency));
+            move |req: axum::http::Request<Body>, next: middleware::Next| {
+                let sem = Arc::clone(&sem);
+                async move {
+                    match sem.try_acquire_owned() {
+                        Ok(_permit) => next.run(req).await,
+                        Err(_) => Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .header(CONTENT_TYPE, "application/json")
+                            .body(Body::from(r#"{"message":"server busy, please retry"}"#))
+                            .unwrap_or_else(|_| Response::new(Body::empty())),
+                    }
+                }
+            }
+        }))
         .layer(cors_layer)
         .layer(SetResponseHeaderLayer::if_not_present(
             X_CONTENT_TYPE_OPTIONS,
@@ -517,7 +559,7 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
         .layer(SetResponseHeaderLayer::if_not_present(
             CONTENT_SECURITY_POLICY,
             HeaderValue::from_static(
-                "default-src 'self'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com https://www.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https: wss: ws:; frame-src 'self' https://challenges.cloudflare.com https://www.google.com https://www.gstatic.com; frame-ancestors 'none'; base-uri 'self'",
+                "default-src 'self'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com https://www.google.com https://www.gstatic.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self' https://challenges.cloudflare.com https://www.google.com https://www.gstatic.com; frame-src 'self' https://challenges.cloudflare.com https://www.google.com https://www.gstatic.com; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'",
             ),
         ))
         .layer(CatchPanicLayer::custom(

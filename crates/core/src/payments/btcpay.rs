@@ -114,6 +114,18 @@ impl PaymentGateway for BtcpayGateway {
                 },
             ),
             (
+                "currency".to_string(),
+                PaymentFormField {
+                    field_type: "string".to_string(),
+                    label: "结算货币".to_string(),
+                    placeholder: "CNY".to_string(),
+                    description: "BTCPay 商店结算货币，默认 CNY；须与商店币种一致".to_string(),
+                    required: false,
+                    value: None,
+                    options: Vec::new(),
+                },
+            ),
+            (
                 "btcpay_webhook_key".to_string(),
                 PaymentFormField {
                     field_type: "string".to_string(),
@@ -180,6 +192,7 @@ impl PaymentGateway for BtcpayGateway {
             Ok(PaymentPayResult {
                 pay_type: 1,
                 data: json!(checkout_link),
+                payable_cents: None,
             })
         })
     }
@@ -244,9 +257,14 @@ impl PaymentGateway for BtcpayGateway {
                 "{base_url}/api/v1/stores/{}/invoices/{invoice_id}",
                 encode_path_segment(store_id)
             );
+            // L09: per-request 10s timeout for the webhook invoice
+            // re-check (vs the shared client's 30s): a slow BTCPay
+            // must not hold the webhook handler; BTCPay retries the
+            // webhook and settlement is idempotent.
             let detail_resp = self
                 .http
                 .get(&detail_url)
+                .timeout(std::time::Duration::from_secs(10))
                 .header("Authorization", format!("token {api_key}"))
                 .send()
                 .await
@@ -292,10 +310,29 @@ impl PaymentGateway for BtcpayGateway {
                 ));
             }
 
-            let currency = detail
-                .get("currency")
+            // Round-5 U7: PaidPartial must not settle as paid, and
+            // missing currency must not skip comparison.
+            if detail
+                .get("additionalStatus")
                 .and_then(Value::as_str)
-                .map(|c| c.trim().to_ascii_uppercase());
+                .is_some_and(|s| s.eq_ignore_ascii_case("PaidPartial"))
+            {
+                return Err(AppError::business(
+                    400,
+                    400,
+                    "BTCPay invoice is only partially paid",
+                ));
+            }
+            let currency = Some(
+                detail
+                    .get("currency")
+                    .and_then(Value::as_str)
+                    .map(|c| c.trim().to_ascii_uppercase())
+                    .filter(|c| !c.is_empty())
+                    .ok_or_else(|| {
+                        AppError::business(400, 400, "BTCPay invoice missing currency")
+                    })?,
+            );
 
             let out_trade_no = detail
                 .pointer("/metadata/orderId")

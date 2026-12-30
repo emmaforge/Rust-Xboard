@@ -15,6 +15,15 @@ use crate::error::{AppError, AppResult};
 use crate::services::telegram::TelegramTransport;
 use crate::settings::SettingService;
 
+pub fn token_fingerprint(token: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in token.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash | 1
+}
+
 /// Maximum characters per `sendMessage` chunk (original: 3900).
 pub const MAX_MESSAGE_CHARS: usize = 3900;
 
@@ -22,6 +31,9 @@ pub const MAX_MESSAGE_CHARS: usize = 3900;
 pub struct SuiteBot {
     transport: Arc<dyn TelegramTransport>,
     settings: SettingService,
+    // (token fingerprint, username); failures are not cached and
+    // a token change invalidates (round-6 V7 E6-L1).
+    username: Arc<tokio::sync::Mutex<Option<(u64, String)>>>,
 }
 
 impl SuiteBot {
@@ -29,6 +41,7 @@ impl SuiteBot {
         Self {
             transport,
             settings,
+            username: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -39,6 +52,33 @@ impl SuiteBot {
             return Err(AppError::validation("Telegram Bot Token 未配置"));
         }
         Ok(token)
+    }
+
+    /// Own @username via getMe, cached for the process. `None`
+    /// when unknown (callers fail open to prior behaviour).
+    pub async fn bot_username(&self) -> Option<String> {
+        let token = self.bot_token().await.ok()?;
+        let fingerprint = token_fingerprint(&token);
+        if let Some((fp, name)) = self.username.lock().await.as_ref()
+            && *fp == fingerprint
+        {
+            return Some(name.clone());
+        }
+        // E7-P2-2: same token snapshot for fingerprint + call.
+        let name = self
+            .transport
+            .bot_api(&token, "getMe", json!({}))
+            .await
+            .ok()
+            .and_then(|data| data.get("result").cloned())
+            .and_then(|v| {
+                v.get("username")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            })?;
+        *self.username.lock().await = Some((fingerprint, name.clone()));
+        Some(name)
     }
 
     /// Raw Bot API call; returns the `result` field.
@@ -56,29 +96,39 @@ impl SuiteBot {
         text: &str,
         reply_markup: Option<Value>,
     ) -> AppResult<Option<i64>> {
-        let mut first_id = None;
-        // Split on char boundaries (never mid-codepoint).
-        let chunks: Vec<&str> = split_chars(text, MAX_MESSAGE_CHARS);
+        Ok(self
+            .send_text_ids(chat_id, text, reply_markup)
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// Like [`Self::send_text`] but returns every chunk's message id
+    /// (cleanup registration must cover all chunks, R7/E-M28).
+    pub async fn send_text_ids(
+        &self,
+        chat_id: i64,
+        text: &str,
+        reply_markup: Option<Value>,
+    ) -> AppResult<Vec<i64>> {
+        let mut ids = Vec::new();
+        // R7/E-M29: HTML-aware split — never cut a tag/entity, close
+        // and reopen open tags per chunk; empty text sends nothing.
+        let chunks: Vec<String> = split_html_chunks(text, MAX_MESSAGE_CHARS);
         for (i, part) in chunks.iter().enumerate() {
-            let mut params = json!({
-                "chat_id": chat_id,
-                "text": part,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": true,
-            });
             // The inline keyboard belongs on the last chunk only.
-            if i == chunks.len() - 1
-                && let Some(markup) = &reply_markup
-                && let Some(map) = params.as_object_mut()
-            {
-                map.insert("reply_markup".to_string(), markup.clone());
-            }
+            let markup = if i == chunks.len() - 1 {
+                normalize_reply_markup(reply_markup.clone())
+            } else {
+                None
+            };
+            let params = build_send_message_params(chat_id, part, markup);
             let result = self.call("sendMessage", params).await?;
-            if first_id.is_none() {
-                first_id = result.get("message_id").and_then(Value::as_i64);
+            if let Some(id) = result.get("message_id").and_then(Value::as_i64) {
+                ids.push(id);
             }
         }
-        Ok(first_id)
+        Ok(ids)
     }
 
     /// `sendPhoto` by file_id or HTTPS URL (ticket image previews).
@@ -219,28 +269,195 @@ impl SuiteBot {
     }
 }
 
-/// Split a string into chunks of at most `max` chars, on char
-/// boundaries. Empty input yields one empty chunk (original sends one
-/// empty message rather than none).
-fn split_chars(text: &str, max: usize) -> Vec<&str> {
-    if text.is_empty() {
-        return vec![""];
+/// Splits HTML text into chunks of at most `max` chars without
+/// cutting inside a tag or entity, preferring newline/space breaks.
+/// Tags left open at a cut are closed at the chunk end and reopened
+/// at the next chunk start, so every chunk is valid Telegram HTML.
+/// Empty input yields no chunks (sending an empty message always
+/// fails at the Bot API).
+fn split_html_chunks(text: &str, max: usize) -> Vec<String> {
+    if text.is_empty() || max == 0 {
+        return Vec::new();
     }
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    let mut count = 0;
-    for (idx, _) in text.char_indices() {
-        if count == max {
-            chunks.push(&text[start..idx]);
-            start = idx;
-            count = 0;
+    // Tokenize into tags / entities / single chars with char counts.
+    #[derive(Clone)]
+    enum Tok {
+        Tag(String, Option<String>, bool), // raw, name, is_close
+        Text(String),
+    }
+    let mut toks: Vec<Tok> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<'
+            && let Some(end) = chars[i..].iter().position(|c| *c == '>')
+        {
+            let raw: String = chars[i..=i + end].iter().collect();
+            let inner = raw.trim_start_matches('<').trim_end_matches('>');
+            let is_close = inner.starts_with('/');
+            let name: String = inner
+                .trim_start_matches('/')
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let self_closing = inner.ends_with('/');
+            toks.push(Tok::Tag(
+                raw,
+                if name.is_empty() || self_closing {
+                    None
+                } else {
+                    Some(name)
+                },
+                is_close,
+            ));
+            i += end + 1;
+            continue;
         }
-        count += 1;
+        if chars[i] == '&'
+            && let Some(end) = chars[i..].iter().take(12).position(|c| *c == ';')
+        {
+            toks.push(Tok::Text(chars[i..=i + end].iter().collect()));
+            i += end + 1;
+            continue;
+        }
+        toks.push(Tok::Text(chars[i].to_string()));
+        i += 1;
     }
-    if start < text.len() {
-        chunks.push(&text[start..]);
+    let tok_len = |tok: &Tok| match tok {
+        Tok::Tag(raw, ..) => raw.chars().count(),
+        Tok::Text(s) => s.chars().count(),
+    };
+    let mut chunks = Vec::new();
+    let mut idx = 0;
+    let mut open: Vec<String> = Vec::new(); // raw opening tags
+    while idx < toks.len() {
+        let reopen: String = open.concat();
+        let budget = max.saturating_sub(reopen.chars().count());
+        // Greedy fill; remember last soft break (newline/space).
+        let mut used = 0usize;
+        let mut end = idx;
+        let mut soft: Option<usize> = None;
+        let mut trial_open = open.clone();
+        while end < toks.len() {
+            let len = tok_len(&toks[end]);
+            // Reserve room for closing tags if more content follows.
+            let close_len: usize = trial_open
+                .iter()
+                .map(|raw| {
+                    let name: String = raw
+                        .trim_start_matches('<')
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                        .collect();
+                    name.chars().count() + 3
+                })
+                .sum();
+            if used + len + close_len > budget && end > idx {
+                break;
+            }
+            match &toks[end] {
+                Tok::Tag(raw, Some(_), false) => trial_open.push(raw.clone()),
+                Tok::Tag(_, Some(name), true) => {
+                    if let Some(pos) = trial_open.iter().rposition(|raw| {
+                        raw.trim_start_matches('<')
+                            .to_ascii_lowercase()
+                            .starts_with(name)
+                    }) {
+                        trial_open.remove(pos);
+                    }
+                }
+                Tok::Text(s) if s == "\n" || s == " " => soft = Some(end + 1),
+                _ => {}
+            }
+            used += len;
+            end += 1;
+            if used >= budget {
+                break;
+            }
+        }
+        if end == idx {
+            end = idx + 1; // single oversized token: emit as-is
+        }
+        // Prefer a soft break when it keeps at least half the chunk.
+        if end < toks.len()
+            && let Some(s) = soft
+            && s > idx
+            && s < end
+        {
+            let soft_used: usize = toks[idx..s].iter().map(tok_len).sum();
+            if soft_used * 2 >= used {
+                end = s;
+            }
+        }
+        // Recompute open stack at the chosen end.
+        let mut stack = open.clone();
+        let mut body = String::new();
+        for tok in &toks[idx..end] {
+            match tok {
+                Tok::Tag(raw, Some(name), false) => {
+                    body.push_str(raw);
+                    stack.push(raw.clone());
+                    let _ = name;
+                }
+                Tok::Tag(raw, Some(name), true) => {
+                    body.push_str(raw);
+                    if let Some(pos) = stack.iter().rposition(|r| {
+                        r.trim_start_matches('<')
+                            .to_ascii_lowercase()
+                            .starts_with(name)
+                    }) {
+                        stack.remove(pos);
+                    }
+                }
+                Tok::Tag(raw, None, _) => body.push_str(raw),
+                Tok::Text(s) => body.push_str(s),
+            }
+        }
+        let mut chunk = reopen;
+        chunk.push_str(&body);
+        if end < toks.len() {
+            for raw in stack.iter().rev() {
+                let name: String = raw
+                    .trim_start_matches('<')
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                    .collect();
+                chunk.push_str(&format!("</{name}>"));
+            }
+        }
+        if !chunk.trim().is_empty() || chunks.is_empty() {
+            chunks.push(chunk);
+        }
+        open = stack;
+        idx = end;
     }
     chunks
+}
+
+/// Round-5 U6: an empty markup object (`{}` from the delivery
+/// outbox's no-keyboard shape) must never reach the wire as
+/// `reply_markup: {}` — Telegram may reject the whole send.
+pub fn normalize_reply_markup(markup: Option<Value>) -> Option<Value> {
+    match markup {
+        Some(Value::Object(map)) if !map.is_empty() => Some(Value::Object(map)),
+        _ => None,
+    }
+}
+
+pub fn build_send_message_params(chat_id: i64, text: &str, reply_markup: Option<Value>) -> Value {
+    let mut params = json!({
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": true,
+    });
+    if let Some(markup) = normalize_reply_markup(reply_markup)
+        && let Some(map) = params.as_object_mut()
+    {
+        map.insert("reply_markup".to_string(), markup);
+    }
+    params
 }
 
 #[cfg(test)]
@@ -248,17 +465,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn split_chars_respects_boundaries() {
+    fn round5_empty_reply_markup_never_on_wire() {
+        for markup in [None, Some(json!({})), Some(Value::Null)] {
+            let params = build_send_message_params(1, "hi", markup);
+            assert!(params.get("reply_markup").is_none(), "{params}");
+        }
+        let params = build_send_message_params(
+            1,
+            "hi",
+            Some(json!({"inline_keyboard": [[{"text": "x", "callback_data": "y"}]]})),
+        );
+        assert!(params.get("reply_markup").is_some());
+    }
+
+    #[test]
+    fn split_html_chunks_respects_boundaries() {
         let s = "a".repeat(8000);
-        let chunks = split_chars(&s, 3900);
+        let chunks = split_html_chunks(&s, 3900);
         assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0].len(), 3900);
         assert_eq!(chunks[2].len(), 200);
-        // Multibyte: never split mid-codepoint.
         let s = "你".repeat(3000);
-        let chunks = split_chars(&s, 3900);
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks.concat(), s);
-        assert_eq!(split_chars("", 3900), vec![""]);
+        assert_eq!(split_html_chunks(&s, 3900).len(), 1);
+        // Empty sends nothing.
+        assert!(split_html_chunks("", 3900).is_empty());
+        // Never cut a tag/entity; open tags close + reopen per chunk.
+        let html = format!("<b>{}</b> &amp; tail", "x".repeat(100));
+        let chunks = split_html_chunks(&html, 40);
+        assert!(chunks.len() > 1);
+        for c in &chunks {
+            assert!(c.chars().count() <= 40, "chunk too long: {c}");
+            assert!(!c.contains("&am") || c.contains("&amp;"), "entity cut: {c}");
+        }
+        assert!(chunks[0].ends_with("</b>"), "{}", chunks[0]);
+        assert!(chunks[1].starts_with("<b>"), "{}", chunks[1]);
+        // Link tag with attributes reopens intact.
+        let html = format!("<a href=\"https://example.com\">{}</a>", "y".repeat(80));
+        let chunks = split_html_chunks(&html, 60);
+        assert!(chunks[1].starts_with("<a href="), "{}", chunks[1]);
     }
 }

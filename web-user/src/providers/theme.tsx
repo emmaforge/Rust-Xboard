@@ -20,8 +20,8 @@ const THEME_STORAGE_KEY = 'xboard_theme';
  * server as `window.__XBOARD_THEME__`. `theme_color` maps to the brand
  * variables the portal stylesheet reads; `default` means "no override, use
  * the SPA's built-in brand". `background_url` (http(s) only) becomes the
- * page background image. `theme.css` is linked server-side; `custom_html`
- * is injected server-side before `</body>`.
+ * page background image. `theme.css` is linked server-side. (Legacy
+ * `custom_html` was removed 2026-12-28 and is never injected.)
  */
 interface PortalBrandPalette {
   brand: string;
@@ -106,7 +106,7 @@ function applyPortalTheme(mode: ThemeMode): void {
   const portal = window.__XBOARD_THEME__;
   const config = portal?.config ?? {};
   const color = typeof config.theme_color === 'string' ? config.theme_color : 'default';
-  const palette = PORTAL_BRAND_PALETTES[color];
+  const palette = Object.hasOwn(PORTAL_BRAND_PALETTES, color) ? PORTAL_BRAND_PALETTES[color] : undefined;
   if (palette) {
     const vars = palette[mode];
     for (const [cssVar, key] of PORTAL_BRAND_VARS) {

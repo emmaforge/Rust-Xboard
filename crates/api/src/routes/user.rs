@@ -254,7 +254,7 @@ pub async fn user_get_quick_login_url(
 ) -> ApiResult<Json<ApiEnvelope<String>>> {
     let url = state
         .user_center_service()?
-        .get_quick_login_url(user.id, req.redirect.as_deref())
+        .get_quick_login_url(user.id, user.session_id, req.redirect.as_deref())
         .await?;
     Ok(ApiEnvelope::success(url))
 }
@@ -547,7 +547,7 @@ pub async fn server_fetch(
         .await?;
 
     if let Some(inm) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok())
-        && inm.contains(&etag)
+        && xboard_core::security::if_none_match_matches(inm, &etag)
     {
         return Ok(StatusCode::NOT_MODIFIED.into_response());
     }
@@ -815,11 +815,11 @@ pub async fn ticket_fetch(
 )]
 pub async fn ticket_upload_image(
     State(state): State<AppState>,
-    AuthUser(_user): AuthUser,
+    AuthUser(user): AuthUser,
     mut multipart: Multipart,
 ) -> ApiResult<Json<ApiEnvelope<TicketImageUploadResponse>>> {
     if !state.ticket_service()?.image_upload_enabled().await? {
-        return Err(AppError::business(403, 403, "工单图片上传已关闭").into());
+        return Err(AppError::business(403, 403003, "工单图片上传已关闭").into());
     }
     let mut data: Option<Vec<u8>> = None;
     while let Some(mut field) = multipart
@@ -852,9 +852,10 @@ pub async fn ticket_upload_image(
     };
     // Validates (size + magic bytes), compresses and stores in one step;
     // any failure rejects the upload and nothing is stored.
-    let (url, size) = xboard_core::services::ticket_image::store_ticket_image(
+    let (url, size) = xboard_core::services::ticket_image::store_ticket_image_owned(
         &state.static_dirs.uploads_dir,
         &data,
+        Some(user.id),
     )
     .await?;
     Ok(ApiEnvelope::success(TicketImageUploadResponse {
@@ -879,18 +880,17 @@ pub async fn ticket_save(
     AuthUser(user): AuthUser,
     FlexibleBody(req): FlexibleBody<TicketSaveRequest>,
 ) -> ApiResult<Json<ApiEnvelope<bool>>> {
-    let ok = state.ticket_service()?.create(user.id, &req).await?;
+    let ticket_id = state.ticket_service()?.create(user.id, &req).await?;
     // Telegram Suite: notify bound admins about the new ticket.
-    if ok
-        && let Ok(tg) = state.telegram_service()
+    if let Ok(tg) = state.telegram_service()
         && let Some(suite) = tg.suite_service()
     {
         let suite = suite.clone();
         tokio::spawn(async move {
-            suite.hook_ticket_created(user.id).await;
+            suite.hook_ticket_created(ticket_id).await;
         });
     }
-    Ok(ApiEnvelope::success(ok))
+    Ok(ApiEnvelope::success(true))
 }
 
 /// `POST /api/v1/user/ticket/reply` — Reply to an open support ticket.

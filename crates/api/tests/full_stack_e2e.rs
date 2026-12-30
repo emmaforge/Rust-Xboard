@@ -27,8 +27,8 @@ use xboard_core::models::{
     User, normalize_email,
 };
 use xboard_core::ops_cli::{
-    InstallOptions, LegacyMigrationBundle, MigrateSummary, OpsCliService, OpsCliStore,
-    parse_rate_to_bps,
+    InstallAdminOutcome, InstallAdminRequest, InstallOptions, LegacyMigrationBundle,
+    MigrateSummary, OpsCliService, OpsCliStore, parse_rate_to_bps,
 };
 use xboard_core::payments::PaymentGatewayRegistry;
 use xboard_core::services::captcha::{CaptchaProvider, CaptchaRemoteResult, CaptchaService};
@@ -428,6 +428,8 @@ impl PassportStore for FullStackHarness {
                 commission_rate: None,
                 commission_auto_check: false,
                 commission_balance: 0,
+                commission_debt: 0,
+                balance_debt: 0,
                 t: None,
                 u: 0,
                 d: 0,
@@ -861,6 +863,7 @@ impl OrderStore for FullStackHarness {
                     paid_amount_cents: paid_amount_cents.unwrap_or(0).max(0),
                     expected_amount_cents: expected,
                     reason: "user_mismatch".to_string(),
+                    inserted: true,
                 });
             }
             if let Some(vpid) = verified_payment_id {
@@ -906,7 +909,7 @@ impl OrderStore for FullStackHarness {
                 u.device_limit = plan.device_limit;
                 u.expired_at = Some(now + Duration::days(30));
             }
-            Ok(PaidOutcome::Opened { order_id, trade_no })
+            Ok(PaidOutcome::opened(order_id, trade_no))
         })
     }
 
@@ -1697,68 +1700,123 @@ impl OpsCliStore for FullStackHarness {
         })
     }
 
-    fn upsert_admin_user<'a>(
+    fn install_admin<'a>(
         &'a self,
-        email: &'a str,
-        password_hash: &'a str,
-        uuid: Uuid,
-        token: &'a str,
-    ) -> BoxFuture<'a, AppResult<(i64, bool)>> {
+        req: InstallAdminRequest,
+    ) -> BoxFuture<'a, AppResult<InstallAdminOutcome>> {
         Box::pin(async move {
             let mut db = self.db.lock().await;
-            if let Some(existing) = db.users.iter_mut().find(|u| u.email == email) {
-                existing.password = password_hash.to_string();
-                existing.password_algo = None;
-                existing.password_salt = None;
-                existing.is_admin = true;
-                existing.banned = false;
-                return Ok((existing.id, false));
-            }
-            let uid = db.alloc_id();
-            let now = Utc::now();
-            db.users.push(User {
-                id: uid,
-                invite_user_id: None,
-                parent_id: None,
-                telegram_id: Some(900_888),
-                email: email.to_string(),
-                password: password_hash.to_string(),
-                password_algo: None,
-                password_salt: None,
-                balance: 0,
-                discount: None,
-                commission_type: 0,
-                commission_rate: None,
-                commission_auto_check: false,
-                commission_balance: 0,
-                t: None,
-                u: 0,
-                d: 0,
-                transfer_enable: 0,
-                banned: false,
-                is_admin: true,
-                is_staff: false,
-                last_login_at: None,
-                last_login_ip: None,
-                uuid,
-                group_id: None,
-                plan_id: None,
-                speed_limit: None,
-                device_limit: None,
-                online_count: 0,
-                last_online_at: None,
-                remind_expire: true,
-                remind_traffic: true,
-                token: token.to_string(),
-                expired_at: None,
-                next_reset_at: None,
-                last_reset_at: None,
-                reset_count: 0,
-                remarks: None,
-                created_at: now,
-                updated_at: now,
-            });
-            Ok((uid, true))
+            // Mirror the Pg store semantics (F-H7): preserve existing
+            // credentials unless rotating; promotion needs opt-in;
+            // password change revokes sessions; settings written here.
+            let current_secure = db
+                .settings_db
+                .get("secure_path")
+                .cloned()
+                .flatten()
+                .filter(|v| !v.trim().is_empty());
+            let current_token = db
+                .settings_db
+                .get("server_token")
+                .cloned()
+                .flatten()
+                .filter(|v| !v.trim().is_empty());
+            let (secure_path, secure_path_preserved) =
+                match (req.rotate_credentials, current_secure) {
+                    (false, Some(existing)) => (existing, true),
+                    _ => (req.secure_path.clone(), false),
+                };
+            let (server_token, server_token_preserved) =
+                match (req.rotate_credentials, current_token) {
+                    (false, Some(existing)) => (existing, true),
+                    _ => (req.server_token.clone(), false),
+                };
+            let existing_idx = db.users.iter().position(|u| u.email == req.email);
+            let (user_id, created_new_admin, password_changed, promoted_existing) =
+                match existing_idx {
+                    Some(idx) => {
+                        if !db.users[idx].is_admin && !req.promote_existing {
+                            return Err(xboard_core::error::AppError::validation(
+                                "existing non-admin; --promote-existing required",
+                            ));
+                        }
+                        let promoted = !db.users[idx].is_admin;
+                        let change_password = req.rotate_credentials || promoted;
+                        if change_password {
+                            db.users[idx].password = req.password_hash.clone();
+                            db.users[idx].password_algo = None;
+                            db.users[idx].password_salt = None;
+                            db.users[idx].is_admin = true;
+                            db.users[idx].banned = false;
+                            let uid = db.users[idx].id;
+                            db.sessions.retain(|sess| sess.tokenable_id != uid);
+                        }
+                        (db.users[idx].id, false, change_password, promoted)
+                    }
+                    None => {
+                        let uid = db.alloc_id();
+                        let now = Utc::now();
+                        db.users.push(User {
+                            id: uid,
+                            invite_user_id: None,
+                            parent_id: None,
+                            telegram_id: Some(900_888),
+                            email: req.email.clone(),
+                            password: req.password_hash.clone(),
+                            password_algo: None,
+                            password_salt: None,
+                            balance: 0,
+                            discount: None,
+                            commission_type: 0,
+                            commission_rate: None,
+                            commission_auto_check: false,
+                            commission_balance: 0,
+                            commission_debt: 0,
+                            balance_debt: 0,
+                            t: None,
+                            u: 0,
+                            d: 0,
+                            transfer_enable: 0,
+                            banned: false,
+                            is_admin: true,
+                            is_staff: false,
+                            last_login_at: None,
+                            last_login_ip: None,
+                            uuid: req.uuid,
+                            group_id: None,
+                            plan_id: None,
+                            speed_limit: None,
+                            device_limit: None,
+                            online_count: 0,
+                            last_online_at: None,
+                            remind_expire: true,
+                            remind_traffic: true,
+                            token: req.token.clone(),
+                            expired_at: None,
+                            next_reset_at: None,
+                            last_reset_at: None,
+                            reset_count: 0,
+                            remarks: None,
+                            created_at: now,
+                            updated_at: now,
+                        });
+                        (uid, true, true, false)
+                    }
+                };
+            db.settings_db
+                .insert("secure_path".to_string(), Some(secure_path.clone()));
+            db.settings_db
+                .insert("server_token".to_string(), Some(server_token.clone()));
+            Ok(InstallAdminOutcome {
+                user_id,
+                created_new_admin,
+                password_changed,
+                promoted_existing,
+                secure_path,
+                server_token,
+                secure_path_preserved,
+                server_token_preserved,
+            })
         })
     }
 
@@ -1837,14 +1895,23 @@ impl OpsCliStore for FullStackHarness {
     fn import_legacy_bundle(
         &self,
         bundle: LegacyMigrationBundle,
-        settings_to_save: Vec<(String, Option<String>)>,
+        settings_to_save: Vec<(String, Option<String>, bool)>,
+        _force: bool,
     ) -> BoxFuture<'_, AppResult<MigrateSummary>> {
         Box::pin(async move {
             let mut db = self.db.lock().await;
             let now = Utc::now();
             let mut summary = MigrateSummary::default();
 
-            for (k, v) in settings_to_save {
+            for (k, v, overwrite) in settings_to_save {
+                let exists = db
+                    .settings_db
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case(&k));
+                if exists && !overwrite {
+                    summary.settings_skipped_existing += 1;
+                    continue;
+                }
                 db.settings_db.insert(k, v);
                 summary.settings_imported += 1;
             }
@@ -1972,6 +2039,8 @@ impl OpsCliStore for FullStackHarness {
                     commission_rate: None,
                     commission_auto_check: false,
                     commission_balance: u.commission_balance,
+                    commission_debt: 0,
+                    balance_debt: 0,
                     t: None,
                     u: u.u,
                     d: u.d,
@@ -2169,6 +2238,8 @@ async fn full_stack_closed_loop_e2e() {
             password: Some("AdminPass#2026".to_string()),
             secure_path: Some("admin".to_string()),
             server_token: Some("node_secret_token_e2e_001".to_string()),
+            rotate_credentials: false,
+            promote_existing: false,
         })
         .await
         .expect("install succeeds");
@@ -3058,6 +3129,8 @@ async fn ops_cli_commands_and_v2b_migration_e2e() {
             password: Some("InitialAdmin#123".to_string()),
             secure_path: Some("ops-panel".to_string()),
             server_token: Some("srv_token_cli_test".to_string()),
+            rotate_credentials: false,
+            promote_existing: false,
         })
         .await
         .unwrap();
@@ -3135,7 +3208,7 @@ async fn ops_cli_commands_and_v2b_migration_e2e() {
 
     let mig_summary = stack
         .ops_cli
-        .migrate_from_v2b(&bundle_json, false)
+        .migrate_from_v2b(&bundle_json, false, false)
         .await
         .expect("migrate-from-v2b succeeds");
     assert_eq!(mig_summary.settings_imported, 1); // `app_name` imported, `secure_path` preserved!
@@ -3204,6 +3277,8 @@ async fn ops_cli_commands_and_v2b_migration_e2e() {
             commission_rate: None,
             commission_auto_check: false,
             commission_balance: 0,
+            commission_debt: 0,
+            balance_debt: 0,
             t: None,
             u: 0,
             d: 0,

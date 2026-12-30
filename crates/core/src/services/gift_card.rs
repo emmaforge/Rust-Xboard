@@ -44,6 +44,11 @@ const MAX_GIFT_CARD_VALIDITY_DAYS: i64 = 36_500;
 /// `Duration::hours` / `DateTime + Duration` constructors at the
 /// eligibility check (AM-L1, same class as AI-L2).
 const MAX_GIFT_CARD_COOLDOWN_HOURS: i64 = MAX_GIFT_CARD_VALIDITY_DAYS * 24;
+/// Round-12 A12-P2-3: mystery-pool weight/pool caps. Unbounded
+/// weights overflowed the i64 sum in `calculate_actual_rewards`
+/// (overflow-checks on) and panicked preview + redeem.
+pub const MAX_GIFT_POOL_WEIGHT: i64 = 1_000_000;
+pub const MAX_GIFT_POOL_ITEMS: usize = 100;
 
 pub const CODE_STATUS_UNUSED: i16 = 0;
 pub const CODE_STATUS_USED: i16 = 1;
@@ -311,11 +316,11 @@ pub fn rewards_require_active_plan(rewards: &Value) -> bool {
         .is_some_and(|v| v > 0.0);
     let has_reset = obj
         .get("reset_package")
-        .and_then(Value::as_bool)
+        .and_then(gift_bool_value)
         .unwrap_or(false)
         || obj
             .get("reset_traffic")
-            .and_then(Value::as_bool)
+            .and_then(gift_bool_value)
             .unwrap_or(false);
     has_traffic || has_reset
 }
@@ -428,8 +433,22 @@ const GIFT_INTEGER_REWARD_KEYS: &[&str] = &[
 ];
 
 fn normalize_integer_float(value: &mut Value, key: &str) -> Result<(), String> {
-    if value.as_i64().is_some() || !value.is_number() {
+    // Round-9 A9-P2-3: imported string integers become numbers so
+    // limits enforce; unparseable strings are rejected by name.
+    if let Value::String(s) = value.clone() {
+        return match s.trim().parse::<i64>() {
+            Ok(n) => {
+                *value = json!(n);
+                Ok(())
+            }
+            Err(_) => Err(format!("{key} 须为整数，实际为 {value}")),
+        };
+    }
+    if value.as_i64().is_some() {
         return Ok(());
+    }
+    if !value.is_number() {
+        return Err(format!("{key} 须为整数，实际为 {value}"));
     }
     let f = value.as_f64().unwrap_or(f64::NAN);
     if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < 9.223372036854776e18 {
@@ -483,19 +502,98 @@ pub fn validate_redeemable_rewards(actual: &Value) -> Result<(), String> {
     let Some(obj) = actual.as_object() else {
         return Err("奖励内容须为对象".to_string());
     };
+    // Round-7 A7-P1-1 redeem defense: legacy/imported templates can
+    // carry plan_id with no validity. Granting it would bind the
+    // plan with no expiry (lifetime for a new user, swallowed for
+    // an expired one). Refuse before any mutation; code unconsumed.
+    if rewards_grant_plan(actual) && plan_grant_validity_days(actual) <= 0 {
+        return Err("礼品卡套餐有效期配置异常，无法兑换".to_string());
+    }
+    // Round-9 A9-P2-3: string-typed reward values read as absent on
+    // the grant path (grant 0, code consumed) -- refuse, unconsumed.
     for key in GIFT_INTEGER_REWARD_KEYS {
         if let Some(v) = obj.get(*key)
-            && v.is_number()
             && v.as_i64().is_none()
         {
             return Err(format!("礼品卡奖励 {key} 配置异常，无法兑换"));
         }
     }
+    if let Some(v) = obj.get("transfer_enable")
+        && v.as_f64().is_none_or(|f| !f.is_finite() || f <= 0.0)
+    {
+        return Err("礼品卡奖励 transfer_enable 配置异常，无法兑换".to_string());
+    }
+    // Round-10 A10-P2-3 + round-11 A11-P2-2: negative/zero
+    // rewards silently granted 0 (expire/device filtered by
+    // `> 0` on the grant path) while consuming the code;
+    // refuse unconsumed instead. All integer reward keys.
+    if obj
+        .get("balance")
+        .and_then(Value::as_i64)
+        .is_some_and(|v| v < 0)
+    {
+        return Err("礼品卡奖励 balance 配置异常，无法兑换".to_string());
+    }
+    for key in [
+        "expire_days",
+        "plan_validity_days",
+        "device_limit",
+        "plan_id",
+    ] {
+        if obj.get(key).and_then(Value::as_i64).is_some_and(|v| v <= 0) {
+            return Err(format!("礼品卡奖励 {key} 配置异常，无法兑换"));
+        }
+    }
+    if obj
+        .get("device_limit")
+        .and_then(Value::as_i64)
+        .is_some_and(|v| v > i64::from(i32::MAX))
+    {
+        return Err("礼品卡奖励 device_limit 配置异常，无法兑换".to_string());
+    }
+    for key in ["expire_days", "plan_validity_days"] {
+        if obj
+            .get(key)
+            .and_then(Value::as_i64)
+            .is_some_and(|v| v > MAX_GIFT_CARD_VALIDITY_DAYS)
+        {
+            return Err(format!("礼品卡奖励 {key} 配置异常，无法兑换"));
+        }
+    }
+    for key in ["reset_package", "reset_traffic"] {
+        if let Some(v) = obj.get(key)
+            && gift_bool_value(v).is_none()
+        {
+            return Err(format!("礼品卡奖励 {key} 配置异常，无法兑换"));
+        }
+    }
+    if let Some(v) = obj.get("invite_reward_rate")
+        && parse_invite_reward_rate_bps(actual).is_none()
+        && !matches!(v, Value::Number(_))
+    {
+        return Err("礼品卡奖励 invite_reward_rate 配置异常，无法兑换".to_string());
+    }
     Ok(())
 }
 
 fn cond_int(obj: &Map<String, Value>, key: &str) -> Option<i64> {
-    obj.get(key).and_then(Value::as_i64)
+    // Round-9 A9-P2-3: legacy/imported string integers ("1") must
+    // still ENFORCE at eligibility, not fail open. Save-time
+    // validation rejects the string form for new templates.
+    match obj.get(key) {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn require_number(obj: &Map<String, Value>, key: &str, prefix: &str) -> Result<(), String> {
+    if let Some(v) = obj.get(key)
+        && v.as_f64().is_none_or(|f| !f.is_finite())
+    {
+        return Err(format!("{prefix}{key} 须为数字"));
+    }
+    Ok(())
 }
 
 /// R-L1: `Value::as_i64` returns `None` for JSON floats, so a non-integer
@@ -507,8 +605,9 @@ fn cond_int(obj: &Map<String, Value>, key: &str) -> Option<i64> {
 /// even an integer-valued float such as `10.0` is rejected: the grant path
 /// reads it through `as_i64` too, so it would also be granted as 0.
 fn require_integer(obj: &Map<String, Value>, key: &str, prefix: &str) -> Result<(), String> {
+    // Round-9 A9-P2-3: strings/bools/null are rejected too -- they
+    // read as absent at redeem and silently disable limits.
     if let Some(v) = obj.get(key)
-        && v.is_number()
         && v.as_i64().is_none()
     {
         return Err(format!("{prefix}{key} 须为整数"));
@@ -517,17 +616,54 @@ fn require_integer(obj: &Map<String, Value>, key: &str, prefix: &str) -> Result<
 }
 
 fn cond_num(obj: &Map<String, Value>, key: &str) -> Option<f64> {
-    obj.get(key).and_then(Value::as_f64)
+    // Round-8 A8-P2-5: string-typed numbers ("10") are parsed by
+    // the redeem path, so validation must see them too -- reading
+    // only JSON numbers let "10" skip the 0..=1 rate check.
+    match obj.get(key) {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+/// Round-10 A10-P2-3: legacy/imported bool shapes ("true"/"false",
+/// 1/0) must enforce/grant like real bools instead of fail-open.
+/// Unparseable shapes return None (validators reject them).
+pub fn gift_bool_value(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        Value::Number(n) => match n.as_i64() {
+            Some(1) => Some(true),
+            Some(0) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn cond_bool(obj: &Map<String, Value>, key: &str) -> bool {
-    obj.get(key).and_then(Value::as_bool).unwrap_or(false)
+    obj.get(key).and_then(gift_bool_value).unwrap_or(false)
 }
 
 fn cond_id_list(obj: &Map<String, Value>, key: &str) -> Vec<i64> {
+    // Round-10 A10-P2-3: string ids (["1"]) enforce too; dropping
+    // them emptied the list = unrestricted.
     obj.get(key)
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_i64).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| match v {
+                    Value::Number(n) => n.as_i64(),
+                    Value::String(s) => s.trim().parse::<i64>().ok(),
+                    _ => None,
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -631,6 +767,13 @@ pub fn validate_gift_card_conditions(conditions: Option<&Value>) -> Result<(), S
     }
     for key in ["group_ids", "plan_ids", "allowed_plans"] {
         validate_id_list(obj, key)?;
+    }
+    for key in [
+        "min_used_traffic_gb",
+        "max_used_traffic_gb",
+        "min_traffic_used_ratio",
+    ] {
+        require_number(obj, key, "")?;
     }
     for key in [
         "require_active_plan",
@@ -744,7 +887,23 @@ pub fn validate_gift_card_limits(limits: Option<&Value>) -> Result<(), String> {
 }
 
 fn validate_reward_entry(obj: &Map<String, Value>, what: &str) -> Result<(), String> {
+    validate_reward_entry_inner(obj, what, false)
+}
+
+/// `allow_weight` is set only for mystery-pool entries, whose `weight`
+/// is pool metadata, not a reward. R1/P0-11 (F-H2): the pool path used
+/// to pass the whole entry (weight included) to the plain validator,
+/// so every legal pool was rejected as "未知奖励项: weight" and blind-box
+/// templates could not be created or updated at all.
+fn validate_reward_entry_inner(
+    obj: &Map<String, Value>,
+    what: &str,
+    allow_weight: bool,
+) -> Result<(), String> {
     for key in obj.keys() {
+        if allow_weight && key == "weight" {
+            continue;
+        }
         if !GIFT_REWARD_KEYS.contains(&key.as_str()) {
             return Err(format!("{what}含未知奖励项: {key}"));
         }
@@ -764,10 +923,26 @@ fn validate_reward_entry(obj: &Map<String, Value>, what: &str) -> Result<(), Str
     ] {
         require_integer(obj, key, what)?;
     }
+    // Round-10 A10-P2-3: reset flags are bool-typed; a string
+    // "true" saved/imported silently never reset at redeem.
+    for key in ["reset_package", "reset_traffic"] {
+        if let Some(v) = obj.get(key)
+            && !v.is_boolean()
+        {
+            return Err(format!("{what}{key} 须为 true/false"));
+        }
+    }
     if let Some(v) = cond_int(obj, "balance")
         && v < 0
     {
         return Err(format!("{what}余额奖励不能为负数"));
+    }
+    require_number(obj, "transfer_enable", what)?;
+    if let Some(v) = obj.get("invite_reward_rate")
+        && cond_num(obj, "invite_reward_rate").is_none()
+        && !matches!(v, Value::Number(_))
+    {
+        return Err(format!("{what}invite_reward_rate 须为数字"));
     }
     if let Some(v) = cond_num(obj, "transfer_enable")
         && v <= 0.0
@@ -804,6 +979,20 @@ fn validate_reward_entry(obj: &Map<String, Value>, what: &str) -> Result<(), Str
         && v <= 0
     {
         return Err(format!("{what}套餐 ID 须大于 0"));
+    }
+    // Round-7 A7-P1-1: a plan grant without validity days used to
+    // save fine (only explicit <=0 was rejected) and then made a
+    // new user lifetime / swallowed the card for an expired user.
+    // Any entry carrying plan_id (plan card, mystery base, pool
+    // item) must carry expire_days or plan_validity_days > 0.
+    if cond_int(obj, "plan_id").is_some_and(|v| v > 0) {
+        let validity = cond_int(obj, "plan_validity_days")
+            .filter(|v| *v > 0)
+            .or_else(|| cond_int(obj, "expire_days"))
+            .unwrap_or(0);
+        if validity <= 0 {
+            return Err(format!("{what}套餐奖励须设置大于 0 的有效天数"));
+        }
     }
     if let Some(v) = cond_int(obj, "device_limit")
         && v <= 0
@@ -848,10 +1037,13 @@ pub fn validate_gift_card_special_config(special: Option<&Value>) -> Result<(), 
     {
         return Err("节日加成开始时间须早于结束时间".to_string());
     }
+    if obj.contains_key("festival_bonus") && cond_num(obj, "festival_bonus").is_none() {
+        return Err("festival_bonus 须为数字".to_string());
+    }
     if let Some(v) = cond_num(obj, "festival_bonus")
-        && v <= 0.0
+        && !(1.0..=10.0).contains(&v)
     {
-        return Err("节日加成倍数须大于 0".to_string());
+        return Err("节日加成倍数须在 1 到 10 之间".to_string());
     }
     if let Some(pool) = obj.get("random_rewards") {
         let Some(pool) = pool.as_array() else {
@@ -860,15 +1052,22 @@ pub fn validate_gift_card_special_config(special: Option<&Value>) -> Result<(), 
         if pool.is_empty() {
             return Err("盲盒奖池不能为空".to_string());
         }
+        if pool.len() > MAX_GIFT_POOL_ITEMS {
+            return Err(format!("盲盒奖池最多 {MAX_GIFT_POOL_ITEMS} 项"));
+        }
         for (i, item) in pool.iter().enumerate() {
             let Some(item) = item.as_object() else {
                 return Err(format!("盲盒奖池第 {} 项须为对象", i + 1));
             };
+            require_integer(item, "weight", "")?;
             let w = item.get("weight").and_then(Value::as_i64).unwrap_or(0);
-            if w <= 0 {
-                return Err(format!("盲盒奖池第 {} 项权重须大于 0", i + 1));
+            if w <= 0 || w > MAX_GIFT_POOL_WEIGHT {
+                return Err(format!(
+                    "盲盒奖池第 {} 项权重须在 1 到 {MAX_GIFT_POOL_WEIGHT} 之间",
+                    i + 1
+                ));
             }
-            validate_reward_entry(item, &format!("盲盒奖池第 {} 项", i + 1))?;
+            validate_reward_entry_inner(item, &format!("盲盒奖池第 {} 项", i + 1), true)?;
         }
     }
     Ok(())
@@ -1015,6 +1214,219 @@ fn format_gb(v: f64) -> String {
     }
 }
 
+/// Round-11 A11-P2-2: redeem-time shape gate for stored dirty
+/// templates (pre-round-10 imports / direct DB rows that were
+/// already enabled). Eligibility readers fail open on
+/// unparseable shapes (`paid_user_only: "yes"` -> false,
+/// `group_ids: "1"` -> unrestricted, `max_use_per_user: 1.5`
+/// -> no cap, mixed ID lists drop bad elements). Any present
+/// key that cannot be parsed in redeem semantics refuses the
+/// redeem (code unconsumed) instead of silently not enforcing.
+/// Parseable legacy shapes ("true", ["1"], "1") still enforce
+/// and pass, matching round-10.
+/// Round-13 A13-P2-3: one pool-shape gate for both pool
+/// locations (special_config and the legacy rewards fallback).
+fn validate_redeemable_pool(pool: &Value) -> Result<(), String> {
+    let Some(pool) = pool.as_array() else {
+        return Err("pool".to_string());
+    };
+    if pool.is_empty() || pool.len() > MAX_GIFT_POOL_ITEMS {
+        return Err("pool".to_string());
+    }
+    for item in pool {
+        let Some(entry) = item.as_object() else {
+            return Err("pool".to_string());
+        };
+        if entry
+            .get("weight")
+            .and_then(Value::as_i64)
+            .is_none_or(|w| w <= 0 || w > MAX_GIFT_POOL_WEIGHT)
+        {
+            return Err("pool".to_string());
+        }
+        for key in entry.keys() {
+            if key != "weight" && !GIFT_REWARD_KEYS.contains(&key.as_str()) {
+                return Err("pool".to_string());
+            }
+        }
+        validate_redeemable_rewards(item)?;
+    }
+    Ok(())
+}
+
+pub fn validate_redeemable_template_shape(template: &GiftCardTemplate) -> Result<(), String> {
+    let bad = |what: &str| format!("礼品卡{what}配置异常，无法兑换");
+    if let Some(conds) = &template.conditions {
+        let Some(obj) = conds.0.as_object() else {
+            return Err(bad("筛选条件"));
+        };
+        for key in obj.keys() {
+            if !GIFT_CONDITION_KEYS.contains(&key.as_str()) {
+                return Err(bad("筛选条件"));
+            }
+        }
+        for key in [
+            "require_active_plan",
+            "require_no_active_plan",
+            "new_user_only",
+            "paid_user_only",
+            "require_invite",
+        ] {
+            if let Some(v) = obj.get(key)
+                && gift_bool_value(v).is_none()
+            {
+                return Err(bad("筛选条件"));
+            }
+        }
+        for key in GIFT_ID_LIST_KEYS {
+            if let Some(v) = obj.get(*key) {
+                let Some(arr) = v.as_array() else {
+                    return Err(bad("筛选条件"));
+                };
+                if arr.is_empty() || arr.len() > 100 {
+                    return Err(bad("筛选条件"));
+                }
+                for item in arr {
+                    let parsed = match item {
+                        Value::Number(n) => n.as_i64(),
+                        Value::String(s) => s.trim().parse::<i64>().ok(),
+                        _ => None,
+                    };
+                    if parsed.is_none_or(|n| n <= 0) {
+                        return Err(bad("筛选条件"));
+                    }
+                }
+            }
+        }
+        for key in [
+            "registered_after",
+            "registered_before",
+            "min_account_age_days",
+            "max_account_age_days",
+            "min_balance",
+            "max_balance",
+            "min_invitees",
+            "new_user_max_days",
+        ] {
+            if obj.contains_key(key) && cond_int(obj, key).is_none() {
+                return Err(bad("筛选条件"));
+            }
+        }
+        for key in [
+            "min_used_traffic_gb",
+            "max_used_traffic_gb",
+            "min_traffic_used_ratio",
+        ] {
+            if obj.contains_key(key) && cond_num(obj, key).is_none_or(|f| !f.is_finite()) {
+                return Err(bad("筛选条件"));
+            }
+        }
+        // A附带②: mirror the save-side ranges, not just parseability.
+        let int_pair_bad = |lo: &str, hi: &str| {
+            cond_int(obj, lo).is_some_and(|v| v < 0)
+                || cond_int(obj, hi).is_some_and(|v| v < 0)
+                || matches!((cond_int(obj, lo), cond_int(obj, hi)), (Some(a), Some(b)) if a > b)
+        };
+        if int_pair_bad("min_account_age_days", "max_account_age_days")
+            || int_pair_bad("min_balance", "max_balance")
+            || matches!(
+                (cond_int(obj, "registered_after"), cond_int(obj, "registered_before")),
+                (Some(a), Some(b)) if a >= b
+            )
+            || cond_num(obj, "min_used_traffic_gb").is_some_and(|v| v < 0.0)
+            || cond_num(obj, "max_used_traffic_gb").is_some_and(|v| v < 0.0)
+            || matches!(
+                (cond_num(obj, "min_used_traffic_gb"), cond_num(obj, "max_used_traffic_gb")),
+                (Some(a), Some(b)) if a > b
+            )
+            || cond_num(obj, "min_traffic_used_ratio").is_some_and(|v| !(0.0..=1.0).contains(&v))
+            || cond_int(obj, "min_invitees").is_some_and(|v| v < 1)
+            || cond_int(obj, "new_user_max_days")
+                .is_some_and(|v| !(1..=MAX_GIFT_CARD_VALIDITY_DAYS).contains(&v))
+            || (cond_bool(obj, "require_active_plan") && cond_bool(obj, "require_no_active_plan"))
+        {
+            return Err(bad("筛选条件"));
+        }
+    }
+    if let Some(limits) = &template.limits {
+        let Some(obj) = limits.0.as_object() else {
+            return Err(bad("限制"));
+        };
+        for key in obj.keys() {
+            if !GIFT_LIMIT_KEYS.contains(&key.as_str()) {
+                return Err(bad("限制"));
+            }
+        }
+        for key in GIFT_LIMIT_KEYS {
+            if obj.contains_key(*key) && cond_int(obj, key).is_none() {
+                return Err(bad("限制"));
+            }
+        }
+        if cond_int(obj, "max_use_per_user").is_some_and(|v| v < 1)
+            || cond_int(obj, "max_total_uses").is_some_and(|v| v < 1)
+            || cond_int(obj, "cooldown_hours")
+                .is_some_and(|v| !(0..=MAX_GIFT_CARD_COOLDOWN_HOURS).contains(&v))
+        {
+            return Err(bad("限制"));
+        }
+    }
+    if let Some(special) = &template.special_config {
+        let Some(obj) = special.0.as_object() else {
+            return Err(bad("特殊配置"));
+        };
+        for key in obj.keys() {
+            if !GIFT_SPECIAL_CONFIG_KEYS.contains(&key.as_str()) {
+                return Err(bad("特殊配置"));
+            }
+        }
+        for key in ["start_time", "end_time"] {
+            if obj.contains_key(key) && cond_int(obj, key).is_none() {
+                return Err(bad("特殊配置"));
+            }
+        }
+        if obj.contains_key("festival_bonus")
+            && cond_num(obj, "festival_bonus")
+                .is_none_or(|f| !f.is_finite() || !(1.0..=10.0).contains(&f))
+        {
+            return Err(bad("特殊配置"));
+        }
+        if matches!(
+            (cond_int(obj, "start_time"), cond_int(obj, "end_time")),
+            (Some(a), Some(b)) if a >= b
+        ) {
+            return Err(bad("特殊配置"));
+        }
+        if let Some(pool) = obj.get("random_rewards") {
+            validate_redeemable_pool(pool).map_err(|_| bad("特殊配置"))?;
+        }
+    }
+    // Base rewards: known keys only, redeemable values. (An
+    // empty base is legal for mystery-pool cards.)
+    let Some(rewards) = template.rewards.0.as_object() else {
+        return Err(bad("奖励"));
+    };
+    for key in rewards.keys() {
+        if key != "random_rewards" && !GIFT_REWARD_KEYS.contains(&key.as_str()) {
+            return Err(bad("奖励"));
+        }
+    }
+    // Round-13 A13-P2-3: the legacy rewards.random_rewards pool
+    // calculate_actual_rewards still draws from gets the SAME
+    // shape gate as the special_config pool (weight/pool caps,
+    // entry keys, redeemable values). Before this, dirty legacy
+    // entries were silently skipped or refused only when drawn,
+    // so preview and redeem diverged by lottery. Kept (not
+    // deleted) because live-template dependence on the legacy
+    // location is unconfirmed; valid legacy pools still draw.
+    if let Some(pool) = rewards.get("random_rewards") {
+        validate_redeemable_pool(pool).map_err(|_| bad("奖励"))?;
+    }
+    if !rewards.is_empty() {
+        validate_redeemable_rewards(&template.rewards.0)?;
+    }
+    Ok(())
+}
+
 /// Evaluates user eligibility (`GiftCardTemplate::checkUserConditions` + `checkUsageLimit`).
 /// Every condition is ANDed; an absent/empty condition means "no restriction".
 /// Each failure returns a specific reason (shown to the user), not a generic one.
@@ -1029,6 +1441,12 @@ pub fn check_gift_card_eligibility(
     // not help, and the redeem transaction reads the live row).
     if user.banned {
         return (false, Some("您的账号已被封禁，无法兑换礼品卡".to_string()));
+    }
+    // Round-11 A11-P2-2: dirty stored template shapes refuse
+    // here (check preview + redeem share this path), code
+    // unconsumed, instead of fail-open eligibility.
+    if let Err(reason) = validate_redeemable_template_shape(template) {
+        return (false, Some(reason));
     }
 
     if template.card_type == CARD_TYPE_PLAN && user.is_active(now) {
@@ -1197,17 +1615,17 @@ pub fn check_gift_card_eligibility(
     if let Some(ref limits) = template.limits
         && let Some(obj) = limits.0.as_object()
     {
-        if let Some(max_use) = obj.get("max_use_per_user").and_then(Value::as_i64)
+        if let Some(max_use) = cond_int(obj, "max_use_per_user")
             && ctx.user_usage_count >= max_use
         {
             return (false, Some("您已达到此礼品卡的使用限制".to_string()));
         }
-        if let Some(max_total) = obj.get("max_total_uses").and_then(Value::as_i64)
+        if let Some(max_total) = cond_int(obj, "max_total_uses")
             && ctx.template_usage_count >= max_total
         {
             return (false, Some("此礼品卡已被兑完".to_string()));
         }
-        if let Some(cooldown_hours) = obj.get("cooldown_hours").and_then(Value::as_i64)
+        if let Some(cooldown_hours) = cond_int(obj, "cooldown_hours")
             && let Some(last) = ctx.last_usage_at
         {
             // AM-L1: checked arithmetic — a legacy template (the
@@ -1250,11 +1668,14 @@ pub fn compute_festival_bonus_bps(template: &GiftCardTemplate, now: DateTime<Utc
     if ts < start || ts > end {
         return 10_000;
     }
-    match obj.get("festival_bonus") {
-        Some(Value::Number(n)) => parse_decimal_to_bps(&n.to_string(), 10_000) as i32,
-        Some(Value::String(s)) => parse_decimal_to_bps(s, 10_000) as i32,
+    // Round-8 A8-P2-5: redeem-side cap too (legacy/imported rows):
+    // bonus never exceeds 10x, never negative.
+    let bps = match obj.get("festival_bonus") {
+        Some(Value::Number(n)) => parse_decimal_to_bps(&n.to_string(), 10_000),
+        Some(Value::String(s)) => parse_decimal_to_bps(s, 10_000),
         _ => 10_000,
-    }
+    };
+    bps.clamp(0, 100_000) as i32
 }
 
 /// Formats basis points (`10000` = `1.0`) cleanly as JSON number for `multiplier_applied`.
@@ -1297,20 +1718,23 @@ pub fn calculate_actual_rewards(template: &GiftCardTemplate, now: DateTime<Utc>)
     if template.card_type == CARD_TYPE_MYSTERY
         && let Some(items) = pool_items
     {
-        let total_weight: i64 = items
+        // A12-P2-3 belt-and-braces: i128 sum so even a legacy pool
+        // past the caps cannot panic; pick in i128 space.
+        let total_weight: i128 = items
             .iter()
             .filter_map(|item| item.get("weight").and_then(Value::as_i64))
             .filter(|&w| w > 0)
+            .map(i128::from)
             .sum();
         if total_weight > 0 {
-            let pick: i64 = rand::rng().random_range(1..=total_weight);
-            let mut acc: i64 = 0;
+            let pick: i128 = rand::rng().random_range(1..=total_weight);
+            let mut acc: i128 = 0;
             for item in &items {
                 let w = item.get("weight").and_then(Value::as_i64).unwrap_or(0);
                 if w <= 0 {
                     continue;
                 }
-                acc += w;
+                acc += i128::from(w);
                 if pick <= acc {
                     if let Some(obj) = item.as_object() {
                         for (k, v) in obj {
@@ -1324,6 +1748,10 @@ pub fn calculate_actual_rewards(template: &GiftCardTemplate, now: DateTime<Utc>)
             }
         }
     }
+
+    // The pool definition itself is not a reward: never leak
+    // random_rewards into preview/usage actual_rewards.
+    actual.remove("random_rewards");
 
     let bonus_bps = compute_festival_bonus_bps(template, now);
     if bonus_bps > 10_000 {
@@ -1351,7 +1779,13 @@ pub fn calculate_actual_rewards(template: &GiftCardTemplate, now: DateTime<Utc>)
             if let Some(v) = actual.get(key).and_then(Value::as_i64)
                 && v > 0
             {
-                let scaled = ((i128::from(v) * i128::from(bonus_bps)) / 10_000) as i64;
+                // Saturating, never wrapping (A8-P2-5); validity
+                // stays inside the redeemable cap.
+                let mut scaled = i64::try_from((i128::from(v) * i128::from(bonus_bps)) / 10_000)
+                    .unwrap_or(i64::MAX);
+                if matches!(key, "expire_days" | "plan_validity_days") {
+                    scaled = scaled.min(MAX_GIFT_CARD_VALIDITY_DAYS);
+                }
                 actual.insert(key.to_string(), json!(scaled));
             }
         }
@@ -1363,11 +1797,14 @@ pub fn calculate_actual_rewards(template: &GiftCardTemplate, now: DateTime<Utc>)
 /// Parses `invite_reward_rate` (e.g. `0.2` or `"0.2"`) into basis points (`2000` = `20%`).
 pub fn parse_invite_reward_rate_bps(rewards: &Value) -> Option<i64> {
     let val = rewards.get("invite_reward_rate")?;
-    match val {
+    let bps = match val {
         Value::Number(n) => parse_decimal_str_scaled(&n.to_string(), 4),
         Value::String(s) => parse_decimal_str_scaled(s, 4),
         _ => None,
-    }
+    }?;
+    // Round-8 A8-P2-5: redeem-side cap 100% (legacy/imported rows
+    // with rate > 1 must not amplify inviter rewards).
+    Some(bps.clamp(0, 10_000))
 }
 
 pub fn mask_gift_code(code: &str) -> String {
@@ -1445,6 +1882,543 @@ impl PgGiftCardStore {
     }
 }
 
+/// Round-20 A20-P2-2 (`round20_gift_invite_recheck`): one redeem
+/// attempt; `Ok(None)` = retry (the invite relation moved under
+/// the pre-read, so the usage INSERT / invite reward would write
+/// an inviter row never locked in id order), `Ok(Some(x))` =
+/// final. Code/template locks are re-taken per attempt; nothing
+/// is written before the recheck point.
+#[allow(clippy::too_many_arguments)]
+async fn redeem_once_round20(
+    db: &PgPool,
+    user_id: i64,
+    code_str: &str,
+    ip_address: Option<String>,
+    user_agent: Option<String>,
+    system_reset_method: i16,
+    now: DateTime<Utc>,
+) -> AppResult<Option<GiftCardRedeemResponse>> {
+    let mut tx = db.begin().await?;
+    // Round-22 A22-P2-1 (`round22_money_graph_lock`):
+    crate::services::money_graph_lock_round22(&mut tx).await?;
+
+    // Global lock order: v2_gift_card_code -> v2_gift_card_template -> v2_user (ordered by id ASC)
+    let code: GiftCardCode =
+        sqlx::query_as("SELECT * FROM v2_gift_card_code WHERE code = $1 FOR UPDATE")
+            .bind(code_str)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::business(400, 400, "兑换码不存在"))?;
+
+    let template: GiftCardTemplate =
+        sqlx::query_as("SELECT * FROM v2_gift_card_template WHERE id = $1 FOR UPDATE")
+            .bind(code.template_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| AppError::business(400, 400, "该礼品卡类型不存在"))?;
+
+    // Round-19 A19-P2-1 (`round19_gift_plan_key_share`):
+    // the plan grant UPDATE writes user.plan_id (and
+    // group_id), whose FK checks take FOR KEY SHARE on
+    // the plan/group rows. Taking those KEY SHARE
+    // locks AFTER the user FOR UPDATE locks formed a
+    // ring with assign/create/open (plan FOR UPDATE ->
+    // user). Pre-lock every candidate grant plan (base
+    // rewards + mystery pool) and its group in id
+    // order BEFORE any user lock, aligning with the
+    // global plan -> user order. KEY SHARE is
+    // compatible with other KEY SHARE holders
+    // (clawback) and blocks only FOR UPDATE.
+    {
+        let mut candidate_plan_ids: Vec<i64> = Vec::new();
+        if let Some(pid) = template.rewards.0.get("plan_id").and_then(Value::as_i64) {
+            candidate_plan_ids.push(pid);
+        }
+        for pool in [
+            template
+                .special_config
+                .as_ref()
+                .and_then(|c| c.0.get("random_rewards"))
+                .and_then(Value::as_array),
+            template
+                .rewards
+                .0
+                .get("random_rewards")
+                .and_then(Value::as_array),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for item in pool {
+                if let Some(pid) = item.get("plan_id").and_then(Value::as_i64) {
+                    candidate_plan_ids.push(pid);
+                }
+            }
+        }
+        candidate_plan_ids.sort_unstable();
+        candidate_plan_ids.dedup();
+        let mut candidate_group_ids: Vec<i64> = Vec::new();
+        for pid in candidate_plan_ids {
+            let group_id: Option<Option<i64>> =
+                sqlx::query_scalar("SELECT group_id FROM v2_plan WHERE id = $1 FOR KEY SHARE")
+                    .bind(pid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if let Some(Some(gid)) = group_id {
+                candidate_group_ids.push(gid);
+            }
+        }
+        candidate_group_ids.sort_unstable();
+        candidate_group_ids.dedup();
+        for gid in candidate_group_ids {
+            let _: Option<i64> =
+                sqlx::query_scalar("SELECT id FROM v2_server_group WHERE id = $1 FOR KEY SHARE")
+                    .bind(gid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+        }
+    }
+
+    // Round-6 V3 (A6-L7): pre-lock redeemer + inviter in
+    // id order -- mutual inviters redeeming concurrently
+    // otherwise deadlock (each holds self, wants other).
+    let inviter_id: Option<i64> =
+        sqlx::query_scalar("SELECT invite_user_id FROM v2_user WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten();
+    let mut lock_ids = vec![user_id];
+    if let Some(inv) = inviter_id
+        && inv != user_id
+    {
+        lock_ids.push(inv);
+    }
+    lock_ids.sort_unstable();
+    for lid in lock_ids {
+        let _: Option<i64> = sqlx::query_scalar("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(lid)
+            .fetch_optional(&mut *tx)
+            .await?;
+    }
+    let mut user: User = sqlx::query_as("SELECT * FROM v2_user WHERE id = $1 FOR UPDATE")
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| AppError::business(400, 400, "用户信息未提供"))?;
+    if user.invite_user_id != inviter_id {
+        // Round-20 A20-P2-2 (`round20_gift_invite_recheck`):
+        // invite relation moved under the pre-read (admin edit
+        // between pre-read and user lock). The usage INSERT and
+        // invite reward would write/lock a new inviter never
+        // taken in id order -- retry the whole transaction
+        // before any write.
+        tx.rollback().await?;
+        return Ok(None);
+    }
+
+    validate_code_and_template_active(&template, &code, now)?;
+
+    let has_completed_order: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM v2_order o WHERE o.user_id = $1 AND o.status IN (3, 4) \
+         AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id))",
+    )
+    .bind(user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let user_usage_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM v2_gift_card_usage WHERE template_id = $1 AND user_id = $2",
+    )
+    .bind(template.id)
+    .bind(user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let last_usage_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        r#"
+        SELECT created_at FROM v2_gift_card_usage
+        WHERE template_id = $1 AND user_id = $2
+        ORDER BY created_at DESC LIMIT 1
+        "#,
+    )
+    .bind(template.id)
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let invitee_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*)::bigint FROM v2_user WHERE invite_user_id = $1")
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+    let template_usage_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM v2_gift_card_usage WHERE template_id = $1",
+    )
+    .bind(template.id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let (can_redeem, reason) = check_gift_card_eligibility(
+        &template,
+        &user,
+        &GiftCardEligibilityContext {
+            has_completed_order,
+            user_usage_count,
+            last_usage_at,
+            invitee_count,
+            template_usage_count,
+        },
+        now,
+    );
+    if !can_redeem {
+        return Err(AppError::business(
+            400,
+            400,
+            reason.unwrap_or_else(|| "您不满足此礼品卡的使用条件".to_string()),
+        ));
+    }
+
+    let (mut actual_rewards, multiplier_bps) = calculate_actual_rewards(&template, now);
+
+    // B guard: a legacy/imported float reward would grant 0 while
+    // consuming the code. Refuse before any mutation.
+    validate_redeemable_rewards(&actual_rewards).map_err(|e| AppError::business(400, 400, e))?;
+
+    // Re-validate against the ACTUAL rewards: a mystery-box draw can
+    // add plan-dependent rewards that the template-level check above
+    // never saw (e.g. a drawn traffic top-up for a plan-less user).
+    if rewards_require_active_plan(&actual_rewards) && !user.is_active(now) {
+        return Err(AppError::business(
+            400,
+            400,
+            "此礼品卡需要您拥有有效的订阅套餐",
+        ));
+    }
+    if rewards_require_any_plan(&actual_rewards) && user.plan_id.is_none() {
+        return Err(AppError::business(400, 400, "您不满足此礼品卡的使用条件"));
+    }
+
+    // Traffic rewards are denominated in GB in templates; the user
+    // row stores bytes. Convert once here so the credited amount,
+    // the inviter share and the stored record all agree (the check
+    // preview intentionally stays in GB for display).
+    if let Some(bytes) = actual_rewards
+        .get("transfer_enable")
+        .and_then(gift_traffic_gb_value_to_bytes)
+    {
+        actual_rewards["transfer_enable"] = json!(bytes);
+    }
+
+    // Apply rewards to user.
+    //
+    // Audit pass 2 M-4 (#10): the plan grant MUST come first so it
+    // sets the base `transfer_enable`/`device_limit` and the
+    // additive rewards below apply on top. Previously the additives
+    // ran first and the plan grant overwrote them with the plan's
+    // base values, silently dropping the card's traffic/device bonus
+    // whenever a plan was granted on the same card.
+    // R2/P1-1: balance reward repays balance_debt first.
+    let mut balance_debt: i64 =
+        sqlx::query_scalar("SELECT balance_debt FROM v2_user WHERE id = $1")
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if let Some(bal) = actual_rewards.get("balance").and_then(Value::as_i64)
+        && bal > 0
+    {
+        (user.balance, balance_debt) =
+            crate::services::order::credit_balance_math(user.balance, balance_debt, bal);
+    }
+    // Audit pass 2 M-3 (#9): a lifetime user (`expired_at` NULL) must
+    // never be written an expiry. Capture lifetime state BEFORE the
+    // plan grant mutates the row.
+    // Round-7 A7-P1-1: a NEW user (no plan, no expiry) is
+    // not lifetime -- treating expired_at NULL alone as
+    // lifetime skipped writing the granted expiry entirely.
+    let was_lifetime = user.plan_id.is_some() && user.expired_at.is_none();
+    let pre_grant_plan_id = user.plan_id;
+    if let Some(plan_id) = actual_rewards.get("plan_id").and_then(Value::as_i64) {
+        let maybe_plan: Option<Plan> = sqlx::query_as("SELECT * FROM v2_plan WHERE id = $1")
+            .bind(plan_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        // A plan grant that points at a missing plan must fail
+        // loudly: silently succeeding while binding nothing is
+        // exactly the "redeem succeeded but no subscription" bug.
+        let Some(plan) = maybe_plan else {
+            return Err(AppError::business(400, 400, "礼品卡套餐不存在，无法兑换"));
+        };
+        user.plan_id = Some(plan.id);
+        user.group_id = plan.group_id;
+        user.transfer_enable = plan_transfer_to_bytes(plan.transfer_enable);
+        user.speed_limit = plan.speed_limit;
+        user.device_limit = plan.device_limit;
+        let validity_days = plan_grant_validity_days(&actual_rewards);
+        // #9 (defensive): an already-lifetime user keeps lifetime —
+        // a plan grant must not convert lifetime into N days.
+        if validity_days > 0 && !was_lifetime {
+            let base = user.expired_at.unwrap_or(now).max(now);
+            // AI-L2: checked arithmetic — a legacy template (the
+            // migration importer bypasses validation) can carry an
+            // absurd day count; `Duration::days` and `DateTime +
+            // Duration` both panic out of range instead of
+            // erroring, so fail the redeem loudly instead.
+            let delta = Duration::try_days(validity_days)
+                .ok_or_else(|| AppError::business(400, 400, "礼品卡有效期超出范围，无法兑换"))?;
+            let new_expiry = base
+                .checked_add_signed(delta)
+                .ok_or_else(|| AppError::business(400, 400, "礼品卡有效期超出范围，无法兑换"))?;
+            user.expired_at = Some(new_expiry);
+        }
+    } else if let Some(days) = actual_rewards.get("expire_days").and_then(Value::as_i64)
+        && days > 0
+    {
+        // #9: a lifetime user skips this branch entirely — writing
+        // `now + days` would irreversibly destroy lifetime with no
+        // record of the old value.
+        if user.expired_at.is_some() {
+            let base = user.expired_at.unwrap_or(now).max(now);
+            // AI-L2: checked arithmetic, same as the plan-grant
+            // branch above — fail loudly instead of panicking.
+            let delta = Duration::try_days(days)
+                .ok_or_else(|| AppError::business(400, 400, "礼品卡有效期超出范围，无法兑换"))?;
+            let new_expiry = base
+                .checked_add_signed(delta)
+                .ok_or_else(|| AppError::business(400, 400, "礼品卡有效期超出范围，无法兑换"))?;
+            user.expired_at = Some(new_expiry);
+        }
+    }
+    if let Some(tf) = actual_rewards
+        .get("transfer_enable")
+        .and_then(reward_value_as_i64)
+        && tf > 0
+    {
+        user.transfer_enable = user.transfer_enable.saturating_add(tf);
+    }
+    if let Some(dev) = actual_rewards.get("device_limit").and_then(Value::as_i64)
+        && dev > 0
+    {
+        // AI-L1: checked conversion — `dev as i32` wraps above
+        // `i32::MAX` and `saturating_add` would then *reduce* the
+        // user's limit. A legacy template can carry such a value
+        // (the importer bypasses validation), so fail loudly.
+        let add = i32::try_from(dev)
+            .map_err(|_| AppError::business(400, 400, "礼品卡设备数奖励超出范围，无法兑换"))?;
+        user.device_limit = Some(user.device_limit.unwrap_or(0).saturating_add(add));
+    }
+    let wants_reset = actual_rewards
+        .get("reset_package")
+        .and_then(gift_bool_value)
+        .unwrap_or(false)
+        || actual_rewards
+            .get("reset_traffic")
+            .and_then(gift_bool_value)
+            .unwrap_or(false);
+    // The reset uses the PRE-grant plan (unchanged behavior — the
+    // reset timing follows the subscription the traffic belongs to).
+    if wants_reset && let Some(curr_pid) = pre_grant_plan_id {
+        let curr_plan: Option<Plan> = sqlx::query_as("SELECT * FROM v2_plan WHERE id = $1")
+            .bind(curr_pid)
+            .fetch_optional(&mut *tx)
+            .await?;
+        reset_user_traffic_in_tx(
+            &mut tx,
+            &mut user,
+            curr_plan.as_ref(),
+            system_reset_method,
+            SOURCE_GIFT_CARD,
+            now,
+        )
+        .await?;
+    }
+
+    let user_level_at_use: Option<i32> = if let Some(pid) = user.plan_id {
+        sqlx::query_scalar("SELECT sort FROM v2_plan WHERE id = $1")
+            .bind(pid)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten()
+    } else {
+        None
+    };
+
+    sqlx::query(
+        r#"
+        UPDATE v2_user
+        SET balance = $1,
+            balance_debt = $2,
+            u = $3,
+            d = $4,
+            transfer_enable = $5,
+            plan_id = $6,
+            group_id = $7,
+            expired_at = $8,
+            speed_limit = $9,
+            device_limit = $10,
+            next_reset_at = $11,
+            last_reset_at = $12,
+            reset_count = $13,
+            updated_at = $14
+        WHERE id = $15
+        "#,
+    )
+    .bind(user.balance)
+    .bind(balance_debt)
+    .bind(user.u)
+    .bind(user.d)
+    .bind(user.transfer_enable)
+    .bind(user.plan_id)
+    .bind(user.group_id)
+    .bind(user.expired_at)
+    .bind(user.speed_limit)
+    .bind(user.device_limit)
+    .bind(user.next_reset_at)
+    .bind(user.last_reset_at)
+    .bind(user.reset_count)
+    .bind(now)
+    .bind(user.id)
+    .execute(&mut *tx)
+    .await?;
+
+    // Optional invite rewards for inviter (avoid self-deadlock if invite_user_id == user.id)
+    let mut invite_rewards: Option<Value> = None;
+    if let Some(inviter_id) = user.invite_user_id
+        && inviter_id != user.id
+        && let Some(rate_bps) = parse_invite_reward_rate_bps(&actual_rewards)
+        && rate_bps > 0
+    {
+        let maybe_inviter: Option<User> =
+            sqlx::query_as("SELECT * FROM v2_user WHERE id = $1 FOR UPDATE")
+                .bind(inviter_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some(mut inviter) = maybe_inviter {
+            let mut inv_map = Map::new();
+            let mut inviter_balance_debt: i64 =
+                sqlx::query_scalar("SELECT balance_debt FROM v2_user WHERE id = $1")
+                    .bind(inviter.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if let Some(bal) = actual_rewards.get("balance").and_then(Value::as_i64)
+                && bal > 0
+            {
+                let inv_bal = ((i128::from(bal) * i128::from(rate_bps)) / 10_000) as i64;
+                if inv_bal > 0 {
+                    // R2/P1-1: inviter reward repays debt first.
+                    let inv_debt: i64 =
+                        sqlx::query_scalar("SELECT balance_debt FROM v2_user WHERE id = $1")
+                            .bind(inviter.id)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                    let (nb, nd) = crate::services::order::credit_balance_math(
+                        inviter.balance,
+                        inv_debt,
+                        inv_bal,
+                    );
+                    inviter.balance = nb;
+                    inviter_balance_debt = nd;
+                    inv_map.insert("balance".to_string(), json!(inv_bal));
+                }
+            }
+            if let Some(tf) = actual_rewards
+                .get("transfer_enable")
+                .and_then(reward_value_as_i64)
+                && tf > 0
+            {
+                let inv_tf = ((i128::from(tf) * i128::from(rate_bps)) / 10_000) as i64;
+                if inv_tf > 0 {
+                    inviter.transfer_enable = inviter.transfer_enable.saturating_add(inv_tf);
+                    inv_map.insert("transfer_enable".to_string(), json!(inv_tf));
+                }
+            }
+            if !inv_map.is_empty() {
+                sqlx::query(
+                    r#"
+                    UPDATE v2_user
+                    SET balance = $1, balance_debt = $2,
+                        transfer_enable = $3, updated_at = $4
+                    WHERE id = $5
+                    "#,
+                )
+                .bind(inviter.balance)
+                .bind(inviter_balance_debt)
+                .bind(inviter.transfer_enable)
+                .bind(now)
+                .bind(inviter.id)
+                .execute(&mut *tx)
+                .await?;
+                invite_rewards = Some(Value::Object(inv_map));
+            }
+        }
+    }
+
+    let actual_rewards_for_code = if template.card_type == CARD_TYPE_MYSTERY {
+        Some(Json(actual_rewards.clone()))
+    } else {
+        code.actual_rewards.clone()
+    };
+
+    let code_upd = sqlx::query(
+        r#"
+        UPDATE v2_gift_card_code
+        SET status = $1,
+            user_id = $2,
+            used_at = $3,
+            usage_count = usage_count + 1,
+            actual_rewards = $4,
+            updated_at = $3
+        WHERE id = $5 AND usage_count < max_usage
+        "#,
+    )
+    .bind(CODE_STATUS_USED)
+    .bind(user.id)
+    .bind(now)
+    .bind(actual_rewards_for_code)
+    .bind(code.id)
+    .execute(&mut *tx)
+    .await?;
+
+    if code_upd.rows_affected() != 1 {
+        return Err(AppError::business(400, 400, "兑换码不可用：已使用"));
+    }
+
+    sqlx::query(
+        r#"
+        INSERT INTO v2_gift_card_usage (
+            code_id, template_id, user_id, invite_user_id,
+            rewards_given, invite_rewards, user_level_at_use,
+            plan_id_at_use, multiplier_bps, ip_address, user_agent, notes, created_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12)
+        "#,
+    )
+    .bind(code.id)
+    .bind(template.id)
+    .bind(user.id)
+    .bind(user.invite_user_id)
+    .bind(Json(actual_rewards.clone()))
+    .bind(invite_rewards.clone().map(Json))
+    .bind(user_level_at_use)
+    .bind(user.plan_id)
+    .bind(multiplier_bps)
+    .bind(ip_address.as_deref())
+    .bind(user_agent.as_deref())
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok(Some(GiftCardRedeemResponse {
+        message: "兑换成功！".to_string(),
+        rewards: actual_rewards,
+        invite_rewards,
+        template_name: template.name,
+    }))
+}
+
 impl GiftCardStore for PgGiftCardStore {
     fn load_check_snapshot(
         &self,
@@ -1474,7 +2448,8 @@ impl GiftCardStore for PgGiftCardStore {
                 .ok_or_else(|| AppError::business(400, 400, "用户信息未提供"))?;
 
             let has_completed_order: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM v2_order WHERE user_id = $1 AND status = 3)",
+                "SELECT EXISTS(SELECT 1 FROM v2_order o WHERE o.user_id = $1 AND o.status IN (3, 4) \
+                 AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id))",
             )
             .bind(user_id)
             .fetch_one(&self.db)
@@ -1548,405 +2523,26 @@ impl GiftCardStore for PgGiftCardStore {
         system_reset_method: i16,
         now: DateTime<Utc>,
     ) -> BoxFuture<'_, AppResult<GiftCardRedeemResponse>> {
+        let db = self.db.clone();
         Box::pin(async move {
-            let mut tx = self.db.begin().await?;
-
-            // Global lock order: v2_gift_card_code -> v2_gift_card_template -> v2_user (ordered by id ASC)
-            let code: GiftCardCode =
-                sqlx::query_as("SELECT * FROM v2_gift_card_code WHERE code = $1 FOR UPDATE")
-                    .bind(&code_str)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .ok_or_else(|| AppError::business(400, 400, "兑换码不存在"))?;
-
-            let template: GiftCardTemplate =
-                sqlx::query_as("SELECT * FROM v2_gift_card_template WHERE id = $1 FOR UPDATE")
-                    .bind(code.template_id)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .ok_or_else(|| AppError::business(400, 400, "该礼品卡类型不存在"))?;
-
-            let mut user: User = sqlx::query_as("SELECT * FROM v2_user WHERE id = $1 FOR UPDATE")
-                .bind(user_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| AppError::business(400, 400, "用户信息未提供"))?;
-
-            validate_code_and_template_active(&template, &code, now)?;
-
-            let has_completed_order: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM v2_order WHERE user_id = $1 AND status = 3)",
-            )
-            .bind(user.id)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            let user_usage_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)::bigint FROM v2_gift_card_usage WHERE template_id = $1 AND user_id = $2",
-            )
-            .bind(template.id)
-            .bind(user.id)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            let last_usage_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-                r#"
-                SELECT created_at FROM v2_gift_card_usage
-                WHERE template_id = $1 AND user_id = $2
-                ORDER BY created_at DESC LIMIT 1
-                "#,
-            )
-            .bind(template.id)
-            .bind(user.id)
-            .fetch_optional(&mut *tx)
-            .await?;
-
-            let invitee_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)::bigint FROM v2_user WHERE invite_user_id = $1",
-            )
-            .bind(user.id)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            let template_usage_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)::bigint FROM v2_gift_card_usage WHERE template_id = $1",
-            )
-            .bind(template.id)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            let (can_redeem, reason) = check_gift_card_eligibility(
-                &template,
-                &user,
-                &GiftCardEligibilityContext {
-                    has_completed_order,
-                    user_usage_count,
-                    last_usage_at,
-                    invitee_count,
-                    template_usage_count,
-                },
-                now,
-            );
-            if !can_redeem {
-                return Err(AppError::business(
-                    400,
-                    400,
-                    reason.unwrap_or_else(|| "您不满足此礼品卡的使用条件".to_string()),
-                ));
-            }
-
-            let (mut actual_rewards, multiplier_bps) = calculate_actual_rewards(&template, now);
-
-            // B guard: a legacy/imported float reward would grant 0 while
-            // consuming the code. Refuse before any mutation.
-            validate_redeemable_rewards(&actual_rewards)
-                .map_err(|e| AppError::business(400, 400, e))?;
-
-            // Re-validate against the ACTUAL rewards: a mystery-box draw can
-            // add plan-dependent rewards that the template-level check above
-            // never saw (e.g. a drawn traffic top-up for a plan-less user).
-            if rewards_require_active_plan(&actual_rewards) && !user.is_active(now) {
-                return Err(AppError::business(
-                    400,
-                    400,
-                    "此礼品卡需要您拥有有效的订阅套餐",
-                ));
-            }
-            if rewards_require_any_plan(&actual_rewards) && user.plan_id.is_none() {
-                return Err(AppError::business(400, 400, "您不满足此礼品卡的使用条件"));
-            }
-
-            // Traffic rewards are denominated in GB in templates; the user
-            // row stores bytes. Convert once here so the credited amount,
-            // the inviter share and the stored record all agree (the check
-            // preview intentionally stays in GB for display).
-            if let Some(bytes) = actual_rewards
-                .get("transfer_enable")
-                .and_then(gift_traffic_gb_value_to_bytes)
-            {
-                actual_rewards["transfer_enable"] = json!(bytes);
-            }
-
-            // Apply rewards to user.
-            //
-            // Audit pass 2 M-4 (#10): the plan grant MUST come first so it
-            // sets the base `transfer_enable`/`device_limit` and the
-            // additive rewards below apply on top. Previously the additives
-            // ran first and the plan grant overwrote them with the plan's
-            // base values, silently dropping the card's traffic/device bonus
-            // whenever a plan was granted on the same card.
-            if let Some(bal) = actual_rewards.get("balance").and_then(Value::as_i64)
-                && bal > 0
-            {
-                user.balance = user.balance.saturating_add(bal);
-            }
-            // Audit pass 2 M-3 (#9): a lifetime user (`expired_at` NULL) must
-            // never be written an expiry. Capture lifetime state BEFORE the
-            // plan grant mutates the row.
-            let was_lifetime = user.expired_at.is_none();
-            let pre_grant_plan_id = user.plan_id;
-            if let Some(plan_id) = actual_rewards.get("plan_id").and_then(Value::as_i64) {
-                let maybe_plan: Option<Plan> =
-                    sqlx::query_as("SELECT * FROM v2_plan WHERE id = $1")
-                        .bind(plan_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                // A plan grant that points at a missing plan must fail
-                // loudly: silently succeeding while binding nothing is
-                // exactly the "redeem succeeded but no subscription" bug.
-                let Some(plan) = maybe_plan else {
-                    return Err(AppError::business(400, 400, "礼品卡套餐不存在，无法兑换"));
-                };
-                user.plan_id = Some(plan.id);
-                user.group_id = plan.group_id;
-                user.transfer_enable = plan_transfer_to_bytes(plan.transfer_enable);
-                user.speed_limit = plan.speed_limit;
-                user.device_limit = plan.device_limit;
-                let validity_days = plan_grant_validity_days(&actual_rewards);
-                // #9 (defensive): an already-lifetime user keeps lifetime —
-                // a plan grant must not convert lifetime into N days.
-                if validity_days > 0 && !was_lifetime {
-                    let base = user.expired_at.unwrap_or(now).max(now);
-                    // AI-L2: checked arithmetic — a legacy template (the
-                    // migration importer bypasses validation) can carry an
-                    // absurd day count; `Duration::days` and `DateTime +
-                    // Duration` both panic out of range instead of
-                    // erroring, so fail the redeem loudly instead.
-                    let delta = Duration::try_days(validity_days).ok_or_else(|| {
-                        AppError::business(400, 400, "礼品卡有效期超出范围，无法兑换")
-                    })?;
-                    let new_expiry = base.checked_add_signed(delta).ok_or_else(|| {
-                        AppError::business(400, 400, "礼品卡有效期超出范围，无法兑换")
-                    })?;
-                    user.expired_at = Some(new_expiry);
-                }
-            } else if let Some(days) = actual_rewards.get("expire_days").and_then(Value::as_i64)
-                && days > 0
-            {
-                // #9: a lifetime user skips this branch entirely — writing
-                // `now + days` would irreversibly destroy lifetime with no
-                // record of the old value.
-                if user.expired_at.is_some() {
-                    let base = user.expired_at.unwrap_or(now).max(now);
-                    // AI-L2: checked arithmetic, same as the plan-grant
-                    // branch above — fail loudly instead of panicking.
-                    let delta = Duration::try_days(days).ok_or_else(|| {
-                        AppError::business(400, 400, "礼品卡有效期超出范围，无法兑换")
-                    })?;
-                    let new_expiry = base.checked_add_signed(delta).ok_or_else(|| {
-                        AppError::business(400, 400, "礼品卡有效期超出范围，无法兑换")
-                    })?;
-                    user.expired_at = Some(new_expiry);
-                }
-            }
-            if let Some(tf) = actual_rewards
-                .get("transfer_enable")
-                .and_then(reward_value_as_i64)
-                && tf > 0
-            {
-                user.transfer_enable = user.transfer_enable.saturating_add(tf);
-            }
-            if let Some(dev) = actual_rewards.get("device_limit").and_then(Value::as_i64)
-                && dev > 0
-            {
-                // AI-L1: checked conversion — `dev as i32` wraps above
-                // `i32::MAX` and `saturating_add` would then *reduce* the
-                // user's limit. A legacy template can carry such a value
-                // (the importer bypasses validation), so fail loudly.
-                let add = i32::try_from(dev).map_err(|_| {
-                    AppError::business(400, 400, "礼品卡设备数奖励超出范围，无法兑换")
-                })?;
-                user.device_limit = Some(user.device_limit.unwrap_or(0).saturating_add(add));
-            }
-            let wants_reset = actual_rewards
-                .get("reset_package")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
-                || actual_rewards
-                    .get("reset_traffic")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-            // The reset uses the PRE-grant plan (unchanged behavior — the
-            // reset timing follows the subscription the traffic belongs to).
-            if wants_reset && let Some(curr_pid) = pre_grant_plan_id {
-                let curr_plan: Option<Plan> = sqlx::query_as("SELECT * FROM v2_plan WHERE id = $1")
-                    .bind(curr_pid)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                reset_user_traffic_in_tx(
-                    &mut tx,
-                    &mut user,
-                    curr_plan.as_ref(),
+            // Round-20 A20-P2-2: bounded whole-transaction retry
+            // when the invite relation moves under the pre-read.
+            for _ in 0..5 {
+                if let Some(done) = redeem_once_round20(
+                    &db,
+                    user_id,
+                    &code_str,
+                    ip_address.clone(),
+                    user_agent.clone(),
                     system_reset_method,
-                    SOURCE_GIFT_CARD,
                     now,
                 )
-                .await?;
-            }
-
-            let user_level_at_use: Option<i32> = if let Some(pid) = user.plan_id {
-                sqlx::query_scalar("SELECT sort FROM v2_plan WHERE id = $1")
-                    .bind(pid)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .flatten()
-            } else {
-                None
-            };
-
-            sqlx::query(
-                r#"
-                UPDATE v2_user
-                SET balance = $1,
-                    u = $2,
-                    d = $3,
-                    transfer_enable = $4,
-                    plan_id = $5,
-                    group_id = $6,
-                    expired_at = $7,
-                    speed_limit = $8,
-                    device_limit = $9,
-                    next_reset_at = $10,
-                    last_reset_at = $11,
-                    reset_count = $12,
-                    updated_at = $13
-                WHERE id = $14
-                "#,
-            )
-            .bind(user.balance)
-            .bind(user.u)
-            .bind(user.d)
-            .bind(user.transfer_enable)
-            .bind(user.plan_id)
-            .bind(user.group_id)
-            .bind(user.expired_at)
-            .bind(user.speed_limit)
-            .bind(user.device_limit)
-            .bind(user.next_reset_at)
-            .bind(user.last_reset_at)
-            .bind(user.reset_count)
-            .bind(now)
-            .bind(user.id)
-            .execute(&mut *tx)
-            .await?;
-
-            // Optional invite rewards for inviter (avoid self-deadlock if invite_user_id == user.id)
-            let mut invite_rewards: Option<Value> = None;
-            if let Some(inviter_id) = user.invite_user_id
-                && inviter_id != user.id
-                && let Some(rate_bps) = parse_invite_reward_rate_bps(&actual_rewards)
-                && rate_bps > 0
-            {
-                let maybe_inviter: Option<User> =
-                    sqlx::query_as("SELECT * FROM v2_user WHERE id = $1 FOR UPDATE")
-                        .bind(inviter_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                if let Some(mut inviter) = maybe_inviter {
-                    let mut inv_map = Map::new();
-                    if let Some(bal) = actual_rewards.get("balance").and_then(Value::as_i64)
-                        && bal > 0
-                    {
-                        let inv_bal = ((i128::from(bal) * i128::from(rate_bps)) / 10_000) as i64;
-                        if inv_bal > 0 {
-                            inviter.balance = inviter.balance.saturating_add(inv_bal);
-                            inv_map.insert("balance".to_string(), json!(inv_bal));
-                        }
-                    }
-                    if let Some(tf) = actual_rewards
-                        .get("transfer_enable")
-                        .and_then(reward_value_as_i64)
-                        && tf > 0
-                    {
-                        let inv_tf = ((i128::from(tf) * i128::from(rate_bps)) / 10_000) as i64;
-                        if inv_tf > 0 {
-                            inviter.transfer_enable =
-                                inviter.transfer_enable.saturating_add(inv_tf);
-                            inv_map.insert("transfer_enable".to_string(), json!(inv_tf));
-                        }
-                    }
-                    if !inv_map.is_empty() {
-                        sqlx::query(
-                            r#"
-                            UPDATE v2_user
-                            SET balance = $1, transfer_enable = $2, updated_at = $3
-                            WHERE id = $4
-                            "#,
-                        )
-                        .bind(inviter.balance)
-                        .bind(inviter.transfer_enable)
-                        .bind(now)
-                        .bind(inviter.id)
-                        .execute(&mut *tx)
-                        .await?;
-                        invite_rewards = Some(Value::Object(inv_map));
-                    }
+                .await?
+                {
+                    return Ok(done);
                 }
             }
-
-            let actual_rewards_for_code = if template.card_type == CARD_TYPE_MYSTERY {
-                Some(Json(actual_rewards.clone()))
-            } else {
-                code.actual_rewards.clone()
-            };
-
-            let code_upd = sqlx::query(
-                r#"
-                UPDATE v2_gift_card_code
-                SET status = $1,
-                    user_id = $2,
-                    used_at = $3,
-                    usage_count = usage_count + 1,
-                    actual_rewards = $4,
-                    updated_at = $3
-                WHERE id = $5 AND usage_count < max_usage
-                "#,
-            )
-            .bind(CODE_STATUS_USED)
-            .bind(user.id)
-            .bind(now)
-            .bind(actual_rewards_for_code)
-            .bind(code.id)
-            .execute(&mut *tx)
-            .await?;
-
-            if code_upd.rows_affected() != 1 {
-                return Err(AppError::business(400, 400, "兑换码不可用：已使用"));
-            }
-
-            sqlx::query(
-                r#"
-                INSERT INTO v2_gift_card_usage (
-                    code_id, template_id, user_id, invite_user_id,
-                    rewards_given, invite_rewards, user_level_at_use,
-                    plan_id_at_use, multiplier_bps, ip_address, user_agent, notes, created_at
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NULL, $12)
-                "#,
-            )
-            .bind(code.id)
-            .bind(template.id)
-            .bind(user.id)
-            .bind(user.invite_user_id)
-            .bind(Json(actual_rewards.clone()))
-            .bind(invite_rewards.clone().map(Json))
-            .bind(user_level_at_use)
-            .bind(user.plan_id)
-            .bind(multiplier_bps)
-            .bind(ip_address.as_deref())
-            .bind(user_agent.as_deref())
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-
-            tx.commit().await?;
-
-            Ok(GiftCardRedeemResponse {
-                message: "兑换成功！".to_string(),
-                rewards: actual_rewards,
-                invite_rewards,
-                template_name: template.name,
-            })
+            Err(AppError::business(400, 400, "邀请关系刚变更，请重试"))
         })
     }
 
@@ -2292,6 +2888,8 @@ mod tests {
             commission_rate: None,
             commission_auto_check: false,
             commission_balance: 0,
+            commission_debt: 0,
+            balance_debt: 0,
             t: None,
             u: 0,
             d: 0,
@@ -2340,6 +2938,89 @@ mod tests {
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn mystery_weight_caps_round12() {
+        // A12-P2-3: save validator + shape gate cap weight/pool;
+        // calculation survives legacy overflow weights.
+        let pool = json!({"random_rewards": [
+            {"weight": i64::MAX, "balance": 1},
+            {"weight": i64::MAX, "balance": 2}
+        ]});
+        assert!(validate_gift_card_special_config(Some(&pool)).is_err());
+        let mut tpl = test_template(CARD_TYPE_MYSTERY, json!({}));
+        tpl.special_config = Some(Json(pool));
+        assert!(validate_redeemable_template_shape(&tpl).is_err());
+        // i128 sum: no panic even bypassing the gates.
+        let (rewards, _) = calculate_actual_rewards(&tpl, Utc::now());
+        assert!(rewards.get("balance").is_some());
+        let ok_pool = json!({"random_rewards": [{"weight": 1_000_000, "balance": 1}]});
+        assert!(validate_gift_card_special_config(Some(&ok_pool)).is_ok());
+        // A附带②: shape ranges mirror save ranges.
+        let mut tpl = test_template(CARD_TYPE_GENERAL, json!({"balance": 100}));
+        tpl.conditions = Some(Json(json!({"min_invitees": 0})));
+        assert!(validate_redeemable_template_shape(&tpl).is_err());
+        tpl.conditions = Some(Json(json!({"min_traffic_used_ratio": 2.0})));
+        assert!(validate_redeemable_template_shape(&tpl).is_err());
+        tpl.conditions = None;
+        tpl.special_config = Some(Json(json!({"festival_bonus": 99.0})));
+        assert!(validate_redeemable_template_shape(&tpl).is_err());
+    }
+
+    #[test]
+    fn legacy_rewards_pool_shape_gate_round13() {
+        // A13-P2-3: rewards.random_rewards gets the special-pool
+        // gate; a valid legacy pool still draws and the pool key
+        // does not leak into actual rewards.
+        for dirty in [
+            json!({"random_rewards": [{"weight": 0, "balance": 1}]}),
+            json!({"random_rewards": [{"weight": "1", "balance": 1}]}),
+            json!({"random_rewards": [{"weight": 1, "balance": -5}]}),
+            json!({"random_rewards": [{"weight": 1, "bogus": 1}]}),
+            json!({"random_rewards": []}),
+            json!({"random_rewards": {"weight": 1}}),
+        ] {
+            let tpl = test_template(CARD_TYPE_MYSTERY, dirty);
+            assert!(validate_redeemable_template_shape(&tpl).is_err());
+        }
+        let tpl = test_template(
+            CARD_TYPE_MYSTERY,
+            json!({"balance": 10,
+                   "random_rewards": [{"weight": 1, "balance": 99}]}),
+        );
+        assert!(validate_redeemable_template_shape(&tpl).is_ok());
+        let (actual, _) = calculate_actual_rewards(&tpl, Utc::now());
+        assert_eq!(actual["balance"], 99);
+        assert!(actual.get("random_rewards").is_none());
+    }
+
+    #[test]
+    fn redeemable_template_shape_dirty_legacy_round11() {
+        // A11-P2-2: unparseable present keys refuse; parseable
+        // legacy shapes pass.
+        let mut tpl = test_template(CARD_TYPE_GENERAL, json!({"balance": 100}));
+        assert!(validate_redeemable_template_shape(&tpl).is_ok());
+        tpl.conditions = Some(Json(json!({"paid_user_only": "yes"})));
+        assert!(validate_redeemable_template_shape(&tpl).is_err());
+        tpl.conditions = Some(Json(json!({"paid_user_only": "true"})));
+        assert!(validate_redeemable_template_shape(&tpl).is_ok());
+        tpl.conditions = Some(Json(json!({"group_ids": "1"})));
+        assert!(validate_redeemable_template_shape(&tpl).is_err());
+        tpl.conditions = Some(Json(json!({"group_ids": ["1", "x"]})));
+        assert!(validate_redeemable_template_shape(&tpl).is_err());
+        tpl.conditions = Some(Json(json!({"group_ids": ["1", 2]})));
+        assert!(validate_redeemable_template_shape(&tpl).is_ok());
+        tpl.conditions = None;
+        tpl.limits = Some(Json(json!({"max_use_per_user": 1.5})));
+        assert!(validate_redeemable_template_shape(&tpl).is_err());
+        tpl.limits = Some(Json(json!({"max_use_per_user": "1"})));
+        assert!(validate_redeemable_template_shape(&tpl).is_ok());
+        tpl.limits = None;
+        // Negative expire/device no longer silently grant 0.
+        assert!(validate_redeemable_rewards(&json!({"balance": 100, "expire_days": -30})).is_err());
+        assert!(validate_redeemable_rewards(&json!({"balance": 100, "device_limit": -1})).is_err());
+        assert!(validate_redeemable_rewards(&json!({"balance": 100, "expire_days": 30})).is_ok());
     }
 
     fn eligible(
@@ -2891,6 +3572,33 @@ mod tests {
             ))
             .is_err()
         );
+        // R1/P0-11 regression: a legal pool (weight + reward) must pass
+        // special_config validation — it was rejected as unknown key.
+        assert!(
+            validate_gift_card_special_config(Some(&json!({
+                "random_rewards": [
+                    {"weight": 1, "balance": 100},
+                    {"weight": 3, "transfer_enable": 2.5}
+                ]
+            })))
+            .is_ok()
+        );
+        // Unknown keys in a pool entry are still rejected, and `weight`
+        // in base rewards (not a pool) is still an unknown reward key.
+        assert!(
+            validate_gift_card_special_config(Some(
+                &json!({"random_rewards": [{"weight": 1, "bogus": 1}]})
+            ))
+            .is_err()
+        );
+        assert!(
+            validate_gift_card_rewards(
+                CARD_TYPE_GENERAL,
+                &json!({"balance": 100, "weight": 1}),
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2950,11 +3658,38 @@ mod tests {
     }
 
     #[test]
+    fn plan_grant_without_validity_rejected_save_and_redeem() {
+        // A7-P1-1: missing key (not just explicit <=0) must reject.
+        assert!(validate_gift_card_rewards(CARD_TYPE_PLAN, &json!({"plan_id": 10}), None).is_err());
+        assert!(
+            validate_gift_card_rewards(
+                CARD_TYPE_PLAN,
+                &json!({"plan_id": 10, "expire_days": 30}),
+                None
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_gift_card_special_config(Some(
+                &json!({"random_rewards": [{"weight": 1, "plan_id": 10}]})
+            ))
+            .is_err()
+        );
+        assert!(validate_redeemable_rewards(&json!({"plan_id": 10})).is_err());
+        assert!(
+            validate_redeemable_rewards(&json!({"plan_id": 10, "plan_validity_days": 30})).is_ok()
+        );
+    }
+
+    #[test]
     fn ai_l2_huge_new_user_max_days_does_not_panic() {
         // A legacy template (the migration importer bypasses validation)
         // can carry an absurd `new_user_max_days`; the eligibility check
         // must not panic on `Duration::days` / `DateTime - Duration`.
-        // An unrepresentable window means every real user counts as new.
+        // Round-12 A附带②: the shape gate now mirrors the save
+        // range, so this legacy value fail-closes (code not
+        // consumed, admin fixes the template) instead of counting
+        // every user as new -- still no panic.
         let now = Utc::now();
         let tpl = cond_template(
             CARD_TYPE_GENERAL,
@@ -2963,7 +3698,7 @@ mod tests {
         );
         let user = test_user();
         let (ok, _) = eligible(&tpl, &user, now);
-        assert!(ok);
+        assert!(!ok);
     }
 
     #[test]

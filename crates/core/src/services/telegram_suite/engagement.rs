@@ -80,6 +80,11 @@ pub async fn handle_engagement_command(
                 svc.reply(chat_id, &templates::not_bound()).await?;
                 return Ok(true);
             };
+            if !cfg.engagement_enabled {
+                svc.reply(chat_id, &templates::feature_disabled("签到与排行"))
+                    .await?;
+                return Ok(true);
+            }
             cmd_traffic(svc, chat_id, user).await?;
             Ok(true)
         }
@@ -88,6 +93,11 @@ pub async fn handle_engagement_command(
                 svc.reply(chat_id, &templates::not_bound()).await?;
                 return Ok(true);
             };
+            if !cfg.engagement_enabled {
+                svc.reply(chat_id, &templates::feature_disabled("签到与排行"))
+                    .await?;
+                return Ok(true);
+            }
             cmd_myrewards(svc, chat_id, user).await?;
             Ok(true)
         }
@@ -96,10 +106,24 @@ pub async fn handle_engagement_command(
                 svc.reply(chat_id, &templates::not_bound()).await?;
                 return Ok(true);
             };
+            if !cfg.engagement_enabled {
+                svc.reply(chat_id, &templates::feature_disabled("签到与排行"))
+                    .await?;
+                return Ok(true);
+            }
             cmd_lottery(svc, chat_id, user).await?;
             Ok(true)
         }
         "dayrank" | "weekrank" | "monthrank" => {
+            if user.is_none() {
+                svc.reply(chat_id, &templates::not_bound()).await?;
+                return Ok(true);
+            }
+            if !cfg.engagement_enabled {
+                svc.reply(chat_id, &templates::feature_disabled("签到与排行"))
+                    .await?;
+                return Ok(true);
+            }
             let period = match command {
                 "dayrank" => "day",
                 "weekrank" => "week",
@@ -223,9 +247,9 @@ pub fn jackpot_reward_text(cfg: &TelegramSuiteConfig) -> String {
     match cfg.jackpot_type() {
         "balance" => format!(
             "{} 元",
-            templates::fmt_money((cfg.jackpot_reward_amount * 100.0).round() as i64)
+            templates::fmt_money(reward_balance_cents(cfg.jackpot_reward_amount))
         ),
-        _ => format!("{} MB", cfg.jackpot_reward_amount),
+        _ => format!("{} MB", clamp_reward_amount(cfg.jackpot_reward_amount)),
     }
 }
 
@@ -233,24 +257,68 @@ pub fn jackpot_reward_text(cfg: &TelegramSuiteConfig) -> String {
 // check-in
 // ---------------------------------------------------------------------------
 
+/// L27: reward amounts are computed in integer scaled units, never
+/// through an unbounded f64 -> i64 cast (a huge stored config value
+/// used to saturate silently). Config save already clamps to
+/// 0..=10000 (config.rs); the same bound is enforced again here so a
+/// hand-edited settings row cannot mint unbounded balance/traffic.
+pub const MAX_REWARD_AMOUNT: f64 = 10_000.0;
+
+fn clamp_reward_amount(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.0, MAX_REWARD_AMOUNT)
+    } else {
+        0.0
+    }
+}
+
+/// Amount -> integer units of 10^-decimals (decimals clamped 0..=2,
+/// matching config validation).
+fn reward_scaled(amount: f64, decimals: u32) -> i64 {
+    let scale = 10i64.pow(decimals.min(2));
+    (clamp_reward_amount(amount) * scale as f64).round() as i64
+}
+
+/// Balance reward in cents (integer; 5.55 yuan -> 555).
+pub fn reward_balance_cents(amount_yuan: f64) -> i64 {
+    reward_scaled(amount_yuan, 2)
+}
+
+/// Traffic reward in bytes from integer hundredths of a MB.
+pub fn reward_traffic_bytes(amount_mb: f64) -> i64 {
+    scaled_mb_to_bytes(reward_scaled(amount_mb, 2), 2)
+}
+
+fn scaled_mb_to_bytes(scaled: i64, decimals: u32) -> i64 {
+    let scale = 10i128.pow(decimals.min(2));
+    let bytes = (scaled as i128 * 1024 * 1024 + scale / 2) / scale;
+    bytes.clamp(0, i64::MAX as i128) as i64
+}
+
 /// MB of traffic reward -> bytes granted to `transfer_enable`.
 /// (Rewards used to be GB; 100 MB here is the old 0.1 GB.)
 pub fn traffic_mb_to_bytes(mb: f64) -> i64 {
-    (mb * 1024.0 * 1024.0).round() as i64
+    reward_traffic_bytes(mb)
 }
 
 /// Rolls a reward in `[min, max]` with `decimals` fractional digits
-/// (original `rollReward`): the scaled integer is uniform, so the
-/// displayed value is exact to `decimals` places.
-pub fn roll_reward(min: f64, max: f64, decimals: u32) -> f64 {
-    let scale = 10f64.powi(decimals as i32);
-    let min_scaled = (min * scale).round() as i64;
-    let max_scaled = (max * scale).round() as i64;
+/// as integer scaled units (original `rollReward`): the scaled
+/// integer is uniform, so the displayed value is exact to
+/// `decimals` places and payout math stays integral (L27).
+pub fn roll_reward_scaled(min: f64, max: f64, decimals: u32) -> i64 {
+    let decimals = decimals.min(2);
+    let min_scaled = reward_scaled(min, decimals);
+    let max_scaled = reward_scaled(max, decimals);
     if max_scaled <= min_scaled {
-        return min;
+        return min_scaled;
     }
-    let rolled = rand::rng().random_range(min_scaled..=max_scaled);
-    rolled as f64 / scale
+    rand::rng().random_range(min_scaled..=max_scaled)
+}
+
+/// Display form of [`roll_reward_scaled`].
+pub fn roll_reward(min: f64, max: f64, decimals: u32) -> f64 {
+    let decimals = decimals.min(2);
+    roll_reward_scaled(min, max, decimals) as f64 / 10f64.powi(decimals as i32)
 }
 
 /// Consecutive-day streak ending today (or yesterday when today is
@@ -288,15 +356,14 @@ async fn do_checkin(
     }
     let today = cst_now().date_naive();
     let today_str = today.format("%Y-%m-%d").to_string();
-    let reward = roll_reward(
-        cfg.checkin_reward_min,
-        cfg.checkin_reward_max,
-        cfg.checkin_reward_decimals as u32,
-    );
+    let decimals = (cfg.checkin_reward_decimals.max(0) as u32).min(2);
+    let reward_scaled =
+        roll_reward_scaled(cfg.checkin_reward_min, cfg.checkin_reward_max, decimals);
     let (reward_type, reward_amount) = if cfg.checkin_type() == "balance" {
-        ("balance", (reward * 100.0).round() as i64)
+        // scaled units -> cents, exact for decimals <= 2
+        ("balance", reward_scaled * 10i64.pow(2 - decimals))
     } else {
-        ("traffic", traffic_mb_to_bytes(reward))
+        ("traffic", scaled_mb_to_bytes(reward_scaled, decimals))
     };
     // O-L2: claim row + reward credit in ONE transaction (original
     // `DB::transaction`): a crash between the insert and the credit
@@ -322,11 +389,16 @@ async fn do_checkin(
     // Grant the reward immediately (original: updateUserBalance /
     // transfer_enable in the same request).
     if reward_type == "balance" {
-        sqlx::query("UPDATE v2_user SET balance = balance + $2, updated_at = NOW() WHERE id = $1")
-            .bind(user.id)
-            .bind(reward_amount)
-            .execute(&mut *tx)
-            .await?;
+        // R2/P1-1: balance reward repays balance_debt first.
+        sqlx::query(
+            "UPDATE v2_user SET balance = balance + GREATEST($2 - balance_debt, 0), \
+             balance_debt = GREATEST(balance_debt - $2, 0), updated_at = NOW() \
+             WHERE id = $1",
+        )
+        .bind(user.id)
+        .bind(reward_amount)
+        .execute(&mut *tx)
+        .await?;
     } else {
         sqlx::query("UPDATE v2_user SET transfer_enable = transfer_enable + $2, updated_at = NOW() WHERE id = $1")
             .bind(user.id)
@@ -352,7 +424,7 @@ async fn do_checkin(
     let remaining = templates::fmt_gb(
         fresh
             .transfer_enable
-            .saturating_sub(fresh.u + fresh.d)
+            .saturating_sub(fresh.u.saturating_add(fresh.d))
             .max(0),
     );
     let balance = templates::fmt_money(fresh.balance);
@@ -361,7 +433,7 @@ async fn do_checkin(
         templates::checkin_success(&reward_text, streak, &remaining, &balance, jackpot_note);
     if is_group {
         // Reward detail goes to private chat; the group gets one short line.
-        if let Some(tg) = user.telegram_id {
+        if let Some(tg) = user.telegram_id.filter(|&tg| tg > 0) {
             let _ = svc.bot.send_text(tg, &detail, None).await;
         }
         let short = format!(
@@ -534,12 +606,9 @@ pub async fn draw_jackpot_as_of(
     let idx = rand::rng().random_range(0..participants.len());
     let winner = participants[idx];
     let (reward_type, reward_amount) = if cfg.jackpot_type() == "balance" {
-        (
-            "balance",
-            (cfg.jackpot_reward_amount * 100.0).round() as i64,
-        )
+        ("balance", reward_balance_cents(cfg.jackpot_reward_amount))
     } else {
-        ("traffic", traffic_mb_to_bytes(cfg.jackpot_reward_amount))
+        ("traffic", reward_traffic_bytes(cfg.jackpot_reward_amount))
     };
     // O-L2: claim row + reward credit in ONE transaction (original
     // `DB::transaction`), same as the check-in path above.
@@ -551,18 +620,33 @@ pub async fn draw_jackpot_as_of(
         return Ok(None); // another worker drew first
     }
     if reward_type == "balance" {
-        sqlx::query("UPDATE v2_user SET balance = balance + $2, updated_at = NOW() WHERE id = $1")
-            .bind(winner)
-            .bind(reward_amount)
-            .execute(&mut *tx)
-            .await?;
+        // R2/P1-1: balance reward repays balance_debt first.
+        let res = sqlx::query(
+            "UPDATE v2_user SET balance = balance + GREATEST($2 - balance_debt, 0), \
+             balance_debt = GREATEST(balance_debt - $2, 0), updated_at = NOW() \
+             WHERE id = $1",
+        )
+        .bind(winner)
+        .bind(reward_amount)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
     } else {
-        sqlx::query("UPDATE v2_user SET transfer_enable = transfer_enable + $2, updated_at = NOW() WHERE id = $1")
+        let res = sqlx::query("UPDATE v2_user SET transfer_enable = transfer_enable + $2, updated_at = NOW() WHERE id = $1")
             .bind(winner)
             .bind(reward_amount)
             .execute(&mut *tx)
             .await?;
+        if res.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
     }
+    // E7-P2-11: winner row must exist (deleted mid-draw rolls back).
+    // (Checked via the update result captured above.)
     tx.commit().await?;
     let reward = if reward_type == "balance" {
         format!("余额 {} 元", templates::fmt_money(reward_amount))
@@ -570,7 +654,7 @@ pub async fn draw_jackpot_as_of(
         format!("流量 {} MB", templates::fmt_mb(reward_amount))
     };
     if let Some(user) = store::find_user_by_id(&svc.pool, winner).await?
-        && let Some(tg) = user.telegram_id
+        && let Some(tg) = user.telegram_id.filter(|&tg| tg > 0)
     {
         let text = templates::jackpot_win(&key, &reward);
         let _ = svc.bot.send_text(tg, &text, None).await;
@@ -781,7 +865,7 @@ pub async fn push_personal_summaries_as_of(
             let Some(user) = store::find_user_by_id(&svc.pool, uid).await? else {
                 continue;
             };
-            let Some(tg) = user.telegram_id else {
+            let Some(tg) = user.telegram_id.filter(|&tg| tg > 0) else {
                 continue;
             };
             let summary = store::checkin_summary(
@@ -850,51 +934,103 @@ async fn schedule_group_cleanup_with(
         return;
     }
     let delete_at = store::now_unix() + seconds;
-    let mut entries: Vec<Value> = store::kv_get(&svc.pool, "group_cleanup")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let mut new_entries: Vec<Value> = Vec::new();
     if let Some(mid) = user_message_id {
-        entries.push(json!({"chat_id": chat_id, "message_id": mid, "delete_at": delete_at}));
+        new_entries.push(json!({"chat_id": chat_id, "message_id": mid, "delete_at": delete_at}));
     }
     if let Some(mid) = bot_message_id {
-        entries.push(json!({"chat_id": chat_id, "message_id": mid, "delete_at": delete_at}));
+        new_entries.push(json!({"chat_id": chat_id, "message_id": mid, "delete_at": delete_at}));
     }
-    let _ = store::kv_set(
-        &svc.pool,
-        "group_cleanup",
-        &Value::Array(entries).to_string(),
+    if new_entries.is_empty() {
+        return;
+    }
+    // R7/E-M26: read-modify-write under an advisory lock so concurrent
+    // check-ins/ranks cannot overwrite each other; cap the list.
+    let _ = group_cleanup_append(svc, new_entries).await;
+}
+
+async fn group_cleanup_append(
+    svc: &TelegramSuiteService,
+    new_entries: Vec<Value>,
+) -> AppResult<()> {
+    let mut tx = svc.pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('telegram_suite_group_cleanup'))")
+        .execute(&mut *tx)
+        .await?;
+    let raw: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT value FROM v2_plugin_telegram_suite_kv WHERE key = 'group_cleanup'",
     )
-    .await;
+    .fetch_optional(&mut *tx)
+    .await?;
+    let mut entries: Vec<Value> = raw
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    entries.extend(new_entries);
+    if entries.len() > 10_000 {
+        entries.drain(..entries.len() - 10_000);
+    }
+    sqlx::query(
+        "INSERT INTO v2_plugin_telegram_suite_kv (key, value, updated_at)
+         VALUES ('group_cleanup', $1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+    )
+    .bind(Value::Array(entries).to_string())
+    .bind(store::now_unix())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// Drains due group-cleanup entries (called by the delivery job).
 pub async fn drain_group_cleanup(svc: &TelegramSuiteService) -> AppResult<()> {
-    let raw = store::kv_get(&svc.pool, "group_cleanup").await?;
-    let Some(raw) = raw else {
-        return Ok(());
-    };
-    let entries: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+    // R7/E-M26: claim due entries under the advisory lock and write
+    // back the remainder in the same transaction, so entries added
+    // during the drain are not overwritten/lost.
     let now = store::now_unix();
-    let mut remaining: Vec<Value> = Vec::new();
-    for entry in entries {
-        let delete_at = entry.get("delete_at").and_then(Value::as_i64).unwrap_or(0);
-        let chat_id = entry.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
-        let message_id = entry.get("message_id").and_then(Value::as_i64).unwrap_or(0);
-        if delete_at <= now && chat_id != 0 && message_id != 0 {
-            svc.bot.delete_message(chat_id, message_id).await;
-        } else if delete_at > now {
-            remaining.push(entry);
+    let due: Vec<(i64, i64)>;
+    {
+        let mut tx = svc.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('telegram_suite_group_cleanup'))")
+            .execute(&mut *tx)
+            .await?;
+        let raw: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT value FROM v2_plugin_telegram_suite_kv WHERE key = 'group_cleanup'",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(raw) = raw.flatten() else {
+            return Ok(());
+        };
+        let entries: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+        let mut remaining: Vec<Value> = Vec::new();
+        let mut claimed: Vec<(i64, i64)> = Vec::new();
+        for entry in entries {
+            let delete_at = entry.get("delete_at").and_then(Value::as_i64).unwrap_or(0);
+            let chat_id = entry.get("chat_id").and_then(Value::as_i64).unwrap_or(0);
+            let message_id = entry.get("message_id").and_then(Value::as_i64).unwrap_or(0);
+            if delete_at <= now && chat_id != 0 && message_id != 0 {
+                claimed.push((chat_id, message_id));
+            } else if delete_at > now {
+                remaining.push(entry);
+            }
         }
+        sqlx::query(
+            "INSERT INTO v2_plugin_telegram_suite_kv (key, value, updated_at)
+             VALUES ('group_cleanup', $1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(Value::Array(remaining).to_string())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        due = claimed;
     }
-    store::kv_set(
-        &svc.pool,
-        "group_cleanup",
-        &Value::Array(remaining).to_string(),
-    )
-    .await?;
+    for (chat_id, message_id) in due {
+        svc.bot.delete_message(chat_id, message_id).await;
+    }
     Ok(())
 }
 
@@ -911,52 +1047,16 @@ pub async fn handle_engagement_callback(
 ) -> AppResult<()> {
     let rest = data.strip_prefix("eng:").unwrap_or(data);
     let parts: Vec<&str> = rest.split(':').collect();
+    // R7/E-M26: callbacks go through the same gated command handler —
+    // old buttons / forged callbacks must not bypass
+    // engagement_enabled / checkin_enabled / jackpot switches.
     match parts.first().copied() {
-        Some("checkin") => {
-            if let Some(user) = user {
-                svc.answer_callback(callback_query_id, "").await?;
-                do_checkin(svc, chat_id, user, false, None).await?;
-            } else {
-                svc.answer_callback(callback_query_id, "请先绑定账号")
-                    .await?;
-            }
-        }
-        Some("traffic") => {
-            if let Some(user) = user {
-                svc.answer_callback(callback_query_id, "").await?;
-                cmd_traffic(svc, chat_id, user).await?;
-            } else {
-                svc.answer_callback(callback_query_id, "请先绑定账号")
-                    .await?;
-            }
-        }
-        Some("dayrank") | Some("weekrank") | Some("monthrank") => {
-            let period = match parts[0] {
-                "dayrank" => "day",
-                "weekrank" => "week",
-                _ => "month",
-            };
-            let text = rank_board_text(svc, period, false).await?;
-            svc.reply(chat_id, &text).await?;
+        Some(
+            cmd @ ("checkin" | "traffic" | "lottery" | "myrewards" | "dayrank" | "weekrank"
+            | "monthrank"),
+        ) => {
             svc.answer_callback(callback_query_id, "").await?;
-        }
-        Some("lottery") => {
-            if let Some(user) = user {
-                svc.answer_callback(callback_query_id, "").await?;
-                cmd_lottery(svc, chat_id, user).await?;
-            } else {
-                svc.answer_callback(callback_query_id, "请先绑定账号")
-                    .await?;
-            }
-        }
-        Some("myrewards") => {
-            if let Some(user) = user {
-                svc.answer_callback(callback_query_id, "").await?;
-                cmd_myrewards(svc, chat_id, user).await?;
-            } else {
-                svc.answer_callback(callback_query_id, "请先绑定账号")
-                    .await?;
-            }
+            handle_engagement_command(svc, chat_id, user, cmd, &[], false, None).await?;
         }
         _ => {
             svc.answer_callback(callback_query_id, "未知操作").await?;
@@ -1008,6 +1108,17 @@ mod tests {
         assert_eq!(traffic_mb_to_bytes(1024.0), 1_073_741_824);
         assert_eq!(traffic_mb_to_bytes(0.0), 0);
         assert_eq!(traffic_mb_to_bytes(0.1), 104_858);
+    }
+
+    #[test]
+    fn reward_amounts_clamp_instead_of_saturating() {
+        // L27: absurd stored config must clamp, never saturate i64.
+        assert_eq!(reward_balance_cents(1e30), 1_000_000);
+        assert_eq!(reward_balance_cents(f64::NAN), 0);
+        assert_eq!(reward_balance_cents(-5.0), 0);
+        assert_eq!(reward_traffic_bytes(1e30), 10_000 * 1024 * 1024);
+        assert_eq!(roll_reward_scaled(1e30, 2e30, 2), 1_000_000);
+        assert_eq!(reward_balance_cents(5.55), 555);
     }
 
     #[test]

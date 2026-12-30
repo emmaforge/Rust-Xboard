@@ -15,7 +15,6 @@ use crate::models::{Ticket, TicketMessage, User};
 use crate::services::ticket_image::{
     DEFAULT_TICKET_UPLOADS_DIR, TICKET_IMAGE_HOSTS_ENABLED_SETTING_KEY,
     TICKET_IMAGE_HOSTS_SETTING_KEY, extract_allowed_image_links, parse_image_hosts,
-    validate_attached_urls,
 };
 use crate::settings::SettingService;
 
@@ -215,6 +214,40 @@ pub trait TicketStore: Send + Sync {
     fn close_user_ticket(&self, user_id: i64, ticket_id: i64) -> BoxFuture<'_, AppResult<bool>>;
     fn close_ticket_any(&self, ticket_id: i64) -> BoxFuture<'_, AppResult<bool>>;
     fn find_user_by_id(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<User>>>;
+
+    /// Round-7 A7-P2-8: withdraw ticket creation re-checks the net
+    /// commission under the user row lock (the service-side read is
+    /// unlocked; transfer/clawback between read and create could
+    /// drain the snapshot). Default: plain create (test harnesses);
+    /// Pg overrides with the locked re-check + fresh snapshot text.
+    #[allow(clippy::too_many_arguments)]
+    fn create_withdraw_ticket_tx(
+        &self,
+        user_id: i64,
+        subject: String,
+        method: String,
+        account: String,
+        _limit_cents: i64,
+        snapshot_balance: i64,
+        snapshot_debt: i64,
+    ) -> BoxFuture<'_, AppResult<Ticket>> {
+        let net = snapshot_balance.saturating_sub(snapshot_debt.max(0));
+        let message =
+            withdraw_ticket_message(&method, &account, snapshot_balance, snapshot_debt, net);
+        self.create_ticket_tx(user_id, subject, 2, message, Vec::new())
+    }
+}
+
+pub fn withdraw_ticket_message(
+    method: &str,
+    account: &str,
+    balance: i64,
+    debt: i64,
+    net: i64,
+) -> String {
+    format!(
+        "Withdrawal method：{method}\r\nWithdrawal account：{account}\r\nCommission balance (cents)：{balance}\r\nCommission debt (cents)：{debt}\r\nNet withdrawable (cents)：{net}\r\n注意：以上为开单时快照，打款前请以用户当前净额（佣金余额-佣金债务）复核为准，快照后可能已有转出/收回。"
+    )
 }
 
 /// Production PostgreSQL `TicketStore` using transactional `SELECT ... FOR UPDATE`.
@@ -257,7 +290,7 @@ impl TicketStore for PgTicketStore {
                 return Ok(None);
             };
             let messages: Vec<TicketMessage> = sqlx::query_as(
-                "SELECT * FROM v2_ticket_message WHERE ticket_id = $1 ORDER BY id ASC",
+                "SELECT * FROM (SELECT * FROM v2_ticket_message WHERE ticket_id = $1 ORDER BY id DESC LIMIT 500) recent ORDER BY id ASC",
             )
             .bind(ticket.id)
             .fetch_all(&self.db)
@@ -276,11 +309,34 @@ impl TicketStore for PgTicketStore {
     ) -> BoxFuture<'_, AppResult<Ticket>> {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
+            // Round-25 A25-P2-1 (`round25_ticket_create_advisory`):
+            // user FOR UPDATE then existing-ticket FOR UPDATE is
+            // two-class (user + ticket) and rings with the reply
+            // path (ticket lock, then message INSERT FK KEY SHARE
+            // on user). Take the same advisory first, before any
+            // row lock -- participant 39.
+            crate::services::money_graph_lock_round22(&mut tx).await?;
             // Lock user row to serialize concurrent ticket creations for the same user
-            let _uid: i64 = sqlx::query_scalar("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
-                .bind(user_id)
-                .fetch_one(&mut *tx)
-                .await?;
+            // E7-P1-5: banned cannot write; create rate capped
+            // (open-ticket rule alone allowed create/close spam).
+            let banned: bool =
+                sqlx::query_scalar("SELECT banned FROM v2_user WHERE id = $1 FOR UPDATE")
+                    .bind(user_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if banned {
+                return Err(AppError::business(403, 403, "账号已被封禁"));
+            }
+            let recent: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM v2_ticket \
+                 WHERE user_id = $1 AND created_at > NOW() - INTERVAL '1 hour'",
+            )
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if recent >= 10 {
+                return Err(AppError::business(429, 429, "工单创建过于频繁，请稍后再试"));
+            }
 
             let existing: Option<i64> = sqlx::query_scalar(
                 "SELECT id FROM v2_ticket WHERE user_id = $1 AND status = 0 FOR UPDATE LIMIT 1",
@@ -328,6 +384,95 @@ impl TicketStore for PgTicketStore {
         })
     }
 
+    fn create_withdraw_ticket_tx(
+        &self,
+        user_id: i64,
+        subject: String,
+        method: String,
+        account: String,
+        limit_cents: i64,
+        _snapshot_balance: i64,
+        _snapshot_debt: i64,
+    ) -> BoxFuture<'_, AppResult<Ticket>> {
+        Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            // Round-25 A25-P2-1 (`round25_ticket_create_advisory`):
+            // same user + ticket two-class ring as create (the
+            // commission gate reads the user row in this tx too).
+            // Same advisory first -- participant 40.
+            crate::services::money_graph_lock_round22(&mut tx).await?;
+            let (balance, debt, banned): (i64, i64, bool) = sqlx::query_as(
+                "SELECT commission_balance, commission_debt, banned FROM v2_user WHERE id = $1 FOR UPDATE",
+            )
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if banned {
+                tx.rollback().await?;
+                return Err(AppError::business(403, 403, "账号已被封禁"));
+            }
+            // Round-8 E8-P2-4: same 1h create cap as normal tickets
+            // (withdraw path had none: create/close spam).
+            let recent: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM v2_ticket \
+                 WHERE user_id = $1 AND created_at > NOW() - INTERVAL '1 hour'",
+            )
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if recent >= 10 {
+                tx.rollback().await?;
+                return Err(AppError::business(429, 429, "工单创建过于频繁，请稍后再试"));
+            }
+            let net = balance.saturating_sub(debt.max(0));
+            if net < limit_cents {
+                tx.rollback().await?;
+                return Err(AppError::validation("佣金净额已不足提现门槛，请刷新后重试"));
+            }
+            let existing: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM v2_ticket WHERE user_id = $1 AND status = 0 FOR UPDATE LIMIT 1",
+            )
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if existing.is_some() {
+                tx.rollback().await?;
+                return Err(AppError::business(400, 400, "存在未关闭的工单"));
+            }
+            let now = Utc::now();
+            let ticket: Ticket = sqlx::query_as(
+                r#"
+                INSERT INTO v2_ticket (
+                    user_id, subject, level, status, reply_status, last_reply_user_id, created_at, updated_at
+                )
+                VALUES ($1, $2, 2, 0, 0, $1, $3, $3)
+                RETURNING *
+                "#,
+            )
+            .bind(user_id)
+            .bind(&subject)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            let message = withdraw_ticket_message(&method, &account, balance, debt, net);
+            sqlx::query(
+                r#"
+                INSERT INTO v2_ticket_message (user_id, ticket_id, message, images, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, $5, $5)
+                "#,
+            )
+            .bind(user_id)
+            .bind(ticket.id)
+            .bind(&message)
+            .bind(sqlx::types::Json(Vec::<String>::new()))
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(ticket)
+        })
+    }
+
     fn reply_user_ticket_tx(
         &self,
         user_id: i64,
@@ -338,6 +483,10 @@ impl TicketStore for PgTicketStore {
     ) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
+            // Round-23 A23-P2-1 (`round23_money_graph_all_write_paths`):
+            // ticket lock + message INSERT FK KEY SHARE on user is
+            // two-class (rings with destroy_user); same advisory lock.
+            crate::services::money_graph_lock_round22(&mut tx).await?;
             let ticket: Ticket =
                 sqlx::query_as("SELECT * FROM v2_ticket WHERE id = $1 AND user_id = $2 FOR UPDATE")
                     .bind(ticket_id)
@@ -352,6 +501,24 @@ impl TicketStore for PgTicketStore {
                     400,
                     "The ticket is closed and cannot be replied",
                 ));
+            }
+            // E7-P1-5: banned cannot reply; reply rate capped.
+            let banned: bool = sqlx::query_scalar("SELECT banned FROM v2_user WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if banned {
+                return Err(AppError::business(403, 403, "账号已被封禁"));
+            }
+            let recent_msgs: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM v2_ticket_message \
+                 WHERE user_id = $1 AND created_at > NOW() - INTERVAL '10 minutes'",
+            )
+            .bind(user_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if recent_msgs >= 30 {
+                return Err(AppError::business(429, 429, "回复过于频繁，请稍后再试"));
             }
 
             if must_wait_reply {
@@ -412,11 +579,32 @@ impl TicketStore for PgTicketStore {
     ) -> BoxFuture<'_, AppResult<TicketMessage>> {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
+            // Round-23 A23-P2-1 (`round23_money_graph_all_write_paths`):
+            // ticket lock + message INSERT FK KEY SHARE on user is
+            // two-class (rings with destroy_user); same advisory lock.
+            crate::services::money_graph_lock_round22(&mut tx).await?;
             let ticket: Ticket = sqlx::query_as("SELECT * FROM v2_ticket WHERE id = $1 FOR UPDATE")
                 .bind(ticket_id)
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| AppError::business(400, 400, "工单不存在"))?;
+            // Round-8 E8-P2-11: admin replies to a closed ticket
+            // were silently accepted (user side already rejects).
+            if ticket.status != TICKET_STATUS_OPEN {
+                return Err(AppError::business(
+                    400,
+                    400,
+                    "The ticket is closed and cannot be replied",
+                ));
+            }
+            let replier_exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM v2_user WHERE id = $1)")
+                    .bind(admin_user_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if !replier_exists {
+                return Err(AppError::business(400, 400, "回复用户不存在"));
+            }
 
             let now = Utc::now();
             let ticket_msg: TicketMessage = sqlx::query_as(
@@ -610,11 +798,20 @@ impl TicketService {
         Ok(())
     }
 
-    pub async fn create(&self, user_id: i64, req: &TicketSaveRequest) -> AppResult<bool> {
+    /// Returns the new ticket id (E8-P2-13: the TG hook used to
+    /// guess "latest ticket of user", racy under concurrent creates).
+    pub async fn create(&self, user_id: i64, req: &TicketSaveRequest) -> AppResult<i64> {
         let subject = req.subject.trim();
         let message = req.message.trim();
         if subject.is_empty() {
             return Err(AppError::validation("Ticket subject cannot be empty"));
+        }
+        // Round-9 E9-P2-8: length caps (TG path already had them).
+        if subject.chars().count() > 200 {
+            return Err(AppError::validation("Ticket subject is too long"));
+        }
+        if message.chars().count() > 10_000 {
+            return Err(AppError::validation("Message is too long"));
         }
         if !(0..=2).contains(&req.level) {
             return Err(AppError::validation("Incorrect ticket level format"));
@@ -622,8 +819,15 @@ impl TicketService {
         if message.is_empty() {
             return Err(AppError::validation("Message cannot be empty"));
         }
-        validate_attached_urls(&req.images, &self.uploads_dir).await?;
-        self.store
+        crate::services::ticket_image::validate_attached_urls_owned(
+            &req.images,
+            &self.uploads_dir,
+            Some(user_id),
+            false,
+        )
+        .await?;
+        let ticket = self
+            .store
             .create_ticket_tx(
                 user_id,
                 subject.to_string(),
@@ -632,7 +836,7 @@ impl TicketService {
                 req.images.clone(),
             )
             .await?;
-        Ok(true)
+        Ok(ticket.id)
     }
 
     /// Implements `V1\User\TicketController@reply`.
@@ -644,7 +848,16 @@ impl TicketService {
         if message.is_empty() {
             return Err(AppError::business(400, 400, "Message cannot be empty"));
         }
-        validate_attached_urls(&req.images, &self.uploads_dir).await?;
+        if message.chars().count() > 10_000 {
+            return Err(AppError::validation("Message is too long"));
+        }
+        crate::services::ticket_image::validate_attached_urls_owned(
+            &req.images,
+            &self.uploads_dir,
+            Some(user_id),
+            false,
+        )
+        .await?;
         let must_wait = self
             .settings
             .get_bool("ticket_must_wait_reply", false)
@@ -671,6 +884,9 @@ impl TicketService {
         let trimmed = message.trim();
         if trimmed.is_empty() {
             return Err(AppError::business(400, 400, "Message cannot be empty"));
+        }
+        if trimmed.chars().count() > 10_000 {
+            return Err(AppError::validation("Message is too long"));
         }
         self.store
             .reply_admin_ticket_tx(ticket_id, trimmed.to_string(), admin_user_id)
@@ -707,6 +923,9 @@ impl TicketService {
                 "The withdrawal account cannot be empty",
             ));
         }
+        if method.chars().count() > 64 || account.chars().count() > 256 {
+            return Err(AppError::validation("Withdrawal details are too long"));
+        }
 
         if self
             .settings
@@ -732,16 +951,28 @@ impl TicketService {
             .get_i64("commission_withdraw_limit", 100)
             .await?;
         let limit_cents = limit_yuan.saturating_mul(100);
-        if user.commission_balance < limit_cents {
+        // Round-6 V3 (A6-L5): withdrawable is net of clawback debt.
+        let net_cents = user
+            .commission_balance
+            .saturating_sub(user.commission_debt.max(0));
+        if net_cents < limit_cents {
             return Err(AppError::validation(format!(
                 "The current required minimum withdrawal commission is {limit_yuan}"
             )));
         }
 
         let subject = "[Commission Withdrawal Request] This ticket is opened by the system";
-        let message = format!("Withdrawal method：{method}\r\nWithdrawal account：{account}");
+        // A7-P2-8: locked re-check + fresh snapshot in the store.
         self.store
-            .create_ticket_tx(user_id, subject.to_string(), 2, message, Vec::new())
+            .create_withdraw_ticket_tx(
+                user_id,
+                subject.to_string(),
+                method.to_string(),
+                account.to_string(),
+                limit_cents,
+                user.commission_balance,
+                user.commission_debt,
+            )
             .await?;
         Ok(true)
     }

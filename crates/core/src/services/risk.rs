@@ -86,9 +86,12 @@ pub const SUBSCRIBE_RISK_REASON_SUBSCRIPTION_FAILED: &str = "subscription_failed
 pub const SUBSCRIBE_RISK_BLOCK_IP_LIMIT: &str = "ip_limit";
 pub const SUBSCRIBE_RISK_BLOCK_RATE_LIMIT: &str = "rate_limit";
 
-/// Risk-control configuration. Defaults are copied verbatim from the
-/// original `config.json`: the IP limit is ON by default (600s window,
-/// 3 distinct IPs), rate limit / UA blacklist / burn are OFF.
+/// Risk-control configuration. M36 (standing decision): anti-sharing
+/// defaults to `alert_only` — the IP limit still evaluates and records
+/// (600s window, 3 distinct IPs) but never denies until an admin
+/// explicitly selects `deny`; rate limit / UA blacklist / burn are OFF.
+/// A settings read failure therefore also falls back to alert-only,
+/// never to deny.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubscribeRiskConfig {
     pub ip_limit_enabled: bool,
@@ -120,15 +123,15 @@ impl Default for SubscribeRiskConfig {
             max_unique_ips: 3,
             ip_window_seconds: 600,
             ip_block_seconds: 0,
-            ip_action: "deny".to_string(),
+            ip_action: "alert_only".to_string(),
             rate_enabled: false,
             max_pulls: 10,
             rate_window_seconds: 86400,
             rate_block_seconds: 0,
-            rate_action: "deny".to_string(),
+            rate_action: "alert_only".to_string(),
             ua_blacklist_enabled: false,
             ua_blacklist: String::new(),
-            ua_action: "deny".to_string(),
+            ua_action: "alert_only".to_string(),
             burn_enabled: false,
             burn_delay_seconds: 3600,
             exclude_admin: true,
@@ -143,14 +146,15 @@ impl SubscribeRiskConfig {
         value.clamp(min, max)
     }
 
-    /// Normalises an action value: anything other than `alert_only` is
-    /// `deny` (original `action()` — a typo'd config must fail closed
-    /// towards denying, matching the original).
+    /// Normalises an action value: only an explicit `deny` denies;
+    /// anything else (including typos / legacy empty values) is
+    /// `alert_only` (M36 — a typo'd config must never start cutting
+    /// subscribers off; denying is an explicit admin choice).
     pub fn normalise_action(value: &str) -> String {
-        if value.trim().eq_ignore_ascii_case("alert_only") {
-            "alert_only".to_string()
-        } else {
+        if value.trim().eq_ignore_ascii_case("deny") {
             "deny".to_string()
+        } else {
+            "alert_only".to_string()
         }
     }
 }
@@ -667,14 +671,21 @@ pub async fn burn_arm_after_success(
         tx.rollback().await?;
         return Ok(());
     }
-    let existing: Option<String> = sqlx::query_scalar(
-        "SELECT token_hash FROM v2_subscription_risk_burns WHERE user_id = $1 FOR UPDATE",
+    let existing: Option<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT token_hash, rotated_at, cancelled_at FROM v2_subscription_risk_burns WHERE user_id = $1 FOR UPDATE",
     )
     .bind(user_id)
     .fetch_optional(&mut *tx)
     .await?;
-    if existing.as_deref() == Some(expected_token_hash) {
+    if let Some((hash, rotated_at, cancelled_at)) = &existing
+        && hash == expected_token_hash
+        && rotated_at.is_none()
+        && cancelled_at.is_none()
+    {
         // Repeated pulls never extend or restart the same countdown.
+        // L35: a *cancelled* countdown for the same token re-arms on
+        // the next successful pull (cancel is not a permanent opt-out
+        // for that token); the upsert below clears cancelled_at.
         tx.commit().await?;
         return Ok(());
     }
@@ -804,7 +815,14 @@ mod tests {
     use super::*;
 
     fn cfg() -> SubscribeRiskConfig {
-        SubscribeRiskConfig::default()
+        // Deny-path decision tests opt into deny explicitly; the
+        // production default is alert_only (M36).
+        SubscribeRiskConfig {
+            ip_action: "deny".to_string(),
+            rate_action: "deny".to_string(),
+            ua_action: "deny".to_string(),
+            ..SubscribeRiskConfig::default()
+        }
     }
 
     fn inputs() -> RiskDecideInputs {
@@ -821,15 +839,15 @@ mod tests {
         assert_eq!(c.max_unique_ips, 3);
         assert_eq!(c.ip_window_seconds, 600);
         assert_eq!(c.ip_block_seconds, 0);
-        assert_eq!(c.ip_action, "deny");
+        assert_eq!(c.ip_action, "alert_only");
         assert!(!c.rate_enabled);
         assert_eq!(c.max_pulls, 10);
         assert_eq!(c.rate_window_seconds, 86400);
         assert_eq!(c.rate_block_seconds, 0);
-        assert_eq!(c.rate_action, "deny");
+        assert_eq!(c.rate_action, "alert_only");
         assert!(!c.ua_blacklist_enabled);
         assert!(c.ua_blacklist.is_empty());
-        assert_eq!(c.ua_action, "deny");
+        assert_eq!(c.ua_action, "alert_only");
         assert!(!c.burn_enabled);
         assert_eq!(c.burn_delay_seconds, 3600);
         assert!(c.exclude_admin);
@@ -845,7 +863,7 @@ mod tests {
             "alert_only"
         );
         assert_eq!(SubscribeRiskConfig::normalise_action("deny"), "deny");
-        assert_eq!(SubscribeRiskConfig::normalise_action("typo"), "deny");
+        assert_eq!(SubscribeRiskConfig::normalise_action("typo"), "alert_only");
     }
 
     #[test]

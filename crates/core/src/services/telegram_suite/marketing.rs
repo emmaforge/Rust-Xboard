@@ -113,7 +113,7 @@ async fn cmd_broadcast(
         .create_confirm(tg, "broadcast", json!({"content": content}))
         .await?;
     let (text, keyboard) = templates::broadcast_preview(&content, total, &nonce);
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -197,7 +197,7 @@ async fn cmd_export(
         .create_confirm(tg, "export", json!({"kind": kind, "days": days}))
         .await?;
     let (text, keyboard) = templates::export_preview(kind, days, &nonce);
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -208,7 +208,7 @@ async fn cmd_backup(svc: &TelegramSuiteService, chat_id: i64, admin: &User) -> A
     let tg = admin.telegram_id.unwrap_or(chat_id);
     let nonce = svc.create_confirm(tg, "backup", json!({})).await?;
     let (text, keyboard) = templates::backup_preview(&nonce);
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -239,6 +239,23 @@ async fn cmd_restore(
         }
     };
     let current = svc.config().await;
+    // E7-P2-9: effective range check at preview time (restore of
+    // only min against a stored smaller max failed only at save).
+    if let Ok(validated) = validate_restore(&parsed) {
+        let eff_min = validated
+            .get("checkin_reward_min")
+            .and_then(Value::as_f64)
+            .unwrap_or(current.checkin_reward_min);
+        let eff_max = validated
+            .get("checkin_reward_max")
+            .and_then(Value::as_f64)
+            .unwrap_or(current.checkin_reward_max);
+        if eff_min > eff_max {
+            svc.reply(chat_id, "恢复失败：签到奖励最小值不能大于最大值。")
+                .await?;
+            return Ok(());
+        }
+    }
     let changes = match validate_restore(&parsed) {
         Ok(validated) => {
             // Old -> new preview, computed against the live config.
@@ -258,7 +275,11 @@ async fn cmd_restore(
                 .collect::<Vec<(String, String, String)>>()
         }
         Err(e) => {
-            svc.reply(chat_id, &format!("恢复失败：{e}")).await?;
+            svc.reply(
+                chat_id,
+                &format!("恢复失败：{}", templates::esc(&e.to_string())),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -284,7 +305,7 @@ async fn cmd_restore(
         .collect();
     let hidden = changes.len().saturating_sub(12);
     let (text, keyboard) = templates::restore_preview(&change_lines, hidden, &nonce);
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -310,7 +331,8 @@ async fn cmd_commission(
                  FROM v2_order o
                  JOIN v2_user u ON u.id = o.user_id
                  LEFT JOIN v2_user inv ON inv.id = o.invite_user_id
-                 WHERE o.status = 3 AND o.commission_status = 0 AND o.commission_balance > 0
+                 WHERE o.status IN (3, 4) AND o.commission_status = 0 AND o.commission_balance > 0
+                   AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id)
                  ORDER BY o.id DESC LIMIT 10",
             )
             .fetch_all(&svc.pool)
@@ -345,7 +367,13 @@ async fn cmd_commission(
                 svc.reply(chat_id, &templates::order_not_found()).await?;
                 return Ok(());
             };
-            if order.commission_status != 0 || order.commission_balance <= 0 {
+            // Round-8 E8-P2-13: DISCOUNTED (4) orders appear in the
+            // pending list and must be approvable too.
+            if !matches!(order.status, 3 | 4)
+                || order.commission_status != 0
+                || order.commission_balance <= 0
+                || order.invite_user_id.is_none()
+            {
                 svc.reply(chat_id, "该订单没有待审核佣金。").await?;
                 return Ok(());
             }
@@ -369,7 +397,7 @@ async fn cmd_commission(
                 order.commission_balance,
                 &nonce,
             );
-            svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+            svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
         }
         _ => {
             svc.reply(
@@ -400,7 +428,7 @@ async fn cmd_kol(svc: &TelegramSuiteService, chat_id: i64, args: &[String]) -> A
         "SELECT c.code, c.name, COUNT(o.id)::bigint AS orders,
                 COALESCE(SUM(o.total_amount), 0)::bigint AS revenue
          FROM v2_coupon c JOIN v2_order o ON o.coupon_id = c.id
-         WHERE o.paid_at >= to_timestamp($1) AND o.status NOT IN (0, 2)
+         WHERE o.paid_at >= to_timestamp($1) AND o.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id)
          GROUP BY c.id, c.code, c.name ORDER BY revenue DESC LIMIT 5",
     )
     .bind(since_unix)
@@ -416,7 +444,7 @@ async fn cmd_kol(svc: &TelegramSuiteService, chat_id: i64, args: &[String]) -> A
         "SELECT inv.email, COUNT(o.id)::bigint AS orders,
                 COALESCE(SUM(o.total_amount), 0)::bigint AS revenue
          FROM v2_order o JOIN v2_user inv ON inv.id = o.invite_user_id
-         WHERE o.paid_at >= to_timestamp($1) AND o.status NOT IN (0, 2)
+         WHERE o.paid_at >= to_timestamp($1) AND o.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id)
          GROUP BY inv.id, inv.email ORDER BY revenue DESC LIMIT 5",
     )
     .bind(since_unix)
@@ -477,7 +505,7 @@ pub async fn execute_export(
         .count()
         .saturating_sub(1);
     let caption = format!("导出 {kind}（最近 {days} 天），共 {rows} 行");
-    let Some(tg) = admin.telegram_id else {
+    let Some(tg) = admin.telegram_id.filter(|&tg| tg > 0) else {
         return Ok(templates::generic_failure());
     };
     match svc.bot.send_document(tg, &file_name, &csv, &caption).await {
@@ -517,7 +545,7 @@ pub async fn execute_restore(
                 .await;
             Ok(templates::restore_done())
         }
-        Err(e) => Ok(format!("恢复失败：{e}")),
+        Err(e) => Ok(format!("恢复失败：{}", templates::esc(&e.to_string()))),
     }
 }
 
@@ -531,7 +559,10 @@ pub async fn execute_commission_approve(
     };
     let updated = sqlx::query(
         "UPDATE v2_order SET commission_status = 1, updated_at = NOW()
-         WHERE id = $1 AND commission_status = 0",
+         WHERE id = $1 AND commission_status = 0 AND status IN (3, 4)
+           AND commission_balance > 0 AND invite_user_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c
+                           WHERE c.order_id = v2_order.id)",
     )
     .bind(order_id)
     .execute(&svc.pool)
@@ -570,7 +601,7 @@ pub async fn execute_marketing_confirm(
                 "values": cfg.to_map(),
             }))
             .unwrap_or_default();
-            let Some(tg) = admin.telegram_id else {
+            let Some(tg) = admin.telegram_id.filter(|&tg| tg > 0) else {
                 return Ok(templates::generic_failure());
             };
             match svc
@@ -640,7 +671,8 @@ pub async fn handle_marketing_callback(
         }
         Some("cancel") => {
             let nonce = parts.get(1).copied().unwrap_or("");
-            store::kv_del(&svc.pool, &format!("confirm:{nonce}")).await?;
+            let tg = admin.telegram_id.unwrap_or(chat_id);
+            svc.cancel_confirm(nonce, tg).await?;
             svc.answer_callback(callback_query_id, "已取消").await?;
             svc.reply(chat_id, &templates::confirm_cancelled()).await?;
         }
@@ -663,14 +695,26 @@ pub async fn run_broadcast(svc: &TelegramSuiteService) -> AppResult<Option<(i64,
     if !cfg.broadcast_enabled {
         return Ok(None);
     }
-    let Some(bc) = store::broadcast_next_queued(&svc.pool).await? else {
+    let Some(bc) = store::broadcast_claim(&svc.pool).await? else {
         return Ok(None);
     };
     let batch_size = cfg.broadcast_batch_size.max(1) as i64;
     let batch = store::list_bound_user_ids(&svc.pool, bc.cursor_user_id, batch_size).await?;
     if batch.is_empty() {
-        store::broadcast_update_progress(&svc.pool, bc.id, bc.cursor_user_id, 0, 0, "done").await?;
-        notify_broadcast_done(svc, &bc).await;
+        if store::broadcast_update_progress(
+            &svc.pool,
+            bc.id,
+            bc.cursor_user_id,
+            0,
+            0,
+            "done",
+            bc.updated_at,
+        )
+        .await?
+        .is_some()
+        {
+            notify_broadcast_done(svc, &bc).await;
+        }
         return Ok(Some((bc.id, true)));
     }
     let mut queued = 0i64;
@@ -679,24 +723,41 @@ pub async fn run_broadcast(svc: &TelegramSuiteService) -> AppResult<Option<(i64,
     // Broadcasts are plain text: escape so a `<` in the content cannot
     // break the HTML parse mode (or inject markup).
     let text = templates::esc(&bc.content);
+    let mut queue_err = None;
     for (uid, tg) in &batch {
         let key = format!("broadcast:{}:{uid}", bc.id);
-        match delivery::queue_telegram_text(&svc.pool, *tg, &text, &key, None).await? {
-            Some(_) => queued += 1,
-            None => skipped += 1,
+        match delivery::queue_telegram_text(&svc.pool, *tg, &text, &key, None).await {
+            Ok(Some(_)) => queued += 1,
+            Ok(None) => skipped += 1,
+            Err(e) => {
+                // R7/E-M27: stop at the failure and persist progress
+                // up to the last queued user; retry resumes there
+                // instead of recounting the whole batch as skipped.
+                queue_err = Some(e);
+                break;
+            }
         }
         last_id = *uid;
     }
-    let finished = (batch.len() as i64) < batch_size;
-    store::broadcast_update_progress(
+    let finished = queue_err.is_none() && (batch.len() as i64) < batch_size;
+    let progress = store::broadcast_update_progress(
         &svc.pool,
         bc.id,
         last_id,
         queued,
         skipped,
-        if finished { "done" } else { "running" },
+        // Release the claim back to 'queued' for the next runner pass.
+        if finished { "done" } else { "queued" },
+        bc.updated_at,
     )
     .await?;
+    if progress.is_none() {
+        // Lease lost to another runner; it owns completion now.
+        return Ok(Some((bc.id, false)));
+    }
+    if let Some(e) = queue_err {
+        return Err(e);
+    }
     if finished {
         notify_broadcast_done(svc, &bc).await;
     }
@@ -726,7 +787,10 @@ async fn notify_broadcast_done(svc: &TelegramSuiteService, bc: &store::Broadcast
 fn csv_escape(cell: &str) -> String {
     // Formula-injection guard (original): prefix ' on = + - @ cells.
     let mut cell = cell.to_string();
-    if cell.starts_with(['=', '+', '-', '@']) {
+    // R7/E-M27: leading spaces/tabs do not stop spreadsheet formula
+    // parsing; | and % are also formula starters in some locales.
+    let trimmed = cell.trim_start_matches([' ', '\t', '\r', '\n']);
+    if trimmed.starts_with(['=', '+', '-', '@', '|', '%']) {
         cell.insert(0, '\'');
     }
     if cell.contains([',', '"', '\n', '\r']) {
@@ -801,7 +865,10 @@ pub async fn build_csv(pool: &sqlx::PgPool, kind: &str, days: i64) -> AppResult<
                         .map(|d| templates::fmt_datetime(d.timestamp()))
                         .unwrap_or_default(),
                     r.inviter_email.unwrap_or_default(),
-                    r.telegram_id.map(|t| t.to_string()).unwrap_or_default(),
+                    r.telegram_id
+                        .filter(|&t| t > 0)
+                        .map(|t| t.to_string())
+                        .unwrap_or_default(),
                     templates::fmt_datetime(r.created_at.timestamp()),
                 ]));
                 out.push('\n');
@@ -933,6 +1000,10 @@ mod tests {
     fn csv_formula_guard() {
         assert_eq!(csv_escape("=1+1"), "'=1+1");
         assert_eq!(csv_escape("@x"), "'@x");
+        assert_eq!(csv_escape("  =1+1"), "'  =1+1");
+        assert_eq!(csv_escape("\t@x"), "'\t@x");
+        assert_eq!(csv_escape("|calc"), "'|calc");
+        assert_eq!(csv_escape("%1"), "'%1");
         assert_eq!(csv_escape("a,b"), "\"a,b\"");
         assert_eq!(csv_escape("plain"), "plain");
         assert_eq!(csv_escape("say \"hi\""), "\"say \"\"hi\"\"\"");

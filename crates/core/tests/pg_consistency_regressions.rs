@@ -372,7 +372,10 @@ async fn pg_migrate_from_v2b_imports_child_servers_before_parents() {
         ..Default::default()
     };
 
-    let summary = store.import_legacy_bundle(bundle, vec![]).await.unwrap();
+    let summary = store
+        .import_legacy_bundle(bundle, vec![], false)
+        .await
+        .unwrap();
     assert_eq!(summary.servers_imported, 3);
 
     let child_parent: Option<i64> =
@@ -1156,7 +1159,8 @@ async fn pg_migrate_from_v2b_preserves_user_ids_and_restores_fields() {
     let summary = store
         .import_legacy_bundle(
             bundle,
-            vec![("app_name".to_string(), Some("TestPanel".to_string()))],
+            vec![("app_name".to_string(), Some("TestPanel".to_string()), true)],
+            false,
         )
         .await
         .unwrap();
@@ -1330,7 +1334,10 @@ async fn pg_migrate_from_v2b_preserves_user_ids_and_restores_fields() {
                     "group_id": 1, "plan_id": 7 }]
     }))
     .unwrap();
-    let summary2 = store.import_legacy_bundle(bundle2, vec![]).await.unwrap();
+    let summary2 = store
+        .import_legacy_bundle(bundle2, vec![], true)
+        .await
+        .unwrap();
     assert_eq!(summary2.users_imported, 1);
     assert_eq!(summary2.users_id_preserved, 1);
     let invitee2: User = sqlx::query_as("SELECT * FROM v2_user WHERE id = 11")
@@ -1440,7 +1447,10 @@ async fn pg_migrate_from_v2b_skipped_max_legacy_id_not_reused() {
         ..Default::default()
     };
 
-    let summary = store.import_legacy_bundle(bundle, vec![]).await.unwrap();
+    let summary = store
+        .import_legacy_bundle(bundle, vec![], false)
+        .await
+        .unwrap();
     assert_eq!(summary.users_imported, 2);
     assert_eq!(summary.users_id_preserved, 1);
     assert_eq!(summary.users_without_id, 1);
@@ -1526,14 +1536,17 @@ async fn pg_migrate_from_v2b_user_id_email_conflict_fails_loudly() {
         users: vec![user(50, "dup@example.com")],
         ..Default::default()
     };
-    store.import_legacy_bundle(first, vec![]).await.unwrap();
+    store
+        .import_legacy_bundle(first, vec![], false)
+        .await
+        .unwrap();
 
     let second = LegacyMigrationBundle {
         users: vec![user(51, "dup@example.com")],
         ..Default::default()
     };
     let err = store
-        .import_legacy_bundle(second, vec![])
+        .import_legacy_bundle(second, vec![], true)
         .await
         .unwrap_err();
     let msg = err.to_string();
@@ -2333,7 +2346,10 @@ async fn pg_migrate_from_v2b_step3_history_kinds() {
         ..Default::default()
     };
 
-    let summary = store.import_legacy_bundle(bundle, vec![]).await.unwrap();
+    let summary = store
+        .import_legacy_bundle(bundle, vec![], false)
+        .await
+        .unwrap();
 
     // --- Summary counters ---------------------------------------------------
     assert_eq!(summary.routes_imported, 1);
@@ -2701,7 +2717,10 @@ async fn pg_migrate_from_v2b_step3_history_kinds() {
         ("admin_audit_logs".to_string(), None),
         ("machine_load_history".to_string(), None),
     ]);
-    let summary2 = store.import_legacy_bundle(bundle2, vec![]).await.unwrap();
+    let summary2 = store
+        .import_legacy_bundle(bundle2, vec![], true)
+        .await
+        .unwrap();
     assert_eq!(summary2.stat_users_imported, 1);
     assert_eq!(summary2.stat_users_skipped_retention, 0);
     assert_eq!(summary2.stat_servers_imported, 1);
@@ -2835,7 +2854,7 @@ async fn pg_migrate_from_v2b_step3_unknown_period_fails_loudly() {
         ..Default::default()
     };
     let err = store
-        .import_legacy_bundle(bundle, vec![])
+        .import_legacy_bundle(bundle, vec![], false)
         .await
         .unwrap_err();
     assert!(
@@ -3067,7 +3086,7 @@ async fn pg_migrate_from_v2b_chunked_dir_imports_and_reimport_converges() {
     assert_eq!(loaded.files_verified, 6);
 
     let summary = store
-        .import_legacy_bundle(loaded.bundle.clone(), vec![])
+        .import_legacy_bundle(loaded.bundle.clone(), vec![], false)
         .await
         .unwrap();
     assert_eq!(summary.users_imported, 3);
@@ -3111,10 +3130,15 @@ async fn pg_migrate_from_v2b_chunked_dir_imports_and_reimport_converges() {
             .unwrap();
     assert_eq!(quarantined_orders, 0);
 
-    // Re-import the same merged bundle: bundle-authoritative upserts must
-    // converge, not duplicate — same row counts, still one sentinel.
+    // M23: re-importing over existing rows without --force refuses.
+    let refused = store
+        .import_legacy_bundle(loaded.bundle.clone(), vec![], false)
+        .await;
+    assert!(refused.is_err(), "re-import without --force must refuse");
+    // Re-import the same merged bundle under --force: bundle-authoritative
+    // upserts must converge, not duplicate — same row counts, one sentinel.
     let _summary2 = store
-        .import_legacy_bundle(loaded.bundle, vec![])
+        .import_legacy_bundle(loaded.bundle, vec![], true)
         .await
         .unwrap();
     let user_count2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM v2_user")

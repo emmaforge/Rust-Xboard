@@ -3,9 +3,21 @@
 **/dist
 .env
 .env.*
-!.env.example
 *.log
 .DS_Store
 Thumbs.db
 
 __pycache__/
+tools/seed-staging/seed-credentials.txt
+migration.env
+credentials.txt
+backups/
+.cargo-tmp/
+tools/seed-staging/seed.sql
+tools/seed-staging/seed-credentials.txt
+.tmp/
+*.tsbuildinfo
+/--offline
+/audit-pass-*.md
+.pytest_cache/
+data/migrate-allow-unknown.env

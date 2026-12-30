@@ -3,6 +3,7 @@ import {
   createRoute,
   createRouter,
   lazyRouteComponent,
+  Link,
   Outlet,
   redirect,
   useNavigate,
@@ -12,6 +13,7 @@ import { readStoredAuth } from '@/api/client';
 import { AppShell } from '@/components/layout/AppShell';
 import { RoutePending } from '@/components/layout/RoutePending';
 import { useAuth } from '@/providers/auth';
+import { useI18n } from '@/providers/i18n';
 
 function RootComponent() {
   // The static pre-React login background layer (index.html) exists
@@ -29,6 +31,10 @@ function RootComponent() {
 }
 
 const rootRoute = createRootRoute({
+  notFoundComponent: RouteNotFound,
+  errorComponent: lazyRouteComponent(() =>
+    Promise.resolve({ default: RouteError }),
+  ),
   component: RootComponent,
 });
 
@@ -56,12 +62,18 @@ const loginRoute = createRoute({
 const registerRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/register',
+  beforeLoad: () => {
+    if (readStoredAuth()?.authData) throw redirect({ to: '/dashboard' });
+  },
   component: lazyRouteComponent(() => import('@/pages/RegisterPage'), 'RegisterPage'),
 });
 
 const forgotPasswordRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/forgot-password',
+  beforeLoad: () => {
+    if (readStoredAuth()?.authData) throw redirect({ to: '/dashboard' });
+  },
   component: lazyRouteComponent(
     () => import('@/pages/ForgotPasswordPage'),
     'ForgotPasswordPage',
@@ -74,7 +86,7 @@ function ProtectedAppLayout() {
 
   useEffect(() => {
     if (!isAuthenticated) {
-      void navigate({ to: '/login' });
+      void navigate({ to: '/login', replace: true });
     }
   }, [isAuthenticated, navigate]);
 
@@ -127,7 +139,7 @@ const OrderDetailPage = lazyRouteComponent(
 
 function OrderDetailRouteView() {
   const { tradeNo } = orderDetailRoute.useParams();
-  return <OrderDetailPage tradeNo={tradeNo} />;
+  return <OrderDetailPage key={tradeNo} tradeNo={tradeNo} />;
 }
 
 const orderDetailRoute = createRoute({
@@ -167,8 +179,8 @@ const TicketDetailPage = lazyRouteComponent(
 
 function TicketDetailRouteView() {
   const { ticketId } = ticketDetailRoute.useParams();
-  const parsed = Number.parseInt(ticketId, 10);
-  return <TicketDetailPage ticketId={Number.isFinite(parsed) ? parsed : 0} />;
+  const parsed = /^\d+$/.test(ticketId) ? Number.parseInt(ticketId, 10) : 0;
+  return <TicketDetailPage key={ticketId} ticketId={parsed > 0 ? parsed : 0} />;
 }
 
 const ticketDetailRoute = createRoute({
@@ -188,6 +200,29 @@ const profileRoute = createRoute({
   path: '/profile',
   component: lazyRouteComponent(() => import('@/pages/ProfilePage'), 'ProfilePage'),
 });
+
+function RouteNotFound() {
+  const { t } = useI18n();
+  return (
+    <div style={{ padding: '3rem 1.5rem', textAlign: 'center' }}>
+      <h1 style={{ fontSize: '1.5rem', fontWeight: 700 }}>404</h1>
+      <p>{t('common.notFound')}</p>
+      <Link to="/">{t('nav.dashboard')}</Link>
+    </div>
+  );
+}
+
+function RouteError({ error: _error }: { error: unknown; reset: () => void }) {
+  const { t } = useI18n();
+  return (
+    <div style={{ padding: '3rem 1.5rem', textAlign: 'center' }}>
+      <h1 style={{ fontSize: '1.5rem', fontWeight: 700 }}>{t('common.loadFailed')}</h1>
+      <button type="button" onClick={() => window.location.reload()}>
+        {t('common.refresh')}
+      </button>
+    </div>
+  );
+}
 
 const routeTree = rootRoute.addChildren([
   indexRoute,

@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::helpers::{
     b64_std, first_str, is_vless_pq_encryption, json_bool, json_i64, json_str,
-    normalize_vless_flow_standard, parse_plugin_opts, sanitize_conf_token,
+    normalize_vless_flow_standard, parse_plugin_opts, sanitize_conf_name, sanitize_conf_token,
     subscription_userinfo_value, wrap_ipv6,
 };
 use crate::{
@@ -81,7 +81,7 @@ fn build_shadowsocks(password: &str, node: &NodeConfig) -> String {
     let mut parts = vec![
         format!("shadowsocks={addr}:{}", node.port),
         format!("method={cipher}"),
-        format!("password={password}"),
+        format!("password={}", sanitize_conf_token(password)),
     ];
 
     if let (Some("obfs"), Some(plugin_opts)) = (json_str(s, "/plugin"), json_str(s, "/plugin_opts"))
@@ -140,7 +140,7 @@ fn build_trojan(password: &str, node: &NodeConfig) -> String {
     let addr = wrap_ipv6(&node.host);
     let mut parts = vec![
         format!("trojan={addr}:{}", node.port),
-        format!("password={password}"),
+        format!("password={}", sanitize_conf_token(password)),
     ];
     apply_transport_settings(&mut parts, s, true);
     apply_common_settings(&mut parts, node);
@@ -152,12 +152,12 @@ fn build_anytls(password: &str, node: &NodeConfig) -> String {
     let addr = wrap_ipv6(&node.host);
     let mut parts = vec![
         format!("anytls={addr}:{}", node.port),
-        format!("password={password}"),
+        format!("password={}", sanitize_conf_token(password)),
         "udp-relay=true".to_string(),
         // C-L1: the raw `tag={node.name}` interpolation was unsanitized (every
         // other builder sanitizes the tag); a comma in the name would split the
         // line into a bogus parameter.
-        format!("tag={}", sanitize_conf_token(&node.name)),
+        format!("tag={}", sanitize_conf_name(&node.name)),
         "over-tls=true".to_string(),
     ];
 
@@ -175,8 +175,8 @@ fn build_socks5(password: &str, node: &NodeConfig) -> String {
     let addr = wrap_ipv6(&node.host);
     let mut parts = vec![
         format!("socks5={addr}:{}", node.port),
-        format!("username={password}"),
-        format!("password={password}"),
+        format!("username={}", sanitize_conf_token(password)),
+        format!("password={}", sanitize_conf_token(password)),
     ];
     apply_transport_settings(&mut parts, s, true);
     apply_common_settings(&mut parts, node);
@@ -188,8 +188,8 @@ fn build_http(password: &str, node: &NodeConfig) -> String {
     let addr = wrap_ipv6(&node.host);
     let mut parts = vec![
         format!("http={addr}:{}", node.port),
-        format!("username={password}"),
-        format!("password={password}"),
+        format!("username={}", sanitize_conf_token(password)),
+        format!("password={}", sanitize_conf_token(password)),
     ];
     apply_transport_settings(&mut parts, s, true);
     apply_common_settings(&mut parts, node);
@@ -277,5 +277,5 @@ fn apply_common_settings(parts: &mut Vec<String>, node: &NodeConfig) {
     if node.node_type != "http" {
         parts.push("udp-relay=true".to_string());
     }
-    parts.push(format!("tag={}", sanitize_conf_token(&node.name)));
+    parts.push(format!("tag={}", sanitize_conf_name(&node.name)));
 }

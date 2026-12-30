@@ -59,14 +59,26 @@ export function setLocale(next: Locale): void {
 
 export type TranslateParams = Record<string, string | number | undefined>;
 
+const warnedI18nKeys = new Set<string>();
+
 export function t(key: string, params?: TranslateParams): string {
   const dict = DICTS[currentLocale];
-  const raw = dict[key] ?? DICTS.zh[key];
+  const raw = Object.hasOwn(dict, key)
+    ? dict[key]
+    : Object.hasOwn(DICTS.zh, key)
+      ? DICTS.zh[key]
+      : undefined;
+  if (typeof raw !== 'string' && !warnedI18nKeys.has(key)) {
+    warnedI18nKeys.add(key);
+    console.warn(`[i18n] missing key: ${key}`);
+  }
   const text = typeof raw === 'string' ? raw : key;
   if (!params) return text;
-  return text.replace(/\{(\w+)\}/g, (_m, name: string) => {
-    const v = params[name];
-    return v === undefined || v === null ? '' : String(v);
+  return text.replace(/\{(\w+)\}/g, (m, name: string) => {
+    const v = Object.hasOwn(params, name) ? params[name] : undefined;
+    // R3 C-L14: keep the placeholder visible instead of silently
+    // blanking it, so a missing param is obvious in QA.
+    return v === undefined || v === null ? m : String(v);
   });
 }
 

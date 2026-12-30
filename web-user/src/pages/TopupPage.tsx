@@ -9,11 +9,14 @@ import {
   Wallet,
   XCircle,
 } from 'lucide-react';
-import { QRCodeSVG } from 'qrcode.react';
-import { useEffect, useMemo, useState } from 'react';
+import { SafeQrCode } from '@/components/SafeQrCode';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope, unwrapRaw } from '@/api/client';
+import { isSafeHttpsUrl } from '@/lib/safeUrl';
+import { pollingInterval } from '@/lib/polling';
 import { Button } from '@/components/ui/button';
-import { formatCents } from '@/lib/format';
+import { formatCents, parseYuanToCents as parseYuanExact } from '@/lib/format';
+import { QueryError } from '@/components/ui/query-state';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
@@ -29,10 +32,8 @@ const toastedCompletedTradeNos = new Set<string>();
 
 /** Parses a yuan input string to integer cents, or null when invalid. */
 function parseYuanToCents(value: string): number | null {
-  const trimmed = value.trim();
-  if (!/^\d+(\.\d{1,2})?$/.test(trimmed)) return null;
-  const cents = Math.round(Number.parseFloat(trimmed) * 100);
-  if (!Number.isFinite(cents) || cents < MIN_YUAN * 100 || cents > MAX_YUAN * 100) return null;
+  const cents = parseYuanExact(value);
+  if (cents === null || cents < MIN_YUAN * 100 || cents > MAX_YUAN * 100) return null;
   return cents;
 }
 
@@ -47,6 +48,10 @@ export function TopupPage() {
   const [tradeNo, setTradeNo] = useState<string | null>(null);
   const [qrPayload, setQrPayload] = useState<string | null>(null);
   const [redirectPayUrl, setRedirectPayUrl] = useState<string | null>(null);
+  // Round-6 V5 (C-M8): payable snapshot frozen at checkout; the
+  // QR view must never re-derive it from live amount/method.
+  const [snapshotPayableCents, setSnapshotPayableCents] = useState<number | null>(null);
+  const [snapshotAmountCents, setSnapshotAmountCents] = useState<number | null>(null);
 
   const amountCents = useMemo(() => parseYuanToCents(amountYuan), [amountYuan]);
   const amountError = amountTouched && amountCents === null;
@@ -69,6 +74,16 @@ export function TopupPage() {
   const paymentMethods = methodsQuery.data ?? [];
 
   useEffect(() => {
+    if (
+      selectedMethodId !== null &&
+      paymentMethods.length > 0 &&
+      !paymentMethods.some((m) => m.id === selectedMethodId)
+    ) {
+      // Round-5 U5: selected method delisted — fall back instead
+      // of estimating fee 0 with a still-clickable pay button.
+      setSelectedMethodId(paymentMethods[0]?.id ?? null);
+      return;
+    }
     if (selectedMethodId !== null) return;
     if (paymentMethods[0]) setSelectedMethodId(paymentMethods[0].id);
   }, [paymentMethods, selectedMethodId]);
@@ -80,7 +95,7 @@ export function TopupPage() {
 
   const handlingFeeCents = useMemo(() => {
     if (amountCents === null || !activeMethod) return 0;
-    const fixed = activeMethod.handling_fee_fixed ?? 0;
+    const fixed = Math.max(0, activeMethod.handling_fee_fixed ?? 0);
     const pct = Number(activeMethod.handling_fee_percent ?? 0);
     const pctFee =
       Number.isFinite(pct) && pct > 0 ? Math.round((amountCents * pct) / 100) : 0;
@@ -88,6 +103,13 @@ export function TopupPage() {
   }, [activeMethod, amountCents]);
 
   const payableCents = (amountCents ?? 0) + handlingFeeCents;
+
+  const payIntentRef = useRef<{
+    amountCents: number;
+    method: number | null;
+    tradeNo: string | null;
+    key: string;
+  } | null>(null);
 
   // Poll the top-up order status while it is pending (0) or activating (1).
   // Terminal statuses (2 cancelled, 3 completed) stop the polling.
@@ -103,11 +125,25 @@ export function TopupPage() {
     // In @tanstack/query v5.108 the function form receives the Query
     // object; its latest data decides whether polling continues.
     refetchInterval: (query) =>
-      tradeNo !== null && query.state.data !== 3 && query.state.data !== 2
-        ? 3000
+      tradeNo !== null &&
+      query.state.data !== 3 &&
+      query.state.data !== 2 &&
+      query.state.data !== 4 &&
+      query.state.data !== 5
+        ? pollingInterval(3000)(query)
         : false,
   });
   const orderStatus = checkQuery.data;
+
+  // Terminal status: clear payable artefacts and the pay intent so the
+  // same amount+method can start a fresh order afterwards.
+  useEffect(() => {
+    if (orderStatus === 2 || orderStatus === 3 || orderStatus === 4 || orderStatus === 5) {
+      setQrPayload(null);
+      setRedirectPayUrl(null);
+      payIntentRef.current = null;
+    }
+  }, [orderStatus]);
 
   useEffect(() => {
     if (orderStatus === 3 && tradeNo !== null && !toastedCompletedTradeNos.has(tradeNo)) {
@@ -120,22 +156,51 @@ export function TopupPage() {
     }
   }, [orderStatus, queryClient, t, toast, tradeNo]);
 
+  // M05: one pay intent = one top-up order + one checkout
+  // idempotency key. Retrying after a failure reuses both instead of
+  // creating a second order / gateway session; changing amount or
+  // method starts a new intent.
+
   const payMutation = useMutation({
     mutationFn: async () => {
       if (amountCents === null) throw new Error('invalid amount');
-      const createdTradeNo = unwrapEnvelope(
-        await apiClient.POST('/api/v1/user/order/topup', {
-          body: { amount_cents: amountCents },
-        }),
-      );
+      if (
+        payIntentRef.current?.amountCents !== amountCents ||
+        payIntentRef.current?.method !== selectedMethodId
+      ) {
+        payIntentRef.current = {
+          amountCents,
+          method: selectedMethodId,
+          tradeNo: null,
+          key:
+            typeof crypto !== 'undefined' && 'randomUUID' in crypto
+              ? crypto.randomUUID()
+              : `topup-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+        };
+      }
+      const intent = payIntentRef.current;
+      if (!intent.tradeNo) {
+        intent.tradeNo = unwrapEnvelope(
+          await apiClient.POST('/api/v1/user/order/topup', {
+            body: { amount_cents: amountCents },
+          }),
+        );
+      }
+      const createdTradeNo = intent.tradeNo;
       const res = unwrapRaw(
         await apiClient.POST('/api/v1/user/order/checkout', {
-          body: { trade_no: createdTradeNo, method: selectedMethodId },
+          body: {
+            trade_no: createdTradeNo,
+            method: selectedMethodId,
+            idempotency_key: intent.key,
+          },
         }),
       ) as { type: number; data: unknown };
-      return { tradeNo: createdTradeNo, res };
+      return { tradeNo: createdTradeNo, res, payable: payableCents, amount: amountCents };
     },
-    onSuccess: ({ tradeNo: createdTradeNo, res }) => {
+    onSuccess: ({ tradeNo: createdTradeNo, res, payable, amount }) => {
+      setSnapshotPayableCents(payable);
+      setSnapshotAmountCents(amount);
       setTradeNo(createdTradeNo);
       if (res.type === -1) {
         // Zero-amount (cannot happen: minimum is ¥1) — treat as completed.
@@ -145,14 +210,22 @@ export function TopupPage() {
         toast.success(t('topup.successTitle'));
         return;
       }
-      if (res.type === 0 && typeof res.data === 'string') {
+      if (res.type === 0 && typeof res.data === 'string' && res.data.length <= 8192) {
+        setRedirectPayUrl(null);
         setQrPayload(res.data);
         return;
       }
       if (res.type === 1 && typeof res.data === 'string') {
+        if (!isSafeHttpsUrl(res.data)) {
+          toast.error(t('Request failed, please try again later'));
+          return;
+        }
+        setQrPayload(null);
         setRedirectPayUrl(res.data);
         window.open(res.data, '_blank', 'noopener,noreferrer');
+        return;
       }
+      toast.error(t('Request failed, please try again later'));
     },
     onError: (err) => {
       toast.error(
@@ -171,6 +244,11 @@ export function TopupPage() {
       );
     },
     onSuccess: () => {
+      // Remove the payable QR/redirect immediately; do not wait for poll.
+      setQrPayload(null);
+      setRedirectPayUrl(null);
+      payIntentRef.current = null;
+      void queryClient.invalidateQueries({ queryKey: ['user', 'topup-check', tradeNo] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'orders'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'stat'] });
     },
@@ -182,11 +260,14 @@ export function TopupPage() {
   });
 
   const resetToAmount = () => {
+    payIntentRef.current = null;
     setTradeNo(null);
     setQrPayload(null);
     setRedirectPayUrl(null);
     setAmountYuan('');
     setAmountTouched(false);
+    setSnapshotPayableCents(null);
+    setSnapshotAmountCents(null);
   };
 
   return (
@@ -210,7 +291,9 @@ export function TopupPage() {
         <div>
           <p className="text-xs font-medium text-secondary">{t('topup.currentBalance')}</p>
           <p className="mt-1 font-display text-2xl font-bold text-foreground tabular-nums">
-            {formatCents(userInfoQuery.data?.balance ?? 0, currencySymbol)}
+            {userInfoQuery.isError && !userInfoQuery.data
+              ? '—'
+              : formatCents(userInfoQuery.data?.balance ?? 0, currencySymbol)}
           </p>
         </div>
         <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-soft text-brand">
@@ -224,7 +307,7 @@ export function TopupPage() {
           <h2 className="text-lg font-bold text-foreground">{t('topup.successTitle')}</h2>
           <p className="text-sm text-secondary">
             {t('topup.successDesc', {
-              amount: formatCents(amountCents ?? 0, currencySymbol),
+              amount: formatCents(snapshotAmountCents ?? amountCents ?? 0, currencySymbol),
               balance: formatCents(userInfoQuery.data?.balance ?? 0, currencySymbol),
             })}
           </p>
@@ -242,6 +325,26 @@ export function TopupPage() {
             </Button>
             <Button type="button" variant="ghost" onClick={resetToAmount}>
               {t('topup.retry')}
+            </Button>
+          </div>
+        </div>
+      ) : (orderStatus === 4 || orderStatus === 5) && tradeNo ? (
+        <div className="xb-surface space-y-4 rounded-2xl p-6 text-center">
+          <XCircle className="mx-auto h-12 w-12 text-secondary" />
+          <h2 className="text-lg font-bold text-foreground">
+            {t(`order.status.${orderStatus}`)}
+          </h2>
+          <p className="font-mono text-xs text-secondary">
+            {t('topup.orderNo')}: {tradeNo}
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <Button type="button" onClick={resetToAmount}>
+              {t('topup.retry')}
+            </Button>
+            <Button asChild variant="outline">
+              <Link to="/orders/$tradeNo" params={{ tradeNo }}>
+                {t('topup.viewOrder')}
+              </Link>
             </Button>
           </div>
         </div>
@@ -277,17 +380,17 @@ export function TopupPage() {
             <div className="flex flex-col items-center gap-3">
               <p className="text-sm font-medium text-foreground">{t('topup.scanToPay')}</p>
               <div className="rounded-2xl bg-white p-4">
-                <QRCodeSVG value={qrPayload} size={192} />
+                <SafeQrCode value={qrPayload} size={192} />
               </div>
               <p className="text-sm font-semibold text-foreground tabular-nums">
-                {t('topup.payable')}: {formatCents(payableCents, currencySymbol)}
+                {t('topup.payable')}: {formatCents(snapshotPayableCents ?? payableCents, currencySymbol)}
               </p>
             </div>
           ) : redirectPayUrl ? (
             <div className="space-y-3 text-center">
               <p className="text-sm text-secondary">{t('topup.payUrlOpened')}</p>
               <p className="text-sm font-semibold text-foreground tabular-nums">
-                {t('topup.payable')}: {formatCents(payableCents, currencySymbol)}
+                {t('topup.payable')}: {formatCents(snapshotPayableCents ?? payableCents, currencySymbol)}
               </p>
               <Button asChild>
                 <a href={redirectPayUrl} target="_blank" rel="noopener noreferrer">
@@ -297,14 +400,30 @@ export function TopupPage() {
               </Button>
             </div>
           ) : (
-            <p className="text-sm text-secondary">{t('topup.waitingPay')}</p>
+            <div className="space-y-3">
+              <p className="text-sm text-secondary">{t('topup.waitingPay')}</p>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={payMutation.isPending || cancelMutation.isPending || !activeMethod}
+                onClick={() => {
+                  if (payMutation.isPending || cancelMutation.isPending) return;
+                  payMutation.mutate();
+                }}
+              >
+                {t('topup.createAndPay')}
+              </Button>
+            </div>
           )}
+          {checkQuery.isError ? (
+            <QueryError onRetry={() => void checkQuery.refetch()} />
+          ) : null}
 
           <div className="flex flex-wrap gap-3 border-t border-border pt-4">
             <Button
               type="button"
               variant="outline"
-              disabled={cancelMutation.isPending}
+              disabled={cancelMutation.isPending || payMutation.isPending}
               onClick={() => cancelMutation.mutate()}
             >
               {t('topup.cancelOrder')}
@@ -337,6 +456,7 @@ export function TopupPage() {
                 autoComplete="off"
                 placeholder="50.00"
                 value={amountYuan}
+                disabled={payMutation.isPending}
                 onChange={(e) => setAmountYuan(e.target.value)}
                 onBlur={() => setAmountTouched(true)}
                 className={cn(
@@ -355,6 +475,7 @@ export function TopupPage() {
                   type="button"
                   variant={amountYuan === String(v) ? 'default' : 'outline'}
                   size="sm"
+                  disabled={payMutation.isPending}
                   onClick={() => {
                     setAmountYuan(String(v));
                     setAmountTouched(true);
@@ -372,6 +493,8 @@ export function TopupPage() {
             <p className="text-sm font-medium text-foreground">{t('topup.methodLabel')}</p>
             {methodsQuery.isLoading ? (
               <p className="text-sm text-secondary">{t('common.loading')}</p>
+            ) : methodsQuery.isError ? (
+              <QueryError onRetry={() => void methodsQuery.refetch()} />
             ) : paymentMethods.length === 0 ? (
               <p className="text-sm text-danger">{t('topup.noMethod')}</p>
             ) : (
@@ -380,7 +503,8 @@ export function TopupPage() {
                   <button
                     key={m.id}
                     type="button"
-                    onClick={() => setSelectedMethodId(m.id)}
+                    disabled={payMutation.isPending}
+                    onClick={() => { setSelectedMethodId(m.id); setQrPayload(null); setRedirectPayUrl(null); }}
                     className={cn(
                       'flex items-center justify-between rounded-xl border px-4 py-3 text-start transition-colors',
                       selectedMethodId === m.id
@@ -418,8 +542,10 @@ export function TopupPage() {
             disabled={
               amountCents === null ||
               selectedMethodId === null ||
+              !activeMethod ||
               paymentMethods.length === 0 ||
-              payMutation.isPending
+              payMutation.isPending ||
+              cancelMutation.isPending
             }
             onClick={() => payMutation.mutate()}
           >

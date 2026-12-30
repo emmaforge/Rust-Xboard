@@ -185,6 +185,18 @@ impl PaymentGateway for AlipayF2fGateway {
                 },
             ),
             (
+                "gateway_url".to_string(),
+                PaymentFormField {
+                    field_type: "string".to_string(),
+                    label: "网关地址（可选）".to_string(),
+                    placeholder: "https://openapi.alipay.com/gateway.do".to_string(),
+                    description: "留空用官方网关；自定义须为 https 地址".to_string(),
+                    required: false,
+                    value: None,
+                    options: Vec::new(),
+                },
+            ),
+            (
                 "product_name".to_string(),
                 PaymentFormField {
                     field_type: "string".to_string(),
@@ -271,12 +283,16 @@ impl PaymentGateway for AlipayF2fGateway {
                 .ok_or_else(|| AppError::business(400, 400, "从支付宝请求失败"))?;
 
             if inner.get("msg").and_then(Value::as_str) != Some("Success") {
+                // R1/P0-17: gateway sub_msg is external verbatim text naming
+                // the driver — log it server-side only (same rule as mgate
+                // R-L4), never return it to the checkout caller.
                 let sub_msg = inner
                     .get("sub_msg")
                     .or_else(|| inner.get("msg"))
                     .and_then(Value::as_str)
                     .unwrap_or("支付宝网关返回错误");
-                return Err(AppError::business(400, 400, sub_msg));
+                tracing::warn!(gateway_error = %sub_msg, "AlipayF2f pay() gateway error");
+                return Err(AppError::business(400, 400, "支付暂时不可用，请稍后重试"));
             }
 
             let qr_code = inner
@@ -288,6 +304,7 @@ impl PaymentGateway for AlipayF2fGateway {
             Ok(PaymentPayResult {
                 pay_type: 0,
                 data: json!(qr_code),
+                payable_cents: None,
             })
         })
     }
@@ -342,11 +359,18 @@ impl PaymentGateway for AlipayF2fGateway {
                 return Err(AppError::business(422, 422, "verify error"));
             }
 
-            if let Some(cfg_app_id) = config_str(config, "app_id")
-                && let Some(cb_app_id) = params.get("app_id")
-                && cb_app_id.trim() != cfg_app_id
+            // Round-5 U7: app_id is required in config and must be
+            // present + matching in the callback (missing no longer
+            // passes), and canonical injection is rejected like EPay.
+            if params
+                .iter()
+                .any(|(k, v)| k.contains('&') || k.contains('=') || v.contains('&'))
             {
                 return Err(AppError::business(422, 422, "verify error"));
+            }
+            match (config_str(config, "app_id"), params.get("app_id")) {
+                (Some(cfg), Some(cb)) if cb.trim() == cfg => {}
+                _ => return Err(AppError::business(422, 422, "verify error")),
             }
 
             Ok(NotifyOutcome::Verified(VerifiedNotify {

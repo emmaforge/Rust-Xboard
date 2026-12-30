@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, ExternalLink, KeyRound, RefreshCw, Send, Trash2 } from 'lucide-react';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useEffect, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/controls';
@@ -17,6 +17,9 @@ import { formatDateTime } from '@/lib/format';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
+import { QueryError } from '@/components/ui/query-state';
+import { isSafeHttpsUrl } from '@/lib/safeUrl';
+import { useState as useStateAlias } from 'react';
 
 export function ProfilePage() {
   const { t } = useI18n();
@@ -27,6 +30,13 @@ export function ProfilePage() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+  const [bindRevealed, setBindRevealed] = useStateAlias(false);
+  // Round-9 C9-P2-7: auto-hide the bind command after 180s.
+  useEffect(() => {
+    if (!bindRevealed) return;
+    const timer = window.setTimeout(() => setBindRevealed(false), 180_000);
+    return () => window.clearTimeout(timer);
+  }, [bindRevealed]);
 
   const userQuery = useQuery({
     queryKey: ['user', 'info'],
@@ -75,19 +85,21 @@ export function ProfilePage() {
   });
 
   const passwordMutation = useMutation({
-    mutationFn: async () =>
+    // C16-P2-3 (`round16_dialog_input_disable`): snapshot vars;
+    // success clears only fields unchanged since submit.
+    mutationFn: async (vars: { oldPassword: string; newPassword: string; confirmPassword: string }) =>
       unwrapEnvelope(
         await apiClient.POST('/api/v1/user/changePassword', {
           body: {
-            old_password: oldPassword,
-            new_password: newPassword,
+            old_password: vars.oldPassword,
+            new_password: vars.newPassword,
           },
         }),
       ),
-    onSuccess: () => {
-      setOldPassword('');
-      setNewPassword('');
-      setConfirmPassword('');
+    onSuccess: (_data, vars) => {
+      setOldPassword((cur) => (cur === vars.oldPassword ? '' : cur));
+      setNewPassword((cur) => (cur === vars.newPassword ? '' : cur));
+      setConfirmPassword((cur) => (cur === vars.confirmPassword ? '' : cur));
       void queryClient.invalidateQueries({ queryKey: ['user', 'sessions'] });
       toast.success(t('profile.passwordSaved'));
     },
@@ -102,13 +114,15 @@ export function ProfilePage() {
     mutationFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/resetSecurity')),
     onSuccess: async (newSubUrl) => {
       setResetConfirmOpen(false);
+      setBindRevealed(false);
       void queryClient.invalidateQueries({ queryKey: ['user', 'subscribe'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'info'] });
       // Best effort: the reset already succeeded; a failed copy must not
       // surface as a reset error (non-secure HTTP contexts fall back
       // to the legacy textarea path inside the helper).
-      await copyTextToClipboard(newSubUrl);
+      const copied = await copyTextToClipboard(newSubUrl);
       toast.success(t('profile.resetSubSuccess'));
+      if (!copied) toast.error(t('Request failed, please try again later'));
     },
     onError: (err) => {
       toast.error(
@@ -137,11 +151,16 @@ export function ProfilePage() {
 
   const handlePasswordSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (passwordMutation.isPending) return;
     if (newPassword !== confirmPassword) {
       toast.error(t('auth.passwordMismatch'));
       return;
     }
-    passwordMutation.mutate();
+    if (newPassword === oldPassword) {
+      toast.error(t('auth.passwordMismatch'));
+      return;
+    }
+    passwordMutation.mutate({ oldPassword, newPassword, confirmPassword });
   };
 
   const handleCopyBindCommand = async (cmd: string) => {
@@ -165,6 +184,14 @@ export function ProfilePage() {
         <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('profile.title')}</h1>
         {user?.email && <p className="mt-1 text-sm text-secondary">{user.email}</p>}
       </div>
+      {(userQuery.isError || subQuery.isError) && !user && (
+        <QueryError
+          onRetry={() => {
+            void userQuery.refetch();
+            void subQuery.refetch();
+          }}
+        />
+      )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {/* Change Password */}
@@ -177,6 +204,8 @@ export function ProfilePage() {
           </div>
 
           <form onSubmit={handlePasswordSubmit} className="space-y-4">
+            {/* C16-P2-3 (`round16_dialog_input_disable`) */}
+            <fieldset disabled={passwordMutation.isPending} className="space-y-4 min-w-0">
             <div className="space-y-1.5">
               <Label htmlFor="prof-old-pw">{t('profile.oldPassword')}</Label>
               <Input
@@ -218,6 +247,7 @@ export function ProfilePage() {
             <Button type="submit" disabled={passwordMutation.isPending}>
               {t('common.save')}
             </Button>
+                      </fieldset>
           </form>
         </section>
 
@@ -301,8 +331,11 @@ export function ProfilePage() {
                 dir="ltr"
                 className="flex-1 break-all rounded-xl border border-border bg-subtle px-3.5 py-2.5 text-left text-xs text-foreground"
               >
-                {bindCommand}
+                {bindRevealed ? bindCommand : '/bind ••••••••••••'}
               </code>
+              <Button type="button" variant="ghost" size="sm" onClick={() => setBindRevealed((v) => !v)}>
+                <span>{bindRevealed ? t('login.hidePassword') : t('login.showPassword')}</span>
+              </Button>
               <Button
                 type="button"
                 variant="outline"
@@ -320,7 +353,7 @@ export function ProfilePage() {
           {botUsername && (
             <Button asChild size="sm">
               <a
-                href={`https://t.me/${botUsername}`}
+                href={`https://t.me/${encodeURIComponent(botUsername)}`}
                 target="_blank"
                 rel="noreferrer"
               >
@@ -329,7 +362,7 @@ export function ProfilePage() {
               </a>
             </Button>
           )}
-          {discussLink && (
+          {discussLink && isSafeHttpsUrl(discussLink) && (
             <Button asChild variant="outline" size="sm">
               <a href={discussLink} target="_blank" rel="noreferrer">
                 <span>{t('profile.joinDiscuss')}</span>
@@ -346,7 +379,11 @@ export function ProfilePage() {
           {t('profile.sessionsTitle')}
         </h2>
 
-        {sessions.length === 0 ? (
+        {sessionsQuery.isError && !sessionsQuery.data ? (
+          <QueryError onRetry={() => void sessionsQuery.refetch()} />
+        ) : sessionsQuery.isLoading ? (
+          <p className="py-4 text-sm text-secondary">{t('common.loading')}</p>
+        ) : sessions.length === 0 ? (
           <p className="py-4 text-sm text-secondary">{t('common.empty')}</p>
         ) : (
           <div className="divide-y divide-border">
@@ -361,7 +398,7 @@ export function ProfilePage() {
                     {session.ip} · {formatDateTime(session.last_used_at ?? session.created_at)}
                   </p>
                   <p className="mt-0.5 text-xs text-secondary/70 tabular-nums">
-                    会话 {session.name || `#${session.id}`}
+                    {t('profile.sessionName').replace(':name', session.name || `#${session.id}`)}
                   </p>
                 </div>
                 <Button
@@ -369,7 +406,11 @@ export function ProfilePage() {
                   variant="ghost"
                   size="sm"
                   disabled={revokeSessionMutation.isPending}
-                  onClick={() => revokeSessionMutation.mutate(String(session.id))}
+                  onClick={() => {
+                    if (window.confirm(t('profile.revokeSession'))) {
+                      revokeSessionMutation.mutate(String(session.id));
+                    }
+                  }}
                 >
                   <Trash2 className="h-3.5 w-3.5 text-danger" />
                   <span className="text-danger">{t('profile.revokeSession')}</span>

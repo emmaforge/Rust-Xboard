@@ -281,6 +281,49 @@ impl OrderStore for HttpP1Harness {
         })
     }
 
+    fn record_gateway_reconciliation(
+        &self,
+        trade_no: Option<String>,
+        payment_id: i64,
+        callback_no: String,
+        amount_cents: i64,
+        reason: String,
+    ) -> BoxFuture<'_, AppResult<Option<(i64, String, bool)>>> {
+        Box::pin(async move {
+            let mut db = self.db.lock().await;
+            let order = trade_no
+                .as_deref()
+                .and_then(|tno| db.orders.iter().find(|o| o.trade_no == tno).cloned())
+                .or_else(|| {
+                    db.orders
+                        .iter()
+                        .find(|o| {
+                            o.payment_id == Some(payment_id)
+                                && o.callback_no.as_deref() == Some(callback_no.trim())
+                        })
+                        .cloned()
+                });
+            let Some(order) = order else {
+                return Ok(None);
+            };
+            let recon_cb = if callback_no.trim().is_empty() {
+                format!("gwrecon-{payment_id}-{}", order.id)
+            } else {
+                format!("{}:{reason}", callback_no.trim())
+            };
+            let (recon_id, inserted) = db.upsert_reconciliation(
+                order.id,
+                &order.trade_no,
+                payment_id,
+                recon_cb,
+                amount_cents.max(0),
+                &reason,
+                format!("gateway event {reason}"),
+            );
+            Ok(Some((recon_id, order.trade_no, inserted)))
+        })
+    }
+
     fn mark_paid_and_open_tx(
         &self,
         trade_no: String,
@@ -344,6 +387,7 @@ impl OrderStore for HttpP1Harness {
                         .total_amount
                         .saturating_add(order.handling_amount.unwrap_or(0)),
                     reason: "user_mismatch".to_string(),
+                    inserted: true,
                 });
             }
 
@@ -434,6 +478,7 @@ impl OrderStore for HttpP1Harness {
                         reconciliation_id: recon_id,
                         paid_amount_cents: paid_cents,
                         reason: "late_payment_after_cancel".to_string(),
+                        inserted: true,
                     });
                 }
                 return Err(AppError::business(409, 409, "Order has been cancelled"));
@@ -501,6 +546,7 @@ impl OrderStore for HttpP1Harness {
                             reconciliation_id: recon_id,
                             paid_amount_cents: paid_cents,
                             reason: "duplicate_payment_after_complete".to_string(),
+                            inserted: true,
                         });
                     }
                     // AU-L2 mirror: stored-side trade_no fallback match
@@ -538,6 +584,7 @@ impl OrderStore for HttpP1Harness {
                         if inserted {
                             fallback_duplicate_alert = Some(Box::new(
                                 xboard_core::services::order::PossibleDuplicateAfterFallbackAlert {
+                                    reason: "possible_duplicate_after_fallback".to_string(),
                                     order_id: order.id,
                                     trade_no: order.trade_no.clone(),
                                     reconciliation_id,
@@ -567,6 +614,7 @@ impl OrderStore for HttpP1Harness {
             Ok(PaidOutcome::Opened {
                 order_id: order.id,
                 trade_no: order.trade_no,
+                duplicate_alert: None,
             })
         })
     }
@@ -701,6 +749,8 @@ async fn p1_http_cancelled_late_callback_and_recheckout_disabled_channel_flows()
             commission_rate: None,
             commission_auto_check: true,
             commission_balance: 0,
+            commission_debt: 0,
+            balance_debt: 0,
             t: None,
             u: 0,
             d: 0,
@@ -887,9 +937,8 @@ async fn p1_http_cancelled_late_callback_and_recheckout_disabled_channel_flows()
     .await;
     assert_eq!(st_new_disabled, StatusCode::BAD_REQUEST);
 
-    // In-flight signed callback from disabled Channel A must NOT settle (F-07):
-    // a disabled channel is a kill-switch — the callback is rejected, the order
-    // stays PENDING, and nothing is recorded as a reconciliation.
+    // T4/P1-2: in-flight signed callback from disabled Channel A must NOT
+    // settle, but the verified payment is recorded for reconciliation.
     let uri_a = sign_epay_notify_uri(
         "epay-a-uuid",
         "key_channel_a",
@@ -898,20 +947,21 @@ async fn p1_http_cancelled_late_callback_and_recheckout_disabled_channel_flows()
         "10.00",
     );
     let (st_a, body_a) = send_req(&app, "GET", &uri_a, None, None).await;
-    assert_eq!(st_a, StatusCode::BAD_REQUEST);
-    assert!(body_a.contains("gate is not enable"));
+    assert_eq!(st_a, StatusCode::OK);
+    assert_eq!(body_a, "success");
     {
         let db = harness.db.lock().await;
         let ord = db.orders.iter().find(|o| o.id == 10).unwrap();
         assert_eq!(ord.status, Order::STATUS_PENDING);
         assert_eq!(ord.payment_id, Some(2));
-        assert!(db.reconciliations.is_empty());
+        assert_eq!(db.reconciliations.len(), 1);
+        assert_eq!(db.reconciliations[0].reason, "channel_disabled");
     }
 
-    // Replaying the exact same rejected callback is still rejected, still 0 reconciliations
+    // Replay dedups to the same reconciliation row.
     let (st_a_retry, _) = send_req(&app, "GET", &uri_a, None, None).await;
-    assert_eq!(st_a_retry, StatusCode::BAD_REQUEST);
-    assert!(harness.db.lock().await.reconciliations.is_empty());
+    assert_eq!(st_a_retry, StatusCode::OK);
+    assert_eq!(harness.db.lock().await.reconciliations.len(), 1);
 
     // Re-enable Channel A: the same in-flight callback now settles the order.
     harness.db.lock().await.payments[0].enable = true;
@@ -927,11 +977,11 @@ async fn p1_http_cancelled_late_callback_and_recheckout_disabled_channel_flows()
         assert_eq!(ord.handling_amount, None);
     }
 
-    // Replaying the exact same Channel A callback is idempotent -> 200 success, 0 reconciliations
+    // Replaying is idempotent; the channel_disabled row remains for audit.
     let (st_a_retry, body_a_retry) = send_req(&app, "GET", &uri_a, None, None).await;
     assert_eq!(st_a_retry, StatusCode::OK);
     assert_eq!(body_a_retry, "success");
-    assert!(harness.db.lock().await.reconciliations.is_empty());
+    assert_eq!(harness.db.lock().await.reconciliations.len(), 1);
 
     // If user ALSO paid on Channel B's open page (distinct callback), must NOT ack success!
     let uri_b_dup = sign_epay_notify_uri(
@@ -946,9 +996,9 @@ async fn p1_http_cancelled_late_callback_and_recheckout_disabled_channel_flows()
     assert_ne!(body_b_dup.trim(), "success");
     {
         let db = harness.db.lock().await;
-        assert_eq!(db.reconciliations.len(), 1);
+        assert_eq!(db.reconciliations.len(), 2);
         assert_eq!(
-            db.reconciliations[0].reason,
+            db.reconciliations[1].reason,
             "duplicate_payment_after_complete"
         );
     }
@@ -1045,6 +1095,8 @@ async fn p1_http_trade_no_callback_is_same_payment_both_directions() {
             commission_rate: None,
             commission_auto_check: true,
             commission_balance: 0,
+            commission_debt: 0,
+            balance_debt: 0,
             t: None,
             u: 0,
             d: 0,

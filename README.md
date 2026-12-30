@@ -198,7 +198,10 @@ git apply /path/to/Rust-Xboard/docs/patches/xboard-node-v1.13-xray-v26.patch
 ## 🚀 快速部署（宿主机源码）
 
 > [!IMPORTANT]
-> 本 fork 不提供 Docker 部署；支持的部署方式只有宿主机源码 + systemd。
+> 本 fork 的生产部署方式是宿主机源码 + systemd（见下），**不提供
+> Docker 部署**（旧 `install.sh` / `docker-compose.yml` / Dockerfile
+> 已移除，请勿再按 Docker 路径部署）。Release 资产附 `SHA256SUMS.txt`
+> 与 Ed25519 签名，下载后请先 `sha256sum -c SHA256SUMS.txt` 校验再使用。
 
 在普通 Linux 宿主机上从源码构建、由 systemd 托管（`Restart=always`），PostgreSQL 与 Redis 直接跑在宿主机上，反向代理（Caddy / Nginx）自选。完整步骤、目录布局、环境变量与升级/恢复流程见 **[docs/host-deployment.md](docs/host-deployment.md)**：
 

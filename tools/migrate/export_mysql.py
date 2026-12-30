@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import copy
 import hashlib
 import json
 import os
@@ -169,17 +170,29 @@ class Report:
 # MySQL dump parsing
 # ---------------------------------------------------------------------------
 
-# A MySQL single-quoted string literal, with backslash escapes.
-_STR_RE = re.compile(r"'((?:\\.|[^'\\])*)'")
+# A MySQL single-quoted string literal, with backslash escapes AND
+# doubled-quote escapes ('' inside a literal is one quote -- the form
+# NO_BACKSLASH_ESCAPES dumps use; D-M31).
+_STR_RE = re.compile(r"'((?:\\.|''|[^'\\])*)'")
+# A string literal with an optional MySQL introducer prefix:
+# _utf8mb4'...', _binary'...', N'...', X'hex', b'bits' (D-M31).
+_LIT_RE = re.compile(
+    r"(?:_([A-Za-z0-9]+)|([NnXxBb]))?'((?:\\.|''|[^'\\])*)'")
 _CREATE_RE = re.compile(
-    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?`?([\w$]+)`?\s*\(", re.I
+    r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r"(?:`?([\w$]+)`?\.)?`?([\w$]+)`?\s*\(", re.I
 )
 _INSERT_RE = re.compile(
-    r"(?:INSERT|REPLACE)\s+INTO\s+`?([\w$]+)`?\s*"
+    r"(?:INSERT|REPLACE)\s+INTO\s+(?:`?([\w$]+)`?\.)?`?([\w$]+)`?\s*"
     r"(?:\(([^)]*)\))?\s*VALUES\s*(.*)$",
     re.I | re.S,
 )
-_COLUMN_DEF_RE = re.compile(r"`([^`]+)`\s+([A-Za-z]+)")
+_COLUMN_DEF_RE = re.compile(
+    r"(?:`([^`]+)`|([A-Za-z_][\w$]*))\s+([A-Za-z]+)")
+_COLUMN_DEF_KEYWORDS = frozenset({
+    "primary", "key", "index", "unique", "constraint", "foreign",
+    "check", "fulltext", "spatial",
+})
 
 _ESCAPES = {
     "0": "\0",
@@ -203,10 +216,12 @@ def unescape_mysql_string(body: str) -> str:
     """
 
     def _sub(m: re.Match) -> str:
+        if m.group(0) == "''":
+            return "'"
         ch = m.group(1)
         return _ESCAPES.get(ch, ch)
 
-    return re.sub(r"\\(.)", _sub, body, flags=re.S)
+    return re.sub(r"\\(.)|''", _sub, body, flags=re.S)
 
 
 def parse_mysql_literal(token: str):
@@ -222,8 +237,23 @@ def parse_mysql_literal(token: str):
         return ""
     if t.upper() == "NULL":
         return None
-    if len(t) >= 2 and t[0] == "'" and t[-1] == "'":
-        return unescape_mysql_string(t[1:-1])
+    lit = _LIT_RE.fullmatch(t)
+    if lit is not None:
+        charset, prefix, body = lit.group(1), lit.group(2), lit.group(3)
+        if prefix is not None and prefix.lower() == "x":
+            try:
+                return bytes.fromhex(body)
+            except ValueError:
+                return t
+        if prefix is not None and prefix.lower() == "b":
+            try:
+                return int(body, 2) if body else 0
+            except ValueError:
+                return t
+        value = unescape_mysql_string(body)
+        if charset is not None and charset.lower() == "binary":
+            return value.encode("utf-8", errors="replace")
+        return value
     if len(t) > 2 and t[:2].lower() == "0x":
         try:
             return bytes.fromhex(t[2:])
@@ -240,6 +270,19 @@ def parse_mysql_literal(token: str):
     return t
 
 
+def _match_literal(text: str, i: int):
+    """Match a (possibly introducer-prefixed) string literal at ``i``.
+
+    An introducer (``_utf8mb4'...'``, ``N'...'``) is only recognised at
+    a token boundary so an identifier ending in n/x/b is not mistaken
+    for one."""
+    if text[i] == "'":
+        return _STR_RE.match(text, i)
+    if i == 0 or text[i - 1] in "(, \t\r\n":
+        return _LIT_RE.match(text, i)
+    return None
+
+
 def _split_tuples(values_text: str):
     """Yield the inner text of each top-level ``(...)`` tuple in VALUES."""
     depth = 0
@@ -248,12 +291,13 @@ def _split_tuples(values_text: str):
     n = len(values_text)
     while i < n:
         ch = values_text[i]
-        if ch == "'":
-            m = _STR_RE.match(values_text, i)
-            if m is None:
+        if ch == "'" or ch == "_" or ch in "NnXxBb":
+            m = _match_literal(values_text, i)
+            if m is not None:
+                i = m.end()
+                continue
+            if ch == "'":
                 raise DumpError("unterminated string literal in INSERT VALUES")
-            i = m.end()
-            continue
         if ch == "(":
             if depth == 0:
                 start = i + 1
@@ -278,12 +322,13 @@ def _split_values(tuple_text: str) -> list[str]:
     n = len(tuple_text)
     while i < n:
         ch = tuple_text[i]
-        if ch == "'":
-            m = _STR_RE.match(tuple_text, i)
-            if m is None:
+        if ch == "'" or ch == "_" or ch in "NnXxBb":
+            m = _match_literal(tuple_text, i)
+            if m is not None:
+                i = m.end()
+                continue
+            if ch == "'":
                 raise DumpError("unterminated string literal in INSERT tuple")
-            i = m.end()
-            continue
         if ch == ",":
             parts.append(tuple_text[start:i])
             start = i + 1
@@ -297,7 +342,7 @@ def _parse_create_table(statement: str):
     m = _CREATE_RE.search(statement)
     if not m:
         return None
-    table = m.group(1)
+    table = m.group(2)
     # Body runs from the first '(' to its matching ')'.
     depth = 0
     start = m.end() - 1
@@ -323,11 +368,15 @@ def _parse_create_table(statement: str):
     columns: list[tuple[str, str]] = []
     for item in _split_values(body):
         item = item.strip()
-        if not item.startswith("`"):
-            continue  # PRIMARY KEY / KEY / INDEX / CONSTRAINT / FOREIGN KEY
         cm = _COLUMN_DEF_RE.match(item)
-        if cm:
-            columns.append((cm.group(1), cm.group(2).lower()))
+        if not cm:
+            continue
+        name = cm.group(1) or cm.group(2)
+        # Unquoted column names are legal MySQL (D-M31); index/constraint
+        # clauses start with a keyword instead of a column name.
+        if cm.group(1) is None and name.lower() in _COLUMN_DEF_KEYWORDS:
+            continue
+        columns.append((name, cm.group(3).lower()))
     return table, columns
 
 
@@ -360,8 +409,34 @@ _SKIP_LINE = (
     "UNLOCK TABLES",
     "START TRANSACTION",
     "COMMIT",
-    "USE ",
 )
+
+_USE_RE = re.compile(r"USE\s+`?([\w$]+)`?\s*;?$", re.I)
+
+
+def _strip_on_duplicate_key(values_text: str) -> str:
+    """Cut a trailing ``ON DUPLICATE KEY UPDATE ...`` clause (D-M31):
+    the VALUES tuples before it are ordinary rows."""
+    depth = 0
+    i = 0
+    n = len(values_text)
+    while i < n:
+        ch = values_text[i]
+        if ch == "'" or ch == "_" or ch in "NnXxBb":
+            m = _match_literal(values_text, i)
+            if m is not None:
+                i = m.end()
+                continue
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif depth == 0 and values_text[i:i + 2].upper() == "ON" \
+                and re.match(r"ON\s+DUPLICATE\s+KEY\s+UPDATE\b",
+                             values_text[i:], re.I):
+            return values_text[:i]
+        i += 1
+    return values_text
 
 
 class DumpParser:
@@ -383,6 +458,20 @@ class DumpParser:
         # dump). They are skipped, never misaligned, and counted here so
         # the manifest can reconcile source vs exported.
         self.malformed: dict[str, int] = {}
+        # Database named by USE / schema-qualified statements. A dump
+        # spanning two databases would silently merge same-named
+        # tables (D-M31); the second database is a hard error.
+        self.db_name: str | None = None
+
+    def _note_db(self, db: str | None) -> None:
+        if not db:
+            return
+        if self.db_name is None:
+            self.db_name = db
+        elif db != self.db_name:
+            raise DumpError(
+                f"dump spans multiple databases ({self.db_name!r} and "
+                f"{db!r}); re-dump a single database")
 
     def _read_lines(self):
         with open(self.path, "rb") as fh:
@@ -394,17 +483,45 @@ class DumpParser:
                     yield raw.decode("utf-8", errors="replace")
 
     def iter_statements(self):
+        # Incremental scan (D-L4): track string state across lines and
+        # scan each line once, instead of re-joining + re-scanning the
+        # whole buffer per line (O(n^2) on a multi-MB INSERT).
         buf: list[str] = []
+        in_str = False
         for line in self._read_lines():
             stripped = line.strip()
             if not buf and (
                 not stripped or stripped.startswith(_SKIP_LINE)
             ):
                 continue
+            if not buf and stripped.upper().startswith("USE "):
+                m = _USE_RE.match(stripped)
+                if m:
+                    self._note_db(m.group(1))
+                continue
             if stripped.startswith("DROP TABLE"):
                 continue
             buf.append(line)
-            if _statement_complete("".join(buf)):
+            i = 0
+            n = len(line)
+            while i < n:
+                ch = line[i]
+                if in_str:
+                    if ch == "\\":
+                        i += 2
+                        continue
+                    if ch == "'":
+                        if i + 1 < n and line[i + 1] == "'":
+                            i += 2  # doubled-quote escape
+                            continue
+                        in_str = False
+                    i += 1
+                elif ch == "'":
+                    in_str = True
+                    i += 1
+                else:
+                    i += 1
+            if not in_str and stripped.endswith(";"):
                 stmt = "".join(buf).strip()
                 buf = []
                 if stmt.endswith(";"):
@@ -425,6 +542,9 @@ class DumpParser:
                 parsed = _parse_create_table(stmt)
                 if parsed is None:
                     continue
+                cm = _CREATE_RE.search(stmt)
+                if cm is not None:
+                    self._note_db(cm.group(1))
                 table, columns = parsed
                 self.schemas[table] = columns
                 yield ("create", table, columns)
@@ -432,10 +552,14 @@ class DumpParser:
             if upper.startswith("INSERT INTO") or upper.startswith("REPLACE INTO"):
                 m = _INSERT_RE.match(stmt)
                 if not m:
+                    # INSERT ... SELECT / SET forms carry rows this
+                    # parser cannot read; warn loudly (counted in the
+                    # report) instead of silently dropping them.
                     self.report.warn("unparsed_insert_statement")
                     continue
-                table = m.group(1)
-                collist = m.group(2)
+                self._note_db(m.group(1))
+                table = m.group(2)
+                collist = m.group(3)
                 if collist is not None:
                     columns = [
                         c.strip().strip("`").strip('"')
@@ -450,8 +574,9 @@ class DumpParser:
                             "CREATE TABLE statements (do not use --no-create-info)"
                         )
                     columns = [c for c, _ in cols]
+                values_text = _strip_on_duplicate_key(m.group(4))
                 n_rows = 0
-                for raw_tuple in _split_tuples(m.group(3)):
+                for raw_tuple in _split_tuples(values_text):
                     n_rows += 1
                     if wanted is not None and table not in wanted:
                         continue
@@ -466,9 +591,10 @@ class DumpParser:
                     row = {}
                     for col, tok in zip(columns, values):
                         val = parse_mysql_literal(tok)
-                        if isinstance(val, str) and tok.strip() not in ("NULL",) \
-                                and not tok.strip().startswith("'") \
-                                and not tok.strip().startswith("0x"):
+                        tok_s = tok.strip()
+                        if isinstance(val, str) and tok_s.upper() != "NULL" \
+                                and _LIT_RE.fullmatch(tok_s) is None \
+                                and not tok_s.lower().startswith("0x"):
                             self.bare_token_count += 1
                         row[col] = val
                     yield ("rows", table, row)
@@ -518,23 +644,43 @@ PG_LIMITS = {
 }
 
 
+I64_MIN = -(2 ** 63)
+I64_MAX = 2 ** 63 - 1
+
+
+def _check_i64(n: int, field: str) -> int:
+    """PG BIGINT range gate (D-M36): an out-of-range value quarantines
+    the row instead of aborting the whole import transaction."""
+    if n < I64_MIN or n > I64_MAX:
+        raise Quarantine(f"integer_out_of_range_{field}")
+    return n
+
+
 def as_int(value, ctx, row_id, field):
     """Coerce an int-ish MySQL value to int, or None.
 
     Fractional decimals are rounded half-up and warned about (money and
     counters must be integers; a fraction here means corrupt data).
+    Values outside PG BIGINT range raise Quarantine (D-M36).
     """
     if value is None:
         return None
     if isinstance(value, bool):
         return int(value)
     if isinstance(value, int):
-        return value
+        return _check_i64(value, field)
     if isinstance(value, Decimal):
-        if value == value.to_integral_value():
-            return int(value)
-        ctx.report.warn("fractional_integer", row_id)
-        return int(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        if not value.is_finite():
+            raise Quarantine(f"non_finite_{field}")
+        try:
+            if value == value.to_integral_value():
+                return _check_i64(int(value), field)
+            ctx.report.warn("fractional_integer", row_id)
+            return _check_i64(
+                int(value.quantize(Decimal("1"), rounding=ROUND_HALF_UP)),
+                field)
+        except InvalidOperation:
+            raise Quarantine(f"integer_out_of_range_{field}")
     if isinstance(value, bytes):
         value = value.decode("utf-8", errors="replace")
     if isinstance(value, str):
@@ -542,19 +688,37 @@ def as_int(value, ctx, row_id, field):
         if s == "":
             return None
         try:
-            return int(s)
+            return _check_i64(int(s), field)
         except ValueError:
             try:
                 d = Decimal(s)
             except InvalidOperation:
                 ctx.report.warn("non_numeric_integer", row_id)
                 return None
-            if d == d.to_integral_value():
-                return int(d)
-            ctx.report.warn("fractional_integer", row_id)
-            return int(d.quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            if not d.is_finite():
+                raise Quarantine(f"non_finite_{field}")
+            try:
+                if d == d.to_integral_value():
+                    return _check_i64(int(d), field)
+                ctx.report.warn("fractional_integer", row_id)
+                return _check_i64(
+                    int(d.quantize(Decimal("1"), rounding=ROUND_HALF_UP)),
+                    field)
+            except InvalidOperation:
+                raise Quarantine(f"integer_out_of_range_{field}")
     ctx.report.warn("non_numeric_integer", row_id)
     return None
+
+
+def _nonneg(rec: dict, *fields: str) -> dict:
+    """Quarantine a transformed record carrying a negative money /
+    traffic / counter value (D-M36): PG CHECK constraints would
+    otherwise abort the entire import for one bad row."""
+    for field in fields:
+        v = rec.get(field)
+        if isinstance(v, int) and not isinstance(v, bool) and v < 0:
+            raise Quarantine(f"negative_{field}")
+    return rec
 
 
 def as_bool(value):
@@ -679,9 +843,28 @@ def as_decimal(value):
     return None
 
 
+def _clamp_warn(ctx, rid, field, value, lo, hi):
+    """Round-7 D7-P2-3: exporter-side clamp mirrors importer;
+    warn + count instead of silently emitting out-of-range."""
+    if value is None:
+        return None
+    clamped = max(lo, min(hi, value))
+    if clamped != value:
+        ctx.report.warn(f"clamped_{field}", rid)
+        ctx.bump("numeric_values_clamped")
+    return clamped
+
+
 def to_bps(dec_value: Decimal, scale: int) -> int:
     """Decimal rate/percent -> integer basis points, ROUND_HALF_UP."""
-    return int((dec_value * scale).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    if not dec_value.is_finite():
+        raise Quarantine("non_finite_rate")
+    try:
+        return _check_i64(
+            int((dec_value * scale).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP)), "rate_bps")
+    except InvalidOperation:
+        raise Quarantine("integer_out_of_range_rate_bps")
 
 
 def clip_str(value, max_len: int, ctx, row_id, field):
@@ -1014,6 +1197,9 @@ class Ctx:
         self.server_type_code: dict[tuple, int] = {}
         self.coupon_code: dict[str, int] = {}
         self.order_trade_no: dict[str, int] = {}
+        # Clipped trade_nos carried by more than one order (D-M34):
+        # commission logs referencing one are ambiguous.
+        self.order_trade_no_dupes: set = set()
         self.order_callback: dict[tuple, int] = {}
         self.commission_key: dict[tuple, int] = {}
         self.gift_code: dict[str, int] = {}
@@ -1243,8 +1429,12 @@ class Ctx:
         d[key] += n
 
     def _first_wins(self, mapping: dict, key, row_id: int) -> bool:
-        """True if this row is the first with ``key`` (else a duplicate)."""
-        if key in mapping:
+        """Lowest id wins (D-M32): mysqldump does not guarantee PK
+        order, and the importer processes rows in id order, so the
+        dedup winner must be the minimum id, not the first row seen
+        in dump order. True if this row is (now) the winner."""
+        current = mapping.get(key)
+        if current is not None and current <= row_id:
             return False
         mapping[key] = row_id
         return True
@@ -1328,6 +1518,10 @@ def _prepare_admin_override(opts: Opts, ctx: Ctx) -> int | None:
     references immediately; only the bcrypt hash is kept (ctx).
     """
     want_email = ctx.admin_override_email is not None
+    if opts.override_admin_password is not None:
+        print("WARNING: --override-admin-password puts the password in "
+              "argv (visible in ps/history); prefer MIGRATE_ADMIN_PASSWORD env",
+              file=sys.stderr)
     want_pw_plain = (opts.override_admin_password is not None
                      or "MIGRATE_ADMIN_PASSWORD" in os.environ)
     want_pw_hash = (opts.override_admin_password_hash is not None
@@ -1344,7 +1538,8 @@ def _prepare_admin_override(opts: Opts, ctx: Ctx) -> int | None:
     ctx.admin_override_requested = True
     if want_email:
         em = ctx.admin_override_email.strip()
-        if not em or "@" not in em or len(em) > 64:
+        if not em or "@" not in em or len(em) > 64 or \
+                not _email_domain_ascii_ldh_round30(em):
             print("error: --override-admin-email must be a valid email "
                   "<= 64 chars", file=sys.stderr)
             return 2
@@ -1459,13 +1654,22 @@ def pass1_collect(parser: DumpParser, ctx: Ctx) -> None:
         if kind == "users" and rid is not None:
             email = row.get("email")
             if isinstance(email, str) and email.strip():
-                ctx._first_wins(ctx.user_email, email.strip().lower(), rid)
+                # Dedup on the value that will actually be imported:
+                # trimmed, lowercased, truncated to the PG limit --
+                # two emails sharing a 64-char prefix collide AFTER
+                # truncation (D-M33).
+                ctx._first_wins(
+                    ctx.user_email, email.strip().lower()[:64], rid)
             tg = row.get("telegram_id")
-            if isinstance(tg, int):
+            # Round-7 D7-P1-1: telegram_id <= 0 means unbound;
+            # registering it made the second 0-user quarantine as
+            # duplicate_telegram_id.
+            if isinstance(tg, int) and tg > 0:
                 ctx._first_wins(ctx.user_telegram, tg, rid)
             uuid = row.get("uuid")
             if isinstance(uuid, str) and uuid:
-                ctx._first_wins(ctx.user_uuid, uuid, rid)
+                # PG uuid compares by value: case variants collide.
+                ctx._first_wins(ctx.user_uuid, uuid.strip().lower(), rid)
             token = row.get("token")
             if isinstance(token, str) and token:
                 ctx._first_wins(ctx.user_token, token, rid)
@@ -1493,6 +1697,8 @@ def pass1_collect(parser: DumpParser, ctx: Ctx) -> None:
         elif kind == "orders" and rid is not None:
             tn = row.get("trade_no")
             if isinstance(tn, str) and tn:
+                if ctx.order_trade_no.get(tn[:36]) not in (None, rid):
+                    ctx.order_trade_no_dupes.add(tn[:36])
                 ctx._first_wins(ctx.order_trade_no, tn[:36], rid)
             cb = row.get("callback_no")
             pid = row.get("payment_id")
@@ -1502,7 +1708,7 @@ def pass1_collect(parser: DumpParser, ctx: Ctx) -> None:
             tn = row.get("trade_no")
             inv = row.get("invite_user_id")
             if isinstance(tn, str) and isinstance(inv, int):
-                ctx._first_wins(ctx.commission_key, (tn, inv), rid)
+                ctx._first_wins(ctx.commission_key, (tn[:36], inv), rid)
         elif kind == "gift_card_codes" and rid is not None:
             code = row.get("code")
             if isinstance(code, str) and code:
@@ -1518,7 +1724,12 @@ def pass1_collect(parser: DumpParser, ctx: Ctx) -> None:
         elif kind in ("mail_templates", "subscribe_templates") and rid is not None:
             name = row.get("name")
             if isinstance(name, str) and name:
-                ctx._first_wins(ctx.template_name, (kind, name), rid)
+                # Round-4 T6 (D4-M4): dedup on the stored form.
+                # PG name is VARCHAR(64); two names sharing a
+                # 64-char prefix collide at import, so the later
+                # one quarantines here instead of aborting the
+                # whole import there.
+                ctx._first_wins(ctx.template_name, (kind, name[:64]), rid)
         elif kind == "access_tokens" and rid is not None:
             token = row.get("token")
             if isinstance(token, str) and token:
@@ -1576,8 +1787,13 @@ def pass1_collect(parser: DumpParser, ctx: Ctx) -> None:
             ctx.dropped_tables.setdefault(
                 table, {"rows": n, "reason": reason})
     if parser.decode_replacements:
-        ctx.report.warn("utf8_decode_replacement",
-                        example=f"{parser.decode_replacements} lines")
+        # Corrupt bytes would export as U+FFFD replacement characters
+        # in emails/passwords/tokens (D-M31) -- fail loudly instead of
+        # producing a silently corrupted bundle.
+        raise DumpError(
+            f"dump contains {parser.decode_replacements} line(s) that "
+            "are not valid UTF-8; re-dump with --default-character-set="
+            "utf8mb4")
     if parser.bare_token_count:
         ctx.report.warn("bare_token_in_insert",
                         example=f"{parser.bare_token_count} values")
@@ -1865,6 +2081,24 @@ def _timestamps(rec: dict, row: dict, ctx: Ctx, rid) -> None:
 
 # --- settings (bundle.json; handled in pass 2, not via a record fn) --------
 
+def _encode_setting_value(value):
+    """Mirror SettingService::encode_setting_value (D-M37): bool ->
+    "1"/"0" (never Python "True"), integral numbers without a decimal
+    point, strings verbatim, NULL stays None."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, Decimal):
+        return str(int(value)) if value == value.to_integral_value() \
+            else format(value.normalize(), "f")
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else repr(value)
+    return str(value)
+
+
 def transform_settings(row: dict, ctx: Ctx, settings: dict, meta: dict) -> None:
     name = row.get("name")
     if not isinstance(name, str) or not name.strip():
@@ -1872,31 +2106,36 @@ def transform_settings(row: dict, ctx: Ctx, settings: dict, meta: dict) -> None:
         ctx.count("settings", "dropped_other")
         return
     key = name.strip().lower()
+    # Duplicate winner = the batch-5 DB migration rule (D-M37): the
+    # exact-lowercase row if present, else the most recently updated
+    # (id breaks ties) -- NOT first-in-dump. The loser is counted
+    # dropped_other either way.
+    rank = (1 if name.strip() == key else 0,
+            as_unix(row.get("updated_at"), ctx, _row_id(row), "updated_at")
+            or 0,
+            _row_id(row) or 0)
+    ranks = getattr(ctx, "settings_rank", None)
+    if ranks is None:
+        ranks = ctx.settings_rank = {}
     if key in settings:
-        # The real DB has NO unique index on v2_settings.name; a
-        # duplicate name would silently overwrite and break
-        # reconciliation (source counts both rows, exported counts one).
-        # First wins; the duplicate is dropped_other, listed by name.
         ctx.drop_other("settings", key, "duplicate_setting_name", name=key)
         ctx.report.warn("duplicate_setting_name", example=key)
-        return
-    value = row.get("value")
-    if value is None:
-        settings[key] = None
-    elif isinstance(value, bytes):
-        settings[key] = value.decode("utf-8", errors="replace")
-    else:
-        settings[key] = str(value)
+        if rank <= ranks.get(key, (0, 0, 0)):
+            return
+        # This row wins: fall through and overwrite value + meta.
+    ranks[key] = rank
+    settings[key] = _encode_setting_value(row.get("value"))
     group = row.get("group")
     typ = row.get("type")
-    if group is not None or typ is not None:
-        entry = {}
-        if isinstance(group, str) and group != "":
-            entry["group"] = group
-        if isinstance(typ, str) and typ != "":
-            entry["type"] = typ
-        if entry:
-            meta[key] = entry
+    entry = {}
+    if isinstance(group, str) and group != "":
+        entry["group"] = group
+    if isinstance(typ, str) and typ != "":
+        entry["type"] = typ
+    if entry:
+        meta[key] = entry
+    else:
+        meta.pop(key, None)
 
 
 # --- v1 kinds ---------------------------------------------------------------
@@ -2072,16 +2311,37 @@ def transform_server(row: dict, ctx: Ctx) -> dict:
     return rec
 
 
+def _email_domain_ascii_ldh_round30(email: str) -> bool:
+    """Round-30 D30-P2-1 (`round30_exporter_email_isolation`):
+    same ASCII-LDH domain rule verify/importer both-reject
+    (round-29). No stdlib idna conversion (IDNA2003
+    transitional mapping would silently change identity)."""
+    if "@" not in email:
+        return True
+    domain = email.rsplit("@", 1)[1].strip()
+    if not domain or len(domain) > 253:
+        return False
+    for label in domain.split("."):
+        if not (1 <= len(label) <= 63):
+            return False
+        if label.startswith("-") or label.endswith("-"):
+            return False
+        if not all(c.isascii() and (c.isalnum() or c == "-")
+                   for c in label):
+            return False
+    return True
+
+
 def transform_user(row: dict, ctx: Ctx) -> dict:
     rid = _row_id(row)
     email = row.get("email")
     if not isinstance(email, str) or not email.strip():
         raise Quarantine("empty_email")
     email = email.strip()
-    if ctx.user_email.get(email.lower()) not in (None, rid):
+    if ctx.user_email.get(email.lower()[:64]) not in (None, rid):
         raise Quarantine("duplicate_email")
     tg = row.get("telegram_id")
-    if isinstance(tg, int) and ctx.user_telegram.get(tg) not in (None, rid):
+    if isinstance(tg, int) and tg > 0 and ctx.user_telegram.get(tg) not in (None, rid):
         raise Quarantine("duplicate_telegram_id")
     password = row.get("password")
     if not isinstance(password, str) or password == "":
@@ -2108,12 +2368,26 @@ def transform_user(row: dict, ctx: Ctx) -> dict:
                                         ctx.ids["users"], ctx, rid,
                                         "parent_id")
     if "telegram_id" in row:
-        rec["telegram_id"] = as_int(tg, ctx, rid, "telegram_id")
+        tg_val = as_int(tg, ctx, rid, "telegram_id")
+        if tg_val is not None and tg_val <= 0:
+            ctx.bump("telegram_id_nonpositive_nulled")
+            tg_val = None
+        rec["telegram_id"] = tg_val
     limit = PG_LIMITS.get(("users", "email"))
     if limit is not None and len(email) > limit:
         ctx.report.warn("truncated_email", rid)
         ctx.bump("strings_truncated")
         email = email[:limit]
+    # Round-30 D30-P2-1 (`round30_exporter_email_isolation`):
+    # a non-ASCII-LDH domain row quarantines alone (like
+    # empty/duplicate) instead of poisoning the whole
+    # bundle at verify/importer. Primary admin with a
+    # validated override email is exempt (row emits the
+    # override, declaration keeps the old address).
+    if not _email_domain_ascii_ldh_round30(email) and not (
+            rid == ctx.primary_admin_id
+            and ctx.admin_override_email is not None):
+        raise Quarantine("email_domain_not_ascii_ldh")
     rec["email"] = email
     rec["password"] = password
     if "password_algo" in row:
@@ -2148,15 +2422,19 @@ def transform_user(row: dict, ctx: Ctx) -> dict:
         }
     _put_plain_int(rec, "balance", row, ctx, rid, "balance")
     if "discount" in row:
-        rec["discount"] = as_int(row.get("discount"), ctx, rid, "discount")
+        rec["discount"] = _clamp_warn(
+            ctx, rid, "discount",
+            as_int(row.get("discount"), ctx, rid, "discount"), 0, 100)
     if "commission_type" in row:
         v = as_int(row.get("commission_type"), ctx, rid, "commission_type")
         if v is not None and v not in (0, 1, 2):
             ctx.report.warn("unknown_commission_type", rid)
         rec["commission_type"] = v
     if "commission_rate" in row:
-        rec["commission_rate"] = as_int(row.get("commission_rate"), ctx, rid,
-                                        "commission_rate")
+        rec["commission_rate"] = _clamp_warn(
+            ctx, rid, "commission_rate",
+            as_int(row.get("commission_rate"), ctx, rid, "commission_rate"),
+            0, 100)
     if "commission_auto_check" in row:
         rec["commission_auto_check"] = as_bool(row.get("commission_auto_check"))
     _put_plain_int(rec, "commission_balance", row, ctx, rid,
@@ -2186,7 +2464,7 @@ def transform_user(row: dict, ctx: Ctx) -> dict:
     if "uuid" in row:
         u = row.get("uuid")
         if isinstance(u, str) and u:
-            if ctx.user_uuid.get(u) not in (None, rid):
+            if ctx.user_uuid.get(u.strip().lower()) not in (None, rid):
                 new_u = _regen_identity("uuid", u, rid, ctx.user_uuid)
                 ctx.rewrites["user_uuids"].append(
                     {"user_id": rid, "old": u, "new": new_u})
@@ -2268,8 +2546,10 @@ def transform_payment(row: dict, ctx: Ctx) -> dict:
     if "notify_domain" in row:
         rec["notify_domain"] = row.get("notify_domain")
     if "handling_fee_fixed" in row:
-        rec["handling_fee_fixed"] = as_int(row.get("handling_fee_fixed"),
-                                           ctx, rid, "handling_fee_fixed")
+        rec["handling_fee_fixed"] = _clamp_warn(
+            ctx, rid, "handling_fee_fixed",
+            as_int(row.get("handling_fee_fixed"), ctx, rid,
+                   "handling_fee_fixed"), 0, 1 << 62)
     if "handling_fee_percent" in row and row.get("handling_fee_percent") is not None:
         dec = as_decimal(row.get("handling_fee_percent"))
         if dec is None:
@@ -2277,7 +2557,9 @@ def transform_payment(row: dict, ctx: Ctx) -> dict:
         else:
             # Percent 0-100 (DECIMAL(5,2)) -> both forms; *_bps wins.
             rec["handling_fee_percent"] = float(dec)
-            rec["handling_fee_percent_bps"] = to_bps(dec, 100)
+            rec["handling_fee_percent_bps"] = _clamp_warn(
+                ctx, rid, "handling_fee_percent_bps", to_bps(dec, 100),
+                0, 10000)
     if "enable" in row:
         rec["enable"] = as_bool(row.get("enable"))
     if "sort" in row:
@@ -2462,6 +2744,19 @@ def transform_commission_log(row: dict, ctx: Ctx) -> dict:
     user = _fk_required(row.get("user_id"), ctx.ids["users"],
                         ctx, rid, "user_id")
     trade_no = _req_nonempty_str(row, "trade_no")
+    # Clip exactly like orders do (D-M34): an over-long trade_no must
+    # land on the same 36-char value the order was clipped to, not be
+    # clipped again (differently) by the importer.
+    if len(trade_no) > 36:
+        ctx.report.warn("truncated_trade_no", rid)
+        ctx.bump("strings_truncated")
+        trade_no = trade_no[:36]
+    if trade_no in ctx.order_trade_no_dupes:
+        # The referenced order trade_no was duplicated and later
+        # orders were rewritten -dup-<id>; this log cannot be told
+        # apart between them and stays pointing at the first order.
+        # Flag it for the operator instead of silently misattributing.
+        ctx.report.warn("commission_trade_no_ambiguous", rid)
     # Legacy duplicate payouts (same trade_no + inviter twice) are flagged
     # is_legacy_duplicate=TRUE by the importer (m7 ROW_NUMBER rule); the
     # exporter reports them here so the operator sees them before import.
@@ -2722,7 +3017,7 @@ def transform_knowledge(row: dict, ctx: Ctx) -> dict:
 
 def transform_mail_template(row: dict, ctx: Ctx) -> dict:
     rid = _req_id(row, ctx, "mail_templates")
-    name = _req_nonempty_str(row, "name")
+    name = _req_nonempty_str(row, "name")[:64]
     if ctx.template_name.get(("mail_templates", name)) != rid:
         raise Quarantine("duplicate_name")
     rec = {
@@ -2737,7 +3032,7 @@ def transform_mail_template(row: dict, ctx: Ctx) -> dict:
 
 def transform_subscribe_template(row: dict, ctx: Ctx) -> dict:
     rid = _req_id(row, ctx, "subscribe_templates")
-    name = _req_nonempty_str(row, "name")
+    name = _req_nonempty_str(row, "name")[:64]
     if ctx.template_name.get(("subscribe_templates", name)) != rid:
         raise Quarantine("duplicate_name")
     rec = {"id": rid, "name": name}
@@ -2953,6 +3248,78 @@ def transform_machine_load(row: dict, ctx: Ctx) -> dict:
     return rec
 
 
+# Round-4 T3 (D4-M1/L10): audit payload scrub, mirroring the panel's
+# sanitize_audit_payload / sanitize_audit_uri (crates/core admin).
+# Old audit rows carry pre-scrub request bodies (key_content,
+# passwords, tokens) and uris with the real secure_path; exporting
+# them verbatim put the secrets into the bundle and the importer
+# wrote them back into the cleaned table. Both sides now scrub.
+_AUDIT_SENSITIVE_EXACT = {
+    "key", "code", "secure_path", "frontend_admin_path",
+    "key_content", "cert_content", "dns_env", "psk", "auth",
+    # Round-5 U1: VLESS encryption server private key (exact only;
+    # paired client `encryption` public key stays).
+    "decryption", "passwd", "pwd", "dsn", "passphrase", "salt",
+    "database_url", "signing_key",
+}
+_AUDIT_SENSITIVE_SUFFIX = ("_key", "_code", "_psk", "_auth")
+_AUDIT_SENSITIVE_SUBSTR = (
+    "password", "token", "secret", "api_key", "authorization",
+    "cookie", "private", "credential", "otp", "totp", "recovery",
+    "signature",
+)
+
+
+def _audit_key_sensitive(key: str) -> bool:
+    lower = key.lower()
+    return (
+        lower in _AUDIT_SENSITIVE_EXACT
+        or lower.startswith("auth_")
+        or lower.endswith(_AUDIT_SENSITIVE_SUFFIX)
+        or any(s in lower for s in _AUDIT_SENSITIVE_SUBSTR)
+    )
+
+
+def sanitize_audit_payload(value):
+    if isinstance(value, dict):
+        return {
+            k: sanitize_audit_payload(v)
+            for k, v in value.items()
+            if not _audit_key_sensitive(str(k))
+            and not (isinstance(v, str) and ("PRIVATE KEY-----" in v or "PRIVATE KEY BLOCK" in v))
+        }
+    if isinstance(value, list):
+        return [
+            sanitize_audit_payload(item)
+            for item in value
+            if not (isinstance(item, str) and ("PRIVATE KEY-----" in item or "PRIVATE KEY BLOCK" in item))
+        ]
+    if isinstance(value, str) and ("PRIVATE KEY-----" in value or "PRIVATE KEY BLOCK" in value):
+        return None
+    return value
+
+
+def sanitize_audit_uri(uri: str) -> str:
+    path = uri.split("?")[0].split("#")[0].strip()
+    segments = path.split("/")
+    for i, seg in enumerate(segments):
+        if seg == "api" and i + 2 < len(segments) \
+                and segments[i + 1] in ("v1", "v2") \
+                and segments[i + 2] not in ("", "{secure_path}"):
+            segments[i + 2] = "{secure_path}"
+            break
+    out = []
+    for seg in segments:
+        if len(seg) >= 24 and all(
+                c.isalnum() or c in "-_." for c in seg) \
+                and any(c.isdigit() for c in seg) \
+                and any(c.isalpha() for c in seg):
+            out.append("***")
+        else:
+            out.append(seg)
+    return "/".join(out)
+
+
 def transform_admin_audit_log(row: dict, ctx: Ctx) -> dict:
     rid = _req_id(row, ctx, "admin_audit_logs")
     admin_id = as_int(row.get("admin_id"), ctx, rid, "admin_id")
@@ -2968,13 +3335,26 @@ def transform_admin_audit_log(row: dict, ctx: Ctx) -> dict:
         "method": _req_str(row, "method"),
         "uri": _req_str(row, "uri"),
     }
+    # Round-4 T3: scrub uri + request_data at export time too, so
+    # the bundle itself never carries the secrets (importer scrubs
+    # again for bundles exported by older versions).
+    sanitized_uri = sanitize_audit_uri(rec["uri"])
+    if sanitized_uri != rec["uri"]:
+        ctx.report.warn("audit_uri_sanitized", rid)
+        ctx.bump("audit_logs_sanitized")
+        rec["uri"] = sanitized_uri
     if "uri" in rec and len(rec["uri"]) > 512:
         ctx.report.warn("truncated_uri", rid)
         ctx.bump("strings_truncated")
         rec["uri"] = rec["uri"][:512]
     if "request_data" in row:
-        rec["request_data"] = json_free(row.get("request_data"), ctx, rid,
-                                        "request_data")
+        raw = json_free(row.get("request_data"), ctx, rid,
+                        "request_data")
+        scrubbed = sanitize_audit_payload(raw)
+        if scrubbed != raw:
+            ctx.report.warn("audit_request_data_sanitized", rid)
+            ctx.bump("audit_logs_sanitized")
+        rec["request_data"] = scrubbed
     if "ip" in row:
         rec["ip"] = row.get("ip")
     _timestamps(rec, row, ctx, rid)
@@ -3008,6 +3388,12 @@ def transform_subscribe_abuse(row: dict, ctx: Ctx) -> dict:
 def transform_access_token(row: dict, ctx: Ctx) -> dict:
     rid = _req_id(row, ctx, "access_tokens")
     ttype = row.get("tokenable_type")
+    if ttype is None:
+        # Round-4 T6 (D4-M6): unknown type is not a user session.
+        # Exporting it without the field let the importer default
+        # it to User + ["*"]; drop it here, counted and listed.
+        ctx.drop_other("access_tokens", rid, "missing_tokenable_type")
+        raise _DropRow
     if ttype is not None:
         # mysqldump strips the backslashes from `App\Models\User` (the
         # dump prints `AppModelsUser`); both spellings are the same user
@@ -3029,19 +3415,30 @@ def transform_access_token(row: dict, ctx: Ctx) -> dict:
         "name": _req_str(row, "name"),
         "token": token,
     }
-    if "tokenable_type" in row and row.get("tokenable_type") is not None:
-        # Canonical spelling; the source may carry the backslash-less
-        # form (see above).
-        rec["tokenable_type"] = "App\\Models\\User"
+    # Canonical spelling; the source may carry the backslash-less
+    # form (see above). Always written explicitly now.
+    rec["tokenable_type"] = "App\\Models\\User"
+    if "abilities" not in row:
+        # No abilities column in the source: Sanctum semantics are
+        # full access, but say so explicitly and count it instead
+        # of omitting the field for the importer to default.
+        ctx.report.warn("abilities_column_missing_defaulted", rid)
+        ctx.bump("sessions_abilities_defaulted")
+        rec["abilities"] = ["*"]
     if "abilities" in row:
         parsed = parse_json_cell(row.get("abilities"))
-        if isinstance(parsed, list):
+        if isinstance(parsed, list) and all(
+                isinstance(a, str) for a in parsed):
             rec["abilities"] = parsed
-        else:
-            # Non-array input falls back to ["*"] (Sanctum's default).
-            if row.get("abilities") is not None:
-                ctx.report.warn("bad_abilities", rid)
+        elif row.get("abilities") is None:
+            # SQL NULL: Sanctum's default full-access session token.
             rec["abilities"] = ["*"]
+        else:
+            # Damaged abilities must never UPGRADE to full access
+            # (D-M35): export empty abilities (the runtime requires
+            # ["*"], so the token is inert) and warn.
+            ctx.report.warn("bad_abilities", rid)
+            rec["abilities"] = []
     if "last_used_at" in row:
         rec["last_used_at"] = as_unix(row.get("last_used_at"), ctx, rid,
                                       "last_used_at")
@@ -3091,6 +3488,84 @@ TRANSFORMS = {
     "subscribe_abuse": transform_subscribe_abuse,
     "access_tokens": transform_access_token,
 }
+
+# Money / traffic / counter fields that must never be negative in the
+# bundle (D-M36): PG CHECK constraints reject them, and one such row
+# would abort the whole import transaction instead of quarantining.
+NONNEG_FIELDS = {
+    "plans": ("transfer_enable", "month_price", "quarter_price",
+              "half_year_price", "year_price", "two_year_price",
+              "three_year_price", "onetime_price", "reset_price",
+              "capacity_limit"),
+    "servers": ("transfer_enable", "u", "d"),
+    "users": ("balance", "commission_balance", "u", "d",
+              "transfer_enable", "discount", "commission_rate",
+              "online_count", "reset_count"),
+    "payments": ("handling_fee_fixed", "handling_fee_percent_bps"),
+    "coupons": ("value", "limit_use", "limit_use_with_user"),
+    "orders": ("total_amount", "handling_amount", "discount_amount",
+               "surplus_amount", "surplus_credit", "refund_amount",
+               "balance_amount", "commission_balance",
+               "actual_commission_balance"),
+    "commission_logs": ("order_amount", "get_amount"),
+    "gift_card_codes": ("usage_count", "max_usage"),
+    "invite_codes": ("pv",),
+    "stats": ("order_count", "order_total", "commission_count",
+              "commission_total", "paid_count", "paid_total",
+              "register_count", "invite_count", "transfer_used_total"),
+    "stat_users": ("u", "d"),
+    "stat_servers": ("u", "d"),
+    "traffic_reset_logs": ("old_upload", "old_download", "old_total",
+                           "new_upload", "new_download", "new_total"),
+    "machine_load_history": ("mem_total", "mem_used", "disk_total",
+                             "disk_used"),
+}
+
+
+_NULLABLE_REQUIRED_ROUND25 = {
+    "server_groups": ("created_at", "updated_at"),
+    "plans": ("speed_limit", "device_limit", "content",
+              "month_price", "quarter_price",
+              "half_year_price", "year_price",
+              "two_year_price", "three_year_price",
+              "onetime_price", "reset_price"),
+    "servers": ("parent_id", "rate", "rate_bps", "sort",
+                "created_at"),
+    "users": ("password_algo", "password_salt", "uuid",
+              "token", "group_id", "plan_id", "expired_at",
+              "created_at"),
+}
+
+
+def transform_record(kind: str, row: dict, ctx: Ctx) -> dict:
+    """Transform one row + the cross-cutting value gates (negative
+    money/traffic, plan price map). Used by pass 2 AND the quarantine
+    cascade pre-pass so both agree on which rows quarantine."""
+    rec = TRANSFORMS[kind](row, ctx)
+    # Round-25 (`round25_verify_importer_parity`): importer
+    # Option<T> fields without #[serde(default)] are
+    # required KEYS; a sparse source table (column absent)
+    # used to emit rows missing them and the import
+    # aborted. Fill null so exporter output is always
+    # importer-shaped (verify enforces the same table).
+    for _f in _NULLABLE_REQUIRED_ROUND25.get(kind, ()):
+        rec.setdefault(_f, None)
+    _nonneg(rec, *NONNEG_FIELDS.get(kind, ()))
+    # Round-6 V3 (D6-M2): percent fields clamp to 100 (importer
+    # does the same); handling fee bps cap at 10000 (100%).
+    if kind == "users":
+        for f in ("discount", "commission_rate"):
+            if isinstance(rec.get(f), int) and rec[f] > 100:
+                rec[f] = 100
+    if kind == "payments" and isinstance(rec.get("handling_fee_percent_bps"), int) \
+            and rec["handling_fee_percent_bps"] > 10000:
+        rec["handling_fee_percent_bps"] = 10000
+    prices = rec.get("prices")
+    if isinstance(prices, dict):
+        for period, cents in prices.items():
+            if isinstance(cents, int) and cents < 0:
+                raise Quarantine(f"negative_price_{period}")
+    return rec
 
 # Retention is applied on these timestamp fields (None = no retention).
 # The value is the key into `Ctx.cutoffs` — exact epochs computed once
@@ -3153,7 +3628,13 @@ class ChunkedJsonlWriter:
         self.seq += 1
         self.current = {"path": name, "kind": self.kind, "rows": 0,
                         "sha256": "", "min_id": None, "max_id": None}
-        self.fh = open(self.out_dir / name, "wb")
+        # L42: 0600 from creation, not chmod-after-close. O_EXCL +
+        # O_NOFOLLOW (D-M39/B-L9): never truncate through a pre-planted
+        # symlink or overwrite an existing chunk.
+        _fd = os.open(self.out_dir / name,
+                      os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                      | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        self.fh = os.fdopen(_fd, "wb")
         self.hasher = hashlib.sha256()
         self.rows_in_chunk = 0
 
@@ -3262,6 +3743,79 @@ class BundleWriter:
 # Pass 2: transform + write
 # ---------------------------------------------------------------------------
 
+# Kinds other rows reference by id (the ctx.ids sets). A quarantined
+# parent must leave the id set BEFORE any child is transformed, or the
+# child passes its FK check and aborts the whole import (D-H4).
+PARENT_KINDS = (
+    "server_groups", "server_routes", "server_machines", "plans",
+    "servers", "users", "payments", "coupons", "tickets",
+    "gift_card_templates", "gift_card_codes",
+)
+
+
+def quarantine_cascade_pass(opts: Opts, ctx: Ctx,
+                            resume_max_id: dict[str, int]) -> None:
+    """Precompute which parent rows quarantine, to a fixpoint.
+
+    Pass 2 runs in dump order (children often precede parents), so
+    removing a quarantined parent from ``ctx.ids`` during pass 2 is
+    too late for already-written children. This dry-run pass
+    transforms parent rows only, repeatedly: quarantining a plan can
+    orphan a user plan_id (nulled), quarantining a user quarantines
+    their tickets, which quarantines ticket messages, and so on.
+    Transform side effects (dedup rewrites, warnings, counters) are
+    snapshot/restored around every round; only the pruned id sets
+    survive into pass 2, where the real transform re-runs and the
+    quarantine rows are written with their reasons.
+    """
+    quarantined: dict[str, set] = {k: set() for k in PARENT_KINDS}
+    snapshot = copy.deepcopy({
+        k: v for k, v in ctx.__dict__.items()
+        if k not in ("opts", "report", "tz", "ids")})
+    report_snapshot = copy.deepcopy(ctx.report.__dict__)
+    for _round in range(16):
+        # Restore side-effect state; keep the pruned id sets.
+        pruned_ids = ctx.ids
+        ctx.__dict__.update(copy.deepcopy(snapshot))
+        ctx.ids = pruned_ids
+        ctx.report.__dict__.clear()
+        ctx.report.__dict__.update(copy.deepcopy(report_snapshot))
+        changed = False
+        parser = DumpParser(opts.dump, ctx.report)
+        for event in parser.iter_events(WANTED_TABLES):
+            if event[0] == "create":
+                continue
+            _, table, row = event
+            kind = TABLE_TO_KIND.get(table)
+            if kind not in quarantined:
+                continue
+            rid = _row_id(row)
+            if rid is None or rid in quarantined[kind]:
+                continue
+            if rid <= resume_max_id.get(kind, 0):
+                continue  # already exported in the resumed bundle
+            ctx.current_table = table
+            try:
+                transform_record(kind, row, ctx)
+            except (Quarantine, _DropRowSignal):
+                quarantined[kind].add(rid)
+                ctx.ids.get(kind, set()).discard(rid)
+                changed = True
+        if not changed:
+            break
+    # Final restore: pass 2 starts from the post-pass-1 state, with
+    # only ctx.ids pruned by the cascade.
+    pruned_ids = ctx.ids
+    ctx.__dict__.update(copy.deepcopy(snapshot))
+    ctx.ids = pruned_ids
+    ctx.report.__dict__.clear()
+    ctx.report.__dict__.update(copy.deepcopy(report_snapshot))
+    ctx.quarantined_parent_ids = quarantined
+    total = sum(len(v) for v in quarantined.values())
+    if total:
+        ctx.bump("quarantined_parents_cascaded", total)
+
+
 def pass2_export(opts: Opts, ctx: Ctx, writer: BundleWriter,
                  resume_max_id: dict[str, int]) -> None:
     settings: dict = {}
@@ -3308,12 +3862,15 @@ def pass2_export(opts: Opts, ctx: Ctx, writer: BundleWriter,
                         raw_ts, cutoff):
                     ctx.count(kind, "dropped_retention")
                     continue
-        transform = TRANSFORMS[kind]
         try:
-            rec = transform(row, ctx)
+            rec = transform_record(kind, row, ctx)
         except _DropRowSignal:
+            if rid is not None:
+                ctx.ids.get(kind, set()).discard(rid)
             continue  # counted as dropped_other inside the transform
         except Quarantine as q:
+            if rid is not None:
+                ctx.ids.get(kind, set()).discard(rid)
             # A row quarantined in the old bundle (same raw row) is not
             # quarantined twice; it counts as resumed.
             qfp = hashlib.sha256(_dump_line(row)).hexdigest()
@@ -3509,12 +4066,15 @@ def build_manifest(opts: Opts, ctx: Ctx, writer: BundleWriter,
     # importer/verifier prove bundle.json itself untampered — it is not
     # listed in `files[]` (small-table kinds live inside it), so its
     # hash is recorded here instead.
-    bundle_json_sha256 = _sha256_file(opts.out / "bundle.json")
+    bundle_json_sha256 = _sha256_file(writer.out_dir / "bundle.json")
     if ctx.admin_override is not None:
         # Other admin users (emails only) — unchanged by the override.
+        # Round-30 D30-P2-4: declaration lists only admins
+        # whose rows actually emit (non-LDH rows quarantine).
         ctx.admin_override["other_admin_emails"] = [
             em for (uid, em) in ctx.admin_users
-            if uid != ctx.admin_override["user_id"]]
+            if uid != ctx.admin_override["user_id"]
+            and _email_domain_ascii_ldh_round30(em.strip())]
     manifest = {
         "bundle_format_version": BUNDLE_FORMAT_VERSION,
         "tool": "export_mysql.py",
@@ -3848,19 +4408,60 @@ def _unlisted_bundle_entries(bundle_dir: Path,
     return sorted(unlisted)
 
 
+def _write_private_file(path: Path, text: str) -> None:
+    """Write a bundle sidecar atomically at mode 0600 (D-M39/A10):
+    temp file in the same directory + os.replace, so a pre-planted
+    symlink at ``path`` is replaced, never followed, and a crash
+    cannot leave a half-written manifest."""
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}-", suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _write_bundle_archive(out: Path, manifest: dict,
                           archive_path: Path) -> None:
     """BS-L1 root fix: tar an allowlist — manifest-listed files plus
     the sidecars — never the whole directory, so a stray file in the
     bundle dir cannot ride into the upload artifact even if it was
     planted after validation. Bare relative arcnames (no directory
-    prefix for root files), matching the cutover runbook."""
-    with tarfile.open(archive_path, "w:gz") as tar:
-        for name in sorted(_bundle_allowed_paths(manifest)):
-            item = out / name
-            if item.is_file() or item.is_symlink():
-                tar.add(item, arcname=name, recursive=False)
-    os.chmod(archive_path, 0o600)
+    prefix for root files), matching the cutover runbook.
+    Symlinked entries are refused (D-M40): tar.add would otherwise
+    pack the link target's content from outside the bundle. The
+    archive itself is written to a temp file + os.replace so a
+    symlinked archive path is never followed."""
+    for name in sorted(_bundle_allowed_paths(manifest)):
+        item = out / name
+        if item.is_symlink():
+            raise DumpError(
+                f"refusing to archive symlinked bundle entry: {name}")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=archive_path.parent, prefix=".bundle-archive-",
+        suffix=".tmp")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as raw:
+            with tarfile.open(fileobj=raw, mode="w:gz") as tar:
+                for name in sorted(_bundle_allowed_paths(manifest)):
+                    item = out / name
+                    if item.is_file():
+                        tar.add(item, arcname=name, recursive=False)
+        os.replace(tmp_name, archive_path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def validate_bundle(bundle_dir: Path) -> tuple[bool, list[str]]:
@@ -3872,6 +4473,17 @@ def validate_bundle(bundle_dir: Path) -> tuple[bool, list[str]]:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (ValueError, OSError) as exc:
         return False, [f"manifest.json is not valid JSON: {exc}"]
+    if not isinstance(manifest, dict):
+        return False, ["manifest.json is not a JSON object"]
+    if manifest_path.is_symlink():
+        errors.append("manifest.json is a symlink")
+    for section in ("kinds", "quarantine"):
+        if section in manifest and not isinstance(manifest[section], dict):
+            errors.append(f"manifest {section} is not a JSON object")
+            manifest[section] = {}
+    if "files" in manifest and not isinstance(manifest["files"], list):
+        errors.append("manifest files is not a JSON array")
+        manifest["files"] = []
     if manifest.get("bundle_format_version") != BUNDLE_FORMAT_VERSION:
         errors.append(
             f"bundle_format_version is "
@@ -3882,10 +4494,15 @@ def validate_bundle(bundle_dir: Path) -> tuple[bool, list[str]]:
     if not bundle_path.is_file():
         errors.append("bundle.json is missing")
     else:
+        if bundle_path.is_symlink():
+            errors.append("bundle.json is a symlink")
         try:
             bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
         except ValueError as exc:
             errors.append(f"bundle.json is not valid JSON: {exc}")
+            bundle = {}
+        if not isinstance(bundle, dict):
+            errors.append("bundle.json is not a JSON object")
             bundle = {}
         for kind in BUNDLE_JSON_KINDS:
             if kind in bundle:
@@ -3893,6 +4510,8 @@ def validate_bundle(bundle_dir: Path) -> tuple[bool, list[str]]:
                     else len(bundle[kind]) if isinstance(bundle[kind], dict) \
                     else -1
                 entry = manifest.get("kinds", {}).get(kind, {})
+                if not isinstance(entry, dict):
+                    entry = {}
                 if entry.get("rows_in_bundle_json") != n:
                     errors.append(
                         f"bundle.json kind {kind}: {n} rows, manifest says "
@@ -3911,6 +4530,7 @@ def validate_bundle(bundle_dir: Path) -> tuple[bool, list[str]]:
             errors.append("sha256 mismatch: bundle.json")
     # chunk files
     seen_rows: dict[str, int] = {}
+    seen_paths: set[str] = set()
     for f in manifest.get("files", []):
         norm = _normalize_bundle_rel_path(f.get("path")) \
             if isinstance(f, dict) else None
@@ -3920,7 +4540,16 @@ def validate_bundle(bundle_dir: Path) -> tuple[bool, list[str]]:
                 f"{f.get('path')!r}" if isinstance(f, dict)
                 else f"malformed files[] entry: {f!r}")
             continue
+        if norm in seen_paths:
+            # Duplicate entries double-count rows and can mask a
+            # missing chunk (D-M40).
+            errors.append(f"duplicate files[] entry: {norm}")
+            continue
+        seen_paths.add(norm)
         path = bundle_dir / norm
+        if path.is_symlink():
+            errors.append(f"listed file is a symlink: {norm}")
+            continue
         if not path.is_file():
             errors.append(f"missing file: {f['path']}")
             continue
@@ -3933,6 +4562,8 @@ def validate_bundle(bundle_dir: Path) -> tuple[bool, list[str]]:
             max_id = None
             with open(path, "rb") as fh:
                 for lineno, raw in enumerate(fh, 1):
+                    if not raw.strip():
+                        continue  # blank lines: importer skips them too
                     try:
                         line = raw.decode("utf-8", errors="strict")
                     except UnicodeDecodeError:
@@ -3968,6 +4599,9 @@ def validate_bundle(bundle_dir: Path) -> tuple[bool, list[str]]:
                 seen_rows[kind] = seen_rows.get(kind, 0) + n
     for kind, entry in manifest.get("kinds", {}).items():
         if kind in BUNDLE_JSON_KINDS or kind == "settings":
+            continue
+        if not isinstance(entry, dict):
+            errors.append(f"kind {kind}: manifest entry is not an object")
             continue
         if entry.get("exported") != seen_rows.get(kind, 0):
             errors.append(
@@ -4243,6 +4877,8 @@ def cmd_export(args) -> int:
     old_manifest = None
     resume_max_id: dict[str, int] = {}
     resume_files: dict[str, list[dict]] = {}
+    resume_exported_fp: dict = {}
+    resume_quarantined_fp: dict = {}
     if opts.resume_dir is not None:
         if not opts.resume_dir.is_dir():
             print(f"error: --resume directory not found: {opts.resume_dir}",
@@ -4250,20 +4886,35 @@ def cmd_export(args) -> int:
             return 2
         # Resume works in place: the bundle directory IS the resume dir,
         # so old chunk files stay put and the manifest stays accurate.
-        if opts.out != opts.resume_dir:
+        # Compare canonical paths: ./bundle and bundle are the same
+        # directory (D-M38).
+        if opts.out.resolve() != opts.resume_dir.resolve():
             print("error: --resume works in place: pass the same directory "
                   "as --out and --resume (or omit --out)",
                   file=sys.stderr)
             return 2
-        old_manifest, resume_max_id, resume_files, resume_exported_fp, \
-            resume_quarantined_fp = _load_resume(opts.resume_dir)
-    else:
-        resume_exported_fp = {}
-        resume_quarantined_fp = {}
-    opts.out.mkdir(parents=True, exist_ok=True)
-    os.chmod(opts.out, 0o700)
+    # Fresh export builds in a sibling temp directory and swaps it
+    # into place only after the self-check passes (D-M39): stale
+    # chunks from a previous bundle can never mix with the new
+    # manifest, a crash leaves the old bundle intact, and a symlinked
+    # --out is replaced as a link, never followed. Resume is
+    # in-place by design.
+    work_dir = opts.out
+    if opts.resume_dir is None:
+        opts.out.parent.mkdir(parents=True, exist_ok=True)
+        work_dir = Path(tempfile.mkdtemp(
+            dir=opts.out.parent,
+            prefix=f".{opts.out.name}.export-", suffix=".tmp"))
+        os.chmod(work_dir, 0o700)
     report = Report()
     ctx = Ctx(opts, report)
+    # Pass 1 FIRST (D-M38): _load_resume deletes/rewrites files in the
+    # old bundle, so it must not run until the new dump has parsed
+    # cleanly -- a bad dump must not damage the previous bundle.
+    pass1_collect(DumpParser(opts.dump, report), ctx)
+    if opts.resume_dir is not None:
+        old_manifest, resume_max_id, resume_files, resume_exported_fp, \
+            resume_quarantined_fp = _load_resume(opts.resume_dir)
     # R-L29: resume is id-based, NOT an update mechanism — a row whose
     # values changed in the new dump keeps its OLD values and a row
     # deleted from the new dump stays in the bundle. That is only safe
@@ -4286,8 +4937,6 @@ def cmd_export(args) -> int:
                 file=sys.stderr)
     ctx.resume_exported_fp = resume_exported_fp
     ctx.resume_quarantined_fp = resume_quarantined_fp
-    # Pass 1: id sets, dedup maps, counts, drift notes.
-    pass1_collect(DumpParser(opts.dump, report), ctx)
     # stat_users retention needs the dump's latest record_at (pass 1),
     # so the 7-day window is finalized here, before pass 2 filters.
     ctx.finalize_stat_users_cutoff()
@@ -4296,16 +4945,18 @@ def cmd_export(args) -> int:
     abort = _prepare_admin_override(opts, ctx)
     if abort is not None:
         return abort
+    # Quarantine cascade (D-H4): prune quarantined parents from the
+    # id sets before any child row is transformed/written.
+    quarantine_cascade_pass(opts, ctx, resume_max_id)
     # Pass 2: transform + write.
-    writer = BundleWriter(opts.out, opts.chunk_rows, resume_files)
+    writer = BundleWriter(work_dir, opts.chunk_rows, resume_files)
     pass2_export(opts, ctx, writer, resume_max_id)
     writer.close()
     # bundle.json (small reference tables).
-    bundle_path = opts.out / "bundle.json"
-    bundle_path.write_text(
+    _write_private_file(
+        work_dir / "bundle.json",
         json.dumps(writer.bundle_json, ensure_ascii=False, indent=2,
-                   sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(bundle_path, 0o600)
+                   sort_keys=True) + "\n")
     # Settings counts (bundle.json kinds are counted in pass 2 only via
     # the writer; settings are tallied here).
     ctx.counts.setdefault("settings", {"source": 0, "exported": 0,
@@ -4327,21 +4978,48 @@ def cmd_export(args) -> int:
         d["exported"] = n
     manifest = build_manifest(opts, ctx, writer, dump_sha256, dump_bytes,
                               old_manifest, resume_max_id)
-    manifest_path = opts.out / "manifest.json"
-    manifest_path.write_text(
+    _write_private_file(
+        work_dir / "manifest.json",
         json.dumps(manifest, ensure_ascii=False, indent=2,
-                   sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(manifest_path, 0o600)
+                   sort_keys=True) + "\n")
     report_doc = build_report(opts, ctx, writer, manifest)
-    report_path = opts.out / "report.json"
-    report_path.write_text(
+    _write_private_file(
+        work_dir / "report.json",
         json.dumps(report_doc, ensure_ascii=False, indent=2,
-                   sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(report_path, 0o600)
-    # Self-check.
-    ok, errors = validate_bundle(opts.out)
+                   sort_keys=True) + "\n")
+    # Self-check BEFORE archiving (D-M39): a bundle that fails its
+    # own validation must not produce an upload artifact.
+    ok, errors = validate_bundle(work_dir)
+    if ok and work_dir != opts.out:
+        # Atomic swap: move any previous bundle aside, move the new
+        # one in, then delete the old. On failure the old bundle is
+        # restored.
+        trash = None
+        try:
+            if opts.out.is_symlink() or opts.out.exists():
+                trash = Path(tempfile.mkdtemp(
+                    dir=opts.out.parent,
+                    prefix=f".{opts.out.name}.old-", suffix=".tmp"))
+                trash.rmdir()
+                os.replace(opts.out, trash)
+            os.replace(work_dir, opts.out)
+        except BaseException:
+            if trash is not None and trash.exists() \
+                    and not opts.out.exists():
+                os.replace(trash, opts.out)
+            raise
+        if trash is not None:
+            import shutil
+            if trash.is_dir() and not trash.is_symlink():
+                shutil.rmtree(trash, ignore_errors=True)
+            elif trash.exists() or trash.is_symlink():
+                trash.unlink(missing_ok=True)
+    elif not ok and work_dir != opts.out:
+        print(f"failed export kept for inspection at: {work_dir} "
+              f"(previous bundle at {opts.out} untouched)",
+              file=sys.stderr)
     archive_path = None
-    if opts.archive:
+    if opts.archive and ok:
         archive_path = Path(str(opts.out) + ".tar.gz")
         # Allowlist only (manifest-listed files + sidecars): a stray
         # file in the bundle dir never reaches the upload artifact.
@@ -4349,10 +5027,9 @@ def cmd_export(args) -> int:
         # .sha256 sidecar in `sha256sum -c` format, so the operator can
         # verify the upload on the panel host before extracting.
         sidecar = Path(str(archive_path) + ".sha256")
-        sidecar.write_text(
-            f"{_sha256_file(archive_path)}  {archive_path.name}\n",
-            encoding="utf-8")
-        os.chmod(sidecar, 0o600)
+        _write_private_file(
+            sidecar,
+            f"{_sha256_file(archive_path)}  {archive_path.name}\n")
     total_exported = sum(
         e.get("exported", 0) for e in manifest["kinds"].values())
     print(f"export done: {total_exported} records exported, "
@@ -4480,6 +5157,13 @@ def main(argv=None) -> int:
     if args.chunk_rows < 1:
         print("error: --chunk-rows must be >= 1", file=sys.stderr)
         return 2
+    for flag in ("mail_log_days", "stat_days", "audit_log_days",
+                 "load_history_days"):
+        value = getattr(args, flag)
+        if value is not None and value < 0:
+            print(f"error: --{flag.replace('_', '-')} must be >= 0 "
+                  "(0 = keep all)", file=sys.stderr)
+            return 2
     try:
         return cmd_export(args)
     except DumpError as exc:

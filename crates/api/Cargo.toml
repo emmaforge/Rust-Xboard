@@ -3,6 +3,7 @@ name = "xboard-api"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 # WS5-C unblock (2026-12-07): `crates/api/src/bin/update_apply.rs` is a
 # *module* of `xboard-cli` (`mod update_apply;` in xboard-cli.rs), not a

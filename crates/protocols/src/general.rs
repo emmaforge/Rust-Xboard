@@ -3,11 +3,11 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    b64_std, b64_url_nopad, build_query_rfc1738, ech_config_list_param, extract_alpn, quic_alpn,
+    b64_std, b64_url_nopad, build_query_rfc1738, ech_config_list_param, extract_alpn,
     extract_finalmask_json, extract_reality_mldsa65_verify, extract_reality_spider_x,
     extract_vless_encryption, extract_xhttp_extra, extract_xhttp_host, first_str,
-    get_reality_fingerprint, get_tls_fingerprint, json_bool, json_i64, json_str, raw_urlencode,
-    string_vec, subscription_userinfo_value, wrap_ipv6,
+    get_reality_fingerprint, get_tls_fingerprint, json_bool, json_i64, json_str, quic_alpn,
+    raw_urlencode, sanitize_xhttp_extra, string_vec, subscription_userinfo_value, wrap_ipv6,
 };
 use crate::{
     ClientProtocolFlag, NodeConfig, ProtocolError, RenderedSubscription, UserSubscriptionInfo,
@@ -167,7 +167,7 @@ fn build_vmess(uuid: &str, node: &NodeConfig) -> String {
             let mode = json_str(s, "/network_settings/mode").unwrap_or("auto");
             cfg.insert("mode".to_string(), json!(mode));
             if let Some(extra) = extract_xhttp_extra(s)
-                && let Ok(extra_str) = serde_json::to_string(extra)
+                && let Ok(extra_str) = serde_json::to_string(&sanitize_xhttp_extra(extra))
             {
                 cfg.insert("extra".to_string(), json!(extra_str));
             }
@@ -306,7 +306,7 @@ pub(crate) fn build_vless(uuid: &str, node: &NodeConfig) -> String {
                 .unwrap_or("auto")
                 .to_string();
             if let Some(extra) = extract_xhttp_extra(s)
-                && let Ok(extra_str) = serde_json::to_string(extra)
+                && let Ok(extra_str) = serde_json::to_string(&sanitize_xhttp_extra(extra))
             {
                 net_pairs.push(("extra", extra_str));
             }
@@ -441,7 +441,7 @@ fn build_trojan(password: &str, node: &NodeConfig) -> String {
             let mode = json_str(s, "/network_settings/mode").unwrap_or("auto");
             q.push(("mode", mode.to_string()));
             if let Some(extra) = extract_xhttp_extra(s)
-                && let Ok(extra_str) = serde_json::to_string(extra)
+                && let Ok(extra_str) = serde_json::to_string(&sanitize_xhttp_extra(extra))
             {
                 q.push(("extra", extra_str));
             }
@@ -588,7 +588,7 @@ fn build_anytls(password: &str, node: &NodeConfig) -> String {
 
 fn build_socks(password: &str, node: &NodeConfig) -> String {
     let name = raw_urlencode(&node.name);
-    let credentials = b64_std(format!("{password}:{password}").as_bytes());
+    let credentials = raw_urlencode(&b64_std(format!("{password}:{password}").as_bytes()));
     let addr = wrap_ipv6(&node.host);
     format!("socks://{credentials}@{addr}:{}#{name}\r\n", node.port)
 }
@@ -597,7 +597,7 @@ fn build_http(password: &str, node: &NodeConfig) -> String {
     let s = &node.protocol_settings;
     let name = raw_urlencode(&node.name);
     let addr = wrap_ipv6(&node.host);
-    let credentials = b64_std(format!("{password}:{password}").as_bytes());
+    let credentials = raw_urlencode(&b64_std(format!("{password}:{password}").as_bytes()));
 
     let mut q: Vec<(&str, String)> = Vec::new();
     if json_bool(s, "/tls") {

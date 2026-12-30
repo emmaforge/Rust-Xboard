@@ -15,9 +15,8 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Edit3, GripVertical, Plus, Trash2 } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { Markdown } from '@/components/Markdown';
 import {
   ApiRequestError,
   adminPathParams,
@@ -26,7 +25,8 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { Switch, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
+import { PageHero } from '@/components/layout/PageHero';
+import { Switch } from '@/components/ui/controls';
 import {
   Dialog,
   DialogDescription,
@@ -39,6 +39,7 @@ import { Label } from '@/components/ui/label';
 import { formatDateTime } from '@/lib/format';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
+import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
 
 interface AdminKnowledgeItem {
   id: number;
@@ -70,11 +71,11 @@ function DragHandle({ attributes, listeners }: ReturnType<typeof useSortable>) {
   return (
     <button
       type="button"
-      className="text-muted hover:text-foreground cursor-grab active:cursor-grabbing touch-none"
+      className="flex h-11 w-11 shrink-0 cursor-grab touch-none items-center justify-center rounded-xl text-secondary hover:bg-subtle hover:text-foreground active:cursor-grabbing"
       {...attributes}
       {...listeners}
     >
-      <GripVertical className="h-4 w-4" />
+      <GripVertical className="h-5 w-5" />
     </button>
   );
 }
@@ -93,30 +94,46 @@ function SortableNoticeRow({
   const sortable = useSortable({ id: item.id });
   const { setNodeRef, transform, transition, isDragging } = sortable;
   return (
-    <tr
+    <article
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
-      className={`hover:bg-subtle/35 ${isDragging ? 'bg-subtle opacity-80' : ''}`}
+      className={`flex gap-2 px-4 py-5 sm:px-5 ${isDragging ? 'bg-subtle opacity-80' : ''}`}
     >
-      <td className="px-3 py-3 w-10"><DragHandle {...sortable} /></td>
-      <td className="px-4 py-3 font-mono text-xs text-secondary">#{item.id}</td>
-      <td className="px-4 py-3 font-medium text-foreground">{item.title}</td>
-      <td className="px-4 py-3 text-xs text-secondary">{item.tags.join(', ') || '—'}</td>
-      <td className="px-4 py-3">
-        <Switch checked={item.show} onCheckedChange={() => onToggle(item.id)} />
-      </td>
-      <td className="px-4 py-3 text-xs text-secondary">{formatDateTime(item.updated_at)}</td>
-      <td className="px-4 py-3 text-right">
-        <div className="inline-flex items-center gap-1">
-          <Button type="button" variant="ghost" size="icon" onClick={() => onEdit(item)}>
-            <Edit3 className="h-3.5 w-3.5" />
+      <DragHandle {...sortable} />
+      <div className="min-w-0 flex-1">
+        <p className="text-sm font-semibold text-secondary tabular-nums">
+          #{item.id} · {formatDateTime(item.updated_at)}
+        </p>
+        <h3 className="mt-1 text-lg leading-snug font-[700] tracking-[-0.01em] text-foreground">
+          {item.title}
+        </h3>
+        {item.tags.length > 0 ? (
+          <div className="mt-2.5 flex flex-wrap gap-1.5">
+            {item.tags.map((tag) => (
+              <span
+                key={tag}
+                className="rounded-full border border-border bg-subtle/60 px-2.5 py-1 text-[13px] font-semibold text-foreground"
+              >
+                {tag}
+              </span>
+            ))}
+          </div>
+        ) : null}
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <label className="inline-flex min-h-11 cursor-pointer items-center gap-2.5 rounded-xl border border-border px-3.5 text-sm font-semibold">
+            <Switch checked={item.show} onCheckedChange={() => onToggle(item.id)} />
+            <span>{t('plans.k015')}</span>
+          </label>
+          <Button type="button" variant="outline" className="h-11 px-4" onClick={() => onEdit(item)}>
+            <Edit3 className="h-4 w-4" />
+            <span>{t('common.actions')}</span>
           </Button>
-          <Button type="button" variant="ghost" size="icon" onClick={() => onDelete(item.id)}>
-            <Trash2 className="h-3.5 w-3.5 text-danger" />
+          <Button aria-label={t('common.delete')} title={t('common.delete')} type="button" variant="ghost" size="icon" className="h-11 w-11" onClick={() => onDelete(item.id)}>
+            <Trash2 className="h-4.5 w-4.5 text-danger" />
           </Button>
         </div>
-      </td>
-    </tr>
+      </div>
+    </article>
   );
 }
 
@@ -134,33 +151,39 @@ function SortableDocRow({
   const sortable = useSortable({ id: item.id });
   const { setNodeRef, transform, transition, isDragging } = sortable;
   return (
-    <tr
+    <article
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
-      className={`hover:bg-subtle/35 ${isDragging ? 'bg-subtle opacity-80' : ''}`}
+      className={`flex gap-2 px-4 py-5 sm:px-5 ${isDragging ? 'bg-subtle opacity-80' : ''}`}
     >
-      <td className="px-3 py-3 w-10"><DragHandle {...sortable} /></td>
-      <td className="px-4 py-3 font-mono text-xs text-secondary">#{item.id}</td>
-      <td className="px-4 py-3">
-        <span className="rounded bg-subtle px-2 py-0.5 text-xs font-mono">{item.language}</span>
-      </td>
-      <td className="px-4 py-3 text-xs text-secondary">{item.category}</td>
-      <td className="px-4 py-3 font-medium text-foreground">{item.title}</td>
-      <td className="px-4 py-3">
-        <Switch checked={item.show} onCheckedChange={() => onToggle(item.id)} />
-      </td>
-      <td className="px-4 py-3 text-xs text-secondary">{formatDateTime(item.updated_at)}</td>
-      <td className="px-4 py-3 text-right">
-        <div className="inline-flex items-center gap-1">
-          <Button type="button" variant="ghost" size="icon" onClick={() => onEdit(item)}>
-            <Edit3 className="h-3.5 w-3.5" />
+      <DragHandle {...sortable} />
+      <div className="min-w-0 flex-1">
+        <p className="flex flex-wrap items-center gap-2 text-sm font-semibold text-secondary tabular-nums">
+          <span className="rounded-full bg-brand-soft px-2.5 py-1 font-mono text-[13px] font-semibold text-brand">
+            {item.language}
+          </span>
+          <span>
+            {item.category} · #{item.id} · {formatDateTime(item.updated_at)}
+          </span>
+        </p>
+        <h3 className="mt-2 text-lg leading-snug font-[700] tracking-[-0.01em] text-foreground">
+          {item.title}
+        </h3>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <label className="inline-flex min-h-11 cursor-pointer items-center gap-2.5 rounded-xl border border-border px-3.5 text-sm font-semibold">
+            <Switch checked={item.show} onCheckedChange={() => onToggle(item.id)} />
+            <span>{t('plans.k015')}</span>
+          </label>
+          <Button type="button" variant="outline" className="h-11 px-4" onClick={() => onEdit(item)}>
+            <Edit3 className="h-4 w-4" />
+            <span>{t('common.actions')}</span>
           </Button>
-          <Button type="button" variant="ghost" size="icon" onClick={() => onDelete(item.id)}>
-            <Trash2 className="h-3.5 w-3.5 text-danger" />
+          <Button aria-label={t('common.delete')} title={t('common.delete')} type="button" variant="ghost" size="icon" className="h-11 w-11" onClick={() => onDelete(item.id)}>
+            <Trash2 className="h-4.5 w-4.5 text-danger" />
           </Button>
         </div>
-      </td>
-    </tr>
+      </div>
+    </article>
   );
 }
 
@@ -188,6 +211,17 @@ export function ContentPage() {
   const [dTitle, setDTitle] = useState('');
   const [dBody, setDBody] = useState('');
   const [dShow, setDShow] = useState(true);
+  // R3 C-L9: sequence guard — a slow detail fetch for doc A must
+  // not overwrite the editor after doc B was opened, nor clobber
+  // text typed while it was in flight.
+  const docFetchSeqRef = useRef(0);
+  const noticeSessionRef = useRef(0);
+  const dBodyDirtyRef = useRef(false);
+  // Round-8 C8-P2-3: save disabled until the detail body arrives
+  // (list rows may carry a truncated/absent body).
+  const [docBodyLoaded, setDocBodyLoaded] = useState(true);
+  const [docLoadFailed, setDocLoadFailed] = useState(false);
+  const [docRetryPending, setDocRetryPending] = useState(false);
 
   const noticesQuery = useQuery({
     queryKey: ['admin', 'notices'],
@@ -218,13 +252,15 @@ export function ContentPage() {
     return Number.isFinite(v) ? v : -1;
   })();
   const savePopupMutation = useMutation({
-    mutationFn: async (id: number) =>
-      unwrapEnvelope(
+    mutationFn: async (id: number) => {
+      if (!configQuery.isSuccess) throw new ApiRequestError(t('common.loadFailed'));
+      return unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/config/save', {
           params: { path: adminPathParams() },
           body: { login_popup_notice_id: id },
         }),
-      ),
+      );
+    },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['admin', 'config'] });
       toast.success(t('content.k002'));
@@ -252,7 +288,13 @@ export function ContentPage() {
     if (docsQuery.data) setDocs(docsQuery.data);
   }, [docsQuery.data]);
 
+  // Round-14 C14-P2-6: one mutex for popup/notice/doc actions
+  // (popup points at a notice, so they share the group).
+  const contentMutex = useActionMutex();
+
   const openNoticeEditor = (item: Schemas['AdminNoticeDto'] | null) => {
+    if (contentMutex.pendingRef.current) return;
+    noticeSessionRef.current += 1;
     setEditingNotice(item);
     setNTitle(item?.title ?? '');
     setNImgUrl(item?.img_url ?? '');
@@ -263,7 +305,16 @@ export function ContentPage() {
   };
 
   const openDocEditor = async (item: AdminKnowledgeItem | null) => {
+    if (contentMutex.pendingRef.current) return;
+    const seq = ++docFetchSeqRef.current;
+    // Round-12 C12-P2-1: a retry still in flight for the previous
+    // document will never clear pending (its finally is seq-gated),
+    // which wedged the retry button for the whole page session.
+    setDocRetryPending(false);
+    dBodyDirtyRef.current = false;
     if (!item) {
+      setDocBodyLoaded(true);
+      setDocLoadFailed(false);
       setEditingDocId(null);
       setDLang('zh-CN');
       setDCategory(t('content.k001'));
@@ -273,6 +324,8 @@ export function ContentPage() {
       setDocOpen(true);
       return;
     }
+    setDocBodyLoaded(false);
+    setDocLoadFailed(false);
     setEditingDocId(item.id);
     setDLang(item.language);
     setDCategory(item.category);
@@ -288,16 +341,59 @@ export function ContentPage() {
         }),
       );
       const detail = parseKnowledgeSingle(raw);
-      if (detail) {
+      // Round-9 C9-P2-1: loaded only when the real detail body
+      // was applied -- parse-null, dirty-before-arrival, and
+      // fetch failure all keep save disabled.
+      if (detail && seq === docFetchSeqRef.current && !dBodyDirtyRef.current) {
         setDBody(detail.body);
+        setDocBodyLoaded(true);
+      } else if (seq === docFetchSeqRef.current) {
+        // Round-10 C10-P2-2: surface the stuck state + retry
+        // instead of a silently disabled save button.
+        setDocLoadFailed(true);
       }
     } catch {
-      // keep existing body if fetch fails
+      // Detail failed: keep save disabled for existing docs so a
+      // truncated list body cannot overwrite the stored one.
+      if (seq === docFetchSeqRef.current) setDocLoadFailed(true);
+    }
+  };
+
+  const retryDocDetail = async () => {
+    if (!editingDocId || docRetryPending) return;
+    // Round-11 C11-P2-5: clicking retry consents to overwriting
+    // edits made BEFORE the click, not edits typed while the
+    // retry is in flight. Reset the dirty flag as the snapshot;
+    // typing during the fetch re-dirties it and the late
+    // response must not clobber that newer text.
+    dBodyDirtyRef.current = false;
+    setDocRetryPending(true);
+    const seq = ++docFetchSeqRef.current;
+    try {
+      const raw = unwrapEnvelope(
+        await apiClient.GET('/api/v2/{secure_path}/knowledge/fetch', {
+          params: { path: adminPathParams(), query: { id: editingDocId } },
+        }),
+      );
+      const detail = parseKnowledgeSingle(raw);
+      if (detail && seq === docFetchSeqRef.current && !dBodyDirtyRef.current) {
+        setDBody(detail.body);
+        setDocBodyLoaded(true);
+        setDocLoadFailed(false);
+      } else if (seq === docFetchSeqRef.current) {
+        // Dirty-during-retry (or parse failure): keep the newer
+        // edit and the warning; save stays disabled.
+        setDocLoadFailed(true);
+      }
+    } catch {
+      if (seq === docFetchSeqRef.current) setDocLoadFailed(true);
+    } finally {
+      if (seq === docFetchSeqRef.current) setDocRetryPending(false);
     }
   };
 
   const saveNoticeMutation = useMutation({
-    mutationFn: async () =>
+    mutationFn: async (_session: number) =>
       unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/notice/save', {
           params: { path: adminPathParams() },
@@ -306,16 +402,26 @@ export function ContentPage() {
             title: nTitle.trim(),
             content: nContent,
             img_url: nImgUrl.trim() || null,
-            tags: nTags
-              .split(',')
-              .map((t) => t.trim())
-              .filter(Boolean),
+            // Round-24 form3: untouched tags carry back
+            // verbatim; dirty tags survive an edit too.
+            tags:
+              editingNotice && nTags === editingNotice.tags.join(', ')
+                ? editingNotice.tags
+                : [
+                    ...nTags
+                      .split(',')
+                      .map((t) => t.trim())
+                      .filter(Boolean),
+                    ...(editingNotice?.tags.filter(
+                      (tg) => tg !== tg.trim() || tg.includes(',') || tg === '',
+                    ) ?? []),
+                  ],
             show: nShow,
           },
         }),
       ),
-    onSuccess: () => {
-      setNoticeOpen(false);
+    onSuccess: (_data, session) => {
+      if (noticeSessionRef.current === session) setNoticeOpen(false);
       void queryClient.invalidateQueries({ queryKey: ['admin', 'notices'] });
       toast.success(t('content.k002'));
     },
@@ -331,6 +437,7 @@ export function ContentPage() {
         }),
       ),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['admin', 'notices'] }),
+    onError: (err) => toast.error(err instanceof ApiRequestError ? err.message : t('nodeGroups.k003')),
   });
 
   const dropNoticeMutation = useMutation({
@@ -345,10 +452,11 @@ export function ContentPage() {
       void queryClient.invalidateQueries({ queryKey: ['admin', 'notices'] });
       toast.success(t('content.k003'));
     },
+    onError: (err) => toast.error(err instanceof ApiRequestError ? err.message : t('nodeGroups.k003')),
   });
 
   const saveDocMutation = useMutation({
-    mutationFn: async () =>
+    mutationFn: async (_session: number) =>
       unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/knowledge/save', {
           params: { path: adminPathParams() },
@@ -362,8 +470,8 @@ export function ContentPage() {
           },
         }),
       ),
-    onSuccess: () => {
-      setDocOpen(false);
+    onSuccess: (_data, session) => {
+      if (docFetchSeqRef.current === session) setDocOpen(false);
       void queryClient.invalidateQueries({ queryKey: ['admin', 'knowledge'] });
       toast.success(t('content.k004'));
     },
@@ -379,6 +487,7 @@ export function ContentPage() {
         }),
       ),
     onSuccess: () => void queryClient.invalidateQueries({ queryKey: ['admin', 'knowledge'] }),
+    onError: (err) => toast.error(err instanceof ApiRequestError ? err.message : t('nodeGroups.k003')),
   });
 
   const dropDocMutation = useMutation({
@@ -393,6 +502,7 @@ export function ContentPage() {
       void queryClient.invalidateQueries({ queryKey: ['admin', 'knowledge'] });
       toast.success(t('content.k005'));
     },
+    onError: (err) => toast.error(err instanceof ApiRequestError ? err.message : t('nodeGroups.k003')),
   });
 
   const sortNoticeMutation = useMutation({
@@ -431,7 +541,20 @@ export function ContentPage() {
     },
   });
 
+  const contentPending = useMutexPendingList(contentMutex, 'content', [
+    savePopupMutation.isPending,
+    saveNoticeMutation.isPending,
+    toggleNoticeMutation.isPending,
+    dropNoticeMutation.isPending,
+    saveDocMutation.isPending,
+    toggleDocMutation.isPending,
+    dropDocMutation.isPending,
+    sortNoticeMutation.isPending,
+    sortDocMutation.isPending,
+  ]);
+
   const handleNoticeDragEnd = (e: DragEndEvent) => {
+    if (contentPending) return;
     const { active, over } = e;
     if (!over || active.id === over.id) return;
     const oldIdx = notices.findIndex((i) => i.id === active.id);
@@ -443,6 +566,7 @@ export function ContentPage() {
   };
 
   const handleDocDragEnd = (e: DragEndEvent) => {
+    if (contentPending) return;
     const { active, over } = e;
     if (!over || active.id === over.id) return;
     const oldIdx = docs.findIndex((i) => i.id === active.id);
@@ -455,39 +579,54 @@ export function ContentPage() {
 
   const handleNoticeSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!nTitle.trim()) return;
-    saveNoticeMutation.mutate();
+    if (contentPending || !nTitle.trim()) return;
+    saveNoticeMutation.mutate(noticeSessionRef.current);
   };
 
   const handleDocSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!dTitle.trim() || !dCategory.trim()) return;
-    saveDocMutation.mutate();
+    if (contentPending || !docBodyLoaded || !dTitle.trim() || !dCategory.trim()) return;
+    saveDocMutation.mutate(docFetchSeqRef.current);
   };
 
   return (
-    <div className="space-y-5">
-      <div>
-        <h1 className="text-xl font-semibold text-foreground">{t('content.k006')}</h1>
-        <p className="text-xs text-secondary">
-          {t('content.k039')}
-        </p>
-      </div>
+    <div className="space-y-6">
+      <PageHero
+        title={t('content.k006')}
+        description={t('content.k039')}
+        statValue={notices.length}
+        statLabel={t('content.k007')}
+      />
 
-      <Tabs defaultValue="notices" className="space-y-5">
-        <TabsList>
-          <TabsTrigger value="notices">{t('content.k007')}</TabsTrigger>
-          <TabsTrigger value="knowledge">{t('content.k008')}</TabsTrigger>
-        </TabsList>
-
-        {/* Announcements */}
-        <TabsContent value="notices" className="space-y-4">
-          <div className="flex flex-wrap items-end justify-between gap-3">
-            <div className="space-y-1.5">
+      <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-2">
+        {/* Announcements — editorial column 01 */}
+        <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
+          <header className="border-b border-border px-6 py-6 sm:px-7">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <p className="font-display text-sm font-[750] tracking-[0.18em] text-brand">01</p>
+                <h2 className="mt-1 text-[1.625rem] leading-tight font-[750] tracking-[-0.02em] text-foreground">
+                  {t('content.k007')}
+                </h2>
+                <p className="mt-1 text-sm font-semibold text-secondary tabular-nums">
+                  {notices.filter((n) => n.show).length} / {notices.length} · {t('plans.k015')}
+                </p>
+              </div>
+              <Button type="button" className="h-11" disabled={contentPending} onClick={() => openNoticeEditor(null)}>
+                <Plus className="h-4 w-4" />
+                <span>{t('content.k009')}</span>
+              </Button>
+            </div>
+            <div className="mt-5 space-y-2 rounded-[1.25rem] bg-subtle/50 p-4">
               <Label>{t('content.k041')}</Label>
               <Select
+                className="min-h-11 w-full"
                 value={String(popupNoticeId)}
-                onChange={(e) => savePopupMutation.mutate(Number(e.target.value))}
+                disabled={contentPending}
+                onChange={(e) => {
+                  if (contentPending) return;
+                  savePopupMutation.mutate(Number(e.target.value));
+                }}
               >
                 <option value="-1">{t('content.k042')}</option>
                 <option value="0">{t('content.k043')}</option>
@@ -497,107 +636,87 @@ export function ContentPage() {
                   </option>
                 ))}
               </Select>
-              <p className="text-xs text-secondary">{t('content.k044')}</p>
+              <p className="text-sm font-medium text-secondary">{t('content.k044')}</p>
             </div>
-            <Button type="button" onClick={() => openNoticeEditor(null)}>
-              <Plus className="h-4 w-4" />
-              <span>{t('content.k009')}</span>
-            </Button>
-          </div>
-
-          <div className="overflow-hidden rounded-xl border border-border bg-surface">
+          </header>
+          {notices.length === 0 ? (
+            <div className="px-6 py-16 text-center text-base font-medium text-secondary">
+              {t('content.k038')}
+            </div>
+          ) : (
             <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleNoticeDragEnd}>
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary">
-                  <th className="px-3 py-3 w-10" />
-                  <th className="px-4 py-3">ID</th>
-                  <th className="px-4 py-3">{t('content.k010')}</th>
-                  <th className="px-4 py-3">{t('content.k011')}</th>
-                  <th className="px-4 py-3">{t('plans.k015')}</th>
-                  <th className="px-4 py-3">{t('nodeGroups.k008')}</th>
-                  <th className="px-4 py-3 text-right">{t('common.actions')}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border tabular-nums">
-                {notices.length === 0 ? (
-                  <tr>
-                    <td colSpan={7} className="px-4 py-10 text-center text-secondary">
-                      {t('content.k038')}
-                    </td>
-                  </tr>
-                ) : (
-                  <SortableContext items={notices.map((n) => n.id)} strategy={verticalListSortingStrategy}>
-                    {notices.map((n) => (
-                      <SortableNoticeRow
-                        key={n.id}
-                        item={n}
-                        onToggle={(id) => toggleNoticeMutation.mutate(id)}
-                        onEdit={openNoticeEditor}
-                        onDelete={(id) => dropNoticeMutation.mutate(id)}
-                      />
-                    ))}
-                  </SortableContext>
-                )}
-              </tbody>
-            </table>
+              <SortableContext items={notices.map((n) => n.id)} strategy={verticalListSortingStrategy}>
+                <div className="divide-y divide-border">
+                  {notices.map((n) => (
+                    <SortableNoticeRow
+                      key={n.id}
+                      item={n}
+                      onToggle={(id) => { if (!contentPending) toggleNoticeMutation.mutate(id); }}
+                      onEdit={openNoticeEditor}
+                      onDelete={(id) => { if (!contentPending && window.confirm(t('common.confirmDelete'))) dropNoticeMutation.mutate(id); }}
+                    />
+                  ))}
+                </div>
+              </SortableContext>
             </DndContext>
-          </div>
-        </TabsContent>
+          )}
+        </section>
 
-        {/* Knowledge Base */}
-        <TabsContent value="knowledge" className="space-y-4">
-          <div className="flex justify-end">
-            <Button type="button" onClick={() => void openDocEditor(null)}>
-              <Plus className="h-4 w-4" />
-              <span>{t('content.k012')}</span>
-            </Button>
-          </div>
-
-          <div className="overflow-hidden rounded-xl border border-border bg-surface">
+        {/* Knowledge base — editorial column 02 */}
+        <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
+          <header className="border-b border-border px-6 py-6 sm:px-7">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <p className="font-display text-sm font-[750] tracking-[0.18em] text-brand">02</p>
+                <h2 className="mt-1 text-[1.625rem] leading-tight font-[750] tracking-[-0.02em] text-foreground">
+                  {t('content.k008')}
+                </h2>
+                <p className="mt-1 text-sm font-semibold text-secondary tabular-nums">
+                  {docs.filter((d) => d.show).length} / {docs.length} · {t('plans.k015')}
+                </p>
+              </div>
+              <Button type="button" className="h-11" disabled={contentPending} onClick={() => void openDocEditor(null)}>
+                <Plus className="h-4 w-4" />
+                <span>{t('content.k012')}</span>
+              </Button>
+            </div>
+            <div className="mt-5 flex flex-wrap gap-1.5">
+              {[...new Set(docs.map((d) => d.category))].map((category) => (
+                <span
+                  key={category}
+                  className="rounded-full border border-border bg-subtle/60 px-3 py-1.5 text-[13px] font-semibold text-foreground"
+                >
+                  {category} · {docs.filter((d) => d.category === category).length}
+                </span>
+              ))}
+            </div>
+          </header>
+          {docs.length === 0 ? (
+            <div className="px-6 py-16 text-center text-base font-medium text-secondary">
+              {t('content.k037')}
+            </div>
+          ) : (
             <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDocDragEnd}>
-            <table className="w-full text-left text-sm">
-              <thead>
-                <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary">
-                  <th className="px-3 py-3 w-10" />
-                  <th className="px-4 py-3">ID</th>
-                  <th className="px-4 py-3">{t('content.k013')}</th>
-                  <th className="px-4 py-3">{t('content.k014')}</th>
-                  <th className="px-4 py-3">{t('content.k015')}</th>
-                  <th className="px-4 py-3">{t('plans.k015')}</th>
-                  <th className="px-4 py-3">{t('nodeGroups.k008')}</th>
-                  <th className="px-4 py-3 text-right">{t('common.actions')}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border tabular-nums">
-                {docs.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} className="px-4 py-10 text-center text-secondary">
-                      {t('content.k037')}
-                    </td>
-                  </tr>
-                ) : (
-                  <SortableContext items={docs.map((d) => d.id)} strategy={verticalListSortingStrategy}>
-                    {docs.map((doc) => (
-                      <SortableDocRow
-                        key={doc.id}
-                        item={doc}
-                        onToggle={(id) => toggleDocMutation.mutate(id)}
-                        onEdit={(item) => void openDocEditor(item)}
-                        onDelete={(id) => dropDocMutation.mutate(id)}
-                      />
-                    ))}
-                  </SortableContext>
-                )}
-              </tbody>
-            </table>
+              <SortableContext items={docs.map((d) => d.id)} strategy={verticalListSortingStrategy}>
+                <div className="divide-y divide-border">
+                  {docs.map((doc) => (
+                    <SortableDocRow
+                      key={doc.id}
+                      item={doc}
+                      onToggle={(id) => { if (!contentPending) toggleDocMutation.mutate(id); }}
+                      onEdit={(item) => void openDocEditor(item)}
+                      onDelete={(id) => { if (!contentPending && window.confirm(t('common.confirmDelete'))) dropDocMutation.mutate(id); }}
+                    />
+                  ))}
+                </div>
+              </SortableContext>
             </DndContext>
-          </div>
-        </TabsContent>
-      </Tabs>
+          )}
+        </section>
+      </div>
 
       {/* Notice Markdown Split Editor Drawer */}
-      <Dialog open={noticeOpen} onOpenChange={setNoticeOpen}>
+      <Dialog open={noticeOpen} onOpenChange={(o) => { if (!o && saveNoticeMutation.isPending) return; setNoticeOpen(o); }}>
         <DrawerContent className="max-w-4xl" disableOverlayDismiss>
           <DialogHeader>
             <DialogTitle>{editingNotice ? t('content.k016') : t('content.k017')}</DialogTitle>
@@ -605,6 +724,8 @@ export function ContentPage() {
           </DialogHeader>
 
           <form onSubmit={handleNoticeSubmit} className="mt-4 space-y-4 pb-6">
+            {/* C16-P2-3 (`round16_dialog_input_disable`): inputs are disabled while the save is in flight, so success cannot close over newer edits. */}
+            <fieldset disabled={saveNoticeMutation.isPending} className="space-y-4 min-w-0">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="space-y-1.5">
                 <Label>{t('content.k010')}</Label>
@@ -621,6 +742,22 @@ export function ContentPage() {
                   value={nTags}
                   onChange={(e) => setNTags(e.target.value)}
                 />
+                {editingNotice &&
+                  editingNotice.tags.some(
+                    (tg) => tg !== tg.trim() || tg.includes(',') || tg === '',
+                  ) && (
+                    <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                      {t('content.k900', {
+                        v0: editingNotice.tags
+                          .filter(
+                            (tg) =>
+                              tg !== tg.trim() || tg.includes(',') || tg === '',
+                          )
+                          .map((tg) => JSON.stringify(tg))
+                          .join(', '),
+                      })}
+                    </p>
+                  )}
               </div>
             </div>
 
@@ -636,32 +773,33 @@ export function ContentPage() {
               </div>
               <div className="space-y-1.5">
                 <Label>{t('content.k023')}</Label>
-                <div className="xb-markdown h-80 overflow-y-auto rounded-lg border border-border bg-subtle/25 p-4 text-sm">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{nContent}</ReactMarkdown>
+                <div className="xb-markdown h-80 overflow-y-auto rounded-[1.25rem] border border-border bg-surface p-5 text-[15px] leading-relaxed">
+                  <Markdown>{nContent}</Markdown>
                 </div>
               </div>
             </div>
 
             <div className="flex items-center justify-between border-t border-border pt-4">
-              <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+              <label className="inline-flex min-h-11 items-center gap-2.5 text-sm font-semibold cursor-pointer">
                 <Switch checked={nShow} onCheckedChange={setNShow} />
                 <span>{t('content.k024')}</span>
               </label>
               <div className="flex items-center gap-2">
-                <Button type="button" variant="outline" onClick={() => setNoticeOpen(false)}>
+                <Button type="button" variant="outline" disabled={saveNoticeMutation.isPending} onClick={() => { if (!saveNoticeMutation.isPending) setNoticeOpen(false); }}>
                   {t('users.k091')}
                 </Button>
-                <Button type="submit" disabled={saveNoticeMutation.isPending}>
+                <Button type="submit" disabled={contentPending}>
                   {t('content.k036')}
                 </Button>
               </div>
             </div>
+            </fieldset>
           </form>
         </DrawerContent>
       </Dialog>
 
       {/* Knowledge Markdown Split Editor Drawer */}
-      <Dialog open={docOpen} onOpenChange={setDocOpen}>
+      <Dialog open={docOpen} onOpenChange={(o) => { if (!o && saveDocMutation.isPending) return; setDocOpen(o); }}>
         <DrawerContent className="max-w-4xl" disableOverlayDismiss>
           <DialogHeader>
             <DialogTitle>{editingDocId ? t('content.k025') : t('content.k026')}</DialogTitle>
@@ -669,6 +807,8 @@ export function ContentPage() {
           </DialogHeader>
 
           <form onSubmit={handleDocSubmit} className="mt-4 space-y-4 pb-6">
+            {/* C16-P2-3 (`round16_dialog_input_disable`): inputs are disabled while the save is in flight, so success cannot close over newer edits. */}
+            <fieldset disabled={saveDocMutation.isPending} className="space-y-4 min-w-0">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="space-y-1.5">
                 <Label>{t('content.k028')}</Label>
@@ -696,31 +836,41 @@ export function ContentPage() {
                   rows={14}
                   className="font-mono text-xs"
                   value={dBody}
-                  onChange={(e) => setDBody(e.target.value)}
+                  onChange={(e) => { dBodyDirtyRef.current = true; setDBody(e.target.value); }}
                 />
               </div>
               <div className="space-y-1.5">
                 <Label>{t('content.k023')}</Label>
-                <div className="xb-markdown h-80 overflow-y-auto rounded-lg border border-border bg-subtle/25 p-4 text-sm">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{dBody}</ReactMarkdown>
+                <div className="xb-markdown h-80 overflow-y-auto rounded-[1.25rem] border border-border bg-surface p-5 text-[15px] leading-relaxed">
+                  <Markdown>{dBody}</Markdown>
                 </div>
               </div>
             </div>
 
+            {docLoadFailed && !docBodyLoaded && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[1.25rem] border border-warning/40 bg-warning/5 px-4 py-3 text-sm font-semibold text-foreground">
+                <span>{t('content.k046')}</span>
+                <Button type="button" variant="outline" disabled={docRetryPending} onClick={() => void retryDocDetail()}>
+                  {t('content.k047')}
+                </Button>
+              </div>
+            )}
+
             <div className="flex items-center justify-between border-t border-border pt-4">
-              <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+              <label className="inline-flex min-h-11 items-center gap-2.5 text-sm font-semibold cursor-pointer">
                 <Switch checked={dShow} onCheckedChange={setDShow} />
                 <span>{t('content.k034')}</span>
               </label>
               <div className="flex items-center gap-2">
-                <Button type="button" variant="outline" onClick={() => setDocOpen(false)}>
+                <Button type="button" variant="outline" disabled={saveDocMutation.isPending} onClick={() => { if (!saveDocMutation.isPending) setDocOpen(false); }}>
                   {t('users.k091')}
                 </Button>
-                <Button type="submit" disabled={saveDocMutation.isPending}>
+                <Button type="submit" disabled={contentPending || !docBodyLoaded}>
                   {t('content.k035')}
                 </Button>
               </div>
             </div>
+            </fieldset>
           </form>
         </DrawerContent>
       </Dialog>

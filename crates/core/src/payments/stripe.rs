@@ -25,6 +25,52 @@ const MAX_WEBHOOK_TOLERANCE_SECS: i64 = 3600;
 /// `None` or `<= 0` can no longer silently disable the replay check — both
 /// fall back to the 300 s default; a positive value below 60 s is raised
 /// to the 60 s floor, and anything above 3600 s is clamped to one hour.
+/// Round-5 U2: read the configured tolerance from payment config,
+/// accepting the admin form's string shape ("60") as well as numbers.
+pub fn configured_webhook_tolerance_secs(config: &Value) -> i64 {
+    config
+        .get("webhook_tolerance_secs")
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        })
+        .unwrap_or(DEFAULT_WEBHOOK_TOLERANCE_SECS)
+}
+
+/// Round-6 V3 (A6-M2, 宝宝拍板拒绝): Stripe minor units are not
+/// cents for zero-decimal (JPY/KRW/...) or three-decimal
+/// (KWD/BHD/...) currencies. Panel amounts are cents, so sending
+/// them as unit_amount would charge 100x / 0.1x and the callback
+/// would still match the snapshot. Refused at save and pay time.
+pub fn stripe_currency_supported(currency: &str) -> bool {
+    !matches!(
+        currency.trim().to_ascii_uppercase().as_str(),
+        "BIF"
+            | "CLP"
+            | "DJF"
+            | "GNF"
+            | "JPY"
+            | "KMF"
+            | "KRW"
+            | "MGA"
+            | "PYG"
+            | "RWF"
+            | "UGX"
+            | "VND"
+            | "VUV"
+            | "XAF"
+            | "XOF"
+            | "XPF"
+            | "BHD"
+            | "IQD"
+            | "JOD"
+            | "KWD"
+            | "LYD"
+            | "OMR"
+            | "TND"
+    )
+}
+
 pub fn resolve_webhook_tolerance_secs(configured: Option<i64>) -> i64 {
     match configured {
         None | Some(i64::MIN..=0) => DEFAULT_WEBHOOK_TOLERANCE_SECS,
@@ -240,9 +286,21 @@ impl PaymentGateway for StripeGateway {
                     field_type: "string".to_string(),
                     label: "货币代码".to_string(),
                     placeholder: "cny / usd / hkd".to_string(),
-                    description: "ISO 4217 小写货币代码，默认 cny".to_string(),
+                    description: "ISO 4217 小写货币代码，默认 cny；仅支持两位小数币种（JPY/KRW/KWD 等零/三小数币种会被拒绝）".to_string(),
                     required: false,
                     value: Some(json!("cny")),
+                    options: Vec::new(),
+                },
+            ),
+            (
+                "stripe_api_base".to_string(),
+                PaymentFormField {
+                    field_type: "string".to_string(),
+                    label: "API 地址（可选）".to_string(),
+                    placeholder: "https://api.stripe.com".to_string(),
+                    description: "留空用官方地址；自定义须为 https，密钥会发往该地址".to_string(),
+                    required: false,
+                    value: None,
                     options: Vec::new(),
                 },
             ),
@@ -285,6 +343,10 @@ impl PaymentGateway for StripeGateway {
             let currency = config_str(config, "currency")
                 .unwrap_or("cny")
                 .to_ascii_lowercase();
+            if !stripe_currency_supported(&currency) {
+                tracing::warn!(currency = %currency, "Stripe zero/three-decimal currency refused (amounts are cents)");
+                return Err(AppError::business(400, 400, "支付暂时不可用，请稍后重试"));
+            }
             let api_base = config_str(config, "stripe_api_base")
                 .unwrap_or(DEFAULT_STRIPE_API_BASE)
                 .trim_end_matches('/');
@@ -360,11 +422,14 @@ impl PaymentGateway for StripeGateway {
                 .map_err(|_| AppError::business(400, 400, "Stripe 响应解析失败"))?;
 
             if !status.is_success() {
-                let err_msg = body
-                    .pointer("/error/message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Stripe checkout session creation failed");
-                return Err(AppError::business(400, 400, err_msg));
+                // Round-5 U2: upstream error text goes to the log
+                // only; users get the vague prompt (全模糊).
+                tracing::warn!(
+                    status = %status,
+                    error = body.pointer("/error/message").and_then(|v| v.as_str()).unwrap_or(""),
+                    "Stripe checkout session creation failed"
+                );
+                return Err(AppError::business(400, 400, "支付暂时不可用，请稍后重试"));
             }
 
             let checkout_url = body
@@ -378,6 +443,7 @@ impl PaymentGateway for StripeGateway {
             Ok(PaymentPayResult {
                 pay_type: 1,
                 data: json!(checkout_url),
+                payable_cents: None,
             })
         })
     }
@@ -397,10 +463,11 @@ impl PaymentGateway for StripeGateway {
                 .header("stripe-signature")
                 .ok_or_else(|| AppError::business(422, 422, "Missing Stripe-Signature header"))?;
 
-            let tolerance = config
-                .get("webhook_tolerance_secs")
-                .and_then(Value::as_i64)
-                .unwrap_or(DEFAULT_WEBHOOK_TOLERANCE_SECS);
+            // Round-5 U2: the admin form stores this as a string
+            // ("60"); accept string and number alike, matching
+            // validate_payment_config, or the configured replay
+            // window silently stays at the 300s default.
+            let tolerance = configured_webhook_tolerance_secs(config);
 
             Self::verify_stripe_signature(
                 sig_header,
@@ -567,10 +634,260 @@ impl PaymentGateway for StripeGateway {
                         custom_result: Some("success".to_string()),
                     }))
                 }
+                // M03: dispute / refund events are reconciliation +
+                // admin-alert material, never Ignored. They do not
+                // settle or un-open anything by themselves; the admin
+                // decides on clawback after reviewing the gateway.
+                "charge.dispute.created"
+                | "charge.dispute.updated"
+                | "charge.dispute.closed"
+                | "charge.refunded"
+                | "refund.created"
+                | "refund.updated" => {
+                    // Round-6 V3 (A6-M3): status decides. A won
+                    // dispute / failed-or-canceled refund returned
+                    // no money -- recording it催 clawback could
+                    // strip a paying user. Pending refunds are
+                    // recorded only once they succeed (the
+                    // succeeded event follows). Dispute created/
+                    // updated and closed-lost are recorded.
+                    let obj_status = object.get("status").and_then(Value::as_str).unwrap_or("");
+                    let record = match event_type {
+                        "charge.dispute.closed" => obj_status == "lost",
+                        "charge.dispute.created" | "charge.dispute.updated" => {
+                            !matches!(obj_status, "won" | "warning_closed")
+                        }
+                        "refund.created" | "refund.updated" => obj_status == "succeeded",
+                        // charge.refunded carries no refund status;
+                        // amount_refunded > 0 is the signal.
+                        _ => object
+                            .get("amount_refunded")
+                            .and_then(Value::as_i64)
+                            .is_some_and(|a| a > 0),
+                    };
+                    if !record {
+                        tracing::info!(
+                            event_type = event_type,
+                            event_id = event_id,
+                            status = obj_status,
+                            "Stripe dispute/refund event does not return money; acked without reconciliation"
+                        );
+                        return Ok(NotifyOutcome::Ignored {
+                            custom_result: "success".to_string(),
+                        });
+                    }
+                    let is_dispute = event_type.starts_with("charge.dispute");
+                    let amount_cents = if event_type == "charge.refunded" {
+                        object.get("amount_refunded").and_then(Value::as_i64)
+                    } else {
+                        object.get("amount").and_then(Value::as_i64)
+                    }
+                    .unwrap_or(0)
+                    .max(0);
+                    let currency = object
+                        .get("currency")
+                        .and_then(Value::as_str)
+                        .map(|c| c.trim().to_ascii_uppercase());
+                    let trade_no = object
+                        .pointer("/metadata/out_trade_no")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    // Prefer the PaymentIntent id (the order's
+                    // callback_no) so the caller can find the order
+                    // even when the event carries no trade_no metadata.
+                    let callback_no = object
+                        .get("payment_intent")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| object.get("id").and_then(Value::as_str).map(str::to_string))
+                        .unwrap_or_default();
+                    // Round-8 A8-P2-3: refund.* carries a SINGLE
+                    // refund amount; keying it like the cumulative
+                    // charge.refunded row let a second equal/smaller
+                    // partial refund be dedup-swallowed. Scope
+                    // refund.* rows by refund id (per-refund rows);
+                    // charge.refunded stays the cumulative row.
+                    // Operators must subscribe BOTH charge.refunded
+                    // and refund.* (docs/migration-operations.md).
+                    let callback_no = if matches!(event_type, "refund.created" | "refund.updated")
+                        && let Some(rid) = object.get("id").and_then(Value::as_str)
+                    {
+                        format!("{callback_no}:refund:{rid}")
+                    } else {
+                        callback_no
+                    };
+                    tracing::warn!(
+                        event_type = event_type,
+                        event_id = event_id,
+                        amount_cents,
+                        "Stripe dispute/refund event received; recording reconciliation"
+                    );
+                    Ok(NotifyOutcome::Reconciliation {
+                        // Round-7 A7-P1-2: dispute STAGE splits the
+                        // dedup key. created/updated converge on
+                        // gateway_dispute; closed-lost (money
+                        // actually taken) is gateway_dispute_lost --
+                        // its own row + alert even if the created
+                        // row was already confirmed. Refund events
+                        // converge on gateway_refund with cumulative
+                        // amount semantics in the recon writer.
+                        reason: if event_type == "charge.dispute.closed" {
+                            "gateway_dispute_lost".to_string()
+                        } else if is_dispute {
+                            "gateway_dispute".to_string()
+                        } else {
+                            "gateway_refund".to_string()
+                        },
+                        trade_no,
+                        callback_no,
+                        amount_cents,
+                        currency,
+                        custom_result: "success".to_string(),
+                    })
+                }
                 _ => Ok(NotifyOutcome::Ignored {
                     custom_result: "success".to_string(),
                 }),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn signed_notify(event: Value) -> NotifyRequest {
+        let body = serde_json::to_vec(&event).unwrap();
+        let ts = Utc::now().timestamp();
+        let mut signed = ts.to_string().into_bytes();
+        signed.push(b'.');
+        signed.extend_from_slice(&body);
+        let sig = hmac_sha256_hex(b"whsec_test", &signed).unwrap();
+        NotifyRequest {
+            headers: HashMap::from([("stripe-signature".to_string(), format!("t={ts},v1={sig}"))]),
+            query: Default::default(),
+            form: Default::default(),
+            raw_body: body,
+        }
+    }
+
+    #[test]
+    fn configured_tolerance_accepts_string_round5_u2() {
+        assert_eq!(
+            configured_webhook_tolerance_secs(&json!({"webhook_tolerance_secs": "60"})),
+            60
+        );
+        assert_eq!(
+            configured_webhook_tolerance_secs(&json!({"webhook_tolerance_secs": 120})),
+            120
+        );
+        assert_eq!(configured_webhook_tolerance_secs(&json!({})), 300);
+        assert_eq!(
+            configured_webhook_tolerance_secs(&json!({"webhook_tolerance_secs": "junk"})),
+            300
+        );
+    }
+
+    #[tokio::test]
+    async fn dispute_and_refund_events_become_reconciliation_m03() {
+        let gateway = StripeGateway::new(reqwest::Client::new());
+        let config = json!({ "stripe_webhook_key": "whsec_test", "currency": "cny" });
+
+        let dispute = json!({
+            "id": "evt_1",
+            "type": "charge.dispute.created",
+            "data": { "object": {
+                "id": "dp_1",
+                "amount": 1000,
+                "currency": "cny",
+                "payment_intent": "pi_123",
+                "metadata": { "out_trade_no": "TRADE1" }
+            }}
+        });
+        let outcome = gateway
+            .verify_notify(&signed_notify(dispute), &config)
+            .await
+            .unwrap();
+        match outcome {
+            NotifyOutcome::Reconciliation {
+                reason,
+                trade_no,
+                callback_no,
+                amount_cents,
+                ..
+            } => {
+                assert_eq!(reason, "gateway_dispute");
+                assert_eq!(trade_no.as_deref(), Some("TRADE1"));
+                assert_eq!(callback_no, "pi_123");
+                assert_eq!(amount_cents, 1000);
+            }
+            other => panic!("expected reconciliation, got {other:?}"),
+        }
+
+        let refund = json!({
+            "id": "evt_2",
+            "type": "charge.refunded",
+            "data": { "object": {
+                "id": "ch_1",
+                "amount": 1000,
+                "amount_refunded": 400,
+                "currency": "cny",
+                "payment_intent": "pi_123"
+            }}
+        });
+        let outcome = gateway
+            .verify_notify(&signed_notify(refund), &config)
+            .await
+            .unwrap();
+        match outcome {
+            NotifyOutcome::Reconciliation {
+                reason,
+                amount_cents,
+                ..
+            } => {
+                assert_eq!(reason, "gateway_refund");
+                assert_eq!(amount_cents, 400);
+            }
+            other => panic!("expected reconciliation, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dispute_closed_lost_is_terminal_reason_a7() {
+        let gateway = StripeGateway::new(reqwest::Client::new());
+        let config = json!({ "stripe_webhook_key": "whsec_test", "currency": "cny" });
+        for (status, expect) in [("lost", Some("gateway_dispute_lost")), ("won", None)] {
+            let ev = json!({
+                "id": "evt_lost", "type": "charge.dispute.closed",
+                "data": { "object": {
+                    "id": "dp_1", "amount": 1000, "currency": "cny",
+                    "status": status, "payment_intent": "pi_123"
+                }}
+            });
+            let outcome = gateway
+                .verify_notify(&signed_notify(ev), &config)
+                .await
+                .unwrap();
+            match (outcome, expect) {
+                (NotifyOutcome::Reconciliation { reason, .. }, Some(r)) => assert_eq!(reason, r),
+                (NotifyOutcome::Ignored { .. }, None) => {}
+                (other, e) => panic!("status {status} expect {e:?} got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn round6_stripe_currency_supported() {
+        assert!(stripe_currency_supported("cny"));
+        assert!(stripe_currency_supported("USD"));
+        assert!(!stripe_currency_supported("jpy"));
+        assert!(!stripe_currency_supported("KRW"));
+        assert!(!stripe_currency_supported("kwd"));
     }
 }

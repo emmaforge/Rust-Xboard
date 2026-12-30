@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
 import { adminPathParams, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
 import { LogCleanupDialog, type LogCleanupRange } from '@/components/LogCleanupDialog';
+import { PageHero } from '@/components/layout/PageHero';
 import { Button } from '@/components/ui/button';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import { DetailDrawer, DetailField, ResultBadge } from '@/components/ui/detail-drawer';
@@ -106,13 +107,13 @@ export function SystemLogsPage() {
       {
         accessorKey: 'id',
         header: 'ID',
-        cell: ({ row }) => <span className="font-mono text-xs">#{row.original.id}</span>,
+        cell: ({ row }) => <span className="font-mono text-sm">#{row.original.id}</span>,
       },
       {
         id: 'admin',
         header: t('systemLogs.k001'),
         cell: ({ row }) => (
-          <span className="text-xs font-medium">
+          <span className="text-sm font-medium">
             {row.original.admin?.email ?? `#${row.original.admin_id}`}
           </span>
         ),
@@ -121,7 +122,7 @@ export function SystemLogsPage() {
         accessorKey: 'action',
         header: t('systemLogs.k002'),
         cell: ({ row }) => (
-          <span className="rounded bg-brand-soft px-2 py-0.5 font-mono text-xs text-brand">
+          <span className="rounded bg-brand-soft px-2 py-0.5 font-mono text-sm text-brand">
             {row.original.action}
           </span>
         ),
@@ -130,21 +131,21 @@ export function SystemLogsPage() {
         accessorKey: 'uri',
         header: t('systemLogs.k003'),
         cell: ({ row }) => (
-          <span className="font-mono text-xs text-secondary">{row.original.uri}</span>
+          <span className="font-mono text-sm text-secondary">{row.original.uri}</span>
         ),
       },
       {
         accessorKey: 'ip',
         header: t('systemLogs.k004'),
         cell: ({ row }) => (
-          <span className="font-mono text-xs text-secondary">{row.original.ip ?? '—'}</span>
+          <span className="font-mono text-sm text-secondary">{row.original.ip ?? '—'}</span>
         ),
       },
       {
         accessorKey: 'created_at',
         header: t('systemLogs.k005'),
         cell: ({ row }) => (
-          <span className="text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
+          <span className="text-sm text-secondary">{formatDateTime(row.original.created_at)}</span>
         ),
       },
     ],
@@ -157,7 +158,7 @@ export function SystemLogsPage() {
         accessorKey: 'started_at',
         header: t('jobRuns.k001'),
         cell: ({ row }) => (
-          <span className="text-xs text-secondary">
+          <span className="text-sm text-secondary">
             {formatDateTime(row.original.started_at)}
           </span>
         ),
@@ -166,14 +167,14 @@ export function SystemLogsPage() {
         accessorKey: 'queue',
         header: t('jobRuns.k002'),
         cell: ({ row }) => (
-          <span className="font-mono text-xs text-secondary">{row.original.queue}</span>
+          <span className="font-mono text-sm text-secondary">{row.original.queue}</span>
         ),
       },
       {
         accessorKey: 'job_name',
         header: t('jobRuns.k003'),
         cell: ({ row }) => (
-          <span className="rounded bg-brand-soft px-2 py-0.5 font-mono text-xs text-brand">
+          <span className="rounded bg-brand-soft px-2 py-0.5 font-mono text-sm text-brand">
             {row.original.job_name}
           </span>
         ),
@@ -187,7 +188,7 @@ export function SystemLogsPage() {
         accessorKey: 'duration_ms',
         header: t('jobRuns.k005'),
         cell: ({ row }) => (
-          <span className="text-xs text-secondary tabular-nums">
+          <span className="text-sm text-secondary tabular-nums">
             {formatDurationMs(row.original.duration_ms)}
           </span>
         ),
@@ -196,7 +197,7 @@ export function SystemLogsPage() {
         accessorKey: 'error',
         header: t('jobRuns.k006'),
         cell: ({ row }) => (
-          <span className="line-clamp-1 max-w-72 text-xs text-secondary">
+          <span className="line-clamp-1 max-w-72 text-sm text-secondary">
             {row.original.error ?? '—'}
           </span>
         ),
@@ -212,44 +213,61 @@ export function SystemLogsPage() {
         ? t('jobRuns.k016')
         : t('common.noRecords');
 
-  return (
-    <div className="space-y-5">
-      <div>
-        <h1 className="text-xl font-semibold text-foreground">{t('systemLogs.k006')}</h1>
-        <p className="text-xs text-secondary">{t('systemLogs.k008')}</p>
-      </div>
+  const activeTotal =
+    tab === 'audit' ? (auditQuery.data?.total ?? 0) : (runQuery.data?.total ?? 0);
 
-      <div className="flex gap-1 rounded-xl border border-border bg-subtle/50 p-1 w-fit">
+  return (
+    <div className="space-y-6">
+      <PageHero
+        title={t('systemLogs.k006')}
+        description={t('systemLogs.k008')}
+        statValue={activeTotal}
+        statLabel={tab === 'audit' ? t('systemLogs.k009') : t('jobRuns.k007')}
+      />
+
+      <div className="grid items-start gap-5 lg:grid-cols-[280px_minmax(0,1fr)]">
+        {/* Ledger rail: the two streams as tall ink-rail entries with totals */}
+        <aside className="xb-hero-stat overflow-hidden rounded-[1.25rem] p-3 lg:sticky lg:top-24">
+      <div className="flex flex-col gap-1">
         <button
           type="button"
           onClick={() => setTab('audit')}
           className={cn(
-            'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer',
+            'flex min-h-14 w-full items-center justify-between gap-3 rounded-xl px-4 py-3 text-left text-[0.9375rem] font-semibold transition-colors cursor-pointer',
             tab === 'audit'
-              ? 'bg-surface text-foreground shadow-sm'
-              : 'text-secondary hover:text-foreground',
+              ? 'bg-ink text-ink-fg'
+              : 'text-foreground hover:bg-subtle',
           )}
         >
-          {t('systemLogs.k009')}
+          <span>{t('systemLogs.k009')}</span>
+          <span className="font-display text-xl font-[750] tabular-nums">
+            {auditQuery.data?.total ?? 0}
+          </span>
         </button>
         <button
           type="button"
           onClick={() => setTab('runs')}
           className={cn(
-            'rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer',
+            'flex min-h-14 w-full items-center justify-between gap-3 rounded-xl px-4 py-3 text-left text-[0.9375rem] font-semibold transition-colors cursor-pointer',
             tab === 'runs'
-              ? 'bg-surface text-foreground shadow-sm'
-              : 'text-secondary hover:text-foreground',
+              ? 'bg-ink text-ink-fg'
+              : 'text-foreground hover:bg-subtle',
           )}
         >
-          {t('jobRuns.k007')}
+          <span>{t('jobRuns.k007')}</span>
+          <span className="font-display text-xl font-[750] tabular-nums">
+            {runQuery.data?.total ?? 0}
+          </span>
         </button>
       </div>
+        </aside>
+
+        <div className="min-w-0 space-y-4">
 
       {tab === 'audit' ? (
         <>
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="w-72">
+          <div className="flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
+            <div className="min-w-56 flex-1">
               <Input
                 placeholder={t('systemLogs.k007')}
                 value={auditKeyword}
@@ -279,8 +297,8 @@ export function SystemLogsPage() {
         </>
       ) : (
         <>
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="w-72">
+          <div className="flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
+            <div className="min-w-56 flex-1">
               <Input
                 placeholder={t('jobRuns.k008')}
                 value={runKeyword}
@@ -322,6 +340,8 @@ export function SystemLogsPage() {
           />
         </>
       )}
+        </div>
+      </div>
 
       {/* Manual log cleanup: cleans the active tab (audit / job runs). */}
       <LogCleanupDialog
@@ -354,28 +374,28 @@ export function SystemLogsPage() {
               </span>
             </DetailField>
             <DetailField label={t('systemLogs.k002')}>
-              <span className="rounded bg-brand-soft px-2 py-0.5 font-mono text-xs text-brand">
+              <span className="rounded bg-brand-soft px-2 py-0.5 font-mono text-sm text-brand">
                 {selectedAudit.action}
               </span>
             </DetailField>
             <DetailField label={t('systemLogs.k011')}>
-              <span className="font-mono text-xs">{selectedAudit.method}</span>
+              <span className="font-mono text-sm">{selectedAudit.method}</span>
             </DetailField>
             <DetailField label={t('systemLogs.k003')}>
-              <span className="break-all font-mono text-xs">{selectedAudit.uri}</span>
+              <span className="break-all font-mono text-sm">{selectedAudit.uri}</span>
             </DetailField>
             <DetailField label={t('systemLogs.k004')}>
-              <span className="font-mono text-xs">{selectedAudit.ip ?? '—'}</span>
+              <span className="font-mono text-sm">{selectedAudit.ip ?? '—'}</span>
             </DetailField>
             <DetailField label={t('systemLogs.k005')}>
-              <span className="text-xs">{formatDateTime(selectedAudit.created_at)}</span>
+              <span className="text-sm">{formatDateTime(selectedAudit.created_at)}</span>
             </DetailField>
             <DetailField label={t('systemLogs.k012')}>
               {selectedAudit.request_data === null ||
               selectedAudit.request_data === undefined ? (
-                <span className="text-xs text-muted">—</span>
+                <span className="text-sm text-secondary">—</span>
               ) : (
-                <pre className="max-h-96 overflow-auto rounded-xl border border-border bg-subtle/50 p-3 font-mono text-xs whitespace-pre-wrap break-all">
+                <pre className="max-h-96 overflow-auto rounded-xl border border-border bg-subtle/50 p-3 font-mono text-sm whitespace-pre-wrap break-all">
                   {JSON.stringify(selectedAudit.request_data, null, 2)}
                 </pre>
               )}
@@ -396,29 +416,29 @@ export function SystemLogsPage() {
               <ResultBadge success={selectedRun.success} />
             </DetailField>
             <DetailField label={t('jobRuns.k002')}>
-              <span className="font-mono text-xs">{selectedRun.queue}</span>
+              <span className="font-mono text-sm">{selectedRun.queue}</span>
             </DetailField>
             <DetailField label={t('jobRuns.k005')}>
-              <span className="text-xs tabular-nums">
+              <span className="text-sm tabular-nums">
                 {formatDurationMs(selectedRun.duration_ms)}
               </span>
             </DetailField>
             <DetailField label={t('jobRuns.k012')}>
-              <span className="text-xs tabular-nums">{selectedRun.attempts}</span>
+              <span className="text-sm tabular-nums">{selectedRun.attempts}</span>
             </DetailField>
             <DetailField label={t('jobRuns.k013')}>
-              <span className="text-xs">{formatDateTime(selectedRun.started_at)}</span>
+              <span className="text-sm">{formatDateTime(selectedRun.started_at)}</span>
             </DetailField>
             <DetailField label={t('jobRuns.k014')}>
-              <span className="text-xs">{formatDateTime(selectedRun.finished_at)}</span>
+              <span className="text-sm">{formatDateTime(selectedRun.finished_at)}</span>
             </DetailField>
             <DetailField label={t('jobRuns.k006')}>
               {selectedRun.error ? (
-                <pre className="max-h-96 overflow-auto rounded-xl border border-border bg-subtle/50 p-3 font-mono text-xs whitespace-pre-wrap break-all">
+                <pre className="max-h-96 overflow-auto rounded-xl border border-border bg-subtle/50 p-3 font-mono text-sm whitespace-pre-wrap break-all">
                   {selectedRun.error}
                 </pre>
               ) : (
-                <span className="text-xs text-muted">—</span>
+                <span className="text-sm text-secondary">—</span>
               )}
             </DetailField>
           </>

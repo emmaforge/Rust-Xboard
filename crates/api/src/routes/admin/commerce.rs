@@ -15,10 +15,10 @@ use xboard_core::services::admin::dto::{
     GiftCardStatisticsQuery, GiftCardTemplateCreateRequest, GiftCardTemplateDto,
     GiftCardTemplateQuery, GiftCardTemplateUpdateRequest, GiftCardToggleCodeRequest,
     GiftCardUpdateCodeRequest, GiftCardUsageDto, GiftCardUsageQuery, IdRequest,
-    OrderTradeNoRequest, OrderUpdateCommissionRequest, PaginatedData, PaymentFormFieldDto,
-    PaymentFormRequest, PaymentReconciliationDto, PaymentReconciliationQuery,
-    PaymentReconciliationUpdateRequest, PaymentSaveRequest, PlanQuickUpdateRequest,
-    PlanSaveRequest,
+    OrderClawbackRequest, OrderClawbackResultDto, OrderTradeNoRequest,
+    OrderUpdateCommissionRequest, PaginatedData, PaymentFormFieldDto, PaymentFormRequest,
+    PaymentReconciliationDto, PaymentReconciliationQuery, PaymentReconciliationUpdateRequest,
+    PaymentSaveRequest, PlanQuickUpdateRequest, PlanSaveRequest,
 };
 use xboard_core::services::admin_ops::AdminOrderAssignRequest;
 
@@ -371,14 +371,42 @@ pub async fn reconciliation_fetch_post(
 pub async fn reconciliation_update(
     State(state): State<AppState>,
     Path(_secure_path): Path<String>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     FlexibleBody(req): FlexibleBody<PaymentReconciliationUpdateRequest>,
 ) -> ApiResult<Json<ApiEnvelope<bool>>> {
     let ok = state
         .admin_service()?
-        .update_payment_reconciliation(&req)
+        .update_payment_reconciliation_as(&req, Some(admin.user().id))
         .await?;
     Ok(ApiEnvelope::success(ok))
+}
+
+/// M03: one-click clawback of entitlements + commission after the
+/// operator refunded / confirmed a chargeback at the gateway. The
+/// panel itself never calls a gateway refund API. Idempotent per order;
+/// the admin audit middleware records the POST.
+#[utoipa::path(
+    post,
+    path = "/api/v2/{secure_path}/order/reconciliation/clawback",
+    tag = "AdminOrder",
+    security(("bearer_auth" = [])),
+    params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    request_body = OrderClawbackRequest,
+    responses(
+        (status = 200, description = "Clawback result (already_done=true on repeat)", body = ApiEnvelope<OrderClawbackResultDto>)
+    )
+)]
+pub async fn reconciliation_clawback(
+    State(state): State<AppState>,
+    Path(_secure_path): Path<String>,
+    AdminUser(admin): AdminUser,
+    FlexibleBody(req): FlexibleBody<OrderClawbackRequest>,
+) -> ApiResult<Json<ApiEnvelope<OrderClawbackResultDto>>> {
+    let result = state
+        .admin_service()?
+        .clawback_order(&req, Some(admin.user().id))
+        .await?;
+    Ok(ApiEnvelope::success(result))
 }
 
 // =============================================================================
@@ -1071,6 +1099,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(order_assign))
         .routes(routes!(reconciliation_fetch_get, reconciliation_fetch_post))
         .routes(routes!(reconciliation_update))
+        .routes(routes!(reconciliation_clawback))
         .routes(routes!(coupon_fetch_get, coupon_fetch_post))
         .routes(routes!(coupon_generate))
         .routes(routes!(coupon_drop))

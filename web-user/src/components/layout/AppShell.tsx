@@ -29,12 +29,14 @@ import { TopControls } from './TopControls';
 function BrandLogo({ logo, appName }: { logo?: string | null; appName: string }) {
   // Site logo from the admin "站点基础" `logo` setting. Empty/absent =
   // no icon at all, only the site name text.
-  if (!logo?.trim()) {
+  const trimmed = logo?.trim();
+  if (!trimmed || !(/^https:\/\//i.test(trimmed) || (trimmed.startsWith('/') && !trimmed.startsWith('//')))) {
     return null;
   }
   return (
     <img
-      src={logo.trim()}
+      src={trimmed}
+      referrerPolicy="no-referrer"
       alt={appName}
       className="h-8.5 w-8.5 shrink-0 rounded-xl object-contain"
       onError={(e) => {
@@ -50,6 +52,20 @@ export function AppShell() {
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  useEffect(() => {
+    if (!mobileOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [mobileOpen]);
 
   const userQuery = useQuery({
     queryKey: ['user', 'info'],
@@ -195,13 +211,13 @@ export function AppShell() {
             className="fixed inset-0 xb-overlay bg-black/40 backdrop-blur-[2px]"
             onClick={() => setMobileOpen(false)}
           />
-          <aside className="fixed inset-y-0 start-0 z-50 flex w-72 max-w-[85dvw] flex-col border-e border-border/60 xb-glass xb-drawer-pop shadow-2xl">
+          <aside role="dialog" aria-modal="true" aria-label={brandName} className="fixed inset-y-0 start-0 z-50 flex w-72 max-w-[85dvw] flex-col border-e border-border/60 xb-glass xb-drawer-pop shadow-2xl">
             <div className="flex h-15 items-center justify-between border-b border-border px-4">
               <div className="flex items-center gap-2.5">
                 <BrandLogo logo={logoUrl} appName={brandName} />
                 <span className="font-display text-base font-bold">{brandName}</span>
               </div>
-              <Button variant="ghost" size="icon" onClick={() => setMobileOpen(false)}>
+              <Button variant="ghost" size="icon" aria-label={t('common.close')} onClick={() => setMobileOpen(false)}>
                 <X className="h-4 w-4" />
               </Button>
             </div>
@@ -229,7 +245,7 @@ export function AppShell() {
               size="icon"
               className="lg:hidden"
               onClick={() => setMobileOpen(true)}
-              aria-label="Open navigation"
+              aria-label={t('common.openNavigation')}
             >
               <Menu className="h-5 w-5" />
             </Button>
@@ -269,7 +285,7 @@ export function AppShell() {
               </div>
             }
           >
-            <div key={pathname} className="xb-page"><Outlet /></div>
+            <div className="xb-page"><Outlet /></div>
           </Suspense>
         </main>
       </div>

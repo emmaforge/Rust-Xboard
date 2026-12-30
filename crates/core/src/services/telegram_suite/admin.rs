@@ -28,6 +28,8 @@ use crate::services::telegram_suite::templates::{self, inline_keyboard};
 pub const MAX_BALANCE_YUAN: f64 = 10_000.0;
 pub const MAX_TRAFFIC_GB: f64 = 10_000.0;
 pub const PASSWORD_ATTEMPTS: i64 = 5;
+/// Round-8 E8-P1-1: global budget is separate (10), not 5.
+pub const PASSWORD_ATTEMPTS_GLOBAL: i64 = 10;
 pub const PASSWORD_ATTEMPT_WINDOW_SECS: i64 = 900; // original 900s
 
 // ---------------------------------------------------------------------------
@@ -76,45 +78,6 @@ fn parse_gb(arg: &str) -> Option<i64> {
 // unlock / password attempts
 // ---------------------------------------------------------------------------
 
-async fn password_attempts(svc: &TelegramSuiteService, telegram_id: i64) -> AppResult<(i64, i64)> {
-    let key = format!("pass_attempts:{telegram_id}");
-    let raw = store::kv_get(&svc.pool, &key).await?;
-    if let Some(raw) = raw {
-        let v: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
-        let count = v.get("count").and_then(Value::as_i64).unwrap_or(0);
-        let started = v.get("started_at").and_then(Value::as_i64).unwrap_or(0);
-        if store::now_unix() - started < PASSWORD_ATTEMPT_WINDOW_SECS {
-            return Ok((count, started));
-        }
-    }
-    Ok((0, store::now_unix()))
-}
-
-async fn record_password_attempt(
-    svc: &TelegramSuiteService,
-    telegram_id: i64,
-    success: bool,
-) -> AppResult<()> {
-    let key = format!("pass_attempts:{telegram_id}");
-    if success {
-        store::kv_del(&svc.pool, &key).await?;
-        return Ok(());
-    }
-    let (count, started) = password_attempts(svc, telegram_id).await?;
-    store::kv_set(
-        &svc.pool,
-        &key,
-        &json!({"count": count + 1, "started_at": started}).to_string(),
-    )
-    .await?;
-    Ok(())
-}
-
-async fn password_locked(svc: &TelegramSuiteService, telegram_id: i64) -> AppResult<bool> {
-    let (count, _) = password_attempts(svc, telegram_id).await?;
-    Ok(count >= PASSWORD_ATTEMPTS)
-}
-
 /// Gate for high-risk actions: returns `Ok(true)` when the admin is
 /// unlocked, otherwise sends the unlock prompt and returns `Ok(false)`.
 async fn require_unlock(svc: &TelegramSuiteService, chat_id: i64, admin: &User) -> AppResult<bool> {
@@ -147,7 +110,7 @@ async fn ask_confirm(
         Some(user) => templates::admin_confirm(op_desc, user.id, &user.email, &nonce),
         None => templates::admin_confirm_generic(op_desc, &nonce),
     };
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -228,7 +191,7 @@ async fn send_menu(svc: &TelegramSuiteService, chat_id: i64, admin: &User) -> Ap
     let has_pass = svc.password_hash().await?.is_some();
     let _ = admin;
     let (text, keyboard) = templates::admin_menu(has_pass);
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -336,7 +299,7 @@ pub async fn send_user_detail(
         user.expired_at.map(|d| d.timestamp()).unwrap_or(0),
         user.balance,
         user.commission_balance,
-        user.u + user.d,
+        user.u.saturating_add(user.d),
         user.transfer_enable,
         user.u,
         user.d,
@@ -345,7 +308,7 @@ pub async fn send_user_detail(
         &recent_invited,
         &recent_orders,
     );
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -385,7 +348,7 @@ pub async fn send_order_detail(
         order.paid_at.map(|d| d.timestamp()).unwrap_or(0),
         order.user_id,
     );
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -409,7 +372,7 @@ async fn cmd_tickets(svc: &TelegramSuiteService, chat_id: i64) -> AppResult<()> 
         rows.push((t.id, state.to_string(), email, t.subject.clone()));
     }
     let (text, keyboard) = templates::admin_tickets_list(&rows);
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -462,7 +425,7 @@ pub async fn send_ticket_detail(
         "💬 回复工单".to_string(),
         format!("ts:a:ticketreply:{ticket_id}"),
     )]]);
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -664,10 +627,25 @@ async fn cmd_changepass(
             .await?;
         return Ok(());
     };
+    // E6-L6: changepass old-password verify shares the budget.
+    let tg = admin.telegram_id.unwrap_or(chat_id);
+    if !store::claim_password_attempt(
+        &svc.pool,
+        tg,
+        PASSWORD_ATTEMPTS,
+        PASSWORD_ATTEMPTS_GLOBAL,
+        PASSWORD_ATTEMPT_WINDOW_SECS,
+    )
+    .await?
+    {
+        svc.reply(chat_id, &templates::too_many_attempts()).await?;
+        return Ok(());
+    }
     if !svc.verify_password(old).await? {
         svc.reply(chat_id, &templates::unlock_failed()).await?;
         return Ok(());
     }
+    store::clear_password_attempts(&svc.pool, tg).await?;
     if new.chars().count() < 12 {
         svc.reply(chat_id, &templates::admin_password_too_short())
             .await?;
@@ -696,20 +674,29 @@ async fn cmd_unlock(
         svc.reply(chat_id, &templates::usage_admin_unlock()).await?;
         return Ok(());
     };
-    if password_locked(svc, tg).await? {
-        svc.reply(chat_id, &templates::too_many_attempts()).await?;
-        return Ok(());
-    }
     if svc.password_hash().await?.is_none() {
         svc.reply(chat_id, &templates::password_not_set()).await?;
         return Ok(());
     }
+    // E6-L6: claim (pre-increment) before verify; concurrent
+    // guesses cannot all pass the lock check.
+    if !store::claim_password_attempt(
+        &svc.pool,
+        tg,
+        PASSWORD_ATTEMPTS,
+        PASSWORD_ATTEMPTS_GLOBAL,
+        PASSWORD_ATTEMPT_WINDOW_SECS,
+    )
+    .await?
+    {
+        svc.reply(chat_id, &templates::too_many_attempts()).await?;
+        return Ok(());
+    }
     if svc.verify_password(pass).await? {
-        record_password_attempt(svc, tg, true).await?;
+        store::clear_password_attempts(&svc.pool, tg).await?;
         svc.grant_unlock(tg).await?;
         svc.reply(chat_id, &templates::unlock_ok()).await?;
     } else {
-        record_password_attempt(svc, tg, false).await?;
         svc.reply(chat_id, &templates::unlock_failed()).await?;
     }
     Ok(())
@@ -744,12 +731,16 @@ pub async fn execute_confirmed(
             let Some(user) = user else {
                 return Ok(templates::admin_user_gone());
             };
-            sqlx::query(
-                "UPDATE v2_user SET balance = balance + $2, updated_at = NOW() WHERE id = $1",
+            // R2/P1-1: admin-added balance repays balance_debt first;
+            // report the actual resulting balance.
+            let new_balance: i64 = sqlx::query_scalar(
+                "UPDATE v2_user SET balance = balance + GREATEST($2 - balance_debt, 0), \
+                 balance_debt = GREATEST(balance_debt - $2, 0), updated_at = NOW() \
+                 WHERE id = $1 RETURNING balance",
             )
             .bind(uid)
             .bind(cents)
-            .execute(&svc.pool)
+            .fetch_one(&svc.pool)
             .await?;
             svc.audit(
                 Some(tg),
@@ -758,19 +749,23 @@ pub async fn execute_confirmed(
                 json!({"cents": cents}),
             )
             .await;
-            svc.security_notice(
-                &user,
-                "管理员调整余额",
-                &format!("余额增加 {}", templates::fmt_money(cents)),
-            )
-            .await?;
+            if let Err(e) = svc
+                .security_notice(
+                    &user,
+                    "管理员调整余额",
+                    &format!("余额增加 {}", templates::fmt_money(cents)),
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "admin action done but security notice failed");
+            }
             Ok(templates::admin_done(
                 user.id,
                 &user.email,
                 &format!(
                     "已加余额 {}，当前余额 {}",
                     templates::fmt_money(cents),
-                    templates::fmt_money(user.balance + cents)
+                    templates::fmt_money(new_balance)
                 ),
             ))
         }
@@ -784,7 +779,7 @@ pub async fn execute_confirmed(
                 return Ok(templates::admin_user_gone());
             };
             sqlx::query(
-                "UPDATE v2_user SET transfer_enable = transfer_enable + $2, updated_at = NOW() WHERE id = $1",
+                "UPDATE v2_user SET transfer_enable = CASE WHEN $2 > 0 AND transfer_enable > 4611686018427387903 - $2 THEN 4611686018427387903 ELSE transfer_enable + $2 END, updated_at = NOW() WHERE id = $1",
             )
             .bind(uid)
             .bind(bytes)
@@ -797,19 +792,23 @@ pub async fn execute_confirmed(
                 json!({"bytes": bytes}),
             )
             .await;
-            svc.security_notice(
-                &user,
-                "管理员调整流量",
-                &format!("流量增加 {}", templates::fmt_gb(bytes)),
-            )
-            .await?;
+            if let Err(e) = svc
+                .security_notice(
+                    &user,
+                    "管理员调整流量",
+                    &format!("流量增加 {}", templates::fmt_gb(bytes)),
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "admin action done but security notice failed");
+            }
             Ok(templates::admin_done(
                 user.id,
                 &user.email,
                 &format!(
                     "已加流量 {}，当前套餐流量 {}",
                     templates::fmt_gb(bytes),
-                    templates::fmt_gb(user.transfer_enable + bytes)
+                    templates::fmt_gb(user.transfer_enable.saturating_add(bytes))
                 ),
             ))
         }
@@ -827,14 +826,28 @@ pub async fn execute_confirmed(
                 .bind(&new_token)
                 .execute(&svc.pool)
                 .await?;
+            // R7/E-M24: a fresh token must not inherit a pending burn
+            // countdown or stale guard abuse record.
+            let _ = sqlx::query("DELETE FROM v2_subscription_risk_burns WHERE user_id = $1")
+                .bind(uid)
+                .execute(&svc.pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM v2_subscribe_abuse WHERE user_id = $1")
+                .bind(uid)
+                .execute(&svc.pool)
+                .await;
             svc.audit(Some(tg), "admin.reset_token", Some(uid), json!({}))
                 .await;
-            svc.security_notice(
-                &user,
-                "管理员重置订阅",
-                "订阅 token 已重置，旧订阅链接立即失效",
-            )
-            .await?;
+            if let Err(e) = svc
+                .security_notice(
+                    &user,
+                    "管理员重置订阅",
+                    "订阅 token 已重置，旧订阅链接立即失效",
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "admin action done but security notice failed");
+            }
             Ok(templates::admin_done(
                 user.id,
                 &user.email,
@@ -850,6 +863,11 @@ pub async fn execute_confirmed(
                 return Ok(templates::admin_user_gone());
             };
             let ban = action == "ban";
+            // R7/E-M24: re-check at execute time — target may have
+            // become admin (or be the actor) since the confirm card.
+            if ban && (user.is_admin || user.id == admin.id) {
+                return Ok(templates::admin_cannot_ban_admin());
+            }
             sqlx::query("UPDATE v2_user SET banned = $2, updated_at = NOW() WHERE id = $1")
                 .bind(uid)
                 .bind(ban)
@@ -869,20 +887,24 @@ pub async fn execute_confirmed(
                 json!({}),
             )
             .await;
-            svc.security_notice(
-                &user,
-                if ban {
-                    "账号被封禁"
-                } else {
-                    "账号已解封"
-                },
-                if ban {
-                    "账号已被管理员封禁"
-                } else {
-                    "账号已被管理员解封"
-                },
-            )
-            .await?;
+            if let Err(e) = svc
+                .security_notice(
+                    &user,
+                    if ban {
+                        "账号被封禁"
+                    } else {
+                        "账号已解封"
+                    },
+                    if ban {
+                        "账号已被管理员封禁"
+                    } else {
+                        "账号已被管理员解封"
+                    },
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "admin action done but security notice failed");
+            }
             Ok(templates::admin_done(
                 user.id,
                 &user.email,
@@ -927,7 +949,8 @@ pub async fn handle_admin_callback(
         }
         Some("cancel") => {
             let nonce = parts.get(1).copied().unwrap_or("");
-            store::kv_del(&svc.pool, &format!("confirm:{nonce}")).await?;
+            let tg = admin.telegram_id.unwrap_or(chat_id);
+            svc.cancel_confirm(nonce, tg).await?;
             svc.answer_callback(callback_query_id, "已取消").await?;
             svc.reply(chat_id, &templates::confirm_cancelled()).await?;
         }
@@ -1101,6 +1124,11 @@ pub async fn handle_admin_callback(
             };
             match kind {
                 "reset" | "ban" | "unban" => {
+                    if kind == "ban" && (user.is_admin || user.id == admin.id) {
+                        svc.reply(chat_id, &templates::admin_cannot_ban_admin())
+                            .await?;
+                        return Ok(());
+                    }
                     if !require_unlock(svc, chat_id, admin).await? {
                         return Ok(());
                     }

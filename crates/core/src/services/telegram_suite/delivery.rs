@@ -20,7 +20,7 @@ use tracing::warn;
 
 use crate::error::AppResult;
 use crate::services::mail::{MailService, SendMailRequest};
-use crate::services::telegram_suite::bot::SuiteBot;
+use crate::services::telegram_suite::bot::{SuiteBot, normalize_reply_markup};
 use crate::services::telegram_suite::store;
 
 pub const MAX_DELIVERY_ATTEMPTS: i64 = 3;
@@ -34,26 +34,16 @@ pub async fn queue_telegram_text(
     dedupe_key: &str,
     options: Option<Value>,
 ) -> AppResult<Option<i64>> {
-    let id = store::delivery_enqueue(
+    // R7/E-H5: payload travels with the row in one transaction.
+    store::delivery_enqueue(
         pool,
         "tg",
         &chat_id.to_string(),
         kind_of(dedupe_key),
         dedupe_key,
-        &json!({}),
+        &json!({"text": text, "options": normalize_reply_markup(options)}),
     )
-    .await?;
-    if let Some(id) = id {
-        store::kv_set(
-            pool,
-            &format!("delivery:payload:{id}"),
-            &json!({"text": text, "options": options.unwrap_or(json!({}))}).to_string(),
-        )
-        .await?;
-        Ok(Some(id))
-    } else {
-        Ok(None)
-    }
+    .await
 }
 
 pub async fn queue_email(
@@ -63,26 +53,15 @@ pub async fn queue_email(
     html: &str,
     dedupe_key: &str,
 ) -> AppResult<Option<i64>> {
-    let id = store::delivery_enqueue(
+    store::delivery_enqueue(
         pool,
         "email",
         email,
         kind_of(dedupe_key),
         dedupe_key,
-        &json!({}),
+        &json!({"subject": subject, "html": html}),
     )
-    .await?;
-    if let Some(id) = id {
-        store::kv_set(
-            pool,
-            &format!("delivery:payload:{id}"),
-            &json!({"subject": subject, "html": html}).to_string(),
-        )
-        .await?;
-        Ok(Some(id))
-    } else {
-        Ok(None)
-    }
+    .await
 }
 
 /// The `kind` column is the dedupe-key prefix (original behaviour).
@@ -135,54 +114,90 @@ pub async fn drain_batch(
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or(Value::Null);
-        let result = match row.channel.as_str() {
-            "tg" => {
-                let chat_id = row.recipient.parse::<i64>().unwrap_or(0);
-                let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
-                let options = payload.get("options").cloned();
-                bot.send_text(chat_id, text, options).await.map(|_| ())
-            }
-            "email" => match mail {
-                Some(mail) => {
-                    let subject = payload.get("subject").and_then(Value::as_str).unwrap_or("");
-                    let html = payload.get("html").and_then(Value::as_str).unwrap_or("");
-                    // The suite's security/reminder mails carry their own
-                    // fully-rendered HTML; send through the generic notify
-                    // template with the HTML as content.
-                    let mut vars = std::collections::HashMap::new();
-                    vars.insert("name".to_string(), site_name.to_string());
-                    vars.insert("content".to_string(), html.to_string());
-                    match mail
-                        .send_email(SendMailRequest {
-                            email: row.recipient.clone(),
-                            subject: subject.to_string(),
-                            template_name: "notify".to_string(),
-                            template_vars: vars,
-                        })
-                        .await
-                    {
-                        Ok(None) => Ok(()),
-                        Ok(Some(err)) => {
-                            Err(crate::error::AppError::Internal(anyhow::anyhow!(err)))
-                        }
-                        Err(e) => Err(e),
-                    }
+        // R7/E-H5: a missing/empty payload can never succeed; fail it
+        // immediately instead of burning attempts sending empty text.
+        let payload_empty = match row.channel.as_str() {
+            "tg" => payload
+                .get("text")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.is_empty()),
+            "email" => payload
+                .get("subject")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.is_empty()),
+            _ => true,
+        };
+        let result = if payload_empty {
+            Err(crate::error::AppError::validation(
+                "投递内容为空（payload 缺失）",
+            ))
+        } else {
+            match row.channel.as_str() {
+                "tg" => {
+                    let chat_id = row.recipient.parse::<i64>().unwrap_or(0);
+                    let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    let options = normalize_reply_markup(payload.get("options").cloned());
+                    bot.send_text(chat_id, text, options).await.map(|_| ())
                 }
-                None => Err(crate::error::AppError::validation("邮件服务未配置")),
-            },
-            _ => Err(crate::error::AppError::validation("未知投递渠道")),
+                "email" => match mail {
+                    Some(mail) => {
+                        let subject = payload.get("subject").and_then(Value::as_str).unwrap_or("");
+                        let html = payload.get("html").and_then(Value::as_str).unwrap_or("");
+                        // The suite's security/reminder mails carry their own
+                        // fully-rendered HTML; send through the generic notify
+                        // template with the HTML as content.
+                        let mut vars = std::collections::HashMap::new();
+                        vars.insert("name".to_string(), site_name.to_string());
+                        vars.insert("content".to_string(), html.to_string());
+                        match mail
+                            .send_email(SendMailRequest {
+                                email: row.recipient.clone(),
+                                subject: subject.to_string(),
+                                template_name: "notify".to_string(),
+                                template_vars: vars,
+                            })
+                            .await
+                        {
+                            Ok(None) => Ok(()),
+                            Ok(Some(err)) => {
+                                Err(crate::error::AppError::Internal(anyhow::anyhow!(err)))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    None => Err(crate::error::AppError::validation("邮件服务未配置")),
+                },
+                _ => Err(crate::error::AppError::validation("未知投递渠道")),
+            }
         };
         match result {
             Ok(()) => {
-                store::delivery_mark(pool, row.id, "sent", None).await?;
-                let _ = store::kv_del(pool, &format!("delivery:payload:{}", row.id)).await;
-                store::kv_set(pool, "heartbeat:queue", &store::now_unix().to_string()).await?;
+                // R7/E-H5: a failed mark leaves the row 'sending' for
+                // stale reclaim (possible one duplicate send) — it
+                // must not abort the rest of the batch.
+                if let Err(e) = store::delivery_mark(pool, row.id, "sent", None, row.attempts).await
+                {
+                    warn!(delivery_id = row.id, error = %e, "Suite delivery sent but mark failed; stale reclaim will retry");
+                } else {
+                    let _ = store::kv_del(pool, &format!("delivery:payload:{}", row.id)).await;
+                }
+                let _ =
+                    store::kv_set(pool, "heartbeat:queue", &store::now_unix().to_string()).await;
                 sent += 1;
             }
             Err(e) => {
-                if row.attempts >= MAX_DELIVERY_ATTEMPTS {
-                    store::delivery_mark(pool, row.id, "failed", Some(&store::short_error(&e)))
-                        .await?;
+                if payload_empty || row.attempts >= MAX_DELIVERY_ATTEMPTS {
+                    if let Err(me) = store::delivery_mark(
+                        pool,
+                        row.id,
+                        "failed",
+                        Some(&store::short_error(&e)),
+                        row.attempts,
+                    )
+                    .await
+                    {
+                        warn!(delivery_id = row.id, error = %me, "Suite delivery failed-mark failed; stale reclaim will retry");
+                    }
                     let _ = store::kv_del(pool, &format!("delivery:payload:{}", row.id)).await;
                     // Per-item failure line, like the original's per-user
                     // log rows: the DB row already carries the short
@@ -194,8 +209,17 @@ pub async fn drain_batch(
                 } else {
                     // Back to queued for the next pass (attempts already
                     // incremented by the claim).
-                    store::delivery_mark(pool, row.id, "queued", Some(&store::short_error(&e)))
-                        .await?;
+                    if let Err(me) = store::delivery_mark(
+                        pool,
+                        row.id,
+                        "queued",
+                        Some(&store::short_error(&e)),
+                        row.attempts,
+                    )
+                    .await
+                    {
+                        warn!(delivery_id = row.id, error = %me, "Suite delivery requeue-mark failed; stale reclaim will retry");
+                    }
                     skipped += 1;
                 }
             }

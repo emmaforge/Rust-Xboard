@@ -44,15 +44,21 @@ pub async fn handle_self_command(
 ) -> AppResult<bool> {
     match command {
         "start" => {
+            // R7/E-M25: /start is a self-service surface too.
+            if !svc.config().await.self_service {
+                svc.reply(chat_id, &templates::feature_disabled("自助服务"))
+                    .await?;
+                return Ok(true);
+            }
             match user {
                 None => {
                     let app_url = svc.app_url().await.unwrap_or_default();
                     let (text, keyboard) = templates::start_unbound(&app_url);
-                    svc.bot.send_text(chat_id, &text, keyboard).await?;
+                    svc.send_interactive(chat_id, &text, keyboard).await?;
                 }
                 Some(user) => {
                     let (text, keyboard) = templates::start_bound(&user.email, user.is_admin);
-                    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+                    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
                 }
             }
             Ok(true)
@@ -67,6 +73,12 @@ pub async fn handle_self_command(
             if !cfg.self_service {
                 svc.reply(chat_id, &templates::feature_disabled("自助服务"))
                     .await?;
+                return Ok(true);
+            }
+            // R7/E-M25: banned users keep read-only account/ticket
+            // views but cannot reset subscription or pay.
+            if user.banned && matches!(command, "resetsub" | "topup" | "renew") {
+                svc.reply(chat_id, &templates::checkin_banned()).await?;
                 return Ok(true);
             }
             match command {
@@ -110,14 +122,14 @@ async fn cmd_account(svc: &TelegramSuiteService, chat_id: i64, user: &User) -> A
         &plan_name,
         user.banned,
         user.expired_at.map(|d| d.timestamp()).unwrap_or(0),
-        user.u + user.d,
+        user.u.saturating_add(user.d),
         user.transfer_enable,
         user.balance,
         inviter.as_ref().map(|u| u.email.as_str()),
         show_resetsub,
         show_payments,
     );
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -205,7 +217,7 @@ async fn cmd_resetsub(svc: &TelegramSuiteService, chat_id: i64, user: &User) -> 
         .create_confirm(tg, SELF_RESET_ACTION, json!({"user_id": user.id}))
         .await?;
     let (text, keyboard) = templates::self_reset_confirm(&nonce);
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -229,10 +241,31 @@ async fn execute_self_reset(
         svc.reply(chat_id, &templates::self_reset_expired()).await?;
         return Ok(());
     }
-    // Re-check the cooldown at execution time: two confirm cards opened
-    // within the hour must not both rotate.
-    if self_reset_on_cooldown(svc, user.id).await? {
+    // R7/E-M25: atomically claim the cooldown BEFORE rotating — the
+    // old check-then-rotate-then-write let two confirm cards both
+    // rotate (first new link instantly dead).
+    let claim_value = json!({"at": store::now_unix(), "expires_at": store::now_unix() + SELF_RESET_COOLDOWN_SECS});
+    let claimed = sqlx::query(
+        "INSERT INTO v2_plugin_telegram_suite_kv (key, value, updated_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at
+         WHERE COALESCE((v2_plugin_telegram_suite_kv.value::jsonb->>'expires_at')::bigint, 0) <= $3",
+    )
+    .bind(self_reset_cooldown_key(user.id))
+    .bind(claim_value.to_string())
+    .bind(store::now_unix())
+    .execute(&svc.pool)
+    .await?;
+    if claimed.rows_affected() == 0 {
         svc.reply(chat_id, &templates::self_reset_too_frequent())
+            .await?;
+        return Ok(());
+    }
+    // Feature switches re-checked at execution (old buttons).
+    let cfg = svc.config().await;
+    if !cfg.self_service || !cfg.self_reset_enabled || user.banned {
+        let _ = store::kv_del(&svc.pool, &self_reset_cooldown_key(user.id)).await;
+        svc.reply(chat_id, &templates::feature_disabled("自助重置订阅"))
             .await?;
         return Ok(());
     }
@@ -242,13 +275,6 @@ async fn execute_self_reset(
         .bind(&new_token)
         .execute(&svc.pool)
         .await?;
-    store::kv_set_expiring(
-        &svc.pool,
-        &self_reset_cooldown_key(user.id),
-        json!({"at": store::now_unix()}),
-        SELF_RESET_COOLDOWN_SECS,
-    )
-    .await?;
     svc.audit(Some(tg), "self.reset_token", Some(user.id), json!({}))
         .await;
     let sub_url = subscribe_url(svc, &new_token).await;
@@ -379,8 +405,7 @@ async fn cmd_topup(svc: &TelegramSuiteService, chat_id: i64, user: &User) -> App
         })
         .collect();
     let text = templates::topup_choose_amount(user.balance);
-    svc.bot
-        .send_text(chat_id, &text, Some(inline_keyboard(rows)))
+    svc.send_interactive(chat_id, &text, Some(inline_keyboard(rows)))
         .await?;
     Ok(())
 }
@@ -411,13 +436,12 @@ async fn cmd_renew(svc: &TelegramSuiteService, chat_id: i64, user: &User) -> App
                 .collect()
         })
         .collect();
-    svc.bot
-        .send_text(
-            chat_id,
-            &templates::renew_choose_plan(),
-            Some(inline_keyboard(rows)),
-        )
-        .await?;
+    svc.send_interactive(
+        chat_id,
+        &templates::renew_choose_plan(),
+        Some(inline_keyboard(rows)),
+    )
+    .await?;
     Ok(())
 }
 
@@ -479,8 +503,7 @@ async fn send_method_picker(
         })
         .collect();
     let text = templates::pay_choose_method(trade_no, amount_cents);
-    svc.bot
-        .send_text(chat_id, &text, Some(inline_keyboard(rows)))
+    svc.send_interactive(chat_id, &text, Some(inline_keyboard(rows)))
         .await?;
     Ok(())
 }
@@ -504,7 +527,12 @@ async fn topup_pick_amount(
         {
             Ok(t) => t,
             Err(e) => {
-                svc.reply(chat_id, &format!("创建订单失败：{e}")).await?;
+                tracing::warn!("suite bot create order failed: {e}");
+                svc.reply(
+                    chat_id,
+                    &format!("创建订单失败：{}", templates::esc(&e.public_message())),
+                )
+                .await?;
                 return Ok(());
             }
         },
@@ -545,13 +573,12 @@ async fn renew_pick_plan(
                 .collect()
         })
         .collect();
-    svc.bot
-        .send_text(
-            chat_id,
-            &templates::renew_choose_period(&plan.name),
-            Some(inline_keyboard(rows)),
-        )
-        .await?;
+    svc.send_interactive(
+        chat_id,
+        &templates::renew_choose_period(&plan.name),
+        Some(inline_keyboard(rows)),
+    )
+    .await?;
     Ok(())
 }
 
@@ -582,7 +609,12 @@ async fn renew_pick_period(
         {
             Ok(t) => t,
             Err(e) => {
-                svc.reply(chat_id, &format!("创建订单失败：{e}")).await?;
+                tracing::warn!("suite bot create order failed: {e}");
+                svc.reply(
+                    chat_id,
+                    &format!("创建订单失败：{}", templates::esc(&e.public_message())),
+                )
+                .await?;
                 return Ok(());
             }
         },
@@ -590,7 +622,12 @@ async fn renew_pick_period(
     let amount_cents = match orders.get_order_detail(user.id, &trade_no).await {
         Ok(d) => d.total_amount,
         Err(e) => {
-            svc.reply(chat_id, &format!("读取订单失败：{e}")).await?;
+            tracing::warn!("suite bot read order failed: {e}");
+            svc.reply(
+                chat_id,
+                &format!("读取订单失败：{}", templates::esc(&e.public_message())),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -613,8 +650,15 @@ async fn pay_pick_method(
     let detail = match orders.get_order_detail(user.id, trade_no).await {
         Ok(d) => d,
         Err(e) => {
-            svc.reply(chat_id, &format!("订单不存在或已支付：{e}"))
-                .await?;
+            tracing::warn!("suite bot order detail failed: {e}");
+            svc.reply(
+                chat_id,
+                &format!(
+                    "订单不存在或已支付：{}",
+                    templates::esc(&e.public_message())
+                ),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -634,6 +678,10 @@ async fn pay_pick_method(
             &OrderCheckoutRequest {
                 trade_no: trade_no.to_string(),
                 method: Some(method_id),
+                // Round-6 V3 (A6-L3): deterministic key so a
+                // double-tap reuses the same checkout instead of
+                // minting a second gateway session.
+                idempotency_key: Some(format!("tg-{trade_no}-{method_id}")),
             },
             None,
         )
@@ -641,19 +689,20 @@ async fn pay_pick_method(
     {
         Ok(r) => r,
         Err(e) => {
-            svc.reply(chat_id, &format!("发起支付失败：{e}")).await?;
+            tracing::warn!("suite bot checkout failed: {e}");
+            svc.reply(
+                chat_id,
+                &format!("发起支付失败：{}", templates::esc(&e.public_message())),
+            )
+            .await?;
             return Ok(());
         }
     };
-    deliver_pay_result(
-        svc,
-        chat_id,
-        trade_no,
-        detail.total_amount,
-        &method.name,
-        &result,
-    )
-    .await
+    // Round-7 A7-P2-7: payable snapshot from the attempt itself
+    // (cache hits included), never the order's current handling
+    // amount which another channel's checkout may have rewritten.
+    let payable = result.payable_cents.unwrap_or(detail.total_amount);
+    deliver_pay_result(svc, chat_id, trade_no, payable, &method.name, &result).await
 }
 
 /// Delivers a checkout result: QR PNG document (pay_type 0), pay link
@@ -675,7 +724,8 @@ async fn deliver_pay_result(
         }
         PayDelivery::Link(url) => {
             let mut text = templates::pay_link(trade_no, amount_cents, method_name);
-            text.push_str(&format!("\n{url}"));
+            // R7/E-M25: escape — & or < in the URL would break/inject HTML.
+            text.push_str(&format!("\n{}", templates::esc(&url)));
             svc.reply(chat_id, &text).await?;
         }
         PayDelivery::Qr(payload) => {
@@ -702,10 +752,15 @@ async fn deliver_pay_result(
                         .register_bot_message(chat_id, Some(qr_id))
                         .await;
                     // The raw payload too, so the user can tap / copy it.
-                    svc.reply(chat_id, &payload).await?;
+                    svc.reply(chat_id, &templates::esc(&payload)).await?;
                 }
                 Err(e) => {
-                    svc.reply(chat_id, &format!("生成二维码失败：{e}")).await?;
+                    tracing::warn!("suite bot qr failed: {e}");
+                    svc.reply(
+                        chat_id,
+                        &format!("生成二维码失败：{}", templates::esc(&e.public_message())),
+                    )
+                    .await?;
                 }
             }
         }
@@ -761,13 +816,17 @@ async fn cmd_group(svc: &TelegramSuiteService, chat_id: i64, user: &User) -> App
             .filter(|s| !s.trim().is_empty())
     };
     let url = url.filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+    // R7/E-M28: same availability notion as group verification plus
+    // remaining traffic (no plan / exhausted = not available).
     let available = !user.banned
+        && user.plan_id.is_some()
         && user
             .expired_at
             .map(|d| d.timestamp() > store::now_unix())
-            .unwrap_or(true);
+            .unwrap_or(true)
+        && user.transfer_enable > user.u.saturating_add(user.d);
     let (text, keyboard) = templates::group_link(available, url.as_deref());
-    svc.bot.send_text(chat_id, &text, keyboard).await?;
+    svc.send_interactive(chat_id, &text, keyboard).await?;
     Ok(())
 }
 
@@ -791,7 +850,7 @@ async fn cmd_tickets(svc: &TelegramSuiteService, chat_id: i64, user: &User) -> A
         })
         .collect();
     let (text, keyboard) = templates::tickets_list(&rows);
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -838,6 +897,14 @@ pub async fn send_user_ticket_detail(
         svc.reply(chat_id, &templates::ticket_not_found()).await?;
         return Ok(());
     };
+    // R1/P0-1 (E-H1): ownership check lives HERE, not only in cmd_ticket —
+    // the callback entry (ts:self:ticket:{id}) reaches this function with a
+    // client-forgeable id, so any bound user could enumerate and read other
+    // users' tickets. Reply not_found (not "not yours") to avoid an oracle.
+    if ticket.user_id != user.id {
+        svc.reply(chat_id, &templates::ticket_not_found()).await?;
+        return Ok(());
+    }
     let messages = store::find_ticket_messages(&svc.pool, ticket_id, 10).await?;
     let mut msg_rows: Vec<(String, String)> = Vec::new();
     for m in messages.iter().rev() {
@@ -930,6 +997,10 @@ async fn cmd_ticketnew(
             .await?;
         return Ok(());
     }
+    if user.banned {
+        svc.reply(chat_id, "账号已被封禁，无法创建工单。").await?;
+        return Ok(());
+    }
     let Some(replier) = &svc.ticket_replier else {
         svc.reply(chat_id, &templates::generic_failure()).await?;
         return Ok(());
@@ -986,7 +1057,13 @@ pub async fn notify_ticket_to_admins(
         .flatten()
         .map(|m| m.id)
         .unwrap_or(0);
-    let dedupe = ticket_notify_dedupe_key(is_new, ticket_id, message_id);
+    // E7-P1-5: reply notifications aggregate per minute bucket
+    // (create always notifies); the ticket itself has every reply.
+    let dedupe = if is_new {
+        ticket_notify_dedupe_key(true, ticket_id, message_id)
+    } else {
+        format!("ticket.reply:{}:{}", ticket_id, store::now_unix() / 60)
+    };
     svc.notify_admins(&text, &dedupe, Some(keyboard)).await?;
     Ok(())
 }
@@ -995,7 +1072,7 @@ async fn cmd_reminders(svc: &TelegramSuiteService, chat_id: i64, user: &User) ->
     let prefs = store::prefs_get(&svc.pool, user.id).await?;
     let (text, keyboard) =
         templates::reminders_settings(prefs.expire_enabled, prefs.traffic_enabled);
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -1014,9 +1091,12 @@ async fn cmd_digest(
     let used = store::user_stat_sum(&svc.pool, user.id, since)
         .await
         .unwrap_or(0);
-    let remaining = user.transfer_enable.saturating_sub(user.u + user.d).max(0);
+    let remaining = user
+        .transfer_enable
+        .saturating_sub(user.u.saturating_add(user.d))
+        .max(0);
     let pct = if user.transfer_enable > 0 {
-        (user.u + user.d) as f64 / user.transfer_enable as f64 * 100.0
+        (user.u.saturating_add(user.d)) as f64 / user.transfer_enable as f64 * 100.0
     } else {
         0.0
     };
@@ -1032,6 +1112,8 @@ async fn cmd_digest(
 pub async fn handle_self_callback(
     svc: &TelegramSuiteService,
     chat_id: i64,
+    sender_id: i64,
+    private: bool,
     user: Option<&User>,
     callback_query_id: &str,
     data: &str,
@@ -1054,6 +1136,10 @@ pub async fn handle_self_callback(
             }
         }
         Some("resetsub") => {
+            if !svc.config().await.self_service {
+                svc.answer_callback(callback_query_id, "功能未开启").await?;
+                return Ok(());
+            }
             let Some(user) = user else {
                 svc.answer_callback(callback_query_id, "请先绑定账号")
                     .await?;
@@ -1068,7 +1154,10 @@ pub async fn handle_self_callback(
                 }
                 Some("cancel") => {
                     let nonce = parts.get(2).copied().unwrap_or("");
-                    store::kv_del(&svc.pool, &format!("confirm:{nonce}")).await?;
+                    // R1/P0-8: cancel must check the confirm owner too —
+                    // a forged callback must not cancel someone else's card.
+                    let tg = user.telegram_id.unwrap_or(chat_id);
+                    svc.cancel_confirm(nonce, tg).await?;
                     svc.answer_callback(callback_query_id, "已取消").await?;
                     svc.reply(chat_id, &templates::confirm_cancelled()).await?;
                 }
@@ -1080,12 +1169,21 @@ pub async fn handle_self_callback(
             }
         }
         Some("topup") => {
+            if !svc.config().await.self_service {
+                svc.answer_callback(callback_query_id, "功能未开启").await?;
+                return Ok(());
+            }
             let Some(user) = user else {
                 svc.answer_callback(callback_query_id, "请先绑定账号")
                     .await?;
                 svc.reply(chat_id, &templates::not_bound()).await?;
                 return Ok(());
             };
+            if user.banned {
+                svc.answer_callback(callback_query_id, "账号已被封禁")
+                    .await?;
+                return Ok(());
+            }
             if !require_bot_payments(svc, chat_id).await? {
                 svc.answer_callback(callback_query_id, "功能未开启").await?;
                 return Ok(());
@@ -1124,12 +1222,21 @@ pub async fn handle_self_callback(
             }
         }
         Some("renew") => {
+            if !svc.config().await.self_service {
+                svc.answer_callback(callback_query_id, "功能未开启").await?;
+                return Ok(());
+            }
             let Some(user) = user else {
                 svc.answer_callback(callback_query_id, "请先绑定账号")
                     .await?;
                 svc.reply(chat_id, &templates::not_bound()).await?;
                 return Ok(());
             };
+            if user.banned {
+                svc.answer_callback(callback_query_id, "账号已被封禁")
+                    .await?;
+                return Ok(());
+            }
             if !require_bot_payments(svc, chat_id).await? {
                 svc.answer_callback(callback_query_id, "功能未开启").await?;
                 return Ok(());
@@ -1181,6 +1288,10 @@ pub async fn handle_self_callback(
             }
         }
         Some("ticket") => {
+            if !svc.config().await.self_service {
+                svc.answer_callback(callback_query_id, "功能未开启").await?;
+                return Ok(());
+            }
             let Some(user) = user else {
                 svc.answer_callback(callback_query_id, "请先绑定账号")
                     .await?;
@@ -1193,8 +1304,12 @@ pub async fn handle_self_callback(
         }
         Some("admin_ticket") => {
             // "查看工单" button on the admin ticket notification.
+            // E7-P2-1: sender identity + private chat + switch.
             if let Some(id) = parts.get(1).and_then(|s| s.parse::<i64>().ok()) {
-                if svc.admin_user(chat_id).await?.is_none() {
+                if !private
+                    || !svc.config().await.admin_enabled
+                    || svc.admin_user(sender_id).await?.is_none()
+                {
                     svc.answer_callback(callback_query_id, "无管理权限").await?;
                     return Ok(());
                 }
@@ -1205,6 +1320,10 @@ pub async fn handle_self_callback(
             }
         }
         Some("remind") => {
+            if !svc.config().await.self_service {
+                svc.answer_callback(callback_query_id, "功能未开启").await?;
+                return Ok(());
+            }
             let Some(user) = user else {
                 svc.answer_callback(callback_query_id, "请先绑定账号")
                     .await?;
@@ -1229,7 +1348,7 @@ pub async fn handle_self_callback(
             .execute(&svc.pool)
             .await;
             let (text, keyboard) = templates::reminders_settings(expire, traffic);
-            svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+            svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
             svc.answer_callback(callback_query_id, "已更新").await?;
         }
         Some("bind") => {
@@ -1241,7 +1360,11 @@ pub async fn handle_self_callback(
             .await?;
         }
         Some("admin") => {
-            if let Some(admin) = svc.admin_user(chat_id).await? {
+            // E7-P2-1: sender_id (not chat_id) + private + switch.
+            if private
+                && svc.config().await.admin_enabled
+                && let Some(admin) = svc.admin_user(sender_id).await?
+            {
                 crate::services::telegram_suite::admin::handle_admin_command(
                     svc,
                     chat_id,
@@ -1292,13 +1415,26 @@ pub fn image_url_allowed(
     if parsed.scheme() != "https" {
         return false;
     }
+    // R7/E-M28: no userinfo (credential/host confusion); DNS
+    // rebinding to private IPs is resolved by Telegram's fetcher and
+    // cannot be checked here — the allowlist mode is the mitigation.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
     if parsed.port().is_some_and(|p| p != 443) {
         return false;
     }
-    let Some(host) = parsed.host_str() else {
-        return false;
+    // E7-P2-12: parsed host kind (IPv6 brackets defeated the
+    // string parse); *.localhost / *.local rejected too.
+    let host = match parsed.host() {
+        Some(url::Host::Domain(d)) => d.trim_end_matches('.').to_ascii_lowercase(),
+        _ => return false,
     };
-    if host == "localhost" || host.parse::<std::net::IpAddr>().is_ok() {
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.parse::<std::net::IpAddr>().is_ok()
+    {
         return false;
     }
     if !hosts_enabled {
@@ -1306,11 +1442,17 @@ pub fn image_url_allowed(
     }
     if let Some(app) = app_url
         && let Ok(app_parsed) = url::Url::parse(app)
-        && app_parsed.host_str() == Some(host)
+        && app_parsed
+            .host_str()
+            .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+            .as_deref()
+            == Some(host.as_str())
     {
         return true;
     }
-    allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+    allowed_hosts
+        .iter()
+        .any(|h| h.trim_end_matches('.').eq_ignore_ascii_case(&host))
 }
 
 #[cfg(test)]
@@ -1427,6 +1569,7 @@ mod tests {
         let qr = PaymentPayResult {
             pay_type: 0,
             data: serde_json::json!("https://qr.alipay.com/abc"),
+            payable_cents: None,
         };
         assert!(matches!(
             classify_pay_result(&qr),
@@ -1435,6 +1578,7 @@ mod tests {
         let link = PaymentPayResult {
             pay_type: 1,
             data: serde_json::json!("https://pay.example.com/x"),
+            payable_cents: None,
         };
         assert!(matches!(
             classify_pay_result(&link),
@@ -1443,6 +1587,7 @@ mod tests {
         let done = PaymentPayResult {
             pay_type: -1,
             data: serde_json::json!(true),
+            payable_cents: None,
         };
         assert!(matches!(classify_pay_result(&done), PayDelivery::Completed));
     }

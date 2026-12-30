@@ -290,8 +290,34 @@ fn encryption_key_or_err(key: &Option<[u8; 32]>) -> AppResult<[u8; 32]> {
     })
 }
 
+/// L07: AES-GCM additional authenticated data binding a ciphertext
+/// to its owner and purpose, so a secret row copied onto another
+/// admin's record (DB write access, restore mix-up) cannot decrypt.
+fn secret_aad(user_id: i64) -> Vec<u8> {
+    format!("xboard-2fa:v1:user:{user_id}").into_bytes()
+}
+
 /// Encrypts a base32 secret: `base64(12-byte nonce || ciphertext+tag)`.
+/// Legacy form with empty AAD, kept for tests/fixtures; new bindings
+/// use [`encrypt_secret_for_user`].
 pub fn encrypt_secret(plaintext_b32: &str, key_bytes: &[u8; 32]) -> AppResult<String> {
+    encrypt_secret_with_aad(plaintext_b32, key_bytes, &[])
+}
+
+/// L07: encrypt bound to `user_id` via AAD (see [`secret_aad`]).
+pub fn encrypt_secret_for_user(
+    plaintext_b32: &str,
+    key_bytes: &[u8; 32],
+    user_id: i64,
+) -> AppResult<String> {
+    encrypt_secret_with_aad(plaintext_b32, key_bytes, &secret_aad(user_id))
+}
+
+fn encrypt_secret_with_aad(
+    plaintext_b32: &str,
+    key_bytes: &[u8; 32],
+    aad: &[u8],
+) -> AppResult<String> {
     let key = LessSafeKey::new(
         UnboundKey::new(&AES_256_GCM, key_bytes)
             .map_err(|_| AppError::Internal(anyhow::anyhow!("invalid 2FA encryption key")))?,
@@ -300,15 +326,37 @@ pub fn encrypt_secret(plaintext_b32: &str, key_bytes: &[u8; 32]) -> AppResult<St
     rand::rng().fill(&mut nonce_bytes);
     let nonce = Nonce::assume_unique_for_key(nonce_bytes);
     let mut data = plaintext_b32.as_bytes().to_vec();
-    key.seal_in_place_append_tag(nonce, Aad::empty(), &mut data)
+    key.seal_in_place_append_tag(nonce, Aad::from(aad), &mut data)
         .map_err(|_| AppError::Internal(anyhow::anyhow!("2FA secret encryption failed")))?;
     let mut out = nonce_bytes.to_vec();
     out.extend_from_slice(&data);
     Ok(B64.encode(out))
 }
 
-/// Decrypts a value produced by [`encrypt_secret`].
+/// Decrypts a value produced by [`encrypt_secret`] (legacy empty AAD).
 pub fn decrypt_secret(ciphertext_b64: &str, key_bytes: &[u8; 32]) -> AppResult<String> {
+    decrypt_secret_with_aad(ciphertext_b64, key_bytes, &[])
+}
+
+/// L07: decrypts a user-bound ciphertext, falling back to the legacy
+/// empty-AAD form so secrets stored before this batch stay readable
+/// (compatibility: a legacy binding keeps working; re-binding writes
+/// the AAD form. A ciphertext transplanted from another user fails
+/// both attempts unless it is itself a legacy row).
+pub fn decrypt_secret_for_user(
+    ciphertext_b64: &str,
+    key_bytes: &[u8; 32],
+    user_id: i64,
+) -> AppResult<String> {
+    decrypt_secret_with_aad(ciphertext_b64, key_bytes, &secret_aad(user_id))
+        .or_else(|_| decrypt_secret_with_aad(ciphertext_b64, key_bytes, &[]))
+}
+
+fn decrypt_secret_with_aad(
+    ciphertext_b64: &str,
+    key_bytes: &[u8; 32],
+    aad: &[u8],
+) -> AppResult<String> {
     let raw = B64
         .decode(ciphertext_b64.trim())
         .map_err(|_| AppError::validation("双因素认证密钥数据损坏"))?;
@@ -326,7 +374,7 @@ pub fn decrypt_secret(ciphertext_b64: &str, key_bytes: &[u8; 32]) -> AppResult<S
     );
     let mut data = data.to_vec();
     let plain = key
-        .open_in_place(nonce, Aad::empty(), &mut data)
+        .open_in_place(nonce, Aad::from(aad), &mut data)
         .map_err(|_| AppError::validation("双因素认证密钥无法解密"))?;
     String::from_utf8(plain.to_vec()).map_err(|_| AppError::validation("双因素认证密钥数据损坏"))
 }
@@ -347,6 +395,12 @@ pub struct TwoFactorRecord {
 /// Stored password material for the disable-flow re-check:
 /// `(password_hash, password_algo, password_salt)`.
 pub type PasswordHashParts = (String, Option<String>, Option<String>);
+
+/// L06: a pending 2FA setup expires after 10 minutes
+/// (`pending_created_at`, added by migration 20261228000002 -- the
+/// applied 20261208000010 is untouched). Confirming an expired
+/// pending is refused; the admin re-runs setup.
+pub const PENDING_SETUP_TTL_SECS: i64 = 600;
 
 pub trait TwoFactorStore: Send + Sync {
     fn get_record(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<TwoFactorRecord>>>;
@@ -447,10 +501,13 @@ impl TwoFactorStore for PgTwoFactorStore {
         let pool = self.pool.clone();
         Box::pin(async move {
             let row: Option<(bool, i64, Option<String>)> = sqlx::query_as(
-                "SELECT enabled, last_used_step, pending_secret_ciphertext \
+                "SELECT enabled, last_used_step, \
+                 CASE WHEN pending_created_at > NOW() - make_interval(secs => $2) \
+                      THEN pending_secret_ciphertext END \
                  FROM v2_admin_two_factor WHERE user_id = $1",
             )
             .bind(user_id)
+            .bind(PENDING_SETUP_TTL_SECS as f64)
             .fetch_optional(&pool)
             .await?;
             Ok(
@@ -492,10 +549,14 @@ impl TwoFactorStore for PgTwoFactorStore {
     fn get_pending_ciphertext(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<String>>> {
         let pool = self.pool.clone();
         Box::pin(async move {
+            // L06: expired pending setups read as absent.
             let row: Option<(Option<String>,)> = sqlx::query_as(
-                "SELECT pending_secret_ciphertext FROM v2_admin_two_factor WHERE user_id = $1",
+                "SELECT pending_secret_ciphertext FROM v2_admin_two_factor \
+                 WHERE user_id = $1 \
+                   AND pending_created_at > NOW() - make_interval(secs => $2)",
             )
             .bind(user_id)
+            .bind(PENDING_SETUP_TTL_SECS as f64)
             .fetch_optional(&pool)
             .await?;
             Ok(row.and_then(|(v,)| v))
@@ -511,11 +572,12 @@ impl TwoFactorStore for PgTwoFactorStore {
         let pending = pending_ciphertext.to_string();
         Box::pin(async move {
             sqlx::query(
-                "INSERT INTO v2_admin_two_factor (user_id, pending_secret_ciphertext) \
-                 VALUES ($1, $2) \
+                "INSERT INTO v2_admin_two_factor \
+                     (user_id, pending_secret_ciphertext, pending_created_at) \
+                 VALUES ($1, $2, NOW()) \
                  ON CONFLICT (user_id) DO UPDATE SET \
                  pending_secret_ciphertext = EXCLUDED.pending_secret_ciphertext, \
-                 updated_at = NOW()",
+                 pending_created_at = NOW(), updated_at = NOW()",
             )
             .bind(user_id)
             .bind(pending)
@@ -540,15 +602,17 @@ impl TwoFactorStore for PgTwoFactorStore {
             let swapped: Option<(i64,)> = sqlx::query_as(
                 "UPDATE v2_admin_two_factor SET \
                  secret_ciphertext = pending_secret_ciphertext, \
-                 pending_secret_ciphertext = NULL, enabled = TRUE, \
-                 last_used_step = $2, updated_at = NOW() \
+                 pending_secret_ciphertext = NULL, pending_created_at = NULL, \
+                 enabled = TRUE, last_used_step = $2, updated_at = NOW() \
                  WHERE user_id = $1 AND pending_secret_ciphertext = $3 \
+                 AND pending_created_at > NOW() - make_interval(secs => $4) \
                  AND last_used_step < $2 \
                  RETURNING user_id",
             )
             .bind(user_id)
             .bind(used_step)
             .bind(expected)
+            .bind(PENDING_SETUP_TTL_SECS as f64)
             .fetch_optional(&mut *tx)
             .await?;
             if swapped.is_none() {
@@ -586,15 +650,17 @@ impl TwoFactorStore for PgTwoFactorStore {
             let swapped: Option<(i64,)> = sqlx::query_as(
                 "UPDATE v2_admin_two_factor SET \
                  secret_ciphertext = pending_secret_ciphertext, \
-                 pending_secret_ciphertext = NULL, enabled = TRUE, \
-                 last_used_step = $2, updated_at = NOW() \
+                 pending_secret_ciphertext = NULL, pending_created_at = NULL, \
+                 enabled = TRUE, last_used_step = $2, updated_at = NOW() \
                  WHERE user_id = $1 AND pending_secret_ciphertext = $3 \
+                 AND pending_created_at > NOW() - make_interval(secs => $4) \
                  AND last_used_step < $2 \
                  RETURNING user_id",
             )
             .bind(user_id)
             .bind(used_step)
             .bind(expected)
+            .bind(PENDING_SETUP_TTL_SECS as f64)
             .fetch_optional(&pool)
             .await?;
             Ok(swapped.is_some())
@@ -606,7 +672,8 @@ impl TwoFactorStore for PgTwoFactorStore {
         Box::pin(async move {
             let reenabled: Option<(i64,)> = sqlx::query_as(
                 "UPDATE v2_admin_two_factor SET enabled = TRUE, \
-                 pending_secret_ciphertext = NULL, last_used_step = $2, \
+                 pending_secret_ciphertext = NULL, pending_created_at = NULL, \
+                 last_used_step = $2, \
                  updated_at = NOW() \
                  WHERE user_id = $1 AND enabled = FALSE \
                  AND secret_ciphertext IS NOT NULL \
@@ -646,7 +713,8 @@ impl TwoFactorStore for PgTwoFactorStore {
         Box::pin(async move {
             sqlx::query(
                 "UPDATE v2_admin_two_factor SET enabled = FALSE, \
-                 pending_secret_ciphertext = NULL, updated_at = NOW() \
+                 pending_secret_ciphertext = NULL, pending_created_at = NULL, \
+                 updated_at = NOW() \
                  WHERE user_id = $1",
             )
             .bind(user_id)
@@ -851,6 +919,10 @@ impl TwoFactorService {
         format!("{VERIFY_LOGIN_CODE_ATTEMPTS_KEY_PREFIX}{kind}_{admin_id}")
     }
 
+    fn step_up_attempts_key(admin_id: i64) -> String {
+        format!("two_factor:step_up_attempts:{admin_id}")
+    }
+
     fn global_switch_attempts_key(admin_id: i64) -> String {
         format!("{GLOBAL_SWITCH_ATTEMPTS_KEY_PREFIX}{admin_id}")
     }
@@ -930,7 +1002,7 @@ impl TwoFactorService {
                 // The stored secret is decrypted once for both branches
                 // below (the enabled branch re-verifies through
                 // `verify_login_code`, which decrypts again).
-                let secret = decrypt_secret(&ciphertext, &key)?;
+                let secret = decrypt_secret_for_user(&ciphertext, &key, admin_id)?;
                 if enabled {
                     let Some(c) = code.filter(|s| !s.trim().is_empty()) else {
                         return Err(AppError::business(
@@ -999,7 +1071,7 @@ impl TwoFactorService {
                     return Err(AppError::business(400, 400003, "密码或验证码错误"));
                 }
                 let secret = generate_secret();
-                let ciphertext = encrypt_secret(&secret, &key)?;
+                let ciphertext = encrypt_secret_for_user(&secret, &key, admin_id)?;
                 self.store.upsert_pending(admin_id, &ciphertext).await?;
                 self.store
                     .clear_attempts(&Self::setup_attempts_key(admin_id))
@@ -1046,17 +1118,38 @@ impl TwoFactorService {
     /// list is returned; only when none are left are 10 fresh codes
     /// generated and returned (shown once — the caller must display
     /// them; they are never returned again).
-    pub async fn confirm(&self, admin_id: i64, code: &str) -> AppResult<Vec<String>> {
+    pub async fn confirm(
+        &self,
+        admin_id: i64,
+        code: &str,
+        password: Option<&str>,
+    ) -> AppResult<Vec<String>> {
         if !self.globally_enabled().await? {
             return Err(AppError::business(400, 400002, "管理员双因素认证未开启"));
         }
         self.check_attempts(&Self::confirm_attempts_key(admin_id), MAX_CONFIRM_ATTEMPTS)
             .await?;
+        // L06: confirm re-checks the login password (setup already
+        // required it, but a pending secret could otherwise be
+        // confirmed by whoever holds the session + authenticator
+        // within the pending TTL window).
+        let Some(pw) = password.filter(|s| !s.trim().is_empty()) else {
+            return Err(AppError::business(
+                400,
+                400003,
+                "确认双因素认证需要密码确认",
+            ));
+        };
+        if !self.check_password(admin_id, pw).await? {
+            return Err(AppError::business(400, 400003, "密码或验证码错误"));
+        }
         let key = encryption_key_or_err(&self.enc_key)?;
         let Some(pending) = self.store.get_pending_ciphertext(admin_id).await? else {
-            return Err(AppError::validation("请先生成双因素认证密钥"));
+            return Err(AppError::validation(
+                "双因素认证密钥不存在或已过期（10 分钟），请重新生成",
+            ));
         };
-        let secret_b32 = decrypt_secret(&pending, &key)?;
+        let secret_b32 = decrypt_secret_for_user(&pending, &key, admin_id)?;
         let secret = decode_secret(&secret_b32)?;
         let Some(step) = verify_totp_step(&secret, code, now_unix_secs())? else {
             return Err(AppError::business(400, 400003, "验证码错误"));
@@ -1181,7 +1274,7 @@ impl TwoFactorService {
         let Some(ciphertext) = self.store.get_secret_ciphertext(admin_id).await? else {
             return Ok(false);
         };
-        let secret_b32 = match decrypt_secret(&ciphertext, &key) {
+        let secret_b32 = match decrypt_secret_for_user(&ciphertext, &key, admin_id) {
             Ok(s) => s,
             Err(_) => return Ok(false),
         };
@@ -1213,6 +1306,35 @@ impl TwoFactorService {
         }
         let record = self.store.get_record(admin_id).await?;
         Ok(record.is_some_and(|r| r.enabled))
+    }
+
+    /// Step-up re-authentication for high-impact admin actions
+    /// (self-update execute/rollback, H12): the admin password is
+    /// ALWAYS required (a stolen session token alone cannot trigger
+    /// an update), and when this admin has 2FA enabled a valid
+    /// TOTP/recovery code is required too. Rate-limited like the
+    /// other identity checks; the error never says which half failed.
+    pub async fn verify_step_up(
+        &self,
+        admin_id: i64,
+        password: &str,
+        code: Option<&str>,
+    ) -> AppResult<()> {
+        self.check_attempts(&Self::step_up_attempts_key(admin_id), MAX_DISABLE_ATTEMPTS)
+            .await?;
+        if password.is_empty() || !self.check_password(admin_id, password).await? {
+            return Err(AppError::business(403, 403003, "密码或验证码错误"));
+        }
+        if self.login_requires_code(admin_id).await? {
+            let code = code.unwrap_or("").trim();
+            if code.is_empty() || !self.verify_login_code(admin_id, code).await? {
+                return Err(AppError::business(403, 403003, "密码或验证码错误"));
+            }
+        }
+        self.store
+            .clear_attempts(&Self::step_up_attempts_key(admin_id))
+            .await?;
+        Ok(())
     }
 
     /// Verifies the admin's password (disable / re-bind identity check).
@@ -1268,7 +1390,7 @@ impl TwoFactorService {
         let Some(ciphertext) = self.store.get_secret_ciphertext(admin_id).await? else {
             return Ok(None);
         };
-        let secret_b32 = decrypt_secret(&ciphertext, &key)?;
+        let secret_b32 = decrypt_secret_for_user(&ciphertext, &key, admin_id)?;
         let secret = decode_secret(&secret_b32)?;
         let Some(step) = verify_totp_step(&secret, code, now_unix_secs())? else {
             return Ok(None);
@@ -1407,7 +1529,7 @@ impl TwoFactorService {
         // Fresh secret — never the stored one.
         let key = encryption_key_or_err(&self.enc_key)?;
         let secret = generate_secret();
-        let ciphertext = encrypt_secret(&secret, &key)?;
+        let ciphertext = encrypt_secret_for_user(&secret, &key, admin_id)?;
         self.store.upsert_pending(admin_id, &ciphertext).await?;
         self.store
             .clear_attempts(&Self::confirm_attempts_key(admin_id))
@@ -1552,6 +1674,7 @@ mod tests {
     /// Fake row: `(secret, pending_secret, enabled, last_used_step)`.
     #[derive(Clone, Default)]
     struct FakeTwoFactorRow {
+        pending_created_at: Option<i64>,
         secret: Option<String>,
         pending: Option<String>,
         enabled: bool,
@@ -1588,7 +1711,9 @@ mod tests {
                         user_id,
                         enabled: r.enabled,
                         last_used_step: r.last_used_step,
-                        has_pending: r.pending.is_some(),
+                        has_pending: r.pending.is_some()
+                            && r.pending_created_at
+                                .is_some_and(|t| t > now_unix_secs() - PENDING_SETUP_TTL_SECS),
                     }))
             })
         }
@@ -1610,12 +1735,12 @@ mod tests {
 
         fn get_pending_ciphertext(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<String>>> {
             Box::pin(async move {
-                Ok(self
-                    .records
-                    .lock()
-                    .unwrap()
-                    .get(&user_id)
-                    .and_then(|r| r.pending.clone()))
+                Ok(self.records.lock().unwrap().get(&user_id).and_then(|r| {
+                    let fresh = r
+                        .pending_created_at
+                        .is_some_and(|t| t > now_unix_secs() - PENDING_SETUP_TTL_SECS);
+                    if fresh { r.pending.clone() } else { None }
+                }))
             })
         }
 
@@ -1629,9 +1754,13 @@ mod tests {
                 let mut records = self.records.lock().unwrap();
                 records
                     .entry(user_id)
-                    .and_modify(|r| r.pending = Some(pending.clone()))
+                    .and_modify(|r| {
+                        r.pending = Some(pending.clone());
+                        r.pending_created_at = Some(now_unix_secs());
+                    })
                     .or_insert(FakeTwoFactorRow {
                         pending: Some(pending),
+                        pending_created_at: Some(now_unix_secs()),
                         last_used_step: -1,
                         ..Default::default()
                     });
@@ -1666,7 +1795,14 @@ mod tests {
                 if entry.last_used_step >= used_step {
                     return Ok(false);
                 }
+                if !entry
+                    .pending_created_at
+                    .is_some_and(|t| t > now_unix_secs() - PENDING_SETUP_TTL_SECS)
+                {
+                    return Ok(false);
+                }
                 entry.pending = None;
+                entry.pending_created_at = None;
                 entry.secret = Some(pending);
                 entry.enabled = true;
                 entry.last_used_step = used_step;
@@ -1699,7 +1835,14 @@ mod tests {
                 if entry.last_used_step >= used_step {
                     return Ok(false);
                 }
+                if !entry
+                    .pending_created_at
+                    .is_some_and(|t| t > now_unix_secs() - PENDING_SETUP_TTL_SECS)
+                {
+                    return Ok(false);
+                }
                 entry.pending = None;
+                entry.pending_created_at = None;
                 entry.secret = Some(pending);
                 entry.enabled = true;
                 entry.last_used_step = used_step;
@@ -1718,6 +1861,7 @@ mod tests {
                 }
                 entry.enabled = true;
                 entry.pending = None;
+                entry.pending_created_at = None;
                 entry.last_used_step = used_step;
                 Ok(true)
             })
@@ -1745,6 +1889,7 @@ mod tests {
                 if let Some(entry) = self.records.lock().unwrap().get_mut(&user_id) {
                     entry.enabled = false;
                     entry.pending = None;
+                    entry.pending_created_at = None;
                 }
                 Ok(())
             })
@@ -2007,6 +2152,19 @@ mod tests {
     }
 
     #[test]
+    fn secret_aad_binds_user_and_legacy_still_reads() {
+        let key = test_key();
+        let secret = generate_secret();
+        let ct = encrypt_secret_for_user(&secret, &key, 42).unwrap();
+        assert_eq!(decrypt_secret_for_user(&ct, &key, 42).unwrap(), secret);
+        // Transplanted to another user: must fail (L07).
+        assert!(decrypt_secret_for_user(&ct, &key, 43).is_err());
+        // Legacy empty-AAD ciphertext stays readable for its owner.
+        let legacy = encrypt_secret(&secret, &key).unwrap();
+        assert_eq!(decrypt_secret_for_user(&legacy, &key, 42).unwrap(), secret);
+    }
+
+    #[test]
     fn otpauth_url_and_qr_svg() {
         let url = otpauth_url(RFC_SECRET_B32, "admin@example.com", "TestPanel");
         assert!(url.starts_with("otpauth://totp/TestPanel:admin%40example.com?"));
@@ -2060,13 +2218,20 @@ mod tests {
         assert!(status.has_pending);
 
         // Wrong code is rejected.
-        assert!(svc.confirm(admin_id, "000000").await.is_err());
+        assert!(
+            svc.confirm(admin_id, "000000", Some("correct-password-1"))
+                .await
+                .is_err()
+        );
 
         // Correct code from the issued secret enables 2FA + 10 recovery codes.
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let code = totp_code_at(&secret_bytes, now).unwrap();
-        let codes = svc.confirm(admin_id, &code).await.unwrap();
+        let codes = svc
+            .confirm(admin_id, &code, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert_eq!(codes.len(), RECOVERY_CODE_COUNT);
         let status = svc.status(admin_id).await.unwrap();
         assert!(status.enabled);
@@ -2140,7 +2305,10 @@ mod tests {
         // the enabled branch does through `verify_login_code`), so
         // wait out the window if needed.
         let (code3, confirm_step2) = fresh_code_after(&secret_bytes, view_step).await;
-        let codes3 = svc.confirm(admin_id, &code3).await.unwrap();
+        let codes3 = svc
+            .confirm(admin_id, &code3, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert!(codes3.is_empty());
         let status = svc.status(admin_id).await.unwrap();
         assert!(status.enabled);
@@ -2176,7 +2344,9 @@ mod tests {
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let code = totp_code_at(&secret_bytes, now).unwrap();
-        svc.confirm(admin_id, &code).await.unwrap();
+        svc.confirm(admin_id, &code, Some("correct-password-1"))
+            .await
+            .unwrap();
         let confirm_step = now.div_euclid(TOTP_STEP_SECONDS);
         let key = TwoFactorService::verify_login_code_attempts_key(admin_id, "totp");
 
@@ -2222,7 +2392,10 @@ mod tests {
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let code = totp_code_at(&secret_bytes, now).unwrap();
-        let codes = svc.confirm(admin_id, &code).await.unwrap();
+        let codes = svc
+            .confirm(admin_id, &code, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert!(!codes.is_empty());
         for _ in 0..MAX_VERIFY_LOGIN_CODE_ATTEMPTS {
             assert!(!svc.verify_login_code(admin_id, "000000").await.unwrap());
@@ -2253,7 +2426,9 @@ mod tests {
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let code = totp_code_at(&secret_bytes, now).unwrap();
-        svc.confirm(admin_id, &code).await.unwrap();
+        svc.confirm(admin_id, &code, Some("correct-password-1"))
+            .await
+            .unwrap();
         let confirm_step = now.div_euclid(TOTP_STEP_SECONDS);
         for _ in 0..MAX_VERIFY_LOGIN_CODE_ATTEMPTS {
             assert!(!svc.verify_login_code(admin_id, "XXXX-XXXX").await.unwrap());
@@ -2291,7 +2466,10 @@ mod tests {
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let code = totp_code_at(&secret_bytes, now).unwrap();
-        let codes = svc.confirm(admin_id, &code).await.unwrap();
+        let codes = svc
+            .confirm(admin_id, &code, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert_eq!(codes.len(), 10);
         // `confirm` claimed the code's step (R-L2), so every later code
         // in this test must come from a strictly newer step.
@@ -2359,7 +2537,10 @@ mod tests {
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let code = totp_code_at(&secret_bytes, now).unwrap();
-        let codes = svc.confirm(admin_id, &code).await.unwrap();
+        let codes = svc
+            .confirm(admin_id, &code, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert_eq!(codes.len(), 10);
         // Wrong password / wrong code are refused.
         assert!(
@@ -2402,12 +2583,19 @@ mod tests {
         let old_login_step = (now + 30).div_euclid(TOTP_STEP_SECONDS);
         assert!(svc.verify_login_code(admin_id, &old_next).await.unwrap());
         // ...but an old code cannot confirm the new binding.
-        assert!(svc.confirm(admin_id, &old_next).await.is_err());
+        assert!(
+            svc.confirm(admin_id, &old_next, Some("correct-password-1"))
+                .await
+                .is_err()
+        );
         // Confirm with the new secret's code: 10 fresh codes. The
         // confirming code must be newer than the last login step (R-L2).
         let new_bytes = decode_secret(&setup2.secret).unwrap();
         let (new_code, confirm_step) = fresh_code_after(&new_bytes, old_login_step).await;
-        let codes2 = svc.confirm(admin_id, &new_code).await.unwrap();
+        let codes2 = svc
+            .confirm(admin_id, &new_code, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert_eq!(codes2.len(), 10);
         assert!(codes2.iter().all(|c| !codes.contains(c)));
         // Old recovery codes are dead; new ones work.
@@ -2439,7 +2627,10 @@ mod tests {
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let code = totp_code_at(&secret_bytes, now).unwrap();
-        let codes = svc.confirm(admin_id, &code).await.unwrap();
+        let codes = svc
+            .confirm(admin_id, &code, Some("correct-password-1"))
+            .await
+            .unwrap();
         // Burn all 10 recovery codes.
         for c in &codes {
             assert!(svc.verify_login_code(admin_id, c).await.unwrap());
@@ -2470,7 +2661,10 @@ mod tests {
         // code claimed (R2-L8: setup consumes the viewing code, like
         // the enabled branch does through `verify_login_code`).
         let (code2, _) = fresh_code_after(&secret_bytes, view_step).await;
-        let codes2 = svc.confirm(admin_id, &code2).await.unwrap();
+        let codes2 = svc
+            .confirm(admin_id, &code2, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert_eq!(codes2.len(), 10);
         assert!(codes2.iter().all(|c| !codes.contains(c)));
         assert_eq!(
@@ -2488,7 +2682,11 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(svc.confirm(1, "123456").await.is_err());
+        assert!(
+            svc.confirm(1, "123456", Some("correct-password-1"))
+                .await
+                .is_err()
+        );
         assert!(svc.disable(1, "x", "123456").await.is_err());
         assert!(svc.reenable(1, "x", "123456").await.is_err());
         assert!(svc.unbind(1, "x", "123456").await.is_err());
@@ -2529,7 +2727,9 @@ mod tests {
             .unwrap();
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let code = totp_code_at(&secret_bytes, now_unix_secs()).unwrap();
-        svc.confirm(admin_id, &code).await.unwrap();
+        svc.confirm(admin_id, &code, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert!(svc.status(admin_id).await.unwrap().enabled);
         // Start a re-setup but abandon it: old secret must keep working.
         // Re-issuing the stored secret while enabled needs password + a
@@ -2557,7 +2757,9 @@ mod tests {
         let pending_secret = store.get_pending_ciphertext(admin_id).await.unwrap();
         assert_eq!(pending_secret, stored_secret);
         let (confirm_code, _) = fresh_code_after(&secret_bytes, reauth_step).await;
-        svc.confirm(admin_id, &confirm_code).await.unwrap();
+        svc.confirm(admin_id, &confirm_code, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert!(svc.status(admin_id).await.unwrap().enabled);
     }
 
@@ -2600,7 +2802,9 @@ mod tests {
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let code = totp_code_at(&secret_bytes, now).unwrap();
-        svc.confirm(admin_id, &code).await.unwrap();
+        svc.confirm(admin_id, &code, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert!(svc.status(admin_id).await.unwrap().enabled);
 
         // Enabled binding: no password -> refused; password only -> refused;
@@ -2729,7 +2933,10 @@ mod tests {
             .unwrap();
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let code = totp_code_at(&secret_bytes, now_unix_secs()).unwrap();
-        let codes = svc.confirm(admin_id, &code).await.unwrap();
+        let codes = svc
+            .confirm(admin_id, &code, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert_eq!(codes.len(), RECOVERY_CODE_COUNT);
         // Stored hashes are Argon2id PHC strings, not bare SHA-256.
         let stored: Vec<(String, bool)> =
@@ -2795,7 +3002,11 @@ mod tests {
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let codes = svc
-            .confirm(admin_id, &totp_code_at(&secret_bytes, now).unwrap())
+            .confirm(
+                admin_id,
+                &totp_code_at(&secret_bytes, now).unwrap(),
+                Some("correct-password-1"),
+            )
             .await
             .unwrap();
         // Disable with a recovery code: no TOTP step is claimed, so
@@ -2845,7 +3056,10 @@ mod tests {
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let code = totp_code_at(&secret_bytes, now).unwrap();
-        let codes = svc.confirm(admin_id, &code).await.unwrap();
+        let codes = svc
+            .confirm(admin_id, &code, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert_eq!(codes.len(), 10);
         let confirm_step = now.div_euclid(TOTP_STEP_SECONDS);
         // Password + a fresh TOTP code unbinds: secret and codes are gone.
@@ -2879,7 +3093,10 @@ mod tests {
         assert_ne!(setup2.secret, setup.secret);
         let new_bytes = decode_secret(&setup2.secret).unwrap();
         let (code2, _) = fresh_code_after(&new_bytes, confirm_step).await;
-        let codes2 = svc.confirm(admin_id, &code2).await.unwrap();
+        let codes2 = svc
+            .confirm(admin_id, &code2, Some("correct-password-1"))
+            .await
+            .unwrap();
         assert_eq!(codes2.len(), 10);
         assert!(svc.status(admin_id).await.unwrap().enabled);
     }
@@ -2908,7 +3125,11 @@ mod tests {
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let codes = svc
-            .confirm(admin_id, &totp_code_at(&secret_bytes, now).unwrap())
+            .confirm(
+                admin_id,
+                &totp_code_at(&secret_bytes, now).unwrap(),
+                Some("correct-password-1"),
+            )
             .await
             .unwrap();
         let confirm_step = now.div_euclid(TOTP_STEP_SECONDS);
@@ -2948,7 +3169,11 @@ mod tests {
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let codes = svc
-            .confirm(admin_id, &totp_code_at(&secret_bytes, now).unwrap())
+            .confirm(
+                admin_id,
+                &totp_code_at(&secret_bytes, now).unwrap(),
+                Some("correct-password-1"),
+            )
             .await
             .unwrap();
         let confirm_step = now.div_euclid(TOTP_STEP_SECONDS);
@@ -3028,9 +3253,13 @@ mod tests {
             .unwrap();
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
-        svc.confirm(admin_id, &totp_code_at(&secret_bytes, now).unwrap())
-            .await
-            .unwrap();
+        svc.confirm(
+            admin_id,
+            &totp_code_at(&secret_bytes, now).unwrap(),
+            Some("correct-password-1"),
+        )
+        .await
+        .unwrap();
 
         assert!(
             svc.set_global_enabled(admin_id, false, "wrong-password", None)
@@ -3148,7 +3377,9 @@ mod tests {
         let secret_bytes = decode_secret(&setup.secret).unwrap();
         let now = now_unix_secs();
         let first_code = totp_code_at(&secret_bytes, now).unwrap();
-        svc.confirm(admin_id, &first_code).await.unwrap();
+        svc.confirm(admin_id, &first_code, Some("correct-password-1"))
+            .await
+            .unwrap();
         // Advance the counter with a login from the next step.
         let next_code = totp_code_at(&secret_bytes, now + 30).unwrap();
         assert!(svc.verify_login_code(admin_id, &next_code).await.unwrap());
@@ -3168,7 +3399,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(svc.confirm(admin_id, &first_code).await.is_err());
+        assert!(
+            svc.confirm(admin_id, &first_code, Some("correct-password-1"))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -3196,6 +3431,7 @@ mod tests {
         svc.confirm(
             bound_admin,
             &totp_code_at(&secret_bytes, now_unix_secs()).unwrap(),
+            Some("correct-password-1"),
         )
         .await
         .unwrap();

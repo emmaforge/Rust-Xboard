@@ -7,9 +7,9 @@ use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    b64_std, compare_versions, extract_alpn, quic_alpn, first_str, get_reality_fingerprint,
+    b64_std, compare_versions, extract_alpn, first_str, get_reality_fingerprint,
     get_tls_fingerprint, is_vless_pq_encryption, json_bool, json_i64, json_str,
-    matches_singbox_pattern, normalize_ech, normalize_vless_flow_standard,
+    matches_singbox_pattern, normalize_ech, normalize_vless_flow_standard, quic_alpn,
     subscription_userinfo_value, template_content_key,
 };
 use crate::templates::DEFAULT_SINGBOX_JSON;
@@ -82,7 +82,7 @@ pub fn render_sing_box(
                 if SINGBOX_VLESS_NETWORKS.contains(&net)
                     && !is_vless_pq_encryption(&node.protocol_settings)
                 {
-                    Some(build_vless(&user.uuid, node))
+                    Some(build_vless(&password, node))
                 } else {
                     None
                 }
@@ -615,7 +615,19 @@ fn build_hysteria(password: &str, node: &NodeConfig, supports_1_11: bool) -> Val
 
     if supports_1_11 {
         if let Some(ref ports) = node.ports {
-            obj.insert("server_ports".to_string(), json!([ports.replace('-', ":")]));
+            // R8: "20000-30000,40000-50000" -> one "a:b" entry per
+            // segment; invalid segments are dropped, not passed raw.
+            let ranges: Vec<String> = ports
+                .split(',')
+                .filter_map(|seg| {
+                    let (a, b) = seg.trim().split_once('-')?;
+                    let (a, b) = (a.trim().parse::<u32>().ok()?, b.trim().parse::<u32>().ok()?);
+                    (a > 0 && b >= a && b <= 65535).then(|| format!("{a}:{b}"))
+                })
+                .collect();
+            if !ranges.is_empty() {
+                obj.insert("server_ports".to_string(), json!(ranges));
+            }
         }
         if let Some(hop) = json_i64(s, "/hop_interval")
             && hop > 0
@@ -646,7 +658,7 @@ fn build_hysteria(password: &str, node: &NodeConfig, supports_1_11: bool) -> Val
         obj.insert("down_mbps".to_string(), json!(down));
     }
 
-    if json_i64(s, "/version").unwrap_or(1) == 2 {
+    if json_i64(s, "/version").unwrap_or(2) == 2 {
         obj.insert("type".to_string(), json!("hysteria2"));
         obj.insert("password".to_string(), json!(password));
         if json_bool(s, "/obfs/open") {
@@ -698,8 +710,14 @@ fn build_tuic(password: &str, node: &NodeConfig) -> Value {
         "udp_relay_mode".to_string(),
         json!(json_str(s, "/udp_relay_mode").unwrap_or("native")),
     );
-    obj.insert("zero_rtt_handshake".to_string(), json!(true));
-    obj.insert("heartbeat".to_string(), json!("10s"));
+    // R8: respect admin config; 0-RTT defaults off (replay risk),
+    // heartbeat only when configured.
+    if json_bool(s, "/zero_rtt_handshake") {
+        obj.insert("zero_rtt_handshake".to_string(), json!(true));
+    }
+    if let Some(hb) = json_i64(s, "/heartbeat").filter(|v| *v > 0) {
+        obj.insert("heartbeat".to_string(), json!(format!("{hb}s")));
+    }
     obj.insert("tls".to_string(), Value::Object(tls));
 
     if json_i64(s, "/version") == Some(4) {
@@ -739,6 +757,12 @@ fn build_anytls(password: &str, node: &NodeConfig) -> Value {
     obj.insert("password".to_string(), json!(password));
     obj.insert("server_port".to_string(), json!(node.port));
     obj.insert("tls".to_string(), Value::Object(tls));
+    // Round-4 T2 (E4-M1): NO `multiplex` block for AnyTLS. Real
+    // sing-box AnyTLS outbound has no such field (native multiplexing
+    // is tuned via idle-session pool fields, which do not map to the
+    // panel switch); emitting it is at best ignored (fake-effective
+    // switch) and at worst an unknown-field import failure. The panel
+    // switch only caps server-side streams on RsNode nodes.
     Value::Object(obj)
 }
 
@@ -859,36 +883,63 @@ fn append_multiplex(obj: &mut Map<String, Value>, s: &Value) {
     if !json_bool(s, "/multiplex/enabled") {
         return;
     }
+    // Round-6 V4 (E6-M3): stored Vision+mux must not render mux.
+    if json_str(s, "/flow").is_some_and(|f| {
+        f.trim()
+            .to_ascii_lowercase()
+            .starts_with("xtls-rprx-vision")
+    }) {
+        return;
+    }
     let mut m = Map::new();
     m.insert("enabled".to_string(), json!(true));
-    m.insert(
-        "protocol".to_string(),
-        json!(json_str(s, "/multiplex/protocol").unwrap_or("yamux")),
-    );
-    if let Some(v) = json_i64(s, "/multiplex/max_connections") {
-        m.insert("max_connections".to_string(), json!(v));
+    // Round-4 T2 defensive render: legacy stored values that save
+    // validation now rejects (unknown protocol, negatives) are
+    // dropped instead of forwarded to clients verbatim.
+    if let Some(p) = json_str(s, "/multiplex/protocol")
+        .map(|p| p.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        if matches!(p, "yamux" | "smux" | "h2mux") {
+            m.insert("protocol".to_string(), json!(p));
+        }
+    } else {
+        m.insert("protocol".to_string(), json!("yamux"));
     }
-    if let Some(v) = json_i64(s, "/multiplex/min_streams") {
-        m.insert("min_streams".to_string(), json!(v));
+    // Round-7 B7-P2-1: stored XOR/min>max/zero shapes cleaned
+    // at render (save validation rejects new ones; legacy rows
+    // must not break clients). max_connections wins the XOR.
+    let mc = json_i64(s, "/multiplex/max_connections").filter(|v| *v > 0);
+    let mut min_s = json_i64(s, "/multiplex/min_streams").filter(|v| *v > 0);
+    let max_s = json_i64(s, "/multiplex/max_streams").filter(|v| *v > 0);
+    if mc.is_some() {
+        min_s = None;
     }
-    if let Some(v) = json_i64(s, "/multiplex/max_streams") {
-        m.insert("max_streams".to_string(), json!(v));
+    if let (Some(a), Some(b)) = (min_s, max_s)
+        && a > b
+    {
+        min_s = Some(b);
+    }
+    let counts = [
+        ("max_connections", mc),
+        ("min_streams", if mc.is_some() { None } else { min_s }),
+        ("max_streams", if mc.is_some() { None } else { max_s }),
+    ];
+    for (key, count) in counts {
+        if let Some(v) = count {
+            let cap = if key == "max_connections" {
+                1024
+            } else {
+                65535
+            };
+            m.insert(key.to_string(), json!(v.min(cap)));
+        }
     }
     m.insert(
         "padding".to_string(),
         json!(json_bool(s, "/multiplex/padding")),
     );
-    if json_bool(s, "/multiplex/brutal/enabled") {
-        let mut brutal = Map::new();
-        brutal.insert("enabled".to_string(), json!(true));
-        if let Some(up) = json_i64(s, "/multiplex/brutal/up_mbps") {
-            brutal.insert("up_mbps".to_string(), json!(up));
-        }
-        if let Some(down) = json_i64(s, "/multiplex/brutal/down_mbps") {
-            brutal.insert("down_mbps".to_string(), json!(down));
-        }
-        m.insert("brutal".to_string(), Value::Object(brutal));
-    }
+    // Brutal never renders (宝宝拍板全协议拒绝, round-6 V4).
     obj.insert("multiplex".to_string(), Value::Object(m));
 }
 

@@ -30,7 +30,7 @@ pub async fn handle_report_command(
     let _ = admin;
     if args.is_empty() {
         let (text, keyboard) = templates::report_menu();
-        svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+        svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
         return Ok(());
     }
     match args[0].as_str() {
@@ -39,7 +39,7 @@ pub async fn handle_report_command(
             match arg {
                 None => {
                     let (text, keyboard) = templates::report_menu();
-                    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+                    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
                 }
                 Some("day") => {
                     let text = build_report_text(svc, "day", cst_now().date_naive()).await?;
@@ -240,7 +240,7 @@ async fn cmd_conversion(
     let converted: i64 = sqlx::query_scalar(
         "SELECT COUNT(DISTINCT o.user_id)::bigint FROM v2_order o
          JOIN v2_user u ON u.id = o.user_id
-         WHERE u.created_at >= to_timestamp($1) AND o.paid_at IS NOT NULL AND o.status NOT IN (0, 2)",
+         WHERE u.created_at >= to_timestamp($1) AND o.paid_at IS NOT NULL AND o.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id)",
     )
     .bind(since_unix)
     .fetch_one(&svc.pool)
@@ -253,8 +253,8 @@ async fn cmd_conversion(
     let avg_hours: Option<f64> = sqlx::query_scalar(
         "SELECT AVG(EXTRACT(EPOCH FROM (o.paid_at - u.created_at)) / 3600)::float8
          FROM v2_order o JOIN v2_user u ON u.id = o.user_id
-         WHERE u.created_at >= to_timestamp($1) AND o.paid_at IS NOT NULL AND o.status NOT IN (0, 2)
-         AND o.paid_at = (SELECT MIN(o2.paid_at) FROM v2_order o2 WHERE o2.user_id = o.user_id AND o2.paid_at IS NOT NULL)",
+         WHERE u.created_at >= to_timestamp($1) AND o.paid_at IS NOT NULL AND o.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id)
+         AND o.paid_at = (SELECT MIN(o2.paid_at) FROM v2_order o2 WHERE o2.user_id = o.user_id AND o2.paid_at IS NOT NULL AND o2.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o2.id))",
     )
     .bind(since_unix)
     .fetch_one(&svc.pool)
@@ -270,8 +270,8 @@ async fn cmd_conversion(
                 inv.email AS inviter_email
          FROM v2_order o JOIN v2_user u ON u.id = o.user_id
          LEFT JOIN v2_user inv ON inv.id = u.invite_user_id
-         WHERE u.created_at >= to_timestamp($1) AND o.paid_at IS NOT NULL AND o.status NOT IN (0, 2)
-         AND o.paid_at = (SELECT MIN(o2.paid_at) FROM v2_order o2 WHERE o2.user_id = o.user_id AND o2.paid_at IS NOT NULL)
+         WHERE u.created_at >= to_timestamp($1) AND o.paid_at IS NOT NULL AND o.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id)
+         AND o.paid_at = (SELECT MIN(o2.paid_at) FROM v2_order o2 WHERE o2.user_id = o.user_id AND o2.paid_at IS NOT NULL AND o2.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o2.id))
          ORDER BY o.paid_at DESC LIMIT 5",
     )
     .bind(since_unix)
@@ -316,7 +316,7 @@ async fn cmd_alerts(svc: &TelegramSuiteService, chat_id: i64) -> AppResult<()> {
         &queue_heartbeat,
         &samples,
     );
-    svc.bot.send_text(chat_id, &text, Some(keyboard)).await?;
+    svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
     Ok(())
 }
 
@@ -424,8 +424,18 @@ async fn cmd_payment(svc: &TelegramSuiteService, chat_id: i64, args: &[String]) 
         .callback_no
         .as_deref()
         .map(|c| {
-            if c.len() > 4 {
-                format!("******{}", &c[c.len() - 4..])
+            // R7/E-M27: char-safe tail (byte slicing panicked on
+            // multibyte callback numbers; panic=abort kills process).
+            let tail: String = c
+                .chars()
+                .rev()
+                .take(4)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            if c.chars().count() > 4 {
+                format!("******{tail}")
             } else {
                 "******".to_string()
             }
@@ -447,9 +457,15 @@ async fn cmd_payment(svc: &TelegramSuiteService, chat_id: i64, args: &[String]) 
         }
         let db_rows: Vec<AuditRow> = sqlx::query_as(
             "SELECT action, created_at FROM v2_admin_audit_log
-             WHERE request_data LIKE $1 ORDER BY id DESC LIMIT 10",
+             WHERE request_data LIKE $1 ESCAPE '\\' ORDER BY id DESC LIMIT 10",
         )
-        .bind(format!("%{trade_no}%"))
+        .bind(format!(
+            "%{}%",
+            trade_no
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+        ))
         .fetch_all(&svc.pool)
         .await?;
         for r in db_rows {
@@ -546,7 +562,7 @@ async fn cmd_coupons(svc: &TelegramSuiteService, chat_id: i64, args: &[String]) 
                 COALESCE(SUM(o.discount_amount), 0)::bigint AS discount
          FROM v2_coupon c
          JOIN v2_order o ON o.coupon_id = c.id
-         WHERE o.paid_at >= to_timestamp($1) AND o.status NOT IN (0, 2)
+         WHERE o.paid_at >= to_timestamp($1) AND o.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id)
          GROUP BY c.id, c.code, c.name
          ORDER BY orders DESC LIMIT 10",
     )

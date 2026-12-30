@@ -117,7 +117,16 @@ pub fn code(value: &str) -> String {
 
 /// Plain escaped text value (names, prose).
 pub fn text(value: &str) -> String {
+    // Round-9 E9-P1-1: defang forged reply markers in user content
+    // (zero-width break) so a subject/body can never impersonate the
+    // real TS-TICKET# / TS-YOUR-TICKET# routing marker.
+    // Round-10 E10-P2-1: legacy heading patterns defanged too.
     esc(value)
+        .replace("TS-TICKET#", "TS-\u{200b}TICKET#")
+        .replace("TS-YOUR-TICKET#", "TS-\u{200b}YOUR-TICKET#")
+        .replace("工单ID:", "工单\u{200b}ID:")
+        .replace("工单ID：", "工单\u{200b}ID：")
+        .replace("工单提醒", "工单\u{200b}提醒")
 }
 
 /// Bold inline value.
@@ -182,7 +191,9 @@ pub fn pre_table(rows: &[(String, String)]) -> String {
     let mut out = String::from("<pre>");
     for (k, v) in rows {
         let pad = width.saturating_sub(k.chars().count());
-        out.push_str(&format!("{}{}: {}\n", k, " ".repeat(pad), v));
+        // R7/E-M29: pre_table content is escaped (masked emails /
+        // labels may contain < > &).
+        out.push_str(&format!("{}{}: {}\n", esc(k), " ".repeat(pad), esc(v)));
     }
     out.push_str("</pre>");
     out
@@ -209,16 +220,40 @@ pub fn url_keyboard(text: &str, url: &str) -> Value {
 
 /// Mask an email for public leaderboards (`a***@g***`), exactly as the
 /// original `rankName` did.
-pub fn mask_email(email: &str) -> String {
+/// Raw (unescaped) masked email for contexts that escape later
+/// (pre_table); `mask_email` is the HTML-ready form. Round-5 U7:
+/// rank boards double-escaped `&lt;` via pre_table.
+pub fn mask_email_raw(email: &str) -> String {
     let Some((local, domain)) = email.split_once('@') else {
-        return email.to_string();
+        return "***".to_string();
     };
     if local.is_empty() || domain.is_empty() {
-        return email.to_string();
+        return "***".to_string();
+    }
+    format!(
+        "{}***@{}***",
+        local.chars().next().unwrap_or('#'),
+        domain.chars().next().unwrap_or('#')
+    )
+}
+
+pub fn mask_email(email: &str) -> String {
+    // R7/E-M29: malformed addresses are masked wholesale, never
+    // echoed back into rank boards.
+    let Some((local, domain)) = email.split_once('@') else {
+        return "***".to_string();
+    };
+    if local.is_empty() || domain.is_empty() {
+        return "***".to_string();
     }
     let first_local = local.chars().next().unwrap_or('#');
     let first_domain = domain.chars().next().unwrap_or('#');
-    format!("{first_local}***@{first_domain}***")
+    // First chars may be `<`/`&`: this string lands in HTML messages.
+    format!(
+        "{}***@{}***",
+        esc(&first_local.to_string()),
+        esc(&first_domain.to_string())
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -641,12 +676,14 @@ pub fn ticket_detail(
     } else {
         format!("TS-YOUR-TICKET#{ticket_id}")
     };
+    // Round-9 E9-P1-1: real marker BEFORE any user-controlled
+    // content (subject/owner/messages).
     let mut lines = vec![
         header(emoji::TICKET, &format!("工单 #{ticket_id}")),
+        code(&marker),
         kv("用户", &text(owner)),
         kv("主题", &text(subject)),
         kv("状态", &text(if closed { "已关闭" } else { "处理中" })),
-        code(&marker),
         DIVIDER.to_string(),
     ];
     for (sender, body) in messages {
@@ -690,9 +727,12 @@ pub fn ticket_reply_failed_closed() -> String {
 
 /// Admin reply forwarded to the ticket owner.
 pub fn ticket_admin_reply_to_user(ticket_id: i64, body: &str) -> String {
+    // R7/E-M29: carry the TS-YOUR-TICKET marker so replying to this
+    // notification actually routes back to the ticket.
     format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}\n{}",
         header(emoji::TICKET, &format!("工单 #{} 管理员回复", ticket_id)),
+        code(&format!("TS-YOUR-TICKET#{ticket_id}")),
         text(body),
         "直接回复本消息，或发送 /ticket ID 内容 继续沟通。"
     )
@@ -859,7 +899,11 @@ pub fn jackpot_win(period_label: &str, reward: &str) -> String {
     format!(
         "{}\n{}",
         header(emoji::GIFT, "恭喜中奖"),
-        format!("你在 {period_label} 的签到奖池中奖，获得 {reward}。")
+        format!(
+            "你在 {} 的签到奖池中奖，获得 {}。",
+            esc(period_label),
+            esc(reward)
+        )
     )
 }
 
@@ -976,7 +1020,14 @@ pub fn admin_user_detail(
                 if recent_invited.is_empty() {
                     String::new()
                 } else {
-                    format!("；最近：{}", recent_invited.join("、"))
+                    format!(
+                        "；最近：{}",
+                        recent_invited
+                            .iter()
+                            .map(|e| esc(e))
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    )
                 }
             ),
         ),
@@ -1325,7 +1376,8 @@ pub fn reminder_traffic(pct: f64, threshold: i64, remaining_gb: &str) -> String 
 /// Alert message: heading + grouped lines + footer with the lookup hint.
 pub fn alert_message(title: &str, lines: &[String], hint: &str) -> String {
     let mut out = vec![header(emoji::WARN, title)];
-    out.extend(lines.iter().cloned());
+    // R7/E-M27: alert lines carry emails / node names — escape them.
+    out.extend(lines.iter().map(|l| esc(l)));
     out.push(DIVIDER.to_string());
     out.push(text(hint));
     out.join("\n")
@@ -1408,12 +1460,12 @@ pub fn report_summary(
     let mut out = format!(
         "{}\n{}\n{}",
         header(emoji::STATS, title),
-        kv("统计区间", &format!("{start_date} 至 {end_date}")),
+        kv("统计区间", &text(&format!("{start_date} 至 {end_date}"))),
         pre_table(&rows),
     );
     out.push_str("\n口径：按订单 paid_at 和当前状态统计，金额为订单 total_amount。");
     if let Some(note) = source_note {
-        out.push_str(&format!("\n数据：{note}"));
+        out.push_str(&format!("\n数据：{}", esc(note)));
     }
     out
 }
@@ -1511,7 +1563,11 @@ pub fn alerts_overview(
         if samples.is_empty() {
             String::new()
         } else {
-            samples.join("\n")
+            samples
+                .iter()
+                .map(|s| esc(s))
+                .collect::<Vec<_>>()
+                .join("\n")
         },
         "排查：/admin failures、/admin delivery；节点状态以 5 分钟检查窗口为准。",
     );
@@ -1701,7 +1757,8 @@ pub fn export_preview(kind: &str, days: i64, nonce: &str) -> (String, Value) {
         "{}\n{}",
         header(emoji::EXPORT, "确认导出"),
         format!(
-            "准备导出最近 {days} 天的 {kind} 数据，最多 10000 行；不包含密码、订阅 token 或节点 UUID。"
+            "准备导出最近 {days} 天的 {} 数据，最多 10000 行；不包含密码、订阅 token 或节点 UUID。",
+            esc(kind)
         ),
     );
     let keyboard = inline_keyboard(vec![vec![
@@ -2192,8 +2249,10 @@ pub fn pay_link(trade_no: &str, amount_cents: i64, method_name: &str) -> String 
 /// Caption for the QR-code PNG document (pay_type 0).
 pub fn pay_qr_caption(trade_no: &str, amount_cents: i64, method_name: &str) -> String {
     format!(
-        "请扫码支付\n订单号：{trade_no}\n应付：{} 元\n支付方式：{method_name}\n支付成功后会有通知。",
-        fmt_money(amount_cents)
+        "请扫码支付\n订单号：{}\n应付：{} 元\n支付方式：{}\n支付成功后会有通知。",
+        esc(trade_no),
+        fmt_money(amount_cents),
+        esc(method_name)
     )
 }
 
@@ -2252,7 +2311,7 @@ pub fn group_verify_kick_dm(reason: &str, app_url: &str) -> String {
     } else {
         text.push_str(&format!(
             "\n请先在网站注册 / 绑定账号：{}，然后在 Bot 里发送 /bind 绑定。",
-            app_url.trim()
+            esc(app_url.trim())
         ));
     }
     text
@@ -2261,6 +2320,23 @@ pub fn group_verify_kick_dm(reason: &str, app_url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r3_templates_escape_user_controlled_fields() {
+        // E3-M6/A3-15: samples, recent_invited, app_url, report
+        // dates/note, export kind, pay caption must not inject HTML.
+        let evil = "<a href=\"https://evil.example\">x</a>";
+        let (alerts, _) = alerts_overview(1, 1, 0, 0, 0, 0, 0, "ok", "ok", &[evil.to_string()]);
+        assert!(!alerts.contains("<a href"), "{alerts}");
+        let dm = group_verify_kick_dm("reason", evil);
+        assert!(!dm.contains("<a href"), "{dm}");
+        let report = report_summary("t", evil, evil, 0, 0, 0, 0, 0, 0, 0, 0, Some(evil));
+        assert!(!report.contains("<a href"), "{report}");
+        let (export, _) = export_preview(evil, 7, "nonce");
+        assert!(!export.contains("<a href"), "{export}");
+        let caption = pay_qr_caption(evil, 100, evil);
+        assert!(!caption.contains("<a href"), "{caption}");
+    }
 
     #[test]
     fn esc_neutralises_html_injection() {
@@ -2291,7 +2367,8 @@ mod tests {
     #[test]
     fn mask_email_matches_original() {
         assert_eq!(mask_email("alice@gmail.com"), "a***@g***");
-        assert_eq!(mask_email("no-at-sign"), "no-at-sign");
+        // R7/P1-24: malformed input must not echo back unmasked.
+        assert_eq!(mask_email("no-at-sign"), "***");
     }
 
     #[test]

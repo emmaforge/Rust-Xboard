@@ -16,6 +16,8 @@ import { formatCents, formatDateTime, parseYuanToCents } from '@/lib/format';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
+import { QueryError } from '@/components/ui/query-state';
+import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
 
 const PAGE_SIZE = 10;
 
@@ -44,6 +46,7 @@ export function InvitesPage() {
   });
 
   const detailsQuery = useQuery({
+    placeholderData: (prev) => prev,
     queryKey: ['user', 'invite-details', page],
     queryFn: async () =>
       unwrapRaw(
@@ -60,6 +63,14 @@ export function InvitesPage() {
     }
   }, [withdrawMethod, withdrawMethods]);
 
+  const currencySymbol = commConfigQuery.data?.currency_symbol ?? '¥';
+  const stat = inviteQuery.data?.stat ?? [0, 0, 0, 0, 0];
+  const registeredCount = stat[0] ?? 0;
+  const settledCommissionCents = stat[1] ?? 0;
+  const pendingCommissionCents = stat[2] ?? 0;
+  const commissionRatePct = stat[3] ?? 0;
+  const availableCommissionCents = stat[4] ?? 0;
+
   const generateCodeMutation = useMutation({
     mutationFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/invite/save')),
     onSuccess: () => {
@@ -73,9 +84,10 @@ export function InvitesPage() {
   });
 
   const transferMutation = useMutation({
-    mutationFn: async () => {
-      const cents = parseYuanToCents(transferAmountInput);
-      if (!cents) {
+    // C15-P2-9 (`round15_snapshot_clear`)
+    mutationFn: async (amountInput: string) => {
+      const cents = parseYuanToCents(amountInput);
+      if (!cents || cents <= 0 || cents > availableCommissionCents) {
         throw new ApiRequestError('The transfer amount parameter is wrong');
       }
       return unwrapEnvelope(
@@ -84,9 +96,9 @@ export function InvitesPage() {
         }),
       );
     },
-    onSuccess: () => {
-      setTransferOpen(false);
-      setTransferAmountInput('');
+    onSuccess: (_data, amountInput) => {
+      if (transferAmountInput === amountInput) setTransferOpen(false);
+      setTransferAmountInput((prev) => (prev === amountInput ? '' : prev));
       void queryClient.invalidateQueries({ queryKey: ['user', 'invite'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'info'] });
       toast.success(t('invite.transferSuccess'));
@@ -99,18 +111,22 @@ export function InvitesPage() {
   });
 
   const withdrawMutation = useMutation({
-    mutationFn: async () =>
+    mutationFn: async (vars: { method: string; account: string }) =>
       unwrapEnvelope(
         await apiClient.POST('/api/v1/user/ticket/withdraw', {
           body: {
-            withdraw_method: withdrawMethod,
-            withdraw_account: withdrawAccount.trim(),
+            withdraw_method: vars.method,
+            withdraw_account: vars.account.trim(),
           },
         }),
       ),
-    onSuccess: () => {
-      setWithdrawOpen(false);
-      setWithdrawAccount('');
+    onSuccess: (_data, vars) => {
+      // C16-P2-3 (`round16_dialog_input_disable`): snapshot
+      // binds account AND method.
+      if (withdrawAccount === vars.account && withdrawMethod === vars.method) {
+        setWithdrawOpen(false);
+      }
+      setWithdrawAccount((prev) => (prev === vars.account ? '' : prev));
       void queryClient.invalidateQueries({ queryKey: ['user', 'invite'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'tickets'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'stat'] });
@@ -124,7 +140,8 @@ export function InvitesPage() {
   });
 
   const handleCopyInviteUrl = async (code: string) => {
-    const inviteUrl = `${window.location.origin}/register?code=${encodeURIComponent(code)}`;
+    const base = window.location.pathname.replace(/\/invites\/?$/, '');
+    const inviteUrl = `${window.location.origin}${base}/register?code=${encodeURIComponent(code)}`;
     if (await copyTextToClipboard(inviteUrl)) {
       toast.success(t('common.copied'));
     } else {
@@ -132,29 +149,46 @@ export function InvitesPage() {
     }
   };
 
+  // Round-14 C14-P2-7: transfer/withdraw draw on the same
+  // commission balance -- one mutex.
+  const commissionMutex = useActionMutex();
+  const commissionPending = useMutexPendingList(commissionMutex, 'commission', [
+    transferMutation.isPending,
+    withdrawMutation.isPending,
+  ]);
+
   const handleTransferSubmit = (e: FormEvent) => {
     e.preventDefault();
-    transferMutation.mutate();
+    if (commissionPending) return;
+    const cents = parseYuanToCents(transferAmountInput);
+    if (!cents || cents <= 0 || cents > availableCommissionCents) {
+      toast.error(t('invite.transferBtn'));
+      return;
+    }
+    if (!window.confirm(`${t('invite.transferBtn')}: ${formatCents(cents, currencySymbol)}`)) return;
+    transferMutation.mutate(transferAmountInput);
   };
 
   const handleWithdrawSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (commissionPending) return;
     if (!withdrawMethod || !withdrawAccount.trim()) return;
-    withdrawMutation.mutate();
+    if (
+      !window.confirm(
+        `${t('invite.withdrawBtn')}: ${formatCents(availableCommissionCents, currencySymbol)}`,
+      )
+    )
+      return;
+    withdrawMutation.mutate({ method: withdrawMethod, account: withdrawAccount });
   };
-
-  const currencySymbol = commConfigQuery.data?.currency_symbol ?? '¥';
-  const stat = inviteQuery.data?.stat ?? [0, 0, 0, 0, 0];
-  const registeredCount = stat[0] ?? 0;
-  const settledCommissionCents = stat[1] ?? 0;
-  const pendingCommissionCents = stat[2] ?? 0;
-  const commissionRatePct = stat[3] ?? 0;
-  const availableCommissionCents = stat[4] ?? 0;
 
   const codes = inviteQuery.data?.codes ?? [];
   const logs = detailsQuery.data?.data ?? [];
   const totalLogs = detailsQuery.data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(totalLogs / PAGE_SIZE));
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
   const withdrawDisabled =
     commConfigQuery.data?.withdraw_close === 1 || withdrawMethods.length === 0;
 
@@ -167,14 +201,16 @@ export function InvitesPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" onClick={() => setTransferOpen(true)}>
+          <Button type="button" disabled={commissionPending} onClick={() => { if (!commissionPending) setTransferOpen(true); }}>
             <ArrowLeftRight className="h-4 w-4" />
             <span>{t('invite.transferBtn')}</span>
           </Button>
           <Button
             type="button"
             variant="outline"
+            disabled={commissionPending}
             onClick={() => {
+              if (commissionPending) return;
               if (withdrawDisabled) {
                 toast.error(t('invite.withdrawClosed'));
                 return;
@@ -188,6 +224,9 @@ export function InvitesPage() {
         </div>
       </div>
 
+      {inviteQuery.isError && !inviteQuery.data && (
+        <QueryError onRetry={() => void inviteQuery.refetch()} />
+      )}
       {/* 5 Commission Metrics */}
       <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 lg:grid-cols-5">
         <div className="xb-surface rounded-2xl p-4.5">
@@ -238,7 +277,9 @@ export function InvitesPage() {
           </Button>
         </div>
 
-        {codes.length === 0 ? (
+        {inviteQuery.isLoading ? (
+          <p className="py-6 text-center text-sm text-secondary">{t('common.loading')}</p>
+        ) : codes.length === 0 ? (
           <p className="py-6 text-center text-sm text-secondary">{t('common.empty')}</p>
         ) : (
           <div className="overflow-x-auto">
@@ -286,7 +327,11 @@ export function InvitesPage() {
           {t('invite.commissionLogs')}
         </h2>
 
-        {logs.length === 0 ? (
+        {detailsQuery.isError && !detailsQuery.data ? (
+          <QueryError onRetry={() => void detailsQuery.refetch()} />
+        ) : detailsQuery.isLoading ? (
+          <p className="py-6 text-center text-sm text-secondary">{t('common.loading')}</p>
+        ) : logs.length === 0 ? (
           <p className="py-6 text-center text-sm text-secondary">{t('common.empty')}</p>
         ) : (
           <>
@@ -351,7 +396,7 @@ export function InvitesPage() {
       </section>
 
       {/* Transfer Commission to Balance Modal */}
-      <Dialog open={transferOpen} onOpenChange={setTransferOpen}>
+      <Dialog open={transferOpen} onOpenChange={(o) => { if (!o && commissionPending) return; setTransferOpen(o); }}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t('invite.transferDialogTitle')}</DialogTitle>
@@ -382,7 +427,7 @@ export function InvitesPage() {
             <Button
               type="submit"
               className="w-full"
-              disabled={transferMutation.isPending || !transferAmountInput.trim()}
+              disabled={commissionPending || !transferAmountInput.trim()}
             >
               {t('common.confirm')}
             </Button>
@@ -391,7 +436,7 @@ export function InvitesPage() {
       </Dialog>
 
       {/* Commission Withdrawal Modal */}
-      <Dialog open={withdrawOpen} onOpenChange={setWithdrawOpen}>
+      <Dialog open={withdrawOpen} onOpenChange={(o) => { if (!o && commissionPending) return; setWithdrawOpen(o); }}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t('invite.withdrawDialogTitle')}</DialogTitle>
@@ -425,14 +470,14 @@ export function InvitesPage() {
                 required
                 value={withdrawAccount}
                 onChange={(e) => setWithdrawAccount(e.target.value)}
-                placeholder="USDT-TRC20 / Alipay / PayPal..."
+                placeholder={t('invite.withdrawAccount')}
               />
             </div>
 
             <Button
               type="submit"
               className="w-full"
-              disabled={withdrawMutation.isPending || !withdrawAccount.trim()}
+              disabled={commissionPending || !withdrawAccount.trim()}
             >
               {t('common.submit')}
             </Button>

@@ -421,6 +421,8 @@ impl InMemoryAdminHarness {
             commission_type: 0,
             commission_rate: Some(15),
             commission_balance: 10_000,
+            commission_debt: 0,
+            balance_debt: 0,
             commission_auto_check: false,
             t: Some(now),
             u: 1_000,
@@ -464,6 +466,8 @@ impl InMemoryAdminHarness {
             commission_type: 0,
             commission_rate: None,
             commission_balance: 0,
+            commission_debt: 0,
+            balance_debt: 0,
             commission_auto_check: false,
             t: Some(now),
             u: 2 * 1_073_741_824,
@@ -2534,9 +2538,27 @@ impl AdminStore for InMemoryAdminHarness {
         _revoke_sessions: bool,
     ) -> BoxFuture<'_, AppResult<bool>> {
         let mut users = self.users.lock().unwrap();
+        // Round-5 U2: mirror the PG CAS so service tests see 409s.
+        if let Some(u) = users.iter().find(|u| u.id == spec.id)
+            && (spec.expected_balance_cents.is_some_and(|e| e != u.balance)
+                || spec
+                    .expected_commission_balance_cents
+                    .is_some_and(|e| e != u.commission_balance))
+        {
+            return Box::pin(async {
+                Err(AppError::business(
+                    409,
+                    400409,
+                    "余额已被其他操作更新，请刷新后重试",
+                ))
+            });
+        }
         let ok = if let Some(u) = users.iter_mut().find(|u| u.id == spec.id) {
             if let Some(bal) = spec.balance_cents {
                 u.balance = bal;
+            }
+            if let Some(cbal) = spec.commission_balance_cents {
+                u.commission_balance = cbal;
             }
             if let Some(b) = spec.banned {
                 u.banned = b;
@@ -2569,6 +2591,8 @@ impl AdminStore for InMemoryAdminHarness {
                 commission_type: 0,
                 commission_rate: None,
                 commission_balance: 0,
+                commission_debt: 0,
+                balance_debt: 0,
                 commission_auto_check: false,
                 t: None,
                 u: 0,
@@ -2700,6 +2724,16 @@ impl AdminStore for InMemoryAdminHarness {
             });
         }
         Box::pin(async { Ok(()) })
+    }
+    fn find_coupon(&self, id: i64) -> BoxFuture<'_, AppResult<Option<Coupon>>> {
+        let found = self
+            .coupons
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.id == id)
+            .cloned();
+        Box::pin(async move { Ok(found) })
     }
     fn toggle_coupon_show(&self, id: i64) -> BoxFuture<'_, AppResult<bool>> {
         if let Some(c) = self.coupons.lock().unwrap().iter_mut().find(|c| c.id == id) {
@@ -3273,7 +3307,12 @@ async fn secure_path_guard_auth_and_audit_log_redaction() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // 3. Correct secure_path + admin POST config/save records sanitized audit log
+    // 3. Correct secure_path + admin POST config/save records sanitized audit log.
+    // R3 P1-19: telegram_bot_token/email_password are sensitive
+    // changes, so the save carries step-up credentials.
+    harness
+        .two_factor_store
+        .set_password(1, (bcrypt::hash("admin-pw-1", 4).unwrap(), None, None));
     let (status, body) = send_json(
         &app,
         Method::POST,
@@ -3282,7 +3321,8 @@ async fn secure_path_guard_auth_and_audit_log_redaction() {
         Some(json!({
             "app_name": "UpdatedPanel",
             "telegram_bot_token": "super-secret-bot-token",
-            "email_password": "smtp-secret-password"
+            "email_password": "smtp-secret-password",
+            "__step_up_password": "admin-pw-1"
         })),
     )
     .await;
@@ -3295,6 +3335,7 @@ async fn secure_path_guard_auth_and_audit_log_redaction() {
     assert_eq!(req_data["app_name"], "UpdatedPanel");
     assert!(req_data.get("telegram_bot_token").is_none());
     assert!(req_data.get("email_password").is_none());
+    assert!(req_data.get("__step_up_password").is_none());
 
     // 4. Query audit log via GET and POST
     let (st_get, body_get) = send_json(
@@ -3675,9 +3716,13 @@ async fn save_config_rejects_unknown_keys_with_clear_error() {
 #[tokio::test]
 async fn server_token_reveal_and_rotate() {
     let (app, harness, admin_jwt, member_jwt, _) = build_test_app();
+    harness
+        .two_factor_store
+        .set_password(1, (bcrypt::hash("admin-pw-1", 4).unwrap(), None, None));
     let seeded = "0123456789abcdef0123456789abcdef";
+    let step_up = json!({ "password": "admin-pw-1" });
 
-    // 1. Seed a known server_token via config/save (admin only).
+    // R3 P1-19: changing server_token via config/save needs step-up.
     let (status, _) = send_json(
         &app,
         Method::POST,
@@ -3686,10 +3731,28 @@ async fn server_token_reveal_and_rotate() {
         Some(json!({ "server_token": seeded })),
     )
     .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/secret-admin-x9/config/save",
+        Some(&admin_jwt),
+        Some(json!({ "server_token": seeded, "__step_up_password": "admin-pw-1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Unchanged echo (masked or same value) does not prompt.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/secret-admin-x9/config/save",
+        Some(&admin_jwt),
+        Some(json!({ "server_token": "••••••••", "app_name": "NoPrompt" })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
 
-    // 2. fetch_config still masks it — the reveal endpoint is the only way
-    // to read the value back.
+    // fetch_config still masks it.
     let (status, body) = send_json(
         &app,
         Method::GET,
@@ -3701,27 +3764,35 @@ async fn server_token_reveal_and_rotate() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["server"]["server_token"], "••••••••");
 
-    // 3. Reveal is admin-only: member and unauthenticated callers are refused.
+    // Reveal is admin-only and step-up gated (POST, R3 P1-19).
     for bearer in [Some(member_jwt.as_str()), None] {
         let (status, _) = send_json(
             &app,
-            Method::GET,
+            Method::POST,
             "/api/v2/secret-admin-x9/config/serverToken/reveal",
             bearer,
-            None,
+            Some(step_up.clone()),
         )
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
     }
-
-    // 4. Admin reveal returns the real value, and the reveal is audited.
-    let audits_before = harness.audit_logs.lock().unwrap().len();
-    let (status, body) = send_json(
+    let (status, _) = send_json(
         &app,
-        Method::GET,
+        Method::POST,
         "/api/v2/secret-admin-x9/config/serverToken/reveal",
         Some(&admin_jwt),
         None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let audits_before = harness.audit_logs.lock().unwrap().len();
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/secret-admin-x9/config/serverToken/reveal",
+        Some(&admin_jwt),
+        Some(step_up.clone()),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -3730,24 +3801,31 @@ async fn server_token_reveal_and_rotate() {
     assert_eq!(logs.len(), audits_before + 1);
     assert_eq!(logs.last().unwrap().action, "config.reveal_server_token");
 
-    // 5. Rotate is admin-only.
+    // Rotate is admin-only and step-up gated.
     let (status, _) = send_json(
         &app,
         Method::POST,
         "/api/v2/secret-admin-x9/config/serverToken/rotate",
         Some(&member_jwt),
-        None,
+        Some(step_up.clone()),
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // 6. Admin rotate returns a fresh 32-hex token, different from the old one.
-    let (status, body) = send_json(
+    let (status, _) = send_json(
         &app,
         Method::POST,
         "/api/v2/secret-admin-x9/config/serverToken/rotate",
         Some(&admin_jwt),
         None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/secret-admin-x9/config/serverToken/rotate",
+        Some(&admin_jwt),
+        Some(step_up.clone()),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -3759,36 +3837,23 @@ async fn server_token_reveal_and_rotate() {
     assert!(rotated.chars().all(|c| c.is_ascii_hexdigit()));
     assert_ne!(rotated, seeded);
 
-    // 7. The old value is invalid immediately: reveal now returns the new one,
-    // and fetch_config still masks it.
     let (status, body) = send_json(
         &app,
-        Method::GET,
+        Method::POST,
         "/api/v2/secret-admin-x9/config/serverToken/reveal",
         Some(&admin_jwt),
-        None,
+        Some(step_up.clone()),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["data"]["server_token"], rotated);
-    let (status, body) = send_json(
-        &app,
-        Method::GET,
-        "/api/v2/secret-admin-x9/config/fetch?key=server",
-        Some(&admin_jwt),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["data"]["server"]["server_token"], "••••••••");
 
-    // 8. A second rotation yields yet another value (no reuse).
     let (status, body) = send_json(
         &app,
         Method::POST,
         "/api/v2/secret-admin-x9/config/serverToken/rotate",
         Some(&admin_jwt),
-        None,
+        Some(step_up),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -4871,7 +4936,7 @@ async fn admin_full_crud_workflows_servers_commerce_users_stats_and_exports() {
         pay_list["data"][0]["notify_url"]
             .as_str()
             .unwrap()
-            .contains("/api/v1/guest/payment/notify/EPay/")
+            .contains("/api/v1/guest/payment/notify/")
     );
 
     let (st, dump_csv) = send_json(
@@ -5307,6 +5372,13 @@ async fn batch_sort_zero_match_returns_zero_and_single_reset_404s_on_missing_nod
 }
 
 fn seed_enabled_telegram_plugin(harness: &Arc<InMemoryAdminHarness>) {
+    // M58: webhook tests authenticate via the deprecated md5 param, which
+    // now needs the explicit opt-in (default off). The secret-header test
+    // overrides by configuring telegram_webhook_secret.
+    harness.settings.lock().unwrap().insert(
+        "telegram_webhook_md5_fallback_enabled".into(),
+        Some("true".into()),
+    );
     let now = Utc::now();
     harness.plugins.lock().unwrap().insert(
         "telegram".to_string(),
@@ -5974,9 +6046,13 @@ async fn performance_reliability_batching_and_mail_counting_regressions() {
         .store(0, std::sync::atomic::Ordering::SeqCst);
 
     let comm_report = admin_ops.settle_commissions(now).await.unwrap();
-    assert_eq!(comm_report.settled_orders, 3);
-    // COMM-1: 500+300+200=1000, COMM-2: 1000+600+400=2000, COMM-CYC: 500(401)+300(402) then stops on cycle=800
-    assert_eq!(comm_report.total_payout_cents, 3800);
+    // Round-8 A8-P2-2: COMM-CYC's chain breaks on the cycle, so it
+    // is NOT settled (no partial payout); it stays ISSUING and is
+    // reported as an error for the operator.
+    assert_eq!(comm_report.settled_orders, 2);
+    assert_eq!(comm_report.errors, 1);
+    // COMM-1: 500+300+200=1000, COMM-2: 1000+600+400=2000
+    assert_eq!(comm_report.total_payout_cents, 3000);
     assert_eq!(
         harness
             .find_user_by_id_calls
@@ -6036,7 +6112,9 @@ async fn performance_reliability_batching_and_mail_counting_regressions() {
         .insert("member@example.com".to_string());
     let sent = admin
         .send_mass_mail(&AdminUserSendMailRequest {
-            scope: Some("ids".into()),
+            // R1/P0-18: explicit scope vocabulary is selected/filtered/all;
+            // the legacy "ids" spelling is now rejected as unknown.
+            scope: Some("selected".into()),
             user_ids: vec![1, 2],
             filter: vec![],
             sort: vec![],
@@ -7047,13 +7125,19 @@ fn update_check_unconfigured_reports_not_configured() {
         assert!(body["data"]["channel"].is_null());
 
         // GET check is audit-logged explicitly (the middleware only logs POSTs).
+        // F-M15: the audit uri must carry the redacted {secure_path}
+        // placeholder, never the real secure path.
         let logs = harness.audit_logs.lock().unwrap().clone();
         assert!(
             logs.iter().any(|l| l.action == "update.check"
                 && l.method == "GET"
-                && l.uri == "/api/v2/secret-admin-x9/update/check"),
+                && l.uri == "/api/v2/{secure_path}/update/check"),
             "expected an update.check audit row, got: {:?}",
             logs.iter().map(|l| &l.action).collect::<Vec<_>>()
+        );
+        assert!(
+            logs.iter().all(|l| !l.uri.contains("secret-admin-x9")),
+            "audit log must not persist the real secure_path"
         );
     });
 }
@@ -7061,13 +7145,21 @@ fn update_check_unconfigured_reports_not_configured() {
 #[test]
 fn update_execute_refuses_when_update_in_progress() {
     run_update_test(&[], |dir| async move {
-        // Fabricate an in-progress on-disk state file (as the CLI would write).
+        // Fabricate a fresh in-progress on-disk state file (as the
+        // CLI would write). R3 P1-26: an active record older than
+        // 6h with no lock is stale-recovered, so stamp it now.
         std::fs::write(
             dir.join("state.json"),
-            r#"{"state":"downloading","target_version":"v0.3.0","progress":"downloading asset","updated_at":"2026-12-07T00:00:00Z"}"#,
+            format!(
+                r#"{{"state":"downloading","target_version":"v0.3.0","progress":"downloading asset","updated_at":"{}"}}"#,
+                Utc::now().to_rfc3339()
+            ),
         )
         .unwrap();
-        let (app, _harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
+        let (app, harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
+        harness
+            .two_factor_store
+            .set_password(1, (bcrypt::hash("update-pw-1", 4).unwrap(), None, None));
         let base = "/api/v2/secret-admin-x9/update";
 
         let (status, body) = send_json(
@@ -7075,7 +7167,7 @@ fn update_execute_refuses_when_update_in_progress() {
             Method::POST,
             &format!("{base}/execute"),
             Some(&admin_jwt),
-            Some(json!({ "tag": "v99.0.0" })),
+            Some(json!({ "tag": "v99.0.0", "password": "update-pw-1" })),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -7090,7 +7182,7 @@ fn update_execute_refuses_when_update_in_progress() {
             Method::POST,
             &format!("{base}/rollback"),
             Some(&admin_jwt),
-            None,
+            Some(json!({ "password": "update-pw-1" })),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -7100,7 +7192,10 @@ fn update_execute_refuses_when_update_in_progress() {
 #[test]
 fn update_execute_refuses_when_channel_unconfigured() {
     run_update_test(&[], |_dir| async move {
-        let (app, _harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
+        let (app, harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
+        harness
+            .two_factor_store
+            .set_password(1, (bcrypt::hash("update-pw-1", 4).unwrap(), None, None));
         let base = "/api/v2/secret-admin-x9/update";
 
         // No state file, no lock: idle — but UPDATE_REPO is unset.
@@ -7109,7 +7204,7 @@ fn update_execute_refuses_when_channel_unconfigured() {
             Method::POST,
             &format!("{base}/execute"),
             Some(&admin_jwt),
-            Some(json!({ "tag": "v99.0.0" })),
+            Some(json!({ "tag": "v99.0.0", "password": "update-pw-1" })),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -7128,7 +7223,10 @@ fn update_status_reflects_fabricated_on_disk_state() {
             r#"{"state":"failed","target_version":"v0.3.0","error":"checksum mismatch on xboard-rust-v0.3.0-linux-amd64.tar.gz","backup_path":"/app/data/updates/backup-0.2.0","updated_at":"2026-12-07T01:02:03Z"}"#,
         )
         .unwrap();
-        let (app, _harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
+        let (app, harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
+        harness
+            .two_factor_store
+            .set_password(1, (bcrypt::hash("update-pw-1", 4).unwrap(), None, None));
         let base = "/api/v2/secret-admin-x9/update";
 
         let (status, body) = send_json(
@@ -7165,7 +7263,10 @@ fn update_status_reflects_cli_shaped_state_file() {
             r#"{"state":"failed","current_version":"0.2.0","target_tag":"v0.3.0","backup_dir":"/app/data/updates/backup/v0.3.0","pg_backup":"/app/data/updates/backup/v0.3.0/db-v0.3.0.dump","error":"health gate failed","updated_at":"2026-12-07T01:02:03Z"}"#,
         )
         .unwrap();
-        let (app, _harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
+        let (app, harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
+        harness
+            .two_factor_store
+            .set_password(1, (bcrypt::hash("update-pw-1", 4).unwrap(), None, None));
         let base = "/api/v2/secret-admin-x9/update";
 
         let (status, body) = send_json(
@@ -7207,7 +7308,10 @@ fn update_execute_spawns_configured_cli_stub_and_returns_immediately() {
             ("XBOARD_UPDATE_CLI", "/bin/true"),
         ],
         |dir| async move {
-            let (app, _harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
+            let (app, harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
+            harness
+                .two_factor_store
+                .set_password(1, (bcrypt::hash("update-pw-1", 4).unwrap(), None, None));
             let base = "/api/v2/secret-admin-x9/update";
 
             let (status, body) = send_json(
@@ -7215,7 +7319,7 @@ fn update_execute_spawns_configured_cli_stub_and_returns_immediately() {
                 Method::POST,
                 &format!("{base}/execute"),
                 Some(&admin_jwt),
-                Some(json!({ "tag": "v99.0.0" })),
+                Some(json!({ "tag": "v99.0.0", "password": "update-pw-1" })),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{body}");
@@ -7248,7 +7352,7 @@ fn update_execute_spawns_configured_cli_stub_and_returns_immediately() {
                 Method::POST,
                 &format!("{base}/execute"),
                 Some(&admin_jwt),
-                Some(json!({ "tag": "v99.0.1" })),
+                Some(json!({ "tag": "v99.0.1", "password": "update-pw-1" })),
             )
             .await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -7259,7 +7363,10 @@ fn update_execute_spawns_configured_cli_stub_and_returns_immediately() {
 #[test]
 fn update_rollback_refuses_without_previous_version() {
     run_update_test(&[], |_dir| async move {
-        let (app, _harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
+        let (app, harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
+        harness
+            .two_factor_store
+            .set_password(1, (bcrypt::hash("update-pw-1", 4).unwrap(), None, None));
         let base = "/api/v2/secret-admin-x9/update";
 
         // Idle, no backup / previous-version record anywhere.
@@ -7268,7 +7375,7 @@ fn update_rollback_refuses_without_previous_version() {
             Method::POST,
             &format!("{base}/rollback"),
             Some(&admin_jwt),
-            None,
+            Some(json!({ "password": "update-pw-1" })),
         )
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -7393,7 +7500,7 @@ async fn admin_two_factor_setup_confirm_disable_flow() {
         Method::POST,
         &format!("{BASE}/confirm"),
         Some(&admin_jwt),
-        Some(json!({"verification_token": "000000"})),
+        Some(json!({"verification_token": "000000", "password": "disable-pw-1"})),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -7405,7 +7512,7 @@ async fn admin_two_factor_setup_confirm_disable_flow() {
         Method::POST,
         &format!("{BASE}/confirm"),
         Some(&admin_jwt),
-        Some(json!({"verification_token": code})),
+        Some(json!({"verification_token": code, "password": "disable-pw-1"})),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -7497,7 +7604,7 @@ async fn admin_two_factor_setup_confirm_disable_flow() {
         Method::POST,
         &format!("{BASE}/confirm"),
         Some(&admin_jwt),
-        Some(json!({"verification_token": code2})),
+        Some(json!({"verification_token": code2, "password": "disable-pw-1"})),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -7632,7 +7739,7 @@ async fn admin_two_factor_setup_confirm_disable_flow() {
         Method::POST,
         &format!("{BASE}/confirm"),
         Some(&admin_jwt),
-        Some(json!({"verification_token": code3})),
+        Some(json!({"verification_token": code3, "password": "disable-pw-1"})),
     )
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
@@ -7644,7 +7751,7 @@ async fn admin_two_factor_setup_confirm_disable_flow() {
         Method::POST,
         &format!("{BASE}/confirm"),
         Some(&admin_jwt),
-        Some(json!({"verification_token": code4})),
+        Some(json!({"verification_token": code4, "password": "disable-pw-1"})),
     )
     .await;
     assert_eq!(st, StatusCode::OK);

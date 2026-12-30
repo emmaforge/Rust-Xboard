@@ -49,7 +49,7 @@ export function DetailField({
 /** Success/failure badge shared by the log tables and their drawers. */
 export function ResultBadge({ success }: { success: boolean }) {
   return success ? (
-    <span className="rounded bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+    <span className="rounded bg-success/10 px-2 py-0.5 text-xs font-medium text-success">
       {t('subscribeGuard.k058')}
     </span>
   ) : (

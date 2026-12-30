@@ -1,0 +1,10 @@
+# xboard-rust backup failure alert (round-4 F4-09).
+# Triggered by OnFailure= in xboard-backup.service. By default it only
+# writes a loud journal line; point ExecStart at your notifier
+# (webhook script, mail, Telegram bot) to get paged.
+[Unit]
+Description=xboard-rust backup FAILED
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo "xboard-backup FAILED: check journalctl -u xboard-backup" >&2'

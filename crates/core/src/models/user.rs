@@ -26,6 +26,10 @@ pub struct User {
     pub commission_rate: Option<i32>,
     pub commission_auto_check: bool,
     pub commission_balance: i64,
+    #[sqlx(default)]
+    pub commission_debt: i64,
+    #[sqlx(default)]
+    pub balance_debt: i64,
     pub t: Option<DateTime<Utc>>,
     pub u: i64,
     pub d: i64,
@@ -72,6 +76,8 @@ impl Default for User {
             commission_rate: None,
             commission_auto_check: false,
             commission_balance: 0,
+            commission_debt: 0,
+            balance_debt: 0,
             t: None,
             u: 0,
             d: 0,

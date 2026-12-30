@@ -31,11 +31,13 @@ use crate::models::{
 use crate::redis_pool::RuntimeRedisCache;
 use crate::security::{
     ensure_safe_outbound_url, escape_like_pattern, frontend_page_url, origin_url,
-    reject_forbidden_peer_addr, sanitize_relative_redirect,
+    pinned_http_client, reject_forbidden_peer_addr, resolve_pinned_outbound_url,
+    sanitize_relative_redirect,
 };
 use crate::services::admin_ops::normalize_commission_levels;
 use crate::services::cache_keys;
 use crate::services::guest::{PublicPlanDto, format_public_plan};
+use crate::services::passport::PassportService;
 use crate::services::plan::user_is_subscription_available;
 use crate::services::random_hex_32;
 use crate::services::server::resolve_effective_rate_bps;
@@ -530,14 +532,25 @@ pub fn render_knowledge_body(
     subscribe_url: &str,
 ) -> String {
     let mut body = if !user_available {
-        ACCESS_BLOCK_RE
+        // M11 fail-closed: closed blocks redact; an UNCLOSED
+        // `<!--access start-->` redacts to end-of-document (previously the
+        // whole paid tail leaked); stray end markers are dropped. Plain
+        // text only (no literal div in the markdown), localized client-side.
+        let mut redacted = ACCESS_BLOCK_RE
             .replace_all(
                 raw_body,
-                r#"<div class="v2board-no-access">You must have a valid subscription to view content in this area</div>"#,
+                "You must have a valid subscription to view content in this area",
             )
-            .into_owned()
+            .into_owned();
+        if let Some(idx) = redacted.find("<!--access start-->") {
+            redacted.truncate(idx);
+            redacted.push_str("You must have a valid subscription to view content in this area");
+        }
+        redacted.replace("<!--access end-->", "")
     } else {
-        raw_body.to_string()
+        raw_body
+            .replace("<!--access start-->", "")
+            .replace("<!--access end-->", "")
     };
 
     let url_encoded: String =
@@ -842,6 +855,8 @@ impl UserCenterStore for PgRedisUserCenterStore {
     fn transfer_commission_tx(&self, user_id: i64, amount: i64) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
+            // Round-22 A22-P2-1 (`round22_money_graph_lock`):
+            crate::services::money_graph_lock_round22(&mut tx).await?;
             let user: User = sqlx::query_as("SELECT * FROM v2_user WHERE id = $1 FOR UPDATE")
                 .bind(user_id)
                 .fetch_optional(&mut *tx)
@@ -856,11 +871,19 @@ impl UserCenterStore for PgRedisUserCenterStore {
                 ));
             }
 
+            // R2/P1-1: transferred commission first repays
+            // commission_debt, then balance_debt; only the remainder
+            // becomes spendable balance (pure form:
+            // order::credit_commission_to_balance_math).
             let updated = sqlx::query(
                 r#"
                 UPDATE v2_user
                 SET commission_balance = commission_balance - $1,
-                    balance = balance + $1,
+                    balance = balance
+                        + GREATEST($1 - commission_debt - balance_debt, 0),
+                    balance_debt = GREATEST(
+                        balance_debt - GREATEST($1 - commission_debt, 0), 0),
+                    commission_debt = GREATEST(commission_debt - $1, 0),
                     updated_at = NOW()
                 WHERE id = $2 AND commission_balance >= $1
                 "#,
@@ -891,7 +914,7 @@ impl UserCenterStore for PgRedisUserCenterStore {
                 r#"
                 SELECT * FROM personal_access_tokens
                 WHERE tokenable_id = $1
-                  AND (expires_at IS NULL OR expires_at > NOW())
+                  AND (expires_at > NOW() OR (expires_at IS NULL AND created_at > NOW() - INTERVAL '7 days'))
                 ORDER BY id DESC
                 "#,
             )
@@ -1029,6 +1052,7 @@ impl UserCenterStore for PgRedisUserCenterStore {
                 r#"
                 SELECT * FROM v2_server
                 WHERE show = TRUE
+                  AND COALESCE(enabled, TRUE) = TRUE
                   AND (group_ids @> $1::jsonb OR group_ids @> $2::jsonb)
                   AND (transfer_enable IS NULL OR transfer_enable = 0 OR (u::numeric + d::numeric) < transfer_enable::numeric)
                 ORDER BY sort ASC NULLS LAST, id ASC
@@ -1113,7 +1137,7 @@ impl UserCenterStore for PgRedisUserCenterStore {
                 r#"
                 SELECT COALESCE(SUM(commission_balance), 0)::bigint
                 FROM v2_order
-                WHERE status = 3 AND commission_status = 0 AND invite_user_id = $1
+                WHERE status IN (3, 4) AND commission_status = 0 AND invite_user_id = $1
                 "#,
             )
             .bind(user_id)
@@ -1287,6 +1311,10 @@ pub struct UserCenterService {
     store: Arc<dyn UserCenterStore>,
     http: reqwest::Client,
     auth: Option<AuthService>,
+    /// Round-9 B9-P1-3: node push for reset_security (old-uuid
+    /// removal + resync). Optional so unit harnesses stay DB-free.
+    node_registry: Option<crate::services::node_registry::NodeRegistry>,
+    db: Option<PgPool>,
 }
 
 impl UserCenterService {
@@ -1300,11 +1328,23 @@ impl UserCenterService {
             store,
             http,
             auth: None,
+            node_registry: None,
+            db: None,
         }
     }
 
     pub fn with_auth(mut self, auth: AuthService) -> Self {
         self.auth = Some(auth);
+        self
+    }
+
+    pub fn with_node_push(
+        mut self,
+        registry: crate::services::node_registry::NodeRegistry,
+        db: PgPool,
+    ) -> Self {
+        self.node_registry = Some(registry);
+        self.db = Some(db);
         self
     }
 
@@ -1392,6 +1432,8 @@ impl UserCenterService {
         user_id: i64,
         request_origin: Option<&str>,
     ) -> AppResult<String> {
+        // Round-9 B9-P1-3: capture old uuid/group before rotation.
+        let before = self.store.find_user_by_id(user_id).await.ok().flatten();
         let new_uuid = Uuid::new_v4();
         let new_token = random_hex_32();
         self.store
@@ -1399,6 +1441,36 @@ impl UserCenterService {
             .await?;
         if let Some(ref auth) = self.auth {
             auth.invalidate_user(user_id).await;
+        }
+        if let (Some(registry), Some(db), Some(before)) = (&self.node_registry, &self.db, &before) {
+            registry.bump_users_cache_epoch();
+            if let Some(group_id) = before.group_id {
+                let server_ids: Vec<i64> = sqlx::query_scalar(
+                    "SELECT id FROM v2_server WHERE COALESCE(enabled, TRUE) \
+                     AND (group_ids @> jsonb_build_array($1) \
+                          OR group_ids @> jsonb_build_array($1::text))",
+                )
+                .bind(group_id)
+                .fetch_all(db)
+                .await
+                .unwrap_or_default();
+                if !server_ids.is_empty() {
+                    let cutoff = vec![crate::services::server::CutoffUser {
+                        id: user_id,
+                        uuid: before.uuid,
+                        group_id,
+                    }];
+                    crate::services::server::push_user_removal_delta(
+                        registry,
+                        &server_ids,
+                        &cutoff,
+                    )
+                    .await;
+                    for sid in &server_ids {
+                        registry.mark_node_needs_resync(*sid);
+                    }
+                }
+            }
         }
         self.resolve_subscribe_url(&new_token, request_origin).await
     }
@@ -1569,12 +1641,35 @@ impl UserCenterService {
     pub async fn get_quick_login_url(
         &self,
         user_id: i64,
+        session_id: Option<i64>,
         redirect: Option<&str>,
     ) -> AppResult<String> {
+        // Round-14 E14-P2-2: bind the issuing session exactly
+        // like the passport面; no session, no quick link
+        // (logout/kick must void the 60s link).
+        let bound_session = session_id
+            .filter(|sid| *sid > 0)
+            .ok_or_else(|| AppError::business(400, 400001, "请重新登录后再试"))?;
+        // H01/L05: purpose-bound quick token carrying the password
+        // fingerprint (a reset voids it), same shape as passport.
+        let user = self
+            .store
+            .find_user_by_id(user_id)
+            .await?
+            .ok_or_else(|| AppError::business(400, 400001, "User not found"))?;
         let code = random_hex_32();
-        let cache_key = cache_keys::temp_token(&code);
+        let cache_key = cache_keys::temp_token_purpose("quick", &code);
         self.store
-            .cache_set(&cache_key, &user_id.to_string(), 60)
+            .cache_set(
+                &cache_key,
+                &format!(
+                    "{}:{}:{}",
+                    user.id,
+                    PassportService::password_fingerprint(&user.password),
+                    bound_session
+                ),
+                60,
+            )
             .await?;
 
         let redirect_path = sanitize_relative_redirect(redirect);
@@ -1950,11 +2045,18 @@ impl UserCenterService {
             .get_bool("telegram_api_base_allow_private", false)
             .await
             .unwrap_or(false);
-        let _ = ensure_safe_outbound_url(&api_base, true, !allow_private).await?;
-
         let url = format!("{}/bot{token}/getMe", api_base.trim_end_matches('/'));
-        let resp = self
-            .http
+        // M51: pin the connection to the validated addresses (no
+        // re-resolution at connect time) unless the operator opted
+        // into a private self-hosted Bot API base.
+        let client = if allow_private {
+            let _ = ensure_safe_outbound_url(&api_base, true, false).await?;
+            self.http.clone()
+        } else {
+            let (_url, host, addrs) = resolve_pinned_outbound_url(&api_base, true).await?;
+            pinned_http_client(&host, &addrs, std::time::Duration::from_secs(15))?
+        };
+        let resp = client
             .get(&url)
             .header("Accept", "application/json")
             .send()
@@ -1995,6 +2097,23 @@ impl UserCenterService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn knowledge_paywall_fail_closed_on_unclosed_block() {
+        let raw = "free<!--access start-->SECRET PAID TAIL";
+        let out = render_knowledge_body(raw, false, "Site", "https://x/s");
+        assert!(!out.contains("SECRET"), "{out}");
+        assert!(out.starts_with("free"));
+        let closed = render_knowledge_body(
+            "a<!--access start-->SECRET<!--access end-->b",
+            false,
+            "S",
+            "u",
+        );
+        assert!(!closed.contains("SECRET") && closed.ends_with('b'));
+        let open = render_knowledge_body(raw, true, "S", "u");
+        assert!(open.contains("SECRET") && !open.contains("access start"));
+    }
 
     // --- R-L13: `build_subscribe_url` fails closed with no base --------------
     #[test]

@@ -5,6 +5,7 @@ import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
 import { CaptchaWidget, type CaptchaWidgetHandle } from '@/components/CaptchaWidget';
 import { AuthShell } from '@/components/layout/AuthShell';
 import { captchaRequestFields, resolveCaptchaConfig } from '@/lib/captcha';
+import { isSafeHttpsUrl } from '@/lib/safeUrl';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -30,12 +31,14 @@ export function RegisterPage() {
   const guestConfig = useQuery({
     queryKey: ['guest', 'comm', 'config'],
     queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/guest/comm/config')),
-    staleTime: 300_000,
+    staleTime: 30_000,
   });
 
   const whitelistSuffixes = useMemo(() => {
     const raw = guestConfig.data?.email_whitelist_suffix;
-    return Array.isArray(raw) && raw.length > 0 ? raw : null;
+    if (!Array.isArray(raw)) return null;
+    const cleaned = raw.map((s) => s.trim().replace(/^@/, '')).filter(Boolean);
+    return cleaned.length > 0 ? cleaned : null;
   }, [guestConfig.data]);
 
   useEffect(() => {
@@ -50,9 +53,9 @@ export function RegisterPage() {
     const urlCode = params.get('code')?.trim();
     if (!urlCode) return;
     setInviteCode(urlCode);
-    void apiClient.POST('/api/v1/passport/comm/pv', {
-      body: { invite_code: urlCode },
-    });
+    void apiClient
+      .POST('/api/v1/passport/comm/pv', { body: { invite_code: urlCode } })
+      .catch(() => undefined);
   }, []);
 
   // 60-second verification code countdown timer
@@ -70,6 +73,16 @@ export function RegisterPage() {
     const localPart = trimmed.split('@')[0] ?? '';
     return localPart && selectedSuffix ? `${localPart}@${selectedSuffix}` : '';
   }, [emailInput, whitelistSuffixes, selectedSuffix]);
+
+  // Round-8 C8-P2-11: changing the email resets the resend
+  // cooldown (the code was sent to the old address).
+  const prevEmailRef = useRef(resolvedEmail);
+  useEffect(() => {
+    if (prevEmailRef.current !== resolvedEmail) {
+      prevEmailRef.current = resolvedEmail;
+      setCooldown(0);
+    }
+  }, [resolvedEmail]);
 
   const isEmailVerify = guestConfig.data?.is_email_verify === 1;
   const isInviteForce = guestConfig.data?.is_invite_force === 1;
@@ -92,6 +105,7 @@ export function RegisterPage() {
         await apiClient.POST('/api/v1/passport/comm/sendEmailVerify', {
           body: {
             email: resolvedEmail,
+            purpose: 'register',
             ...captchaRequestFields(captcha.type, token),
           },
         }),
@@ -148,12 +162,27 @@ export function RegisterPage() {
     return token;
   };
 
+  const sendingRef = useRef(false);
   const handleSendCode = async () => {
+    if (sendingRef.current || sendCodeMutation.isPending) return;
+    sendingRef.current = true;
+    try {
+      await handleSendCodeInner();
+    } finally {
+      sendingRef.current = false;
+    }
+  };
+
+  const handleSendCodeInner = async () => {
     // G-M1: same config-error block as the login page (P3-M3) — the
     // guest config failed to load, so `captcha.enabled` is unknown;
     // sending now would go out with no token and fail with a bare
     // captcha error. Block until the config loads (retry above).
-    if (guestConfig.isError) return;
+    if ((guestConfig.isError || guestConfig.isLoading)) return;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(resolvedEmail)) {
+      toast.error(t('auth.emailPlaceholder'));
+      return;
+    }
     const token = await obtainCaptchaToken();
     if (captcha.enabled && !token) return;
     sendCodeMutation.mutate(token);
@@ -161,8 +190,18 @@ export function RegisterPage() {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (sendingRef.current || registerMutation.isPending) return;
+    sendingRef.current = true;
+    try {
+      await handleSubmitInner();
+    } finally {
+      sendingRef.current = false;
+    }
+  };
+
+  const handleSubmitInner = async () => {
     // G-M1: same config-error block as above.
-    if (guestConfig.isError) return;
+    if ((guestConfig.isError || guestConfig.isLoading)) return;
     if (password !== confirmPassword) {
       toast.error(t('auth.passwordMismatch'));
       return;
@@ -267,7 +306,7 @@ export function RegisterPage() {
               <Button
                 type="button"
                 variant="outline"
-                disabled={!resolvedEmail || cooldown > 0 || sendCodeMutation.isPending || guestConfig.isError}
+                disabled={!resolvedEmail || cooldown > 0 || sendCodeMutation.isPending || (guestConfig.isError || guestConfig.isLoading)}
                 onClick={() => void handleSendCode()}
                 className="shrink-0 tabular-nums"
               >
@@ -329,12 +368,12 @@ export function RegisterPage() {
         <Button
           type="submit"
           className="w-full"
-          disabled={registerMutation.isPending || guestConfig.isError}
+          disabled={registerMutation.isPending || (guestConfig.isError || guestConfig.isLoading)}
         >
           {t('auth.registerBtn')}
         </Button>
 
-        {guestConfig.data?.tos_url && (
+        {guestConfig.data?.tos_url && isSafeHttpsUrl(guestConfig.data.tos_url) && (
           <p className="text-center text-xs text-muted">
             <a
               href={guestConfig.data.tos_url}

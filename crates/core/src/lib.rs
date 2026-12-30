@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod auth;
 pub mod config;
 pub mod crypto;
@@ -121,7 +123,16 @@ impl CoreContext {
                      until this count is 0"
                 );
             }
-            Ok(_) => {}
+            Ok(_) => {
+                // M58: once nobody is on a legacy hash, tell the
+                // operator the kill-switch can be flipped off. The
+                // default stays ON while any legacy user may exist --
+                // flipping it early would lock those users out.
+                tracing::info!(
+                    "no users remain on legacy password hashes; \
+                     legacy_password_verify_enabled can now be set to false"
+                );
+            }
             Err(err) => {
                 tracing::warn!(
                     error = %err,
@@ -215,7 +226,8 @@ impl CoreContext {
         let gift_card = GiftCardService::from_pg(db.clone(), settings.clone());
         let user_center =
             UserCenterService::from_pg_redis(db.clone(), redis.clone(), settings.clone())?
-                .with_auth(auth.clone());
+                .with_auth(auth.clone())
+                .with_node_push(node_registry.clone(), db.clone());
 
         let traffic_reset =
             TrafficResetService::from_pg_redis(db.clone(), redis.clone(), settings.clone());

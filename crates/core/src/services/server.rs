@@ -19,7 +19,7 @@ use crate::error::{AppError, AppResult};
 use crate::models::{Server, ServerMachine, ServerRoute};
 use crate::redis_pool::RuntimeRedisCache;
 use crate::services::captcha::parse_decimal_to_bps;
-use crate::services::device::DeviceStateService;
+use crate::services::device::{ClearOutcomeRound21, DeviceStateService, SnapshotOutcomeRound29};
 use crate::services::node_registry::NodeRegistry;
 use crate::services::statistical::start_of_day_cst;
 use crate::services::telegram_suite::service::CST;
@@ -205,18 +205,105 @@ pub fn validate_node_status_report(status: &NodeStatusReport) -> AppResult<()> {
     }
     Ok(())
 }
+/// R6 E-M19: clamp a reported `used` into `[0, total]` (when total
+/// is known) so admin displays never show >100% from a buggy node.
+fn clamp_used_to_total(used: i64, total: i64) -> i64 {
+    let total = total.max(0);
+    if total > 0 {
+        used.clamp(0, total)
+    } else {
+        used.max(0)
+    }
+}
+
+/// R6 E-M19: bound a node-supplied metrics sub-value before it is
+/// stored/served: depth, array/object sizes and string lengths are
+/// capped; scalars pass through. Prevents a compromised node from
+/// parking an arbitrarily nested blob in runtime state.
+fn sanitize_metrics_value(val: Option<&Value>, depth: usize) -> Value {
+    match val {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::Bool(b)) => json!(b),
+        Some(Value::Number(n)) => Value::Number(n.clone()),
+        Some(Value::String(text)) => json!(text.chars().take(256).collect::<String>()),
+        Some(Value::Array(items)) => {
+            if depth >= 3 {
+                return Value::Null;
+            }
+            Value::Array(
+                items
+                    .iter()
+                    .take(256)
+                    .map(|item| sanitize_metrics_value(Some(item), depth + 1))
+                    .collect(),
+            )
+        }
+        Some(Value::Object(map)) => {
+            if depth >= 3 {
+                return Value::Null;
+            }
+            Value::Object(
+                map.iter()
+                    .take(64)
+                    .map(|(k, v)| {
+                        (
+                            k.chars().take(64).collect::<String>(),
+                            sanitize_metrics_value(Some(v), depth + 1),
+                        )
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
 /// Safe per-direction ceiling (`4.5e18` bytes ≈ 4,500 PB) so `u + d <= 9e18 < i64::MAX`
 /// and accumulated traffic columns never overflow PostgreSQL `BIGINT` arithmetic.
 pub const MAX_ACCUMULATED_TRAFFIC_BYTES: i64 = 4_500_000_000_000_000_000;
+/// R6 B-L6/E-M17/E-M18: hard entry caps for node reports. The 16MiB
+/// body limit alone still allowed hundreds of thousands of entries
+/// driving aggregation + DB load in one request.
+pub const MAX_TRAFFIC_REPORT_ENTRIES: usize = 100_000;
+pub const MAX_ALIVE_REPORT_USERS: usize = 100_000;
 
 /// Normalizes an optional traffic report idempotency/batch key (trimmed, <= 128 chars).
+/// M30: over-long keys return None here and are REJECTED by
+/// `validate_traffic_batch_id` at ingestion — truncating would let
+/// two distinct batches collide into one dedup row and silently
+/// swallow the second batch's traffic.
 pub fn normalize_traffic_batch_id(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().count() > 128 {
         return None;
     }
-    let truncated: String = trimmed.chars().take(128).collect();
-    Some(truncated)
+    Some(trimmed.to_string())
+}
+
+/// M30: validates a client-supplied batch_id; over-long is an error,
+/// never a truncation.
+pub fn validate_traffic_batch_id(raw: Option<&str>) -> AppResult<Option<String>> {
+    match raw {
+        None => Ok(None),
+        Some(v) if v.trim().is_empty() => Ok(None),
+        Some(v) if v.trim().chars().count() > 128 => {
+            Err(AppError::validation("batch_id exceeds 128 characters"))
+        }
+        Some(v) => Ok(Some(v.trim().to_string())),
+    }
+}
+
+/// M31: rate multiplication with remainder carry. `remainder` is the
+/// leftover numerator (`(raw * rate_bps) mod 10000`, always < 10000)
+/// from previous reports, so small high-frequency reports at a low
+/// rate accumulate instead of rounding to zero forever.
+pub fn apply_rate_bps_with_remainder(raw_bytes: i64, rate_bps: i64, remainder: i64) -> (i64, i64) {
+    if rate_bps <= 0 {
+        return (0, 0);
+    }
+    let total = i128::from(remainder.max(0)) + i128::from(raw_bytes.max(0)) * i128::from(rate_bps);
+    let charged = i64::try_from(total / 10_000).unwrap_or(i64::MAX);
+    let new_remainder = i64::try_from(total % 10_000).unwrap_or(0);
+    (charged, new_remainder)
 }
 
 // =============================================================================
@@ -256,27 +343,51 @@ pub fn traffic_day_start(now: DateTime<Utc>) -> DateTime<Utc> {
 /// The range is matched against Beijing (Asia/Shanghai) wall-clock, like the
 /// original PHP (`Server::getCurrentRate` uses `now()->format('H:i')` in
 /// `config/app.php` timezone Asia/Shanghai) — NOT UTC wall-clock (O-M3).
-/// Note: a range with start > end (e.g. 22:00–02:00) never matches, in both
-/// the original and here — that PHP-parity quirk is intentionally left alone.
+/// R6 E-M20: ranges are parsed as times, not compared as strings —
+/// `8:00`, `08:00:00` and cross-midnight ranges (`22:00`–`02:00`,
+/// which string comparison could never match) all work. Invalid
+/// entries are skipped; the end minute is inclusive; first match
+/// wins. (Deliberate deviation from the PHP string-compare quirk:
+/// an admin who configured a night range meant it to apply.)
 pub fn resolve_effective_rate_bps(node: &Server, now: DateTime<Utc>) -> i64 {
     if !node.rate_time_enable {
         return node.rate_bps.max(0);
     }
 
+    fn parse_hhmm(raw: &str) -> Option<u32> {
+        let mut parts = raw.trim().split(':');
+        let hour: u32 = parts.next()?.parse().ok()?;
+        let minute: u32 = parts.next()?.parse().ok()?;
+        // Optional seconds are accepted and truncated to the minute.
+        if let Some(sec) = parts.next() {
+            let _: u32 = sec.parse().ok()?;
+        }
+        if parts.next().is_some() || hour > 23 || minute > 59 {
+            return None;
+        }
+        Some(hour * 60 + minute)
+    }
+
     let now_cst = now.with_timezone(&CST);
-    let hhmm = format!("{:02}:{:02}", now_cst.hour(), now_cst.minute());
+    let now_min = now_cst.hour() * 60 + now_cst.minute();
     if let Some(ref ranges_json) = node.rate_time_ranges
         && let Some(arr) = ranges_json.0.as_array()
     {
         for item in arr {
-            let start = item.get("start").and_then(Value::as_str).unwrap_or("");
-            let end = item.get("end").and_then(Value::as_str).unwrap_or("");
-            if !start.is_empty()
-                && !end.is_empty()
-                && hhmm.as_str() >= start
-                && hhmm.as_str() <= end
-                && let Some(rate_val) = item.get("rate")
-            {
+            let start = item
+                .get("start")
+                .and_then(Value::as_str)
+                .and_then(parse_hhmm);
+            let end = item.get("end").and_then(Value::as_str).and_then(parse_hhmm);
+            let (Some(start), Some(end)) = (start, end) else {
+                continue;
+            };
+            let in_range = if start <= end {
+                now_min >= start && now_min <= end
+            } else {
+                now_min >= start || now_min <= end
+            };
+            if in_range && let Some(rate_val) = item.get("rate") {
                 let rate_str = match rate_val {
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
@@ -591,11 +702,24 @@ pub fn build_node_config_json_with_format(
     reality_dest_format: RealityDestFormat,
 ) -> Map<String, Value> {
     let ps = &node.protocol_settings.0;
-    let node_type = node.server_type.as_str();
+    // Round-14 D14-P2-2: alias rows build the canonical config
+    // (was exact match -> empty Map for hysteria2/v2ray).
+    let canonical_type =
+        crate::models::ServerType::canonical_storage_type_round14(&node.server_type);
+    let node_type = canonical_type.as_str();
 
     let mut cfg = Map::new();
     cfg.insert("protocol".to_string(), json!(node_type));
-    cfg.insert("listen_ip".to_string(), json!("0.0.0.0"));
+    // R6 E-M19: honour an explicit protocol_settings.listen_ip
+    // (validated as an IP literal) instead of always binding
+    // 0.0.0.0 — IPv6-only / specific-interface nodes need it.
+    let listen_ip = ps
+        .get("listen_ip")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| v.parse::<std::net::IpAddr>().is_ok())
+        .unwrap_or("0.0.0.0");
+    cfg.insert("listen_ip".to_string(), json!(listen_ip));
     cfg.insert("server_port".to_string(), json!(node.server_port));
     let network = match ps
         .get("network")
@@ -603,19 +727,31 @@ pub fn build_node_config_json_with_format(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(net) => Value::String(net.to_string()),
+        Some(net) => Value::String(net.to_ascii_lowercase()),
         None if matches!(node_type, "vmess" | "vless" | "trojan") => {
             Value::String("tcp".to_string())
         }
         None => ps.get("network").cloned().unwrap_or(Value::Null),
     };
-    cfg.insert("network".to_string(), network);
+    cfg.insert("network".to_string(), network.clone());
     let mut network_settings = non_empty_value(ps.get("network_settings"));
     if let Value::Object(ref mut ns_map) = network_settings
         && let Some(extra_val) = ns_map.get("extra")
         && !matches!(extra_val, Value::Object(m) if !m.is_empty())
     {
         ns_map.remove("extra");
+    }
+    // D15-P2-2 consumption defense (`round15_xhttp_trim_gate`):
+    // stock rows that slipped the shape gate (whitespace
+    // network, pre-fix) must not ship extra.headers.Host to
+    // the node alongside the top-level host. Re-saving the
+    // node cleans the stored row (save gate rejects).
+    if network.as_str() == Some("xhttp")
+        && let Value::Object(ref mut ns_map) = network_settings
+        && let Some(Value::Object(extra_map)) = ns_map.get_mut("extra")
+        && let Some(Value::Object(headers)) = extra_map.get_mut("headers")
+    {
+        headers.retain(|k, _| !k.trim().eq_ignore_ascii_case("host"));
     }
     cfg.insert("networkSettings".to_string(), network_settings);
     let finalmask = non_empty_object(ps.get("finalmask"));
@@ -651,16 +787,21 @@ pub fn build_node_config_json_with_format(
         }
         "vmess" => {
             let tls = json_int(ps.get("tls"), 0);
-            let tls_settings = if tls == 1 {
-                ps.get("tls_settings").cloned().unwrap_or(Value::Null)
-            } else {
-                Value::Null
+            // R6 E-M19: tls=2 (REALITY) must carry its settings —
+            // the old code emitted tls:2 with tls_settings:null and
+            // the node silently downgraded or rejected the inbound.
+            let tls_settings = match tls {
+                2 => {
+                    build_uniproxy_reality_settings(ps.get("reality_settings"), reality_dest_format)
+                }
+                1 => ps.get("tls_settings").cloned().unwrap_or(Value::Null),
+                _ => Value::Null,
             };
             cfg.insert("tls".to_string(), json!(tls));
             cfg.insert("tls_settings".to_string(), tls_settings);
             cfg.insert(
                 "multiplex".to_string(),
-                ps.get("multiplex").cloned().unwrap_or(Value::Null),
+                crate::ops_cli::clean_multiplex_for_delivery("vmess", ps),
             );
         }
         "trojan" => {
@@ -686,7 +827,7 @@ pub fn build_node_config_json_with_format(
             cfg.insert("server_name".to_string(), sni);
             cfg.insert(
                 "multiplex".to_string(),
-                ps.get("multiplex").cloned().unwrap_or(Value::Null),
+                crate::ops_cli::clean_multiplex_for_delivery("trojan", ps),
             );
             cfg.insert("tls".to_string(), json!(tls));
             cfg.insert("tls_settings".to_string(), tls_settings);
@@ -728,7 +869,7 @@ pub fn build_node_config_json_with_format(
             cfg.insert("tls_settings".to_string(), tls_settings);
             cfg.insert(
                 "multiplex".to_string(),
-                ps.get("multiplex").cloned().unwrap_or(Value::Null),
+                crate::ops_cli::clean_multiplex_for_delivery("vless", ps),
             );
         }
         "hysteria" => {
@@ -801,8 +942,26 @@ pub fn build_node_config_json_with_format(
                 ps.get("tls").cloned().unwrap_or(Value::Null),
             );
             cfg.insert("auth_timeout".to_string(), json!("3s"));
-            cfg.insert("zero_rtt_handshake".to_string(), json!(false));
-            cfg.insert("heartbeat".to_string(), json!("3s"));
+            // Round-5 U7: honour TUIC settings like the sing-box
+            // subscription does (type-checked, safe defaults).
+            cfg.insert(
+                "zero_rtt_handshake".to_string(),
+                json!(
+                    ps.get("zero_rtt_handshake")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                ),
+            );
+            cfg.insert(
+                "heartbeat".to_string(),
+                json!(
+                    ps.get("heartbeat")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("3s")
+                ),
+            );
         }
         "anytls" => {
             let padding = ps
@@ -820,14 +979,30 @@ pub fn build_node_config_json_with_format(
                 ps.get("tls").cloned().unwrap_or(Value::Null),
             );
             cfg.insert("padding_scheme".to_string(), padding);
+            // RsNode parse_anytls_multiplex reads the same panel
+            // `multiplex` object (enabled + max_streams honoured
+            // server-side only; protocol/padding/min_streams/
+            // max_connections have no AnyTLS counterpart anywhere --
+            // subscriptions must not emit smux/multiplex for AnyTLS,
+            // round-4 T2 -- and brutal is rejected at save time).
+            // Absent forwards null = disabled, matching
+            // vmess/vless/trojan.
+            cfg.insert(
+                "multiplex".to_string(),
+                crate::ops_cli::clean_multiplex_for_delivery("anytls", ps),
+            );
         }
         "socks" | "naive" | "http" => {
             let tls = json_int(ps.get("tls"), 0);
             cfg.insert("tls".to_string(), json!(tls));
-            cfg.insert(
-                "tls_settings".to_string(),
-                ps.get("tls_settings").cloned().unwrap_or(Value::Null),
-            );
+            let tls_settings = match tls {
+                2 => {
+                    build_uniproxy_reality_settings(ps.get("reality_settings"), reality_dest_format)
+                }
+                1 => ps.get("tls_settings").cloned().unwrap_or(Value::Null),
+                _ => Value::Null,
+            };
+            cfg.insert("tls_settings".to_string(), tls_settings);
         }
         "mieru" => {
             let transport = ps.get("transport").cloned().unwrap_or_else(|| json!("TCP"));
@@ -846,15 +1021,13 @@ pub fn build_node_config_json_with_format(
     }
 
     if let Some(ref custom_out) = node.custom_outbounds
-        && !custom_out.0.is_null()
-        && custom_out.0.as_array().is_none_or(|a| !a.is_empty())
+        && custom_out.0.as_array().is_some_and(|a| !a.is_empty())
     {
         cfg.insert("custom_outbounds".to_string(), custom_out.0.clone());
     }
 
     if let Some(ref custom_rt) = node.custom_routes
-        && !custom_rt.0.is_null()
-        && custom_rt.0.as_array().is_none_or(|a| !a.is_empty())
+        && custom_rt.0.as_array().is_some_and(|a| !a.is_empty())
     {
         cfg.insert("custom_routes".to_string(), custom_rt.0.clone());
     }
@@ -871,7 +1044,20 @@ pub fn build_node_config_json_with_format(
             .get("cert_mode")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if cert_mode != "none" {
+        // R6 E-M19: forward ONLY the fields the active mode needs.
+        // A node key leak must not also hand over DNS provider
+        // credentials / private keys left over from a previous mode,
+        // and an unknown mode forwards nothing (fail closed).
+        let allowed: &[&str] = match cert_mode {
+            "self" => &["cert_mode", "domain"],
+            "http" => &["cert_mode", "domain", "email", "http_port"],
+            "dns" => &["cert_mode", "domain", "email", "dns_provider", "dns_env"],
+            "file" => &["cert_mode", "domain", "cert_file", "key_file"],
+            "content" => &["cert_mode", "domain", "cert_content", "key_content"],
+            _ => &[],
+        };
+        if !allowed.is_empty() {
+            cert_map.retain(|k, _| allowed.contains(&k.as_str()));
             cfg.insert("cert_config".to_string(), Value::Object(cert_map));
         }
     }
@@ -930,6 +1116,16 @@ pub trait ServerNodeStore: Send + Sync {
         machine_id: i64,
         token: &'a str,
     ) -> BoxFuture<'a, AppResult<Option<ServerMachine>>>;
+
+    /// Round-9 B9-P2-3: true only when the token is correct AND the
+    /// machine is disabled (not wrong-key guessing).
+    fn machine_disabled_with_valid_token<'a>(
+        &'a self,
+        _machine_id: i64,
+        _token: &'a str,
+    ) -> BoxFuture<'a, AppResult<bool>> {
+        Box::pin(async { Ok(false) })
+    }
 
     fn fetch_routes(&self, route_ids: &[i64]) -> BoxFuture<'_, AppResult<Vec<NodeRouteItem>>>;
     fn fetch_available_users(
@@ -1128,7 +1324,13 @@ impl PgRedisServerNodeStore {
             && let Ok(nid) = id_str.parse::<i64>()
         {
             let p = patches.entry(nid).or_default();
-            p.ws_alive_ttl_secs = Some(i64::try_from(ttl_secs.max(1)).unwrap_or(86_400));
+            // Round-7 B7-P2-5: explicit false expires NOW (ttl 0 ->
+            // ws_alive_until = NOW()), never extends by max(1).
+            p.ws_alive_ttl_secs = if val.as_bool() == Some(false) {
+                Some(0)
+            } else {
+                Some(i64::try_from(ttl_secs.max(1)).unwrap_or(86_400))
+            };
             return;
         }
         let Some(rest) = key.strip_prefix("SERVER_") else {
@@ -1342,6 +1544,23 @@ impl ServerNodeStore for PgRedisServerNodeStore {
         })
     }
 
+    fn machine_disabled_with_valid_token<'a>(
+        &'a self,
+        machine_id: i64,
+        token: &'a str,
+    ) -> BoxFuture<'a, AppResult<bool>> {
+        Box::pin(async move {
+            let machine: Option<ServerMachine> =
+                sqlx::query_as("SELECT * FROM v2_server_machine WHERE id = $1")
+                    .bind(machine_id)
+                    .fetch_optional(&self.db)
+                    .await?;
+            Ok(machine.is_some_and(|m| {
+                !m.is_active && crate::crypto::constant_time_eq_str(token, &m.token)
+            }))
+        })
+    }
+
     fn fetch_routes(&self, route_ids: &[i64]) -> BoxFuture<'_, AppResult<Vec<NodeRouteItem>>> {
         let ids = route_ids.to_vec();
         Box::pin(async move {
@@ -1349,19 +1568,29 @@ impl ServerNodeStore for PgRedisServerNodeStore {
                 return Ok(Vec::new());
             }
             let rows: Vec<ServerRoute> =
-                sqlx::query_as("SELECT * FROM v2_server_route WHERE id = ANY($1) ORDER BY id ASC")
+                sqlx::query_as("SELECT * FROM v2_server_route WHERE id = ANY($1)")
                     .bind(&ids)
                     .fetch_all(&self.db)
                     .await?;
-            Ok(rows
-                .into_iter()
-                .map(|r| NodeRouteItem {
-                    id: r.id,
-                    matches: r.matches.0,
-                    action: r.action,
-                    action_value: r.action_value,
-                })
-                .collect())
+            // M33: preserve the node's configured route order (first
+            // match wins in node kernels), dedup repeated ids.
+            let by_id: std::collections::HashMap<i64, ServerRoute> =
+                rows.into_iter().map(|r| (r.id, r)).collect();
+            let mut seen = std::collections::HashSet::new();
+            let mut out = Vec::with_capacity(ids.len());
+            for id in &ids {
+                if seen.insert(*id)
+                    && let Some(r) = by_id.get(id)
+                {
+                    out.push(NodeRouteItem {
+                        id: r.id,
+                        matches: r.matches.0.clone(),
+                        action: r.action.clone(),
+                        action_value: r.action_value.clone(),
+                    });
+                }
+            }
+            Ok(out)
         })
     }
 
@@ -1454,8 +1683,18 @@ impl ServerNodeStore for PgRedisServerNodeStore {
             if gids.is_empty() || uids.is_empty() {
                 return Ok(Vec::new());
             }
+            // R6 E-M14: group membership AND subscription
+            // availability — banned/expired/quota-exhausted users
+            // must not count as online or keep device presence.
             let allowed: Vec<i64> = sqlx::query_scalar(
-                "SELECT id FROM v2_user WHERE id = ANY($1) AND group_id = ANY($2)",
+                r#"
+                SELECT id FROM v2_user
+                WHERE id = ANY($1) AND group_id = ANY($2)
+                  AND banned = FALSE
+                  AND transfer_enable > 0
+                  AND (u::numeric + d::numeric) < transfer_enable::numeric
+                  AND (expired_at IS NULL OR expired_at >= NOW())
+                "#,
             )
             .bind(&uids)
             .bind(&gids)
@@ -1635,8 +1874,32 @@ impl ServerNodeStore for PgRedisServerNodeStore {
                 d_list.push(charged_d);
             }
 
-            let norm_batch_id = normalize_traffic_batch_id(batch_id);
+            // M30: over-long batch_id is rejected, never truncated.
+            let norm_batch_id = validate_traffic_batch_id(batch_id)?;
             let mut tx = self.db.begin().await?;
+
+            // R6 E-M17: lock the authorized user rows FIRST (also
+            // captures pre-update u/d for exact applied-delta stat
+            // accounting below). A batch whose users are ALL outside
+            // the node's groups must not consume its batch_id — the
+            // old order committed the dedup row, so fixing the group
+            // and re-reporting the same batch was silently swallowed.
+            let locked_rows: Vec<(i64, i64, i64, i64, i64)> = sqlx::query_as(
+                "SELECT id, u, d, traffic_remainder_u, traffic_remainder_d FROM v2_user \
+                 WHERE id = ANY($1) AND group_id = ANY($2) ORDER BY id FOR UPDATE",
+            )
+            .bind(&uids)
+            .bind(&node_group_ids)
+            .fetch_all(&mut *tx)
+            .await?;
+            if locked_rows.is_empty() {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let prev_by_uid: std::collections::HashMap<i64, (i64, i64)> = locked_rows
+                .iter()
+                .map(|(id, u, d, _, _)| (*id, (*u, *d)))
+                .collect();
 
             // 0. Transactional batch deduplication when caller supplies an idempotency key.
             if let Some(ref bid) = norm_batch_id {
@@ -1652,24 +1915,74 @@ impl ServerNodeStore for PgRedisServerNodeStore {
                 .execute(&mut *tx)
                 .await?;
                 if inserted.rows_affected() == 0 {
+                    // R6 E-M17 residual: the dedup table has no
+                    // payload-hash column (schema change is outside
+                    // this batch), so a same-batch_id/different-
+                    // payload report cannot be distinguished from a
+                    // retry. Log it loudly with the payload totals
+                    // so the swallow is at least observable.
+                    let (mut tot_u, mut tot_d) = (0i64, 0i64);
+                    for (raw_u, raw_d, _, _) in merged_by_uid.values() {
+                        tot_u = tot_u.saturating_add(*raw_u);
+                        tot_d = tot_d.saturating_add(*raw_d);
+                    }
+                    tracing::warn!(
+                        node_id = node.id,
+                        batch_id = %bid,
+                        users = merged_by_uid.len(),
+                        raw_u = tot_u,
+                        raw_d = tot_d,
+                        "duplicate traffic batch_id ignored (retry or payload reuse)"
+                    );
                     tx.rollback().await?;
                     return Ok(false);
                 }
             }
 
+            // M31: remainder carry. Fold each locked user's stored
+            // rate remainder into this batch's charged amounts and
+            // persist the new remainder in the same transaction
+            // (step 1 UPDATE below). Raw bytes are the source of
+            // truth; charged_* from the caller is only a fallback
+            // when rate_bps is non-positive.
+            let mut rem_u_list = vec![0i64; uids.len()];
+            let mut rem_d_list = vec![0i64; uids.len()];
+            if rate_bps > 0 {
+                let remainders: std::collections::HashMap<i64, (i64, i64)> = locked_rows
+                    .iter()
+                    .map(|(id, _, _, ru, rd)| (*id, (*ru, *rd)))
+                    .collect();
+                for (idx, &uid) in uids.iter().enumerate() {
+                    if let Some(&(prev_ru, prev_rd)) = remainders.get(&uid)
+                        && let Some(&(raw_u, raw_d, _, _)) = merged_by_uid.get(&uid)
+                    {
+                        let (charged_u, new_ru) =
+                            apply_rate_bps_with_remainder(raw_u, rate_bps, prev_ru);
+                        let (charged_d, new_rd) =
+                            apply_rate_bps_with_remainder(raw_d, rate_bps, prev_rd);
+                        u_list[idx] = charged_u.min(MAX_ACCUMULATED_TRAFFIC_BYTES);
+                        d_list[idx] = charged_d.min(MAX_ACCUMULATED_TRAFFIC_BYTES);
+                        rem_u_list[idx] = new_ru;
+                        rem_d_list[idx] = new_rd;
+                    }
+                }
+            }
+
             // 1. Atomic bulk increment on `v2_user` via PostgreSQL UNNEST, clamped against i64 overflow
             //    and strictly scoped to users belonging to this node's permission groups (`M5`).
-            let updated_uids: Vec<i64> = sqlx::query_scalar(
+            let updated_rows: Vec<(i64, i64, i64)> = sqlx::query_as(
                 r#"
                 UPDATE v2_user AS u
                 SET u = LEAST(u.u::numeric + batch.du::numeric, $5::numeric)::bigint,
                     d = LEAST(u.d::numeric + batch.dd::numeric, $5::numeric)::bigint,
+                    traffic_remainder_u = batch.ru,
+                    traffic_remainder_d = batch.rd,
                     t = NOW(),
                     updated_at = NOW()
-                FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[]) AS batch(uid, du, dd)
+                FROM UNNEST($1::bigint[], $2::bigint[], $3::bigint[], $6::bigint[], $7::bigint[]) AS batch(uid, du, dd, ru, rd)
                 WHERE u.id = batch.uid
                   AND u.group_id = ANY($4)
-                RETURNING u.id
+                RETURNING u.id, u.u, u.d
                 "#,
             )
             .bind(&uids)
@@ -1677,12 +1990,29 @@ impl ServerNodeStore for PgRedisServerNodeStore {
             .bind(&d_list)
             .bind(&node_group_ids)
             .bind(MAX_ACCUMULATED_TRAFFIC_BYTES)
+            .bind(&rem_u_list)
+            .bind(&rem_d_list)
             .fetch_all(&mut *tx)
             .await?;
+            let updated_uids: Vec<i64> = updated_rows.iter().map(|(id, _, _)| *id).collect();
 
             if updated_uids.is_empty() {
-                tx.commit().await?;
-                return Ok(true);
+                // R6 E-M17: roll back (releasing any dedup row)
+                // instead of committing a no-op as success.
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            // R6 E-M17: stat rows record the ACTUALLY applied delta
+            // (post cumulative clamp), not the requested charged
+            // amount — the two diverged for users near the cap.
+            let mut stat_uids = Vec::with_capacity(updated_rows.len());
+            let mut stat_u = Vec::with_capacity(updated_rows.len());
+            let mut stat_d = Vec::with_capacity(updated_rows.len());
+            for (uid, new_u, new_d) in &updated_rows {
+                let (prev_u, prev_d) = prev_by_uid.get(uid).copied().unwrap_or((0, 0));
+                stat_uids.push(*uid);
+                stat_u.push(new_u.saturating_sub(prev_u).max(0));
+                stat_d.push(new_d.saturating_sub(prev_d).max(0));
             }
 
             // Compute raw server totals strictly from authorized users actually updated.
@@ -1710,9 +2040,9 @@ impl ServerNodeStore for PgRedisServerNodeStore {
                     updated_at = NOW()
                 "#,
             )
-            .bind(&uids)
-            .bind(&u_list)
-            .bind(&d_list)
+            .bind(&stat_uids)
+            .bind(&stat_u)
+            .bind(&stat_d)
             .bind(rate_bps)
             .bind(day_start_utc)
             .bind(&node_group_ids)
@@ -1821,6 +2151,31 @@ impl ServerNodeStore for PgRedisServerNodeStore {
         report: &'a MachineStatusReport,
     ) -> BoxFuture<'a, AppResult<()>> {
         Box::pin(async move {
+            // R6 E-M19: both writes in one transaction; net speeds
+            // must be finite (NaN/Infinity previously cast to
+            // arbitrary i64) and used is clamped to total.
+            let clamp_used = |used: i64, total: i64| {
+                let total = total.max(0);
+                if total > 0 {
+                    used.clamp(0, total)
+                } else {
+                    used.max(0)
+                }
+            };
+            let net_in = report
+                .net
+                .as_ref()
+                .and_then(|n| n.in_speed)
+                .filter(|v| v.is_finite())
+                .map(|v| v.max(0.0) as i64);
+            let net_out = report
+                .net
+                .as_ref()
+                .and_then(|n| n.out_speed)
+                .filter(|v| v.is_finite())
+                .map(|v| v.max(0.0) as i64);
+
+            let mut tx = self.db.begin().await?;
             sqlx::query(
                 r#"
                 UPDATE v2_server_machine
@@ -1830,19 +2185,8 @@ impl ServerNodeStore for PgRedisServerNodeStore {
             )
             .bind(sqlx::types::Json(load_status.clone()))
             .bind(machine_id)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
-
-            let net_in = report
-                .net
-                .as_ref()
-                .and_then(|n| n.in_speed)
-                .map(|v| v.max(0.0) as i64);
-            let net_out = report
-                .net
-                .as_ref()
-                .and_then(|n| n.out_speed)
-                .map(|v| v.max(0.0) as i64);
 
             sqlx::query(
                 r#"
@@ -1856,13 +2200,14 @@ impl ServerNodeStore for PgRedisServerNodeStore {
             .bind(machine_id)
             .bind(cpu_bps)
             .bind(report.mem.total.max(0))
-            .bind(report.mem.used.max(0))
+            .bind(clamp_used(report.mem.used, report.mem.total))
             .bind(report.disk.total.max(0))
-            .bind(report.disk.used.max(0))
+            .bind(clamp_used(report.disk.used, report.disk.total))
             .bind(net_in)
             .bind(net_out)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
 
             // Retention cleanup for `v2_server_machine_load_history` is handled in bounded chunks
             // by the scheduled maintenance job rather than probabilistic inline DELETEs here.
@@ -1891,7 +2236,8 @@ impl AsRef<[u8]> for CachedJsonPayload {
     }
 }
 
-type NodeConfigCacheKey = (u64, i64, i64, i64, i64, i64, u8);
+/// (epoch, node_id, config_version, updated_at, push, pull, format, route_ids_hash)
+type NodeConfigCacheKey = (u64, i64, i64, i64, i64, i64, u8, u64);
 /// `(users_epoch, group_ids, fast_cutoff_enable)` — the toggle is part
 /// of the key so flipping it never serves a cached snapshot carrying
 /// (or missing) `near_quota` hints from the other mode.
@@ -1925,8 +2271,8 @@ fn strip_near_quota_hints(users: &mut [NodeAvailableUser]) {
 /// node in `server_ids` (local WS, else PG outbox for cross-instance
 /// delivery), chunked to [`FAST_CUTOFF_FRAME_MAX_USERS`] users per
 /// frame. Same wire shape as the periodic `check:traffic-exceeded`
-/// job, so existing nodes handle it unchanged. Returns whether at
-/// least one node accepted at least one frame.
+/// job, so existing nodes handle it unchanged. Returns whether
+/// EVERY target node accepted every frame (R6 P1-28).
 pub async fn push_user_removal_delta(
     registry: &NodeRegistry,
     server_ids: &[i64],
@@ -1995,6 +2341,11 @@ async fn push_user_delta(
             })
         })
         .collect();
+    // R6 P1-28 (B-L5): success means EVERY target accepted (local
+    // or outbox). The old any-node fold let callers dedupe/ack
+    // while some nodes never got the removal and were never
+    // retried. Duplicate deltas to already-delivered nodes on
+    // retry are idempotent.
     stream::iter(sends)
         .map(|(server_id, delta)| async move {
             registry
@@ -2002,7 +2353,7 @@ async fn push_user_delta(
                 .await
         })
         .buffer_unordered(16)
-        .fold(false, |acc, delivered| async move { acc || delivered })
+        .fold(true, |acc, delivered| async move { acc && delivered })
         .await
 }
 
@@ -2020,6 +2371,15 @@ pub struct ServerNodeService {
     group_users_payload_cache: Cache<GroupUsersCacheKey, Arc<CachedJsonPayload>>,
     touch_debounce_cache: Cache<i64, ()>,
     device_sync_coalescer: Arc<DeviceSyncCoalescer>,
+    /// Round-14 B14-P2-2 (`device_broadcast_lock_round14`):
+    /// serializes sync.devices read+send across every producer
+    /// (HTTP alive, coalescer, disconnect cleanup,
+    /// request.devices) so an older read can never land after
+    /// a newer frame. Counting semantics unchanged.
+    device_broadcast_lock_round14: Arc<tokio::sync::Mutex<()>>,
+    /// Round-14 B14-P2-2: monotonic sync.devices sequence so a
+    /// node can drop a stale frame.
+    device_sync_seq_round14: Arc<std::sync::atomic::AtomicU64>,
     /// Users already sent a fast-cutoff removal push recently
     /// (per-user dedupe against push storms from staggered node
     /// reports; see [`FAST_CUTOFF_DEDUPE_TTL_SECS`]).
@@ -2079,6 +2439,8 @@ impl ServerNodeService {
             group_users_payload_cache,
             touch_debounce_cache,
             device_sync_coalescer: Arc::new(DeviceSyncCoalescer::default()),
+            device_broadcast_lock_round14: Arc::new(tokio::sync::Mutex::new(())),
+            device_sync_seq_round14: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             cutoff_push_dedupe,
             near_quota_push_dedupe,
         }
@@ -2091,12 +2453,26 @@ impl ServerNodeService {
         devices: DeviceStateService,
         registry: NodeRegistry,
     ) -> Self {
-        Self::new(
+        let svc = Self::new(
             settings,
             devices,
             registry,
             Arc::new(PgRedisServerNodeStore::new(db, redis)),
-        )
+        );
+        // Round-23: periodic obligation drain (5s) so
+        // unbind/HTTP obligations consume even with no WS
+        // session ticking. Empty take is a cheap lock+drain.
+        let drain_svc = svc.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let pending = drain_svc.registry.take_pending_cleanup_round20();
+                if !pending.is_empty() {
+                    drain_svc.drain_cleanup_obligations_round23(&pending).await;
+                }
+            }
+        });
+        svc
     }
 
     pub fn devices(&self) -> &DeviceStateService {
@@ -2178,6 +2554,15 @@ impl ServerNodeService {
     ) -> AppResult<Arc<CachedJsonPayload>> {
         let push_interval = self.settings.get_i64("server_push_interval", 60).await?;
         let pull_interval = self.settings.get_i64("server_pull_interval", 60).await?;
+        // M33: route_ids content hash in the key — editing routes
+        // within the same second (same updated_at/config_version)
+        // must not serve the stale cached config.
+        let route_ids_hash = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            node.route_ids.0.hash(&mut hasher);
+            hasher.finish()
+        };
         let cache_key: NodeConfigCacheKey = (
             self.registry.config_cache_epoch(),
             node.id,
@@ -2186,6 +2571,7 @@ impl ServerNodeService {
             push_interval,
             pull_interval,
             reality_dest_format.cache_discriminant(),
+            route_ids_hash,
         );
         let node_clone = node.clone();
         let store = Arc::clone(&self.store);
@@ -2451,6 +2837,9 @@ impl ServerNodeService {
     where
         I: IntoIterator<Item = (i64, i64, i64)>,
     {
+        // M30: reject over-long batch_id before any mutation.
+        let batch_id_owned = validate_traffic_batch_id(batch_id)?;
+        let batch_id = batch_id_owned.as_deref();
         let now = Utc::now();
         let rate_bps = resolve_effective_rate_bps(node, now);
         // M5: Cap single-interval raw upload/download report at 10 TiB per user to reject corrupted/spoofed deltas
@@ -2463,9 +2852,24 @@ impl ServerNodeService {
         // (online but idle) — the online-count population, before group
         // filtering below.
         let mut reported_uids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        // M31: malformed/clamped entries are counted and logged as a
+        // reconciliation signal instead of vanishing silently; valid
+        // entries in the same report still apply (rejecting the whole
+        // report would make the node retry-loop and lose good data).
+        let mut malformed_entries: u64 = 0;
+        let mut clamped_entries: u64 = 0;
+        let mut entry_count: usize = 0;
         for (uid, u_raw, d_raw) in entries {
-            if u_raw < 0 || d_raw < 0 {
+            entry_count += 1;
+            if entry_count > MAX_TRAFFIC_REPORT_ENTRIES {
+                return Err(AppError::validation("traffic report exceeds entry limit"));
+            }
+            if uid <= 0 || u_raw < 0 || d_raw < 0 {
+                malformed_entries += 1;
                 continue;
+            }
+            if u_raw > MAX_REPORT_BYTES_PER_INTERVAL || d_raw > MAX_REPORT_BYTES_PER_INTERVAL {
+                clamped_entries += 1;
             }
             reported_uids.insert(uid);
             if u_raw == 0 && d_raw == 0 {
@@ -2480,6 +2884,14 @@ impl ServerNodeService {
                 .1
                 .saturating_add(d_raw.min(MAX_REPORT_BYTES_PER_INTERVAL))
                 .min(MAX_REPORT_BYTES_PER_INTERVAL);
+        }
+        if malformed_entries > 0 || clamped_entries > 0 {
+            tracing::error!(
+                node_id = node.id,
+                malformed_entries,
+                clamped_entries,
+                "traffic report contained malformed or over-ceiling entries (dropped/clamped)"
+            );
         }
 
         let mut deltas = Vec::with_capacity(aggregated.len());
@@ -2515,20 +2927,6 @@ impl ServerNodeService {
                 0
             }
         };
-        let runtime_entries = [
-            (
-                format!("SERVER_{upper}_ONLINE_USER_{}", node.id),
-                json!(online_count),
-                3600u64,
-            ),
-            (
-                format!("SERVER_{upper}_LAST_PUSH_AT_{}", node.id),
-                json!(now.timestamp()),
-                3600u64,
-            ),
-        ];
-        self.store.set_cache_json_batch(&runtime_entries).await?;
-
         let applied = if deltas.is_empty() {
             false
         } else {
@@ -2548,6 +2946,28 @@ impl ServerNodeService {
                 )
                 .await?
         };
+
+        // M32: runtime state (online count / last_push_at) is written
+        // only AFTER the traffic commit succeeds, so a failed commit
+        // never shows a fresh push. Best-effort: a runtime write
+        // failure must not fail the report (the node would retry and
+        // double-count a batch without batch_id). Readers already
+        // expire by last_push_at age; Redis mirror TTL is 600s.
+        let runtime_entries = [
+            (
+                format!("SERVER_{upper}_ONLINE_USER_{}", node.id),
+                json!(online_count),
+                600u64,
+            ),
+            (
+                format!("SERVER_{upper}_LAST_PUSH_AT_{}", node.id),
+                json!(now.timestamp()),
+                600u64,
+            ),
+        ];
+        if let Err(err) = self.store.set_cache_json_batch(&runtime_entries).await {
+            tracing::warn!(node_id = node.id, error = %err, "runtime state write after traffic commit failed");
+        }
 
         // Fast cutoff (best-effort, toggle-gated): after billing has
         // committed, immediately push removal for reported users who
@@ -2572,8 +2992,12 @@ impl ServerNodeService {
         raw_traffic: &HashMap<String, Value>,
         batch_id: Option<&str>,
     ) -> AppResult<bool> {
+        if raw_traffic.len() > MAX_TRAFFIC_REPORT_ENTRIES {
+            return Err(AppError::validation("traffic report exceeds entry limit"));
+        }
         let mut typed = Vec::with_capacity(raw_traffic.len());
         let mut distinct_uids = std::collections::HashSet::with_capacity(raw_traffic.len());
+        let mut malformed_entries: u64 = 0;
         for (uid_str, val) in raw_traffic {
             if matches!(
                 uid_str.as_str(),
@@ -2581,23 +3005,33 @@ impl ServerNodeService {
             ) {
                 continue;
             }
-            let Ok(uid) = uid_str.trim().parse::<i64>() else {
-                continue;
-            };
-            let Some(arr) = val.as_array() else {
-                continue;
-            };
-            if arr.len() != 2 {
-                continue;
+            let parsed = (|| {
+                let uid = uid_str.trim().parse::<i64>().ok()?;
+                let arr = val.as_array()?;
+                if arr.len() != 2 {
+                    return None;
+                }
+                let u = arr[0].as_i64()?;
+                let d = arr[1].as_i64()?;
+                if uid <= 0 || u < 0 || d < 0 {
+                    return None;
+                }
+                Some((uid, u, d))
+            })();
+            match parsed {
+                Some((uid, u, d)) => {
+                    distinct_uids.insert(uid);
+                    typed.push((uid, u, d));
+                }
+                None => malformed_entries += 1,
             }
-            let (Some(u), Some(d)) = (arr[0].as_i64(), arr[1].as_i64()) else {
-                continue;
-            };
-            if u < 0 || d < 0 {
-                continue;
-            }
-            distinct_uids.insert(uid);
-            typed.push((uid, u, d));
+        }
+        if malformed_entries > 0 {
+            tracing::error!(
+                node_id = node.id,
+                malformed_entries,
+                "traffic report contained malformed entries (dropped)"
+            );
         }
         // R-L15: count AFTER group filtering. The old code counted every
         // parseable user ID in the report — including IDs outside the node's
@@ -2627,6 +3061,446 @@ impl ServerNodeService {
         self.devices.get_alive_list(&limited_ids).await
     }
 
+    /// Round-23 B23-P2-1 + staging round-22 merge
+    /// (`round23_cleanup_drain_core`): ONE obligation drain
+    /// in core, used by WS ticks AND a periodic task, so
+    /// obligations recorded while no machine session is
+    /// registered (admin unbind with the machine offline or
+    /// connected as a single-node session -- refresh then
+    /// records nothing) and pure-HTTP obligations still
+    /// consume in bounded time instead of waiting for an
+    /// unrelated WS tick / TTL. Kind + freshness rules:
+    /// resync-only never clears; a device report after a
+    /// clear-needed obligation was recorded downgrades it
+    /// to resync-only (fresh HTTP rows are not deleted).
+    pub async fn drain_cleanup_obligations_round23(
+        &self,
+        removed: &[(
+            i64,
+            Vec<i64>,
+            crate::services::node_registry::CleanupKindRound23,
+            std::time::Instant,
+            u32,
+        )],
+    ) {
+        // Round-25 B25-P2-4 (`round25_drain_bounded_concurrency`):
+        // obligations drain with bounded concurrency (8) instead
+        // of strictly serially -- one slow-DB obligation used to
+        // head-of-line block the whole batch (and the WS tick
+        // that called drain). Per-obligation semantics unchanged;
+        // obligations are per-node independent (node_lock inside
+        // the clear serializes same-node work).
+        use futures_util::stream::{self, StreamExt};
+        let cleared: Vec<i64> = stream::iter(removed.iter().cloned())
+            .map(|obligation| {
+                let svc = self.clone();
+                async move { svc.drain_one_obligation_round25(obligation).await }
+            })
+            .buffer_unordered(8)
+            .filter_map(|cleared| async move { cleared })
+            .collect()
+            .await;
+        if !cleared.is_empty() {
+            let svc = self.clone();
+            tokio::spawn(async move {
+                svc.broadcast_device_sync_for_node_ids_retry_round15(&cleared)
+                    .await;
+            });
+        }
+    }
+
+    /// One obligation of `drain_cleanup_obligations_round23`;
+    /// returns the node id when its affected set should be
+    /// broadcast to peers.
+    async fn drain_one_obligation_round25(
+        &self,
+        obligation: (
+            i64,
+            Vec<i64>,
+            crate::services::node_registry::CleanupKindRound23,
+            std::time::Instant,
+            u32,
+        ),
+    ) -> Option<i64> {
+        use crate::services::node_registry::CleanupKindRound23;
+        let (nid, carried, kind, recorded_at, attempts) = obligation;
+        let mut affected_all: Vec<i64> = carried.clone();
+        let resync_only = kind == CleanupKindRound23::ResyncOnly
+            || self
+                .registry
+                .device_reported_after_round23(nid, recorded_at);
+        if resync_only {
+            if !affected_all.is_empty() {
+                if let Err(error) = self
+                    .devices
+                    .sync_online_counts_for_users_round21(&affected_all)
+                    .await
+                {
+                    tracing::warn!(node_id = nid, error = %error, "resync-only obligation sync failed; re-recorded with backoff");
+                    self.registry.rerecording_cleanup_failed_round24(
+                        nid,
+                        &affected_all,
+                        CleanupKindRound23::ResyncOnly,
+                        recorded_at,
+                        attempts,
+                    );
+                } else {
+                    return Some(nid);
+                }
+            }
+            return None;
+        }
+        // Round-24 B24-P2-3: ONE clear attempt per drain;
+        // failure re-records with exponential backoff
+        // (the old 3-immediate-tries x every-machine-tick
+        // shape hammered a failing DB). Round-24
+        // B24-P2-1 (`round24_freshness_inside_node_lock`):
+        // freshness is re-checked INSIDE the node lock
+        // via still_valid, closing the check-then-report
+        // race; a report landing after the pre-check but
+        // before the lock now stops the clear.
+        // Round-28 B28-P2-3: landing watermark at the
+        // obligation birth so a stale pre-birth report
+        // landing after this clear is dropped.
+        self.registry
+            .mark_device_report_at_round28(nid, recorded_at);
+        let registry = self.registry.clone();
+        let mut clear_failed = false;
+        match self
+            .devices
+            .clear_all_node_devices_if_round21(nid, move || {
+                !registry.is_node_online(nid)
+                    && !registry.device_reported_after_round23(nid, recorded_at)
+            })
+            .await
+        {
+            // Round-28 B28-P2-1 (`round28_clear_skipped`):
+            // online/fresh skip must NOT consume the
+            // obligation. Re-record preserving birth/kind/
+            // attempts (due now; take excludes prepare-
+            // pending nodes) and mark resync so the owning
+            // conn's prepare road discharges it merged.
+            ClearOutcomeRound21::Skipped => {
+                self.registry.record_cleanup_transfer_round26(
+                    nid,
+                    &affected_all,
+                    kind,
+                    recorded_at,
+                    attempts,
+                    std::time::Instant::now(),
+                );
+                if self.registry.is_node_online(nid) {
+                    self.registry.mark_node_needs_resync(nid);
+                }
+                return None;
+            }
+            ClearOutcomeRound21::Done(affected) => {
+                for uid in affected {
+                    if !affected_all.contains(&uid) {
+                        affected_all.push(uid);
+                    }
+                }
+            }
+            ClearOutcomeRound21::Partial { affected, error } => {
+                tracing::warn!(node_id = nid, error = %error, "removed-node clear half-succeeded; resync-only re-record with backoff");
+                for uid in affected {
+                    if !affected_all.contains(&uid) {
+                        affected_all.push(uid);
+                    }
+                }
+                self.registry.rerecording_cleanup_failed_round24(
+                    nid,
+                    &affected_all,
+                    CleanupKindRound23::ResyncOnly,
+                    recorded_at,
+                    attempts,
+                );
+            }
+            ClearOutcomeRound21::Failed(error) => {
+                tracing::warn!(node_id = nid, error = %error, "removed-node clear failed; clear-needed re-record with backoff");
+                clear_failed = true;
+                self.registry.rerecording_cleanup_failed_round24(
+                    nid,
+                    &affected_all,
+                    CleanupKindRound23::ClearNeeded,
+                    recorded_at,
+                    attempts,
+                );
+            }
+        }
+        if clear_failed {
+            return None;
+        }
+        if !carried.is_empty()
+            && let Err(error) = self
+                .devices
+                .sync_online_counts_for_users_round21(&affected_all)
+                .await
+        {
+            tracing::warn!(node_id = nid, error = %error, "carried resync failed; resync-only re-record with backoff");
+            self.registry.rerecording_cleanup_failed_round24(
+                nid,
+                &affected_all,
+                CleanupKindRound23::ResyncOnly,
+                recorded_at,
+                attempts,
+            );
+        }
+        let cleared = if affected_all.is_empty() {
+            None
+        } else {
+            Some(nid)
+        };
+        // Alive=false only when no fresh report landed
+        // during the clear (still_valid may have stopped
+        // the clear for exactly that reason).
+        if !self.registry.is_node_online(nid)
+            && !self
+                .registry
+                .device_reported_after_round23(nid, recorded_at)
+        {
+            if let Err(error) = self
+                .store
+                .set_cache_json(&format!("node_ws_alive:{nid}"), &json!(false), 0)
+                .await
+            {
+                tracing::warn!(node_id = nid, error = %error, "alive=false write failed; cleanup re-recorded with backoff");
+                self.registry.rerecording_cleanup_failed_round24(
+                    nid,
+                    &affected_all,
+                    CleanupKindRound23::ClearNeeded,
+                    recorded_at,
+                    attempts,
+                );
+            }
+            if self.registry.is_node_online(nid)
+                && let Err(error) = self
+                    .store
+                    .set_cache_json(&format!("node_ws_alive:{nid}"), &json!(true), 180)
+                    .await
+            {
+                tracing::warn!(node_id = nid, error = %error, "alive=true restore failed; cleanup re-recorded with backoff");
+                self.registry.rerecording_cleanup_failed_round24(
+                    nid,
+                    &affected_all,
+                    CleanupKindRound23::ClearNeeded,
+                    recorded_at,
+                    attempts,
+                );
+            }
+        }
+        cleared
+    }
+
+    /// Round-22 B22-P2-2 (`round22_carried_all_exits`): three-state clear for the HTTP-alive / snapshot
+    /// exits. Partial (rows deleted, count sync failed)
+    /// records the affected set as a cleanup obligation
+    /// and reports success so the caller still broadcasts;
+    /// Failed retries bounded, then records an empty
+    /// cleanup obligation and propagates the error. The
+    /// old signature discarded Partial's affected set.
+    async fn clear_node_devices_record_round22(
+        &self,
+        node_id: i64,
+        // Round-27 B27-P2-3 (`round27_http_clear_freshness`):
+        // birth is the SNAPSHOT RECEIPT instant captured by
+        // the caller before any filter/find await, and the
+        // direct clear itself is freshness-guarded: a newer
+        // non-empty report landing during the await/lock
+        // window supersedes this empty snapshot (Done(empty),
+        // no obligation) instead of being deleted by it.
+        birth: std::time::Instant,
+    ) -> AppResult<Vec<i64>> {
+        // Round-28 B28-P2-3: empty snapshot landing
+        // watermark (receipt instant).
+        self.registry.mark_device_report_at_round28(node_id, birth);
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let registry = self.registry.clone();
+            match self
+                .devices
+                .clear_all_node_devices_if_round21(node_id, move || {
+                    !registry.device_reported_after_round23(node_id, birth)
+                })
+                .await
+            {
+                ClearOutcomeRound21::Done(affected) => return Ok(affected),
+                // Round-28 B28-P2-1/3: superseded by a newer
+                // report; nothing cleared, no obligation --
+                // the newer report's rows stand.
+                ClearOutcomeRound21::Skipped => return Ok(Vec::new()),
+                ClearOutcomeRound21::Partial { affected, error } => {
+                    tracing::warn!(node_id, error = %error, "alive/snapshot clear half-succeeded; resync-only obligation recorded");
+                    // Round-25 B25-P2-2: capture the obligation
+                    // generation the retry discharges.
+                    let (generation, _entry_birth) = self
+                        .registry
+                        .record_pending_resync_at_round27(node_id, &affected, birth);
+                    self.spawn_resync_retry_round23(node_id, affected.clone(), generation);
+                    return Ok(affected);
+                }
+                ClearOutcomeRound21::Failed(error) if attempt < 3 => {
+                    tracing::warn!(node_id, attempt, error = %error, "alive/snapshot clear failed; retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * attempt)).await;
+                }
+                ClearOutcomeRound21::Failed(error) => {
+                    let (generation, entry_birth) = self
+                        .registry
+                        .record_pending_cleanup_at_round27(node_id, &[], birth);
+                    self.spawn_clear_retry_round23(node_id, generation, entry_birth);
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    /// Round-23 B23-P2-1 (`round23_http_obligation_trigger`):
+    /// bounded retry for resync-only obligations from HTTP
+    /// exits (200ms/1s/3s); still failing leaves the
+    /// obligation recorded for any later drain. Round-24
+    /// B24-P2-3 (`round24_http_retry_dedupe` +
+    /// `round24_retry_success_consumes`): at most one
+    /// in-flight retry per (node, kind) -- repeated empty
+    /// alive reports used to spawn unbounded tasks -- and
+    /// success consumes the recorded obligation.
+    fn spawn_resync_retry_round23(&self, node_id: i64, affected: Vec<i64>, generation: u64) {
+        if affected.is_empty() {
+            return;
+        }
+        if !self.registry.try_acquire_retry_round24(node_id, false) {
+            return;
+        }
+        let svc = self.clone();
+        tokio::spawn(async move {
+            for delay_ms in [200u64, 1000, 3000] {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                if svc
+                    .devices
+                    .sync_online_counts_for_users_round21(&affected)
+                    .await
+                    .is_ok()
+                {
+                    svc.registry.consume_cleanup_succeeded_round25(
+                        node_id,
+                        crate::services::node_registry::CleanupKindRound23::ResyncOnly,
+                        &affected,
+                        generation,
+                    );
+                    svc.broadcast_device_sync_for_node_ids_retry_round15(&[node_id])
+                        .await;
+                    break;
+                }
+            }
+            svc.registry.release_retry_round24(node_id, false);
+        });
+    }
+
+    /// Bounded retry for a failed HTTP clear, freshness-
+    /// guarded INSIDE the node lock (round-24): a device
+    /// report landing after the failure downgrades to
+    /// resync-only instead of deleting the fresh rows.
+    /// Deduped per node; success consumes the obligation.
+    fn spawn_clear_retry_round23(
+        &self,
+        node_id: i64,
+        generation: u64,
+        // Round-26 B26-P2-1: freshness baseline is the
+        // OBLIGATION BIRTH, not the spawn instant -- rows
+        // reported between birth and spawn are exactly the
+        // fresh HTTP rows the retry must not delete (the old
+        // spawn-time baseline let the retry bypass drain's
+        // freshness downgrade).
+        recorded_at: std::time::Instant,
+    ) {
+        if !self.registry.try_acquire_retry_round24(node_id, true) {
+            return;
+        }
+        let svc = self.clone();
+        tokio::spawn(async move {
+            for delay_ms in [200u64, 1000, 3000] {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                if svc
+                    .registry
+                    .device_reported_after_round23(node_id, recorded_at)
+                {
+                    break;
+                }
+                let registry = svc.registry.clone();
+                match svc
+                    .devices
+                    .clear_all_node_devices_if_round21(node_id, move || {
+                        !registry.is_node_online(node_id)
+                            && !registry.device_reported_after_round23(node_id, recorded_at)
+                    })
+                    .await
+                {
+                    // Round-28 B28-P2-1: online/fresh skip
+                    // does NOT consume the gate obligation;
+                    // prepare/drain discharge it later.
+                    ClearOutcomeRound21::Skipped => {
+                        if svc.registry.is_node_online(node_id) {
+                            svc.registry.mark_node_needs_resync(node_id);
+                        }
+                        break;
+                    }
+                    ClearOutcomeRound21::Done(affected) => {
+                        svc.registry.consume_cleanup_succeeded_round25(
+                            node_id,
+                            crate::services::node_registry::CleanupKindRound23::ClearNeeded,
+                            &affected,
+                            generation,
+                        );
+                        if !affected.is_empty() {
+                            svc.broadcast_device_sync_for_node_ids_retry_round15(&[node_id])
+                                .await;
+                        }
+                        break;
+                    }
+                    ClearOutcomeRound21::Partial { affected, .. } => {
+                        let generation = svc.registry.record_pending_resync_at_round25(
+                            node_id,
+                            &affected,
+                            recorded_at,
+                        );
+                        svc.spawn_resync_retry_round23(node_id, affected, generation);
+                        break;
+                    }
+                    ClearOutcomeRound21::Failed(_) => {}
+                }
+            }
+            svc.registry.release_retry_round24(node_id, true);
+        });
+    }
+
+    /// Round-29 B29-P2-2 (`round29_snapshot_partial_outcome`):
+    /// Partial (rows landed, count sync failed) records a
+    /// ResyncOnly obligation + bounded resync retry -- the
+    /// current rows must never be clear-obligated.
+    fn record_snapshot_partial_round29(
+        &self,
+        node_id: i64,
+        affected: Vec<i64>,
+        birth: std::time::Instant,
+    ) {
+        let (generation, _entry_birth) = self
+            .registry
+            .record_pending_resync_at_round27(node_id, &affected, birth);
+        self.spawn_resync_retry_round23(node_id, affected, generation);
+    }
+    /// Round-29: replace itself failed -- ClearNeeded
+    /// obligation (birth = receipt) + bounded clear retry
+    /// + resync mark for the prepare road.
+    fn record_snapshot_failed_round29(&self, node_id: i64, birth: std::time::Instant) {
+        let (generation, entry_birth) =
+            self.registry
+                .record_pending_cleanup_at_round27(node_id, &[], birth);
+        self.spawn_clear_retry_round23(node_id, generation, entry_birth);
+        if self.registry.is_node_online(node_id) {
+            self.registry.mark_node_needs_resync(node_id);
+        }
+    }
+
     /// Processes `POST /UniProxy/alive` and broadcasts updated device state to peer WS nodes
     /// sharing permission groups with `node`. Strictly filters reported UIDs to `node.group_ids`.
     pub async fn process_alive(
@@ -2634,6 +3508,10 @@ impl ServerNodeService {
         node: &Server,
         alive_map: &BTreeMap<String, Vec<String>>,
     ) -> AppResult<()> {
+        let snapshot_birth = std::time::Instant::now();
+        if alive_map.len() > MAX_ALIVE_REPORT_USERS {
+            return Err(AppError::validation("alive report exceeds user limit"));
+        }
         let node_groups = extract_server_group_ids(node);
         // An explicitly empty alive map is a real snapshot ("nobody is
         // online on this node"), not a missing field: clear the node's
@@ -2641,7 +3519,8 @@ impl ServerNodeService {
         // the full TTL and inflate device counts. Callers only invoke
         // this when the node actually sent an alive field.
         if alive_map.is_empty() {
-            self.devices.clear_all_node_devices(node.id).await?;
+            self.clear_node_devices_record_round22(node.id, snapshot_birth)
+                .await?;
             if !node_groups.is_empty() {
                 self.broadcast_device_sync_for_groups(&node_groups).await?;
             }
@@ -2661,6 +3540,12 @@ impl ServerNodeService {
             }
         }
         if parsed.is_empty() {
+            // Every key malformed: not a trustworthy snapshot, do
+            // not clear (a node bug must not wipe device state).
+            tracing::warn!(
+                node_id = node.id,
+                "alive report had no parseable user ids; ignored"
+            );
             return Ok(());
         }
         let allowed_set: std::collections::HashSet<i64> = self
@@ -2674,9 +3559,67 @@ impl ServerNodeService {
             .filter(|(uid, _)| allowed_set.contains(uid))
             .collect();
         if batch.is_empty() {
+            // R6 E-M14: a real snapshot where nobody reported is
+            // still allowed on this node (all moved groups / banned
+            // / expired) — clear stale devices like an empty map,
+            // instead of leaving them until TTL.
+            self.clear_node_devices_record_round22(node.id, snapshot_birth)
+                .await?;
+            self.broadcast_device_sync_for_groups(&node_groups).await?;
             return Ok(());
         }
-        self.devices.set_devices_batch(node.id, &batch).await?;
+        // Round-27 B27-P2-1/2: while a prepare/ClearNeeded
+        // gate obligation is pending, an upsert report would
+        // freshness-block the deferred clear and leak the
+        // previous incarnation's rows to TTL. Drop this
+        // report (next periodic alive lands after the gate
+        // discharges); empty snapshots above still clear.
+        if self.registry.has_prepare_gate_obligation_round27(node.id) {
+            tracing::debug!(
+                node_id = node.id,
+                "alive upsert deferred while prepare gate obligation pending"
+            );
+            return Ok(());
+        }
+        // Round-28 B28-P2-3 (`round28_report_receive_order`):
+        // stale receipt (newer snapshot/clear already
+        // landed) drops; watermark = receipt instant;
+        // still_valid re-checked inside the node lock.
+        if self
+            .registry
+            .device_reported_after_round23(node.id, snapshot_birth)
+        {
+            return Ok(());
+        }
+        self.registry
+            .mark_device_report_at_round28(node.id, snapshot_birth);
+        let registry = self.registry.clone();
+        let nid = node.id;
+        // Round-29 B29-P2-1 (`round29_gate_recheck_landing`):
+        // still_valid rechecks the gate inside the node
+        // lock -- an obligation recorded after the gate
+        // check above (birth > receipt, so the watermark
+        // stamp cannot freshness-block its discharge)
+        // still stops this report landing.
+        match self
+            .devices
+            .set_devices_batch_if_round29(node.id, &batch, move || {
+                !registry.device_reported_after_round23(nid, snapshot_birth)
+                    && !registry.has_prepare_gate_obligation_round27(nid)
+            })
+            .await
+        {
+            SnapshotOutcomeRound29::Done => {}
+            SnapshotOutcomeRound29::Stale => return Ok(()),
+            SnapshotOutcomeRound29::Partial { affected, error } => {
+                tracing::warn!(node_id = nid, error = %error, "alive batch half-succeeded; resync-only obligation recorded");
+                self.record_snapshot_partial_round29(nid, affected, snapshot_birth);
+            }
+            SnapshotOutcomeRound29::Failed(error) => {
+                self.record_snapshot_failed_round29(nid, snapshot_birth);
+                return Err(error);
+            }
+        }
         self.broadcast_device_sync_for_groups(&node_groups).await
     }
 
@@ -2687,12 +3630,22 @@ impl ServerNodeService {
         node_id: i64,
         reported: &BTreeMap<i64, Vec<String>>,
     ) -> AppResult<Vec<i64>> {
+        let snapshot_birth = std::time::Instant::now();
         let Some(node) = self.store.find_server_by_id(node_id).await? else {
             return Ok(Vec::new());
         };
+        // Round-8 B8-P2-1: a disabled node's reports are dropped.
+        if !node.enabled.unwrap_or(true) {
+            return Ok(Vec::new());
+        }
         let node_groups = extract_server_group_ids(&node);
         if node_groups.is_empty() {
-            let _ = self.devices.clear_all_node_devices(node_id).await;
+            // Round-22 (`round22_carried_all_exits`): Partial
+            // records its affected set (see helper); the
+            // snapshot itself still reports no groups.
+            let _ = self
+                .clear_node_devices_record_round22(node_id, snapshot_birth)
+                .await;
             return Ok(Vec::new());
         }
         let candidate_uids: Vec<i64> = reported.keys().copied().collect();
@@ -2707,9 +3660,134 @@ impl ServerNodeService {
             .filter(|(uid, _)| allowed_set.contains(uid))
             .map(|(&uid, ips)| (uid, ips.clone()))
             .collect();
-        self.devices
-            .apply_node_device_snapshot(node_id, &filtered)
-            .await?;
+        if filtered.is_empty() {
+            // Round-27 B27-P2-3: empty filtered snapshot goes
+            // through the freshness-guarded clear helper
+            // (birth = receipt, before find/filter awaits),
+            // not a direct empty replace that deletes rows
+            // reported during those awaits.
+            let _ = self
+                .clear_node_devices_record_round22(node_id, snapshot_birth)
+                .await?;
+            return Ok(node_groups);
+        }
+        // Round-28 B28-P2-3 (`round28_snapshot_gate`):
+        // non-empty snapshot joins the inbound gate (it
+        // used to bypass it and mark before apply, so an
+        // apply failure freshness-blocked the prepare
+        // clear and stale rows leaked to TTL).
+        if self.registry.has_prepare_gate_obligation_round27(node_id) {
+            tracing::debug!(
+                node_id,
+                "device snapshot deferred while prepare gate obligation pending"
+            );
+            return Ok(node_groups);
+        }
+        if self
+            .registry
+            .device_reported_after_round23(node_id, snapshot_birth)
+        {
+            return Ok(node_groups);
+        }
+        self.registry
+            .mark_device_report_at_round28(node_id, snapshot_birth);
+        let registry = self.registry.clone();
+        // Round-29 B29-P2-1/2: gate rechecked at landing;
+        // Partial records ResyncOnly (current rows stand),
+        // only a true replace failure records ClearNeeded.
+        match self
+            .devices
+            .apply_node_device_snapshot_if_round29(node_id, &filtered, move || {
+                !registry.device_reported_after_round23(node_id, snapshot_birth)
+                    && !registry.has_prepare_gate_obligation_round27(node_id)
+            })
+            .await
+        {
+            SnapshotOutcomeRound29::Done | SnapshotOutcomeRound29::Stale => Ok(node_groups),
+            SnapshotOutcomeRound29::Partial { affected, error } => {
+                tracing::warn!(node_id, error = %error, "snapshot half-succeeded; resync-only obligation recorded");
+                self.record_snapshot_partial_round29(node_id, affected, snapshot_birth);
+                Ok(node_groups)
+            }
+            SnapshotOutcomeRound29::Failed(error) => {
+                self.record_snapshot_failed_round29(node_id, snapshot_birth);
+                Err(error)
+            }
+        }
+    }
+
+    /// M28: partial device update for a truncated `report.devices`
+    /// frame (>10k users): upserts the reported users only, never
+    /// deletes unreported ones the way a full snapshot does.
+    pub async fn process_ws_device_partial(
+        &self,
+        node_id: i64,
+        reported: &BTreeMap<i64, Vec<String>>,
+    ) -> AppResult<Vec<i64>> {
+        // Round-28 B28-P2-3: receipt instant for order.
+        let snapshot_birth = std::time::Instant::now();
+        let Some(node) = self.store.find_server_by_id(node_id).await? else {
+            return Ok(Vec::new());
+        };
+        if !node.enabled.unwrap_or(true) {
+            return Ok(Vec::new());
+        }
+        let node_groups = extract_server_group_ids(&node);
+        if node_groups.is_empty() || reported.is_empty() {
+            return Ok(node_groups);
+        }
+        let candidate_uids: Vec<i64> = reported.keys().copied().collect();
+        let allowed_set: std::collections::HashSet<i64> = self
+            .store
+            .filter_user_ids_in_groups(&node_groups, &candidate_uids)
+            .await?
+            .into_iter()
+            .collect();
+        let batch: Vec<(i64, Vec<String>)> = reported
+            .iter()
+            .filter(|(uid, _)| allowed_set.contains(uid))
+            .map(|(&uid, ips)| (uid, ips.clone()))
+            .collect();
+        // Round-27 B27-P2-1/2: partial upsert while a gate
+        // obligation is pending would freshness-block the
+        // deferred prepare clear; drop it (full snapshot
+        // after full-sync replaces state anyway).
+        if !batch.is_empty() && self.registry.has_prepare_gate_obligation_round27(node_id) {
+            tracing::debug!(
+                node_id,
+                "partial device report deferred while prepare gate obligation pending"
+            );
+            return Ok(node_groups);
+        }
+        if !batch.is_empty() {
+            if self
+                .registry
+                .device_reported_after_round23(node_id, snapshot_birth)
+            {
+                return Ok(node_groups);
+            }
+            self.registry
+                .mark_device_report_at_round28(node_id, snapshot_birth);
+            let registry = self.registry.clone();
+            match self
+                .devices
+                .set_devices_batch_if_round29(node_id, &batch, move || {
+                    !registry.device_reported_after_round23(node_id, snapshot_birth)
+                        && !registry.has_prepare_gate_obligation_round27(node_id)
+                })
+                .await
+            {
+                SnapshotOutcomeRound29::Done | SnapshotOutcomeRound29::Stale => {}
+                SnapshotOutcomeRound29::Partial { affected, error } => {
+                    tracing::warn!(node_id, error = %error, "partial batch half-succeeded; resync-only obligation recorded");
+                    self.record_snapshot_partial_round29(node_id, affected, snapshot_birth);
+                }
+                SnapshotOutcomeRound29::Failed(error) => {
+                    self.record_snapshot_failed_round29(node_id, snapshot_birth);
+                    return Err(error);
+                }
+            }
+        }
         Ok(node_groups)
     }
 
@@ -2731,6 +3809,10 @@ impl ServerNodeService {
         if self.registry.node_count() == 0 || source_node_ids.is_empty() {
             return Ok(());
         }
+        // B15-P2-2 (`round15_device_seq_attempt`): attempt moves
+        // seq before any read, so a read failure still triggers
+        // full-sync补推 (seq comparison) instead of silence.
+        let _attempt_seq = self.next_device_sync_seq_round14();
         let sources = self.store.find_servers_by_ids(source_node_ids).await?;
         let mut group_set = std::collections::BTreeSet::new();
         for srv in &sources {
@@ -2738,8 +3820,50 @@ impl ServerNodeService {
                 group_set.insert(gid);
             }
         }
+        // Round-8 B8-P2-5: source node deleted (or groups changed)
+        // -- peers kept its stale device counts until TTL. Fall
+        // back to every connected node's groups; each peer still
+        // only receives its own groups' users.
+        if sources.len() < source_node_ids.len() {
+            let connected = self.registry.connected_node_ids();
+            if let Ok(peers) = self.store.find_servers_by_ids(&connected).await {
+                for srv in &peers {
+                    for gid in extract_server_group_ids(srv) {
+                        group_set.insert(gid);
+                    }
+                }
+            }
+        }
         let groups: Vec<i64> = group_set.into_iter().collect();
         self.broadcast_device_sync_for_groups(&groups).await
+    }
+
+    /// B15-P2-2: disconnect-cleanup broadcast with bounded
+    /// retry (was fire-and-forget `let _ =`).
+    pub async fn broadcast_device_sync_for_node_ids_retry_round15(&self, source_node_ids: &[i64]) {
+        for attempt in 0..3u32 {
+            match self
+                .broadcast_device_sync_for_node_ids(source_node_ids)
+                .await
+            {
+                Ok(()) => return,
+                Err(err) => {
+                    tracing::warn!(attempt, error = %err, "disconnect device broadcast failed; retrying");
+                    tokio::time::sleep(Duration::from_millis(500u64 << attempt)).await;
+                }
+            }
+        }
+    }
+
+    pub fn current_device_sync_seq_round14(&self) -> u64 {
+        self.device_sync_seq_round14
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn next_device_sync_seq_round14(&self) -> u64 {
+        self.device_sync_seq_round14
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
     }
 
     pub async fn broadcast_device_sync_for_groups(&self, source_groups: &[i64]) -> AppResult<()> {
@@ -2747,11 +3871,15 @@ impl ServerNodeService {
         if source_groups.is_empty() {
             return Ok(());
         }
+        // Round-14 B14-P2-2: read+send under one lock.
+        let _broadcast_guard = self.device_broadcast_lock_round14.lock().await;
         let connected_ids = self.registry.connected_node_ids();
         if connected_ids.is_empty() {
             return Ok(());
         }
-
+        // B15-P2-2: seq allocated at attempt start (under lock,
+        // before reads) -- read failure moves seq.
+        let _attempt_seq = self.next_device_sync_seq_round14();
         let connected_servers = self.store.find_servers_by_ids(&connected_ids).await?;
         let source_group_set: std::collections::HashSet<i64> =
             source_groups.iter().copied().collect();
@@ -2760,6 +3888,10 @@ impl ServerNodeService {
         let mut targets: Vec<(i64, Vec<i64>)> = Vec::new();
         let mut unique_groups = std::collections::BTreeSet::new();
         for srv in connected_servers {
+            // Round-8 B8-P2-1: disabled nodes receive no device sync.
+            if !srv.enabled.unwrap_or(true) {
+                continue;
+            }
             let gids = extract_server_group_ids(&srv);
             let overlaps = gids.iter().any(|g| source_group_set.contains(g));
             if overlaps && !gids.is_empty() {
@@ -2803,8 +3935,12 @@ impl ServerNodeService {
                     }
                 }
             }
-            self.registry
-                .send_to_node(peer_nid, "sync.devices", json!({ "users": peer_devices }));
+            let seq = self.next_device_sync_seq_round14();
+            self.registry.send_to_node(
+                peer_nid,
+                "sync.devices",
+                json!({ "users": peer_devices, "seq": seq }),
+            );
         }
         Ok(())
     }
@@ -2849,7 +3985,19 @@ impl ServerNodeService {
                         guard.drain().collect()
                     };
                     if !groups.is_empty() {
-                        let _ = svc.broadcast_device_sync_for_groups(&groups).await;
+                        // B15-P2-2 (`round15_broadcast_retry`):
+                        // transient DB/Redis failure retries with
+                        // backoff instead of silently dropping.
+                        for attempt in 0..3u32 {
+                            match svc.broadcast_device_sync_for_groups(&groups).await {
+                                Ok(()) => break,
+                                Err(err) => {
+                                    tracing::warn!(attempt, error = %err, "device sync broadcast failed; retrying");
+                                    tokio::time::sleep(Duration::from_millis(500u64 << attempt))
+                                        .await;
+                                }
+                            }
+                        }
                     }
                     svc.device_sync_coalescer
                         .scheduled
@@ -2883,51 +4031,123 @@ impl ServerNodeService {
 
     /// Pushes `sync.devices` to a single connected WS node (`NodeEventHandlers::pushDeviceStateToNode`).
     pub async fn push_device_state_to_node(&self, node_id: i64) -> AppResult<()> {
+        // Round-14 B14-P2-2: same read+send serialization.
+        let _broadcast_guard = self.device_broadcast_lock_round14.lock().await;
         if !self.registry.is_node_online(node_id) {
             return Ok(());
         }
+        let _attempt_seq = self.next_device_sync_seq_round14();
         let Some(node) = self.store.find_server_by_id(node_id).await? else {
             return Ok(());
         };
+        // Round-9 B9-P2-7: disabled nodes get no device state.
+        if !node.enabled.unwrap_or(true) {
+            return Ok(());
+        }
         let users = self.get_available_users(&node).await?;
         let uids: Vec<i64> = users.into_iter().map(|u| u.id).collect();
         let devices = self.devices.get_users_devices(&uids).await?;
-        self.registry
-            .send_to_node(node_id, "sync.devices", json!({ "users": devices }));
+        let seq = self.next_device_sync_seq_round14();
+        self.registry.send_to_node(
+            node_id,
+            "sync.devices",
+            json!({ "users": devices, "seq": seq }),
+        );
         Ok(())
     }
 
-    /// Pushes `sync.config` + `sync.users` to a newly connected WS node (`NodeEventHandlers::pushFullSync`).
-    /// Includes `base_config` so the WS config hash matches HTTP `GET /api/v2/server/config` identically
-    /// and does not trigger a spurious kernel restart immediately after WS connect.
-    pub async fn push_full_sync(&self, node: &Server) -> AppResult<()> {
-        let config = self.build_http_node_config(node).await?;
-        self.registry
-            .send_to_node(node.id, "sync.config", json!({ "config": config }));
-
-        let users = self.get_available_users(node).await?;
-        self.registry
-            .send_to_node(node.id, "sync.users", json!({ "users": users }));
-        Ok(())
+    /// Round-16 B16-P2-2 (`round16_push_retry`): bounded retry
+    /// for the full-sync补推 / request.devices push. Final
+    /// failure marks needs_resync so the tick full-syncs
+    /// instead of leaving a silently stale device table.
+    /// Counting semantics unchanged.
+    pub async fn push_device_state_to_node_retry_round16(&self, node_id: i64) {
+        for attempt in 0..3u32 {
+            match self.push_device_state_to_node(node_id).await {
+                Ok(()) => return,
+                Err(err) => {
+                    tracing::warn!(node_id, attempt, error = %err, "push_device_state failed; retrying");
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(500u64 << attempt)).await;
+                    }
+                }
+            }
+        }
+        tracing::warn!(
+            node_id,
+            "push_device_state failed after retries; marking needs_resync"
+        );
+        self.registry.mark_node_needs_resync(node_id);
     }
 
-    /// Backpressured variant of `push_full_sync` used during initial WS handshake after the writer
-    /// task is already running, preventing frame drops on multi-node machines.
-    pub async fn push_full_sync_async(&self, node: &Server) -> AppResult<bool> {
+    /// Backpressured full sync (`sync.config` + `sync.users`) for
+    /// the OWNING WS session only (round-5 U3): frames go to
+    /// `conn_id`'s channel or nowhere, so a stale session cannot
+    /// inject its snapshot into the session that took over.
+    /// Returns the sync.devices snapshot seq on success
+    /// (round-14 B14-P2-2: caller补推 only if a broadcast
+    /// landed after the snapshot, seq moved).
+    pub async fn push_full_sync_async(
+        &self,
+        node: &Server,
+        conn_id: u64,
+    ) -> AppResult<Option<u64>> {
         let config = self.build_http_node_config(node).await?;
         if !self
             .registry
-            .send_to_node_async(node.id, "sync.config", json!({ "config": config }))
+            .send_to_node_async_owned(
+                node.id,
+                Some(conn_id),
+                "sync.config",
+                json!({ "config": config }),
+            )
             .await
         {
-            return Ok(false);
+            return Ok(None);
         }
 
         let users = self.get_available_users(node).await?;
-        Ok(self
+        if !self
             .registry
-            .send_to_node_async(node.id, "sync.users", json!({ "users": users }))
-            .await)
+            .send_to_node_async_owned(
+                node.id,
+                Some(conn_id),
+                "sync.users",
+                json!({ "users": users.clone() }),
+            )
+            .await
+        {
+            return Ok(None);
+        }
+        // Round-8 B8-P2-5: full sync also carries sync.devices --
+        // a reconnected node's local device table was empty/stale
+        // until the next report broadcast or its own request.
+        let uids: Vec<i64> = users.into_iter().map(|u| u.id).collect();
+        // Round-14 B14-P2-2: snapshot read + seq under the
+        // broadcast lock, so a broadcast either lands before
+        // the read (included) or after (seq moves, caller
+        //补推 after the gate opens).
+        let (devices, seq) = {
+            let _broadcast_guard = self.device_broadcast_lock_round14.lock().await;
+            // B15-P2-2: seq before snapshot read.
+            let seq = self.next_device_sync_seq_round14();
+            let devices = self.devices.get_users_devices(&uids).await?;
+            (devices, seq)
+        };
+        // Round-10 B10-P2-4: always send sync.devices, empty map
+        // included (broadcast/push_device_state already do) -- a
+        // rebind/reconnect snapshot with no devices must clear the
+        // node's stale peer device counts, not leave them to TTL.
+        let sent = self
+            .registry
+            .send_to_node_async_owned(
+                node.id,
+                Some(conn_id),
+                "sync.devices",
+                json!({ "users": devices, "seq": seq }),
+            )
+            .await;
+        Ok(sent.then_some(seq))
     }
 
     /// Processes `POST /UniProxy/status`.
@@ -2941,9 +4161,9 @@ impl ServerNodeService {
 
         let status_data = json!({
             "cpu": status.cpu,
-            "mem": { "total": status.mem.total, "used": status.mem.used },
-            "swap": { "total": status.swap.total, "used": status.swap.used },
-            "disk": { "total": status.disk.total, "used": status.disk.used },
+            "mem": { "total": status.mem.total.max(0), "used": clamp_used_to_total(status.mem.used, status.mem.total) },
+            "swap": { "total": status.swap.total.max(0), "used": clamp_used_to_total(status.swap.used, status.swap.total) },
+            "disk": { "total": status.disk.total.max(0), "used": clamp_used_to_total(status.disk.used, status.disk.total) },
             "updated_at": now_ts,
             "kernel_status": status.kernel_status,
         });
@@ -2987,21 +4207,21 @@ impl ServerNodeService {
         let upper = node.server_type.to_ascii_uppercase();
 
         let metrics_data = json!({
-            "uptime": json_int(metrics.get("uptime"), 0),
-            "goroutines": json_int(metrics.get("goroutines"), 0),
-            "active_connections": json_int(metrics.get("active_connections"), 0),
-            "total_connections": json_int(metrics.get("total_connections"), 0),
-            "total_users": json_int(metrics.get("total_users"), 0),
-            "active_users": json_int(metrics.get("active_users"), 0),
-            "inbound_speed": json_int(metrics.get("inbound_speed"), 0),
-            "outbound_speed": json_int(metrics.get("outbound_speed"), 0),
-            "cpu_per_core": metrics.get("cpu_per_core").cloned().unwrap_or_else(|| json!([])),
-            "load": metrics.get("load").cloned().unwrap_or_else(|| json!([])),
-            "speed_limiter": metrics.get("speed_limiter").cloned().unwrap_or_else(|| json!([])),
-            "gc": metrics.get("gc").cloned().unwrap_or_else(|| json!([])),
-            "api": metrics.get("api").cloned().unwrap_or_else(|| json!([])),
-            "ws": metrics.get("ws").cloned().unwrap_or_else(|| json!([])),
-            "limits": metrics.get("limits").cloned().unwrap_or_else(|| json!([])),
+            "uptime": json_int(metrics.get("uptime"), 0).max(0),
+            "goroutines": json_int(metrics.get("goroutines"), 0).max(0),
+            "active_connections": json_int(metrics.get("active_connections"), 0).max(0),
+            "total_connections": json_int(metrics.get("total_connections"), 0).max(0),
+            "total_users": json_int(metrics.get("total_users"), 0).max(0),
+            "active_users": json_int(metrics.get("active_users"), 0).max(0),
+            "inbound_speed": json_int(metrics.get("inbound_speed"), 0).max(0),
+            "outbound_speed": json_int(metrics.get("outbound_speed"), 0).max(0),
+            "cpu_per_core": sanitize_metrics_value(metrics.get("cpu_per_core"), 0),
+            "load": sanitize_metrics_value(metrics.get("load"), 0),
+            "speed_limiter": sanitize_metrics_value(metrics.get("speed_limiter"), 0),
+            "gc": sanitize_metrics_value(metrics.get("gc"), 0),
+            "api": sanitize_metrics_value(metrics.get("api"), 0),
+            "ws": sanitize_metrics_value(metrics.get("ws"), 0),
+            "limits": sanitize_metrics_value(metrics.get("limits"), 0),
             "updated_at": Utc::now().timestamp(),
             "kernel_status": json_bool(metrics.get("kernel_status"), false),
         });
@@ -3015,24 +4235,49 @@ impl ServerNodeService {
             .await
     }
 
+    /// Round-12 B12-P2-2: machine HTTP auth with the same
+    /// disabled-machine split as WS -- correct token + disabled
+    /// machine is a policy rejection (403/403004, ip_ban-exempt),
+    /// not wrong-key guessing that bans the machine's IP and
+    /// keeps banning after re-enable. Wrong token / missing
+    /// machine stays the counted Forbidden (no oracle).
+    async fn authenticate_machine_http(
+        &self,
+        machine_id: i64,
+        token: &str,
+    ) -> AppResult<ServerMachine> {
+        if let Some(machine) = self.store.authenticate_machine(machine_id, token).await? {
+            return Ok(machine);
+        }
+        if self
+            .store
+            .machine_disabled_with_valid_token(machine_id, token)
+            .await?
+        {
+            return Err(AppError::business(403, 403004, "Machine is disabled"));
+        }
+        Err(AppError::Forbidden(
+            "Machine not found or disabled".to_string(),
+        ))
+    }
+
     /// Implements `V2\Server\MachineController@nodes`.
     pub async fn list_machine_node_briefs(
         &self,
         machine_id: i64,
         token: &str,
     ) -> AppResult<(Vec<MachineNodeBrief>, Value)> {
-        let machine = self
-            .store
-            .authenticate_machine(machine_id, token)
-            .await?
-            .ok_or_else(|| AppError::Forbidden("Machine not found or disabled".to_string()))?;
+        let machine = self.authenticate_machine_http(machine_id, token).await?;
 
         let nodes = self.store.list_machine_nodes(machine.id).await?;
         let briefs = nodes
             .into_iter()
             .map(|n| MachineNodeBrief {
                 id: n.id,
-                server_type: n.server_type,
+                // B15-P2-3 (`round15_brief_canonical_type`)
+                server_type: crate::models::ServerType::canonical_storage_type_round14(
+                    &n.server_type,
+                ),
                 name: n.name,
             })
             .collect();
@@ -3054,32 +4299,38 @@ impl ServerNodeService {
         token: &str,
         report: &MachineStatusReport,
     ) -> AppResult<()> {
-        if !(0.0..=100.0).contains(&report.cpu) || report.mem.total < 0 || report.mem.used < 0 {
+        if !report.cpu.is_finite()
+            || !(0.0..=100.0).contains(&report.cpu)
+            || report.mem.total < 0
+            || report.mem.used < 0
+            || report.swap.total < 0
+            || report.swap.used < 0
+            || report.disk.total < 0
+            || report.disk.used < 0
+        {
             return Err(AppError::validation("Invalid machine status metrics"));
         }
 
-        let machine = self
-            .store
-            .authenticate_machine(machine_id, token)
-            .await?
-            .ok_or_else(|| AppError::Forbidden("Machine not found or disabled".to_string()))?;
+        let machine = self.authenticate_machine_http(machine_id, token).await?;
 
         let recorded_at = Utc::now().timestamp();
         let mut load_obj = json!({
             "cpu": report.cpu,
-            "mem": { "total": report.mem.total, "used": report.mem.used },
-            "swap": { "total": report.swap.total.max(0), "used": report.swap.used.max(0) },
-            "disk": { "total": report.disk.total.max(0), "used": report.disk.used.max(0) },
+            "mem": { "total": report.mem.total.max(0), "used": clamp_used_to_total(report.mem.used, report.mem.total) },
+            "swap": { "total": report.swap.total.max(0), "used": clamp_used_to_total(report.swap.used, report.swap.total) },
+            "disk": { "total": report.disk.total.max(0), "used": clamp_used_to_total(report.disk.used, report.disk.total) },
             "updated_at": recorded_at,
         });
 
         if let Some(ref net) = report.net
             && let (Some(in_spd), Some(out_spd)) = (net.in_speed, net.out_speed)
+            && in_spd.is_finite()
+            && out_spd.is_finite()
             && let Value::Object(ref mut m) = load_obj
         {
             m.insert(
                 "net".to_string(),
-                json!({ "in_speed": in_spd, "out_speed": out_spd }),
+                json!({ "in_speed": in_spd.max(0.0), "out_speed": out_spd.max(0.0) }),
             );
         }
 
@@ -3095,12 +4346,29 @@ impl ServerNodeService {
     }
 
     pub async fn custom_ws_url(&self) -> AppResult<Option<String>> {
-        Ok(self
+        let configured = self
             .settings
             .get_opt_string("server_ws_url")
             .await?
             .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty()))
+            .filter(|s| !s.is_empty());
+        // R6 E-M19: validate at hand-out time too (admin save already
+        // checks, but imported/direct-DB values must not send nodes
+        // to an arbitrary scheme/host with embedded credentials).
+        if let Some(ref raw) = configured {
+            let parsed = url::Url::parse(raw)
+                .map_err(|_| AppError::validation("server_ws_url 格式不正确"))?;
+            if !matches!(parsed.scheme(), "ws" | "wss" | "http" | "https")
+                || parsed.host_str().is_none()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+            {
+                return Err(AppError::validation(
+                    "server_ws_url 必须使用 ws(s):// 或 http(s):// 协议且不含凭据",
+                ));
+            }
+        }
+        Ok(configured)
     }
 
     /// WebSocket URL handed to nodes at `v2_handshake` (R-L2). Built ONLY
@@ -3327,6 +4595,25 @@ mod tests {
         );
         assert_eq!(anytls_cfg["protocol"], "anytls");
         assert!(anytls_cfg["padding_scheme"].as_array().unwrap().len() >= 8);
+        // No multiplex configured: null, same as vmess/vless/trojan.
+        assert!(anytls_cfg["multiplex"].is_null());
+        let anytls_mux_cfg = build_node_config_json(
+            &make_sample_node(
+                "anytls",
+                json!({
+                    "tls": {"server_name": "any.example.com"},
+                    "multiplex": {"enabled": true, "protocol": "yamux", "max_connections": 2, "max_streams": 16}
+                }),
+            ),
+            &[],
+        );
+        assert_eq!(anytls_mux_cfg["multiplex"]["enabled"], true);
+        assert_eq!(anytls_mux_cfg["multiplex"]["max_streams"], 16);
+        // Round-6 V4: AnyTLS has no protocol/max_connections
+        // counterpart; stored dirty values are stripped at delivery,
+        // never forwarded verbatim.
+        assert!(anytls_mux_cfg["multiplex"]["max_connections"].is_null());
+        assert!(anytls_mux_cfg["multiplex"]["protocol"].is_null());
 
         // 8, 9, 10. SOCKS, Naive, HTTP
         for proto in ["socks", "naive", "http"] {
@@ -3420,6 +4707,31 @@ mod tests {
         let raw_10_gib: i64 = 10 * 1_073_741_824;
         assert_eq!(apply_rate_bps(raw_10_gib, 12_500), 13_421_772_800);
         assert_eq!(apply_rate_bps(raw_10_gib, 5_000), 5_368_709_120);
+    }
+
+    #[test]
+    fn rate_remainder_carries_small_reports_m31() {
+        // 0.5x rate, 1-byte reports: charge lands every second report
+        // instead of rounding to zero forever.
+        let (c1, r1) = apply_rate_bps_with_remainder(1, 5_000, 0);
+        assert_eq!((c1, r1), (0, 5_000));
+        let (c2, r2) = apply_rate_bps_with_remainder(1, 5_000, r1);
+        assert_eq!((c2, r2), (1, 0));
+        // Exact rate leaves no remainder.
+        assert_eq!(apply_rate_bps_with_remainder(100, 10_000, 0), (100, 0));
+        // Non-positive rate charges nothing and clears remainder.
+        assert_eq!(apply_rate_bps_with_remainder(100, 0, 123), (0, 0));
+    }
+
+    #[test]
+    fn batch_id_overlong_rejected_not_truncated_m30() {
+        let long = "x".repeat(129);
+        assert!(validate_traffic_batch_id(Some(&long)).is_err());
+        assert!(normalize_traffic_batch_id(Some(&long)).is_none());
+        let ok = "x".repeat(128);
+        assert_eq!(validate_traffic_batch_id(Some(&ok)).unwrap(), Some(ok));
+        assert_eq!(validate_traffic_batch_id(Some("  ")).unwrap(), None);
+        assert_eq!(validate_traffic_batch_id(None).unwrap(), None);
     }
 
     #[test]
@@ -4159,5 +5471,58 @@ mod tests {
         let frame: Value = serde_json::from_str(&frame).unwrap();
         assert_eq!(frame["data"]["action"], "refresh");
         assert_eq!(frame["data"]["users"][0]["id"], 44);
+    }
+
+    #[test]
+    fn r6_rate_ranges_parse_formats_and_cross_midnight() {
+        let mut node = make_sample_node("vless", json!({}));
+        node.rate_time_enable = true;
+        node.rate_time_ranges = Some(Json(json!([
+            { "start": "22:00", "end": "2:00", "rate": "0.5" },
+            { "start": "8:00:00", "end": "09:30", "rate": "2" }
+        ])));
+        // Beijing 01:00 = UTC 17:00 previous day: inside 22:00-02:00.
+        let night = Utc.with_ymd_and_hms(2026, 12, 27, 17, 0, 0).unwrap();
+        assert_eq!(resolve_effective_rate_bps(&node, night), 5_000);
+        // Beijing 08:15 = UTC 00:15: inside 8:00:00-09:30.
+        let morning = Utc.with_ymd_and_hms(2026, 12, 28, 0, 15, 0).unwrap();
+        assert_eq!(resolve_effective_rate_bps(&node, morning), 20_000);
+        // Beijing 12:00 = UTC 04:00: no range, base rate.
+        let noon = Utc.with_ymd_and_hms(2026, 12, 28, 4, 0, 0).unwrap();
+        assert_eq!(resolve_effective_rate_bps(&node, noon), 15_000);
+    }
+
+    #[test]
+    fn r6_listen_ip_vmess_reality_and_cert_allowlist() {
+        let mut node = make_sample_node(
+            "vmess",
+            json!({
+                "listen_ip": "::",
+                "tls": 2,
+                "network": "tcp",
+                "reality_settings": { "server_name": "www.example.com", "private_key": "k" }
+            }),
+        );
+        node.cert_config = Some(Json(json!({
+            "cert_mode": "http",
+            "domain": "edge.example.com",
+            "email": "a@example.com",
+            "dns_env": { "CF_API_TOKEN": "secret" },
+            "key_content": "private"
+        })));
+        let cfg = build_node_config_json(&node, &[]);
+        assert_eq!(cfg["listen_ip"], "::");
+        assert_eq!(cfg["tls"], 2);
+        assert_eq!(cfg["tls_settings"]["server_name"], "www.example.com");
+        assert_eq!(cfg["cert_config"]["domain"], "edge.example.com");
+        assert!(cfg["cert_config"].get("dns_env").is_none());
+        assert!(cfg["cert_config"].get("key_content").is_none());
+
+        // Invalid listen_ip falls back, unknown cert mode forwards nothing.
+        let mut bad = make_sample_node("vmess", json!({ "listen_ip": "not-an-ip", "tls": 0 }));
+        bad.cert_config = Some(Json(json!({ "cert_mode": "bogus", "dns_env": {} })));
+        let cfg = build_node_config_json(&bad, &[]);
+        assert_eq!(cfg["listen_ip"], "0.0.0.0");
+        assert!(cfg.get("cert_config").is_none());
     }
 }

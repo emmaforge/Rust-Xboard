@@ -44,6 +44,7 @@ export function recaptchaV3ScriptUrl(siteKey: string): string {
 /** The captcha-related subset of the guest comm config. */
 export interface GuestCaptchaConfig {
   is_captcha?: number | null;
+  is_admin_captcha?: number | null;
   captcha_type?: string | null;
   turnstile_site_key?: string | null;
   recaptcha_site_key?: string | null;
@@ -90,8 +91,10 @@ function siteKeyFor(
  */
 export function resolveCaptchaConfig(
   config: GuestCaptchaConfig | null | undefined,
+  audience: 'user' | 'admin' = 'user',
 ): ResolvedCaptchaConfig {
-  const enabled = config?.is_captcha === 1;
+  const enabled =
+    audience === 'admin' ? config?.is_admin_captcha === 1 : config?.is_captcha === 1;
   const type = enabled ? normaliseType(config?.captcha_type) : null;
   return {
     enabled,

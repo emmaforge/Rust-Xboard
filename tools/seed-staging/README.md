@@ -30,21 +30,24 @@ demo data so each page can be inspected.
 | Abuse record | 1 (`test09`, `alert_only`) | Anti-sharing abuse list |
 
 All timestamps are relative to the run time (UTC day boundaries), so a
-re-run always covers "the last 30 days ending today". All test users
-share password `Test123456` (legacy md5; re-hashed to Argon2id on first
-login). All IPs are TEST-NET documentation addresses with illustrative
+re-run always covers "the last 30 days ending today". All test users share a random per-run password (legacy md5; re-hashed
+to Argon2id on first login), written to `seed-credentials.txt` (0600,
+gitignored) by the generator; `SEED_PASSWORD` overrides it. All IPs are TEST-NET documentation addresses with illustrative
 regions attached; nothing here is a real address or person.
 
 ## Run (on the staging host)
 
 ```bash
 # files live in /opt/xboard-rust/seed-staging/
-bash /opt/xboard-rust/seed-staging/run-seed.sh        # seed / refresh
-bash /opt/xboard-rust/seed-staging/run-seed.sh clean  # remove the seed
+SEED_CONFIRM=staging bash /opt/xboard-rust/seed-staging/run-seed.sh        # seed / refresh
+SEED_CONFIRM=staging bash /opt/xboard-rust/seed-staging/run-seed.sh clean  # remove the seed
 ```
 
-`run-seed.sh` reads `DATABASE_URL` from `/opt/xboard-rust/.env` and
-never prints credentials. No service restart is needed (pure DB rows);
+`run-seed.sh` requires `SEED_CONFIRM=staging`, refuses production-looking
+hostnames/app_urls, regenerates the seed with fresh random
+password/tokens, reads `DATABASE_URL` from `/opt/xboard-rust/.env` and
+never prints credentials. Cleanup only deletes rows carrying the
+`[test data]` remarks marker. No service restart is needed (pure DB rows);
 the dashboard snapshot cache is 20s, so wait ~30s before checking
 `getStats`.
 

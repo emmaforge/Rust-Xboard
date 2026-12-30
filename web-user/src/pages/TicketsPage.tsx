@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { ArrowRight, Plus } from 'lucide-react';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useRef, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { TicketImageUploader } from '@/components/ticket/TicketImages';
@@ -16,6 +16,7 @@ import { Input, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
+import { QueryError } from '@/components/ui/query-state';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
 
@@ -29,6 +30,9 @@ export function TicketsPage() {
   const [level, setLevel] = useState<number>(0);
   const [message, setMessage] = useState('');
   const [imageUrls, setImageUrls] = useState<string[]>([]);
+  const [imagesUploading, setImagesUploading] = useState(false);
+  // C16-P2-4 (`round16_dialog_session`)
+  const createSessionRef = useRef(0);
 
   const commConfigQuery = useQuery({
     queryKey: ['user', 'comm', 'config'],
@@ -36,7 +40,7 @@ export function TicketsPage() {
     staleTime: 120_000,
   });
   // Default true until the config loads (backend default is true too).
-  const imageUploadEnabled = commConfigQuery.data?.ticket_image_upload_enable ?? true;
+  const imageUploadEnabled = commConfigQuery.data?.ticket_image_upload_enable ?? false;
 
   const ticketsQuery = useQuery({
     queryKey: ['user', 'tickets'],
@@ -47,23 +51,33 @@ export function TicketsPage() {
   });
 
   const createMutation = useMutation({
-    mutationFn: async () =>
+    mutationFn: async (vars: {
+      session: number;
+      subject: string;
+      level: number;
+      message: string;
+      imageUrls: string[];
+    }) =>
       unwrapEnvelope(
         await apiClient.POST('/api/v1/user/ticket/save', {
           body: {
-            subject: subject.trim(),
-            level,
-            message: message.trim(),
-            images: imageUrls,
+            subject: vars.subject.trim(),
+            level: vars.level,
+            message: vars.message.trim(),
+            images: vars.imageUrls,
           },
         }),
       ),
-    onSuccess: () => {
-      setCreateOpen(false);
-      setSubject('');
-      setLevel(0);
-      setMessage('');
-      setImageUrls([]);
+    onSuccess: (_data, vars) => {
+      if (createSessionRef.current === vars.session) {
+        setCreateOpen(false);
+        setSubject((cur) => (cur === vars.subject ? '' : cur));
+        setLevel((cur) => (cur === vars.level ? 0 : cur));
+        setMessage((cur) => (cur === vars.message ? '' : cur));
+        setImageUrls((cur) =>
+          JSON.stringify(cur) === JSON.stringify(vars.imageUrls) ? [] : cur,
+        );
+      }
       void queryClient.invalidateQueries({ queryKey: ['user', 'tickets'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'stat'] });
       toast.success(t('ticket.createdSuccess'));
@@ -77,8 +91,14 @@ export function TicketsPage() {
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!subject.trim() || !message.trim()) return;
-    createMutation.mutate();
+    if (createMutation.isPending || !subject.trim() || !message.trim()) return;
+    createMutation.mutate({
+      session: createSessionRef.current,
+      subject,
+      level,
+      message,
+      imageUrls: [...imageUrls],
+    });
   };
 
   const tickets = ticketsQuery.data ?? [];
@@ -91,13 +111,15 @@ export function TicketsPage() {
           <p className="mt-1 text-sm text-secondary">{t('ticket.subtitle')}</p>
         </div>
 
-        <Button type="button" onClick={() => setCreateOpen(true)}>
+        <Button type="button" disabled={createMutation.isPending} onClick={() => { if (createMutation.isPending) return; createSessionRef.current += 1; setCreateOpen(true); }}>
           <Plus className="h-4 w-4" />
           <span>{t('ticket.newTicket')}</span>
         </Button>
       </div>
 
-      {ticketsQuery.isLoading ? (
+      {ticketsQuery.isError && !ticketsQuery.data ? (
+        <QueryError onRetry={() => void ticketsQuery.refetch()} />
+      ) : ticketsQuery.isLoading ? (
         <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
         </div>
@@ -180,7 +202,7 @@ export function TicketsPage() {
       )}
 
       {/* Create Ticket Modal */}
-      <Dialog open={createOpen} onOpenChange={setCreateOpen}>
+      <Dialog open={createOpen} onOpenChange={(o) => { if (!o && createMutation.isPending) return; if (!o) createSessionRef.current += 1; setCreateOpen(o); }}>
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle>{t('ticket.newTicket')}</DialogTitle>
@@ -188,11 +210,14 @@ export function TicketsPage() {
           </DialogHeader>
 
           <form onSubmit={handleSubmit} className="space-y-4">
+            {/* C16-P2-3 (`round16_dialog_input_disable`) */}
+            <fieldset disabled={createMutation.isPending} className="space-y-4 min-w-0">
             <div className="space-y-1.5">
               <Label htmlFor="ticket-subject">{t('ticket.subject')}</Label>
               <Input
                 id="ticket-subject"
                 required
+                maxLength={200}
                 value={subject}
                 onChange={(e) => setSubject(e.target.value)}
                 placeholder={t('ticket.subject')}
@@ -221,11 +246,12 @@ export function TicketsPage() {
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="ticket-msg">{t('common.submit')}</Label>
+              <Label htmlFor="ticket-msg">{t('ticket.messagePlaceholder')}</Label>
               <Textarea
                 id="ticket-msg"
                 rows={4}
                 required
+                maxLength={10000}
                 value={message}
                 onChange={(e) => setMessage(e.target.value)}
                 placeholder={t('ticket.messagePlaceholder')}
@@ -238,6 +264,7 @@ export function TicketsPage() {
                 <TicketImageUploader
                   value={imageUrls}
                   onChange={setImageUrls}
+                  onUploadingChange={setImagesUploading}
                   disabled={createMutation.isPending}
                 />
               </div>
@@ -246,10 +273,11 @@ export function TicketsPage() {
             <Button
               type="submit"
               className="w-full"
-              disabled={createMutation.isPending}
+              disabled={createMutation.isPending || imagesUploading}
             >
               {t('common.submit')}
             </Button>
+            </fieldset>
           </form>
         </DialogContent>
       </Dialog>

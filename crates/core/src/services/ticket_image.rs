@@ -127,6 +127,178 @@ pub const TICKET_IMAGE_JPEG_QUALITY: u8 = 80;
 /// At most this many uploaded images may be attached to one message.
 pub const MAX_IMAGES_PER_MESSAGE: usize = 5;
 
+/// M53: pre-decode pixel caps (decompression-bomb defence). Checked from
+/// the image header via `ImageReader::into_dimensions` BEFORE any full
+/// decode, and enforced again through decoder `Limits`.
+pub const TICKET_IMAGE_MAX_PIXELS: u64 = 25_000_000;
+pub const TICKET_IMAGE_MAX_DIMENSION: u32 = 10_000;
+
+/// M53: bounds concurrent decode/compress work; excess uploads queue
+/// instead of saturating every async worker with CPU-bound decoding.
+static COMPRESS_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+/// Round-8 E8-P2-12: per-user daily upload quota (count + stored
+/// bytes) and a post-re-encode size cap. Quota ledger is one
+/// append-only file per owner per UTC day inside the uploads dir
+/// (never served: serving requires the strict random-name shape).
+pub const MAX_TICKET_IMAGE_UPLOADS_PER_DAY: usize = 50;
+pub const MAX_TICKET_IMAGE_BYTES_PER_DAY: u64 = 100 * 1024 * 1024;
+pub const MAX_STORED_TICKET_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+static QUOTA_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn quota_ledger_path(uploads_dir: &Path, owner_id: i64) -> std::path::PathBuf {
+    let day = chrono::Utc::now().format("%Y%m%d");
+    uploads_dir.join(format!(".quota-{owner_id}-{day}"))
+}
+
+/// Round-9 E9-P2-4 + round-10 E10-P2-2: settle a pre-compress
+/// quota claim by the stored-vs-input byte difference, in the
+/// SAME day-ledger the claim used (cross-midnight safe). Settle
+/// lines carry an `s` prefix so a positive delta is not counted
+/// as another upload. A settle that would push the day total
+/// over the byte cap is rejected WITHOUT writing (caller refuses
+/// the store); write failures are logged, never silent.
+/// Returns whether the delta actually landed in the ledger
+/// (E12观察: a failed settle write leaves the ledger holding the
+/// input bytes, so a later cancel must refund that amount, not
+/// the compressed size).
+async fn settle_quota_delta(path: &Path, delta: i64) -> AppResult<bool> {
+    if delta == 0 {
+        return Ok(true);
+    }
+    let _guard = QUOTA_LOCK.lock().await;
+    let existing = tokio::fs::read_to_string(path).await.unwrap_or_default();
+    let (_, total) = parse_quota_ledger(&existing);
+    if delta > 0 && total.saturating_add(delta as u64) > MAX_TICKET_IMAGE_BYTES_PER_DAY {
+        return Err(AppError::business(
+            429,
+            429,
+            "今日图片上传已达上限，请明日再试",
+        ));
+    }
+    use tokio::io::AsyncWriteExt;
+    let write = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await?;
+        file.write_all(format!("s{delta}\n").as_bytes()).await
+    };
+    match write.await {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "ticket image quota settle write failed");
+            Ok(false)
+        }
+    }
+}
+
+/// Ledger parse: plain non-negative lines are claims (count +
+/// bytes); `s<delta>` lines and legacy negative lines are settle
+/// adjustments (bytes only, never counted as uploads);
+/// `c<bytes>` lines cancel a claim outright (count - 1 and the
+/// claim's bytes back, floored at zero -- round-11 E11-P2-1).
+fn parse_quota_ledger(existing: &str) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut total = 0u64;
+    for line in existing.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix('c') {
+            if let Ok(n) = rest.parse::<u64>() {
+                count = count.saturating_sub(1);
+                total = total.saturating_sub(n);
+            }
+            continue;
+        }
+        let (is_settle, num) = match line.strip_prefix('s') {
+            Some(rest) => (true, rest),
+            None => (false, line),
+        };
+        if let Ok(n) = num.parse::<i64>() {
+            if !is_settle && n >= 0 {
+                count += 1;
+            }
+            total = if n >= 0 {
+                total.saturating_add(n as u64)
+            } else {
+                total.saturating_sub(n.unsigned_abs())
+            };
+        }
+    }
+    (count, total)
+}
+
+/// Round-11 E11-P2-1: cancel a quota claim entirely -- both the
+/// upload count and its bytes come back. Used when the upload
+/// never stored (compress/store failure) and when settle rejects
+/// over the byte cap, so a failed upload burns neither budget.
+/// `bytes` is the amount the ledger currently holds for the claim
+/// (input bytes before settle, stored bytes after).
+async fn cancel_quota_claim(path: &Path, bytes: u64) {
+    let _guard = QUOTA_LOCK.lock().await;
+    use tokio::io::AsyncWriteExt;
+    let write = async {
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .await?;
+        file.write_all(format!("c{bytes}\n").as_bytes()).await
+    };
+    if let Err(e) = write.await {
+        tracing::warn!(error = %e, path = %path.display(), "ticket image quota cancel write failed");
+    }
+}
+
+async fn check_and_record_quota(
+    uploads_dir: &Path,
+    owner_id: i64,
+    stored_bytes: u64,
+) -> AppResult<std::path::PathBuf> {
+    let _guard = QUOTA_LOCK.lock().await;
+    let path = quota_ledger_path(uploads_dir, owner_id);
+    let existing = tokio::fs::read_to_string(&path).await.unwrap_or_default();
+    let (count, total) = parse_quota_ledger(&existing);
+    if count >= MAX_TICKET_IMAGE_UPLOADS_PER_DAY
+        || total.saturating_add(stored_bytes) > MAX_TICKET_IMAGE_BYTES_PER_DAY
+    {
+        return Err(AppError::business(
+            429,
+            429,
+            "今日图片上传已达上限，请明日再试",
+        ));
+    }
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("图片配额记录失败: {e}")))?;
+    file.write_all(format!("{stored_bytes}\n").as_bytes())
+        .await
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("图片配额记录失败: {e}")))?;
+    Ok(path)
+}
+
+/// Header-only dimension check (no pixel decode).
+pub fn check_image_dimensions(bytes: &[u8]) -> AppResult<(u32, u32)> {
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| AppError::validation(format!("图片解码失败: {e}")))?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| AppError::validation(format!("图片解码失败: {e}")))?;
+    if w > TICKET_IMAGE_MAX_DIMENSION
+        || h > TICKET_IMAGE_MAX_DIMENSION
+        || u64::from(w) * u64::from(h) > TICKET_IMAGE_MAX_PIXELS
+    {
+        return Err(AppError::validation("图片尺寸过大"));
+    }
+    Ok((w, h))
+}
+
 /// At most this many linked (image-host) images are rendered per message.
 pub const MAX_LINKED_IMAGES_PER_MESSAGE: usize = 10;
 
@@ -206,13 +378,23 @@ fn resize_if_needed(img: DynamicImage) -> DynamicImage {
 pub fn compress_image(bytes: &[u8]) -> AppResult<(Vec<u8>, &'static str)> {
     let (ext, _) = detect_image_format(bytes)
         .ok_or_else(|| AppError::validation("仅支持 PNG / JPEG / GIF / WebP 图片"))?;
+    check_image_dimensions(bytes)?;
     if ext == "gif" {
         let frames = gif_frame_count(bytes)?;
         if frames > 1 {
             return Ok((bytes.to_vec(), "gif"));
         }
     }
-    let img = image::load_from_memory(bytes)
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| AppError::validation(format!("图片解码失败: {e}")))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(TICKET_IMAGE_MAX_DIMENSION);
+    limits.max_image_height = Some(TICKET_IMAGE_MAX_DIMENSION);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let img = reader
+        .decode()
         .map_err(|e| AppError::validation(format!("图片解码失败: {e}")))?;
     let has_alpha = img.color().has_alpha();
     let img = resize_if_needed(img);
@@ -245,17 +427,99 @@ pub fn compress_image(bytes: &[u8]) -> AppResult<(Vec<u8>, &'static str)> {
 /// `<uploads_dir>/<32-hex>.<ext>`. Returns `(relative_url, stored_bytes)`.
 /// The URL is `/uploads/ticket/<name>`. Never stores the original bytes.
 pub async fn store_ticket_image(uploads_dir: &Path, bytes: &[u8]) -> AppResult<(String, usize)> {
+    store_ticket_image_owned(uploads_dir, bytes, None).await
+}
+
+/// Like [`store_ticket_image`], plus an owner sidecar (`<stem>.owner`)
+/// recording the uploading user id for attachment-ownership checks (M53).
+/// Decode/compress runs on a blocking thread behind a semaphore.
+pub async fn store_ticket_image_owned(
+    uploads_dir: &Path,
+    bytes: &[u8],
+    owner_id: Option<i64>,
+) -> AppResult<(String, usize)> {
     validate_image_bytes(bytes)?;
-    let (compressed, ext) = compress_image(bytes)?;
+    check_image_dimensions(bytes)?;
+    // Round-9 E9-P2-4: claim quota BEFORE decode/compress so an
+    // over-quota user cannot burn CPU with endless uploads. The
+    // claim uses input bytes; settle adjusts to stored bytes.
+    let mut quota_claim: Option<std::path::PathBuf> = None;
+    if let Some(owner) = owner_id {
+        tokio::fs::create_dir_all(uploads_dir)
+            .await
+            .map_err(|e| AppError::Internal(anyhow::anyhow!("无法创建上传目录: {e}")))?;
+        quota_claim = Some(check_and_record_quota(uploads_dir, owner, bytes.len() as u64).await?);
+    }
+    // Round-10 E 观察 + round-11 E11-P2-1: a failed compress/store
+    // cancels the claim (count and bytes) instead of burning the
+    // day's quota.
+    let refund_claim = |claim: &Option<std::path::PathBuf>, held_len: usize| {
+        let claim = claim.clone();
+        async move {
+            if let Some(path) = claim {
+                cancel_quota_claim(&path, held_len as u64).await;
+            }
+        }
+    };
+    let _permit = match COMPRESS_SEMAPHORE.acquire().await {
+        Ok(p) => p,
+        Err(_) => {
+            refund_claim(&quota_claim, bytes.len()).await;
+            return Err(AppError::validation("图片处理繁忙，请稍后重试"));
+        }
+    };
+    let owned = bytes.to_vec();
+    let compress_result = tokio::task::spawn_blocking(move || compress_image(&owned)).await;
+    let (compressed, ext) = match compress_result {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            refund_claim(&quota_claim, bytes.len()).await;
+            return Err(e);
+        }
+        Err(e) => {
+            refund_claim(&quota_claim, bytes.len()).await;
+            return Err(AppError::Internal(anyhow::anyhow!("图片处理任务失败: {e}")));
+        }
+    };
+    // Post-re-encode cap: a pathological image must not store
+    // larger than the input cap class.
+    if compressed.len() > MAX_STORED_TICKET_IMAGE_BYTES {
+        refund_claim(&quota_claim, bytes.len()).await;
+        return Err(AppError::validation("图片过大，请压缩后重试"));
+    }
     let filename = format!("{}.{ext}", random_hex_32());
-    tokio::fs::create_dir_all(uploads_dir)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("无法创建上传目录: {e}")))?;
+    if let Err(e) = tokio::fs::create_dir_all(uploads_dir).await {
+        refund_claim(&quota_claim, bytes.len()).await;
+        return Err(AppError::Internal(anyhow::anyhow!("无法创建上传目录: {e}")));
+    }
+    // Ledger-held bytes for this claim: input until settle lands.
+    let mut held_len = bytes.len();
+    if let Some(claim_path) = &quota_claim {
+        match settle_quota_delta(claim_path, compressed.len() as i64 - bytes.len() as i64).await {
+            Ok(true) => held_len = compressed.len(),
+            Ok(false) => {}
+            Err(e) => {
+                // E11-P2-1: settle over the byte cap stores
+                // nothing, so the claim cancels in full.
+                refund_claim(&quota_claim, bytes.len()).await;
+                return Err(e);
+            }
+        }
+    }
     let path = uploads_dir.join(&filename);
     let stored_len = compressed.len();
-    tokio::fs::write(&path, &compressed)
-        .await
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("图片保存失败: {e}")))?;
+    if let Err(e) = tokio::fs::write(&path, &compressed).await {
+        refund_claim(&quota_claim, held_len).await;
+        return Err(AppError::Internal(anyhow::anyhow!("图片保存失败: {e}")));
+    }
+    if let Some(owner) = owner_id {
+        let stem = filename
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or(&filename);
+        let _ =
+            tokio::fs::write(uploads_dir.join(format!("{stem}.owner")), owner.to_string()).await;
+    }
     Ok((format!("{TICKET_IMAGE_URL_PREFIX}{filename}"), stored_len))
 }
 
@@ -283,20 +547,61 @@ pub fn ticket_image_url_filename(url: &str) -> Option<String> {
 /// ownership — the caller's ticket must still belong to the user (the
 /// ticket transaction enforces that).
 pub async fn validate_attached_urls(urls: &[String], uploads_dir: &Path) -> AppResult<()> {
+    validate_attached_urls_owned(urls, uploads_dir, None, true).await
+}
+
+/// M53 ownership: when an owner sidecar exists, only that user (or an
+/// admin) may attach the image. Legacy files without a sidecar are
+/// allowed (pre-existing uploads) — new uploads always write one.
+pub async fn validate_attached_urls_owned(
+    urls: &[String],
+    uploads_dir: &Path,
+    owner_id: Option<i64>,
+    is_admin: bool,
+) -> AppResult<()> {
     if urls.len() > MAX_IMAGES_PER_MESSAGE {
         return Err(AppError::validation(format!(
             "一次最多上传 {MAX_IMAGES_PER_MESSAGE} 张图片"
         )));
     }
+    // Round-11 E observation: two passes -- validate shape,
+    // existence and ownership for ALL urls before refreshing any
+    // mtime, so a batch that fails on a later image does not
+    // keep the earlier ones alive past the orphan sweep.
+    let mut names = Vec::with_capacity(urls.len());
     for url in urls {
         let Some(name) = ticket_image_url_filename(url) else {
             return Err(AppError::validation("图片链接无效"));
         };
-        let exists = tokio::fs::try_exists(uploads_dir.join(name))
+        let exists = tokio::fs::try_exists(uploads_dir.join(&name))
             .await
             .unwrap_or(false);
         if !exists {
             return Err(AppError::validation("图片不存在或已被清理"));
+        }
+        if !is_admin {
+            let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+            if let Ok(raw) =
+                tokio::fs::read_to_string(uploads_dir.join(format!("{stem}.owner"))).await
+            {
+                let recorded: Option<i64> = raw.trim().parse().ok();
+                if recorded.is_some() && recorded != owner_id {
+                    return Err(AppError::validation("图片不存在或已被清理"));
+                }
+            }
+        }
+        names.push(name);
+    }
+    for name in &names {
+        // Round-9 E9-P2-5 + round-10 E10-P2-3: attaching refreshes
+        // mtime (orphan-sweep protection) ONLY after ownership
+        // passes -- a non-owner probe must not keep another
+        // user's unattached file alive.
+        if let Ok(file) = std::fs::File::options()
+            .write(true)
+            .open(uploads_dir.join(name))
+        {
+            let _ = file.set_modified(std::time::SystemTime::now());
         }
     }
     Ok(())
@@ -316,7 +621,10 @@ pub async fn delete_ticket_image_files(urls: &[String], uploads_dir: &Path) -> u
         let Some(name) = ticket_image_url_filename(url) else {
             continue;
         };
-        match tokio::fs::remove_file(uploads_dir.join(name)).await {
+        if let Some((stem, _)) = name.rsplit_once('.') {
+            let _ = tokio::fs::remove_file(uploads_dir.join(format!("{stem}.owner"))).await;
+        }
+        match tokio::fs::remove_file(uploads_dir.join(&name)).await {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -388,10 +696,98 @@ pub async fn cleanup_old_closed_ticket_images_with_settings(
     settings: &SettingService,
 ) -> AppResult<u64> {
     let days = ticket_image_retention_days(settings).await?;
-    let Some(closed_before) = retention_cutoff(days, chrono::Utc::now()) else {
+    let mut removed = 0;
+    if let Some(closed_before) = retention_cutoff(days, chrono::Utc::now()) {
+        removed += cleanup_old_closed_ticket_images(db, uploads_dir, closed_before).await?;
+    }
+    // Round-8 E8-P2-12: orphan sweep (uploaded but never attached)
+    // runs even when closed-ticket retention is disabled.
+    removed += cleanup_orphan_ticket_images(db, uploads_dir, 30).await?;
+    Ok(removed)
+}
+
+/// Deletes strict-shape image files older than `orphan_days` that
+/// no ticket message references, plus their owner sidecars and
+/// stale quota ledgers. Referenced names come from one DISTINCT
+/// jsonb scan; the directory scan is capped per run.
+pub async fn cleanup_orphan_ticket_images(
+    db: &sqlx::PgPool,
+    uploads_dir: &Path,
+    orphan_days: i64,
+) -> AppResult<u64> {
+    // Round-9 E9-P2-5: collect old candidates first (bounded scan),
+    // then ask the DB only about THOSE names in chunks -- the old
+    // code loaded every referenced URL into memory unbounded. Each
+    // chunk is re-checked right before deletion, closing the
+    // attach-after-snapshot race.
+    let cutoff = std::time::SystemTime::now()
+        - std::time::Duration::from_secs((orphan_days.max(1) as u64) * 86400);
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    let Ok(mut entries) = tokio::fs::read_dir(uploads_dir).await else {
         return Ok(0);
     };
-    cleanup_old_closed_ticket_images(db, uploads_dir, closed_before).await
+    let mut scanned = 0usize;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        scanned += 1;
+        if scanned > 200_000 {
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let is_quota = name.starts_with(".quota-");
+        let is_image =
+            ticket_image_url_filename(&format!("{TICKET_IMAGE_URL_PREFIX}{name}")).is_some();
+        if !is_quota && !is_image {
+            continue;
+        }
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        if meta.modified().map(|t| t >= cutoff).unwrap_or(true) {
+            continue;
+        }
+        candidates.push((name, is_image));
+    }
+    let mut removed = 0u64;
+    for chunk in candidates.chunks(1000) {
+        let urls: Vec<String> = chunk
+            .iter()
+            .filter(|(_, is_image)| *is_image)
+            .map(|(name, _)| format!("{TICKET_IMAGE_URL_PREFIX}{name}"))
+            .collect();
+        let referenced: std::collections::HashSet<String> = if urls.is_empty() {
+            Default::default()
+        } else {
+            sqlx::query_scalar::<_, String>(
+                "SELECT DISTINCT jsonb_array_elements_text(images) FROM v2_ticket_message \
+                 WHERE images IS NOT NULL AND images <> '[]'::jsonb \
+                   AND images ?| $1",
+            )
+            .bind(&urls)
+            .fetch_all(db)
+            .await?
+            .into_iter()
+            .filter_map(|u| ticket_image_url_filename(&u))
+            .collect()
+        };
+        for (name, is_image) in chunk {
+            if *is_image && referenced.contains(name) {
+                continue;
+            }
+            // Re-check mtime: an attach since the scan refreshed it.
+            if let Ok(meta) = tokio::fs::metadata(uploads_dir.join(name)).await
+                && meta.modified().map(|t| t >= cutoff).unwrap_or(true)
+            {
+                continue;
+            }
+            if tokio::fs::remove_file(uploads_dir.join(name)).await.is_ok() {
+                removed += 1;
+                if *is_image && let Some((stem, _)) = name.rsplit_once('.') {
+                    let _ = tokio::fs::remove_file(uploads_dir.join(format!("{stem}.owner"))).await;
+                }
+            }
+        }
+    }
+    Ok(removed)
 }
 
 /// Splits a `ticket_image_hosts` setting value the same way the Telegram
@@ -910,6 +1306,34 @@ mod tests {
             false,
         );
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn quota_ledger_settle_not_counted() {
+        // claim 100, settle +50 (stored bigger), claim 10, refund -10.
+        let (count, total) = parse_quota_ledger("100\ns50\n10\ns-10\n");
+        assert_eq!(count, 2);
+        assert_eq!(total, 150);
+        // Legacy negative settle lines still adjust bytes only.
+        let (count, total) = parse_quota_ledger("100\n-30\n");
+        assert_eq!(count, 1);
+        assert_eq!(total, 70);
+    }
+
+    #[test]
+    fn quota_ledger_cancel_refunds_count_and_bytes_round11() {
+        // claim -> cancel returns both budgets to zero.
+        let (count, total) = parse_quota_ledger("100\nc100\n");
+        assert_eq!(count, 0);
+        assert_eq!(total, 0);
+        // Settle-then-cancel with stored bytes; floors at zero.
+        let (count, total) = parse_quota_ledger("100\ns50\nc150\nc10\n");
+        assert_eq!(count, 0);
+        assert_eq!(total, 0);
+        // A surviving claim is untouched by another's cancel.
+        let (count, total) = parse_quota_ledger("100\n40\nc100\n");
+        assert_eq!(count, 1);
+        assert_eq!(total, 40);
     }
 
     #[test]

@@ -450,7 +450,8 @@ impl StatisticalStore for PgStatisticalStore {
                     COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $5 AND COALESCE(paid_at, created_at) < $4), 0)::BIGINT,
                     COALESCE(SUM(total_amount) FILTER (WHERE COALESCE(paid_at, created_at) >= $6 AND COALESCE(paid_at, created_at) < $5), 0)::BIGINT
                 FROM v2_order
-                WHERE status NOT IN (0, 2)
+                WHERE status NOT IN (0, 2, 5)
+                  AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = v2_order.id)
                   AND COALESCE(paid_at, created_at) >= $6
                   AND COALESCE(paid_at, created_at) < $2
                 "#,
@@ -582,7 +583,8 @@ impl StatisticalStore for PgStatisticalStore {
                 FROM v2_order
                 WHERE commission_status = 0
                   AND invite_user_id IS NOT NULL
-                  AND status NOT IN (0, 2)
+                  AND status NOT IN (0, 2, 5)
+                  AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = v2_order.id)
                   AND commission_balance > 0
                 "#,
             )
@@ -970,7 +972,8 @@ impl StatisticalStore for PgStatisticalStore {
                 FROM v2_order
                 WHERE COALESCE(paid_at, created_at) >= $1
                   AND COALESCE(paid_at, created_at) < $2
-                  AND status NOT IN (0, 2)
+                  AND status NOT IN (0, 2, 5)
+                  AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = v2_order.id)
                 "#,
             )
             .bind(start_at)

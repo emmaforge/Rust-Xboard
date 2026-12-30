@@ -21,7 +21,8 @@
 # UPDATE_SYSTEMD_UNIT=xboard-api) as the xboard user. That only works with
 # the polkit rule shipped next to this unit
 # (deploy/host/polkit-49-xboard-api-restart.rules for polkit >= 0.106,
-# .pkla for older polkit) — without it, `systemctl restart` as xboard is
+# older polkit has no scoped form and is refused, see install.sh) —
+# without it, `systemctl restart` as xboard is
 # denied and every self-update apply fails at the restart step.
 # Environment= wins over EnvironmentFile, so the two UPDATE_* lines and
 # XBOARD_PID_FILE below cannot be accidentally overridden by an .env edit;
@@ -40,8 +41,14 @@
 
 [Unit]
 Description=xboard-rust panel (Rust API + React SPAs)
-After=network-online.target postgresql.service
+After=network-online.target postgresql.service xboard-migrate.service
 Wants=network-online.target
+# Migrations must succeed before the API serves: a failed migration
+# must not leave the API running against the old schema.
+Requires=xboard-migrate.service
+# L45: a config error must not restart-loop forever at full speed.
+StartLimitIntervalSec=300
+StartLimitBurst=5
 # After=redis-server.service
 
 [Service]
@@ -53,6 +60,13 @@ EnvironmentFile=/opt/xboard-rust/.env
 Environment="UPDATE_RESTART_STRATEGY=systemd"
 Environment="UPDATE_SYSTEMD_UNIT=xboard-api"
 Environment="XBOARD_PID_FILE=/run/xboard-rust/xboard-api.pid"
+# M57: fixed PATH -- pg_dump/pg_restore/systemctl/df resolution must
+# never depend on an inherited, attacker-influenced PATH.
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# M60: migrations run in xboard-migrate.service with credentials from
+# migration.env; the API process itself holds no migrator credential.
+Environment="RUN_MIGRATIONS=false"
+Environment="MIGRATION_ENV_FILE=/opt/xboard-rust/migration.env"
 ExecStart=/opt/xboard-rust/bin/xboard-api
 Restart=always
 RestartSec=5
@@ -79,6 +93,10 @@ TimeoutStopSec=30
 RuntimeDirectory=xboard-rust
 UMask=0027
 LimitNOFILE=65535
+# Optional resource caps (evaluate against your host size first;
+# a too-tight MemoryMax OOM-kills the panel under load):
+# MemoryMax=2G
+# CPUQuota=200%
 
 # Hardening. ProtectSystem=strict mounts everything read-only except the
 # ReadWritePaths below. The API itself only writes data/ (themes, staged
@@ -104,6 +122,22 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
+# M45 additional sandboxing (kept compatible with self-update: the
+# updater still needs network, AF_UNIX for systemd/polkit, and exec
+# of pg_dump/systemctl from the fixed PATH above).
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelLogs=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+# M56: journald rate-limits + rotates; cap burst so a crash loop
+# cannot fill the disk before StartLimitBurst trips.
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
 
 [Install]
 WantedBy=multi-user.target

@@ -2,7 +2,7 @@
 //
 // Why this exists: the self-update detached updater
 // (crates/api/src/bin/update_apply.rs, RestartStrategy::Systemd) runs bare
-// `systemctl stop <unit>` / `systemctl restart <unit>` as the user that
+// `systemctl stop/restart/reset-failed <unit>` as the user that
 // runs the API — xboard. Without authorization, systemd denies it and
 // every self-update apply fails at the restart step. This rule grants
 // exactly that, and nothing else.
@@ -13,10 +13,10 @@
 // polkitd picks up rules.d changes automatically; no daemon reload needed.
 // deploy/host/install.sh does this when `pkaction --version` >= 0.106.
 //
-// On older polkit (< 0.106: Debian 12, Ubuntu 22.04) use the .pkla file
-// shipped next to this one instead — .rules files are ignored there. The
-// .pkla form cannot scope by unit/verb, so it grants manage-units broadly;
-// prefer upgrading polkit over the .pkla fallback where possible.
+// On older polkit (< 0.106) .rules files are ignored and the .pkla
+// form cannot scope by unit/verb, so install.sh REFUSES to install a
+// broad grant (M45): upgrade polkit, or self-update restart stays
+// denied (fail-closed).
 
 polkit.addRule(function(action, subject) {
     if (action.id == "org.freedesktop.systemd1.manage-units" &&
@@ -24,7 +24,17 @@ polkit.addRule(function(action, subject) {
         var unit = action.lookup("unit");
         var verb = action.lookup("verb");
         if (unit == "xboard-api.service" &&
-            (verb == "stop" || verb == "restart")) {
+            (verb == "stop" || verb == "restart" || verb == "start" ||
+             verb == "reset-failed")) {
+            return polkit.Result.YES;
+        }
+        // M60 migrate oneshot: starting it is part of update.
+        // Round-8 F8-P1-1: reset-failed too -- a crash-looped new
+        // version exhausts StartLimitBurst, and without clearing the
+        // failed state the rollback restart is refused by systemd
+        // (staging round-7 R1 proved the xboard identity was denied).
+        if (unit == "xboard-migrate.service" &&
+            (verb == "start" || verb == "reset-failed")) {
             return polkit.Result.YES;
         }
     }

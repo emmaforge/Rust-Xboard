@@ -106,23 +106,56 @@ function loadScript(src: string): Promise<void> {
   const cached = scriptLoads.get(src);
   if (cached) return cached;
   const promise = new Promise<void>((resolve, reject) => {
-    const existing = document.querySelector(`script[src="${src}"]`);
+    const timer = window.setTimeout(() => {
+      scriptLoads.delete(src);
+      reject(new Error(`Captcha script load timed out: ${src}`));
+    }, 15_000);
+    const done = () => window.clearTimeout(timer);
+    const existing = document.querySelector<HTMLScriptElement>(
+      `script[src="${src}"]`,
+    );
     if (existing) {
-      // A previous attempt (or another copy) already inserted the tag.
-      resolve();
+      // R3 C-L7: an existing tag may still be loading (another
+      // copy inserted it) — wait for its load/error instead of
+      // resolving into a missing provider global. If it already
+      // finished, the load event will not refire; the dataset
+      // flag set by our own loader covers that case, and a
+      // foreign finished tag is detected via readyState-ish
+      // completion: fall through to resolve only when flagged.
+      const alreadyLoaded =
+        existing.dataset.xboardLoaded === '1' ||
+        performance
+          .getEntriesByName(src)
+          .some((e) => (e as PerformanceResourceTiming).responseEnd > 0);
+      if (alreadyLoaded) {
+        done(); resolve();
+        return;
+      }
+      existing.addEventListener('load', () => { done(); resolve(); }, { once: true });
+      existing.addEventListener(
+        'error',
+        () => {
+          done();
+          scriptLoads.delete(src);
+          existing.remove();
+          reject(new Error(`Failed to load captcha script: ${src}`));
+        },
+        { once: true },
+      );
       return;
     }
     const script = document.createElement('script');
     script.src = src;
     script.async = true;
     script.defer = true;
-    script.onload = () => resolve();
+    script.onload = () => { script.dataset.xboardLoaded = '1'; done(); resolve(); };
     script.onerror = () => {
       scriptLoads.delete(src);
       // Remove the dead tag: otherwise a retry finds the failed tag,
       // resolves immediately, and `turnstile.render` crashes because the
       // global was never defined. With the tag gone the retry inserts a
       // fresh one and genuinely reloads the script.
+      done();
       script.remove();
       console.error(`[captcha] script load failed: ${src}`);
       reject(new Error(`Failed to load captcha script: ${src}`));
@@ -156,6 +189,7 @@ export const CaptchaWidget = forwardRef<CaptchaWidgetHandle, CaptchaWidgetProps>
       'script' | 'render' | 'noglobal' | null
     >(null);
     const [retryNonce, setRetryNonce] = useState(0);
+    const v3PendingRef = useRef<Promise<string | null> | null>(null);
     const actionRef = useRef(v3Action);
     actionRef.current = v3Action;
 
@@ -168,19 +202,26 @@ export const CaptchaWidget = forwardRef<CaptchaWidgetHandle, CaptchaWidgetProps>
         if (!config.enabled || !type || !siteKey) return null;
         if (type === 'recaptcha-v3') {
           if (typeof window.grecaptcha?.execute !== 'function') return null;
-          try {
-            const token = await new Promise<string>((resolve, reject) => {
-              window.grecaptcha!.ready(() => {
-                window
-                  .grecaptcha!.execute(siteKey, { action: actionRef.current })
-                  .then(resolve, reject);
+          if (v3PendingRef.current) return v3PendingRef.current;
+          const pending = (async () => {
+            try {
+              const token = await new Promise<string>((resolve, reject) => {
+                window.grecaptcha!.ready(() => {
+                  window
+                    .grecaptcha!.execute(siteKey, { action: actionRef.current })
+                    .then(resolve, reject);
+                });
               });
-            });
-            tokenRef.current = token;
-            return token;
-          } catch {
-            return null;
-          }
+              tokenRef.current = token;
+              return token;
+            } catch {
+              return null;
+            } finally {
+              v3PendingRef.current = null;
+            }
+          })();
+          v3PendingRef.current = pending;
+          return pending;
         }
         // Visible widget: return the token from the last solved challenge.
         return tokenRef.current;

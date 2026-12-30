@@ -668,6 +668,8 @@ impl PassportStore for InMemoryHarness {
                 commission_rate: None,
                 commission_auto_check: true,
                 commission_balance: 0,
+                commission_debt: 0,
+                balance_debt: 0,
                 t: None,
                 u: 0,
                 d: 0,
@@ -1235,13 +1237,24 @@ async fn full_register_flow_enforces_all_risk_controls_and_assigns_trial_plan() 
     assert_eq!(body_alias["message"], "Gmail alias is not supported");
 
     // 5. Missing mandatory invite_code -> 422
-    let email_code = harness
+    // Round-14 E14-P2-3: KV holds only the code hash; the
+    // plaintext code comes from the sent email, like a user.
+    let stored = harness
         .kv_cache
         .lock()
         .await
-        .get("EMAIL_VERIFY_CODE_alice@gmail.com")
+        .get("EMAIL_VERIFY_CODE_general_alice@gmail.com")
         .cloned()
         .unwrap();
+    let email_code = {
+        let emails = harness.sent_emails.lock().await;
+        let body = &emails[0].2;
+        let marker = "monospace;\">";
+        let start = body.find(marker).expect("code span") + marker.len();
+        body[start..start + 6].to_string()
+    };
+    assert_ne!(stored, email_code, "KV must not hold the plaintext code");
+    assert_eq!(stored.len(), 64, "KV holds sha256 hex");
     let (st_no_inv, _) = post_json(
         &app,
         "/api/v1/passport/auth/register",
@@ -1270,7 +1283,11 @@ async fn full_register_flow_enforces_all_risk_controls_and_assigns_trial_plan() 
         }),
     )
     .await;
-    assert_eq!(st_ok, StatusCode::OK);
+    assert_eq!(
+        st_ok,
+        StatusCode::OK,
+        "reg body: {reg_body} code={email_code} stored={stored}"
+    );
     let bearer = reg_body["data"]["auth_data"].as_str().unwrap().to_string();
     assert!(bearer.starts_with("Bearer "));
 
@@ -1303,7 +1320,7 @@ async fn full_register_flow_enforces_all_risk_controls_and_assigns_trial_plan() 
     // so bob needs a valid email code to reach it — otherwise Branch 7
     // rejects him with 400 before the limit is consulted.)
     harness.kv_cache.lock().await.insert(
-        "EMAIL_VERIFY_CODE_bob@gmail.com".to_string(),
+        "EMAIL_VERIFY_CODE_general_bob@gmail.com".to_string(),
         "123456".to_string(),
     );
     let (st_rate, _) = post_json(
@@ -1409,6 +1426,8 @@ async fn legacy_login_rehash_lockout_magic_link_and_password_reset_work() {
         commission_rate: None,
         commission_auto_check: true,
         commission_balance: 0,
+        commission_debt: 0,
+        balance_debt: 0,
         t: None,
         u: 0,
         d: 0,
@@ -1522,7 +1541,7 @@ async fn legacy_login_rehash_lockout_magic_link_and_password_reset_work() {
 
     // 4. Password reset (`forget`) revokes existing sessions and sets new password
     harness.kv_cache.lock().await.insert(
-        "EMAIL_VERIFY_CODE_legacy@example.com".to_string(),
+        "EMAIL_VERIFY_CODE_general_legacy@example.com".to_string(),
         "654321".to_string(),
     );
     let (st_forget, _) = post_json(
@@ -1780,7 +1799,7 @@ async fn send_email_verify_fails_when_smtp_send_fails() {
     assert_eq!(body_ok["data"], true);
 
     // 2. With a failing transport the same request must fail (500), and the
-    // error must name the send failure — never a 200 claiming success.
+    // error must be vague (M01) — never a 200 claiming success.
     *harness.fail_mail.lock().await = true;
     let (st_fail, body_fail) = post_json(
         &app,
@@ -1791,9 +1810,10 @@ async fn send_email_verify_fails_when_smtp_send_fails() {
     .await;
     assert_ne!(st_fail, StatusCode::OK);
     let msg = body_fail["message"].as_str().unwrap_or("");
+    // M01: user-facing errors are vague only — no SMTP/send internals.
     assert!(
-        msg.contains("发送失败"),
-        "expected a send-failure message, got: {msg}"
+        msg.contains("稍后重试") && !msg.contains("SMTP") && !msg.contains("发送失败"),
+        "expected a vague user-facing message, got: {msg}"
     );
     // No code email was recorded for the failing address.
     assert!(
@@ -1807,15 +1827,17 @@ async fn send_email_verify_fails_when_smtp_send_fails() {
     );
 }
 
-/// False-success audit (2026-12-09): same flaw in the magic login link —
-/// `send_login_mail_link` also let `Ok(Some(smtp_err))` fall through to
-/// `Ok(true)`, so the UI showed "magic link sent" while nothing arrived.
+/// Round-19 E19-P2-2: when the SMTP transport fails, the magic
+/// login link answer must be INDISTINGUISHABLE from the
+/// unknown-email answer (200 `true`, cooldown retained) --
+/// the previous 500-with-SMTP-detail shape let one
+/// unauthenticated request during an SMTP outage enumerate
+/// registered emails. The undelivered token is still
+/// deleted server-side; no email is recorded as sent.
 #[tokio::test]
-async fn login_mail_link_fails_when_smtp_send_fails() {
+async fn login_mail_link_smtp_failure_indistinguishable_from_unknown_email() {
     let (app, _, harness, settings) = setup_test_app();
 
-    // Magic-link login is gated by its own switch (off by default), and
-    // the link needs a configured `app_url` to build the login URL.
     settings
         .set("login_with_mail_link_enable", json!(true))
         .await
@@ -1824,9 +1846,6 @@ async fn login_mail_link_fails_when_smtp_send_fails() {
         .set("app_url", json!("https://panel.example.com"))
         .await
         .unwrap();
-
-    // Seed an existing user: unknown emails return `true` silently by
-    // design (anti-enumeration), so the failure path needs a real user.
     harness.users.lock().await.push(User {
         id: 60,
         email: "magic@example.com".to_string(),
@@ -1834,19 +1853,54 @@ async fn login_mail_link_fails_when_smtp_send_fails() {
     });
 
     *harness.fail_mail.lock().await = true;
-    let (st, body) = post_json(
+    // Known email, failing transport.
+    let (st_known, body_known) = post_json(
         &app,
         "/api/v1/passport/auth/loginWithMailLink",
         "203.0.113.42",
         json!({ "email": "magic@example.com", "redirect": "/dashboard" }),
     )
     .await;
-    assert_ne!(st, StatusCode::OK);
-    let msg = body["message"].as_str().unwrap_or("");
+    // Unknown email, same failing transport.
+    let (st_unknown, body_unknown) = post_json(
+        &app,
+        "/api/v1/passport/auth/loginWithMailLink",
+        "203.0.113.43",
+        json!({ "email": "ghost@example.com", "redirect": "/dashboard" }),
+    )
+    .await;
+    assert_eq!(st_known, StatusCode::OK);
+    assert_eq!(st_known, st_unknown, "known/unknown status must match");
+    assert_eq!(body_known["data"], true);
+    assert_eq!(body_known["data"], body_unknown["data"]);
+    let rendered = body_known.to_string();
     assert!(
-        msg.contains("发送失败"),
-        "expected a send-failure message, got: {msg}"
+        !rendered.contains("SMTP") && !rendered.contains("发送失败"),
+        "no SMTP internals in the answer: {rendered}"
     );
+    // Second request inside the cooldown: both shapes are
+    // refused identically (cooldown retained on send
+    // failure, exactly like the unknown-email path).
+    let (st_known2, _) = post_json(
+        &app,
+        "/api/v1/passport/auth/loginWithMailLink",
+        "203.0.113.42",
+        json!({ "email": "magic@example.com", "redirect": "/dashboard" }),
+    )
+    .await;
+    let (st_unknown2, _) = post_json(
+        &app,
+        "/api/v1/passport/auth/loginWithMailLink",
+        "203.0.113.43",
+        json!({ "email": "ghost@example.com", "redirect": "/dashboard" }),
+    )
+    .await;
+    assert_ne!(
+        st_known2,
+        StatusCode::OK,
+        "cooldown retained for known email"
+    );
+    assert_eq!(st_known2, st_unknown2, "cooldown refusal must match");
     assert!(
         !harness
             .sent_emails

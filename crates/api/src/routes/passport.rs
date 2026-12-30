@@ -240,6 +240,18 @@ pub async fn token_to_login(
         Token2LoginOutcome::Authenticated(auth_data) => {
             Ok(ApiEnvelope::success(auth_data).into_response())
         }
+        // H01: admin magic link must still pass 2FA — same shape
+        // as the password-login challenge response.
+        Token2LoginOutcome::RequiresTwoFactor { challenge_token } => {
+            Ok(ApiEnvelope::success(LoginResponse {
+                requires_two_factor: true,
+                two_factor_token: Some(challenge_token),
+                token: String::new(),
+                auth_data: String::new(),
+                is_admin: true,
+            })
+            .into_response())
+        }
     }
 }
 
@@ -272,6 +284,26 @@ pub async fn get_quick_login_url(
     Ok(ApiEnvelope::success(url))
 }
 
+/// `POST /api/v1/passport/auth/logout` — Revoke the current session
+/// server-side (M07); idempotent for an already-dead session.
+#[utoipa::path(
+    post,
+    path = "/api/v1/passport/auth/logout",
+    tag = "Passport",
+    responses(
+        (status = 200, description = "Session revoked", body = ApiEnvelope<bool>),
+        (status = 401, description = "Missing or expired authorization token")
+    )
+)]
+pub async fn logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<ApiEnvelope<bool>>> {
+    let header_auth = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
+    let ok = state.passport_service()?.logout(header_auth).await?;
+    Ok(ApiEnvelope::success(ok))
+}
+
 /// V1 Passport OpenAPI router (`/api/v1/passport/*`).
 pub fn passport_v1_openapi_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -284,6 +316,7 @@ pub fn passport_v1_openapi_router() -> OpenApiRouter<AppState> {
         .routes(routes!(login_with_mail_link))
         .routes(routes!(token_to_login))
         .routes(routes!(get_quick_login_url))
+        .routes(routes!(logout))
 }
 
 /// V2 Passport compatibility router (`/api/v2/passport/*`, mirrors `app/Http/Routes/V2/PassportRoute.php`).
@@ -310,4 +343,5 @@ pub fn passport_v2_router() -> Router<AppState> {
             "/api/v2/passport/auth/getQuickLoginUrl",
             post(get_quick_login_url),
         )
+        .route("/api/v2/passport/auth/logout", post(logout))
 }

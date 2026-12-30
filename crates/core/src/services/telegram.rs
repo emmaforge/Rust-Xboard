@@ -1,12 +1,11 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use dashmap::DashMap;
 use md5::{Digest, Md5};
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -26,9 +25,47 @@ use crate::services::random_hex_32;
 use crate::services::telegram_suite::service::TelegramSuiteService;
 use crate::settings::SettingService;
 
-static TICKET_REPLY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(📮.*?工单提醒.*?#?|工单ID: ?)(\d+)").expect("valid ticket reply regex")
-});
+/// Round-10 E10-P2-1: legacy reply routing accepts ONLY the
+/// first non-empty line as the heading (`TS-TICKET#id` whole line,
+/// `📮 …工单提醒… #id`, or `工单ID: id`). List messages and
+/// user subject/body lines later in the message can no longer
+/// impersonate a ticket heading (the old any-line anchor +
+/// whole-text capture could be crossed by a forged subject).
+pub fn parse_legacy_ticket_reply_id(reply_text: &str) -> Option<i64> {
+    let line = reply_text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if let Some(rest) = line.strip_prefix("TS-TICKET#")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return rest.parse().ok();
+    }
+    if let Some(rest) = line
+        .strip_prefix("工单ID:")
+        .or_else(|| line.strip_prefix("工单ID："))
+    {
+        // Round-11 E observation: whole-line strict -- "工单ID: 9abc"
+        // is not a heading for ticket 9.
+        let rest = rest.trim();
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return rest.parse().ok();
+        }
+        return None;
+    }
+    if line.starts_with('📮') && line.contains("工单提醒") {
+        // Exactly one '#', digits to end of line: "#42#99" and
+        // "#42abc" do not route.
+        let mut hashes = line.match_indices('#');
+        let (hash, _) = hashes.next()?;
+        if hashes.next().is_some() {
+            return None;
+        }
+        let rest = line[hash + 1..].trim();
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return rest.parse().ok();
+        }
+    }
+    None
+}
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -405,7 +442,13 @@ impl TelegramTransport for ReqwestTelegramTransport {
         secret_token: Option<&'a str>,
     ) -> BoxFuture<'a, AppResult<()>> {
         Box::pin(async move {
-            let mut payload = json!({ "url": webhook_url });
+            // R7/E-M21: explicit allowed_updates — Telegram's default
+            // set excludes chat_member, so group verification would
+            // never fire. List exactly what the webhook handles.
+            let mut payload = json!({
+                "url": webhook_url,
+                "allowed_updates": ["message", "callback_query", "chat_join_request", "chat_member"],
+            });
             if let Some(sec) = secret_token.filter(|s| !s.is_empty())
                 && let Some(map) = payload.as_object_mut()
             {
@@ -639,7 +682,7 @@ impl TelegramStore for PgTelegramStore {
             match telegram_id {
                 Some(tid) => {
                     let res = sqlx::query(
-                        "UPDATE v2_user SET telegram_id = $1, updated_at = NOW() WHERE id = $2 AND telegram_id IS NULL",
+                        "UPDATE v2_user SET telegram_id = $1, updated_at = NOW() WHERE id = $2 AND (telegram_id IS NULL OR telegram_id <= 0)",
                     )
                     .bind(tid)
                     .bind(user_id)
@@ -676,9 +719,9 @@ impl TelegramStore for PgTelegramStore {
     fn list_admin_telegram_ids(&self, include_staff: bool) -> BoxFuture<'_, AppResult<Vec<i64>>> {
         Box::pin(async move {
             let sql = if include_staff {
-                "SELECT telegram_id FROM v2_user WHERE telegram_id IS NOT NULL AND (is_admin = TRUE OR is_staff = TRUE)"
+                "SELECT telegram_id FROM v2_user WHERE telegram_id > 0 AND (is_admin = TRUE OR is_staff = TRUE)"
             } else {
-                "SELECT telegram_id FROM v2_user WHERE telegram_id IS NOT NULL AND is_admin = TRUE"
+                "SELECT telegram_id FROM v2_user WHERE telegram_id > 0 AND is_admin = TRUE"
             };
             let ids: Vec<i64> = sqlx::query_scalar(sql).fetch_all(&self.db).await?;
             Ok(ids)
@@ -899,13 +942,27 @@ impl TelegramService {
             .get_string("telegram_webhook_secret", "")
             .await?;
         let secret_token = if existing_secret.trim().len() >= 32 {
-            existing_secret.trim().to_string()
+            let existing = existing_secret.trim().to_string();
+            // R7/E-M21: Telegram requires 1-256 chars of A-Za-z0-9_-;
+            // an invalid stored secret would fail setWebhook opaquely.
+            if existing.len() > 256
+                || !existing
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err(AppError::validation(
+                    "已保存的 Telegram Webhook 密钥格式无效，请清空后重新注册",
+                ));
+            }
+            existing
         } else {
             let generated = format!("{}{}", random_hex_32(), random_hex_32());
-            let _ = self
-                .settings
+            // R7/E-M21: persist BEFORE registering and fail loudly —
+            // registering a secret the panel did not store makes every
+            // delivery 401 and the bot silently unreachable.
+            self.settings
                 .set("telegram_webhook_secret", json!(&generated))
-                .await;
+                .await?;
             generated
         };
 
@@ -1024,14 +1081,20 @@ impl TelegramService {
         let total = bytes_to_gb_string(user.transfer_enable);
         let u_gb = bytes_to_gb_string(user.u);
         let d_gb = bytes_to_gb_string(user.d);
+        // L37: Beijing time (stored UTC), not UTC-naive formatting.
         let exp = user
             .expired_at
-            .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+            .map(|t| {
+                (t + chrono::Duration::hours(8))
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
             .unwrap_or_else(|| "长期有效".to_string());
 
         let mut msg = format!(
             "📮 *工单提醒* #{}\n━━━━━━━━━━━━━━━━━━━━\n📧 邮箱: `{}`\n",
-            ticket.id, user.email
+            ticket.id,
+            escape_markdown(&user.email)
         );
         if let Some(p) = plan {
             msg.push_str(&format!(
@@ -1080,8 +1143,10 @@ impl TelegramService {
     ///   ignored (a warning is logged when one is presented) and can no longer
     ///   authenticate a request on its own.
     /// - When no secret is configured (a bot that never ran `setWebhook`), the MD5
-    ///   param is still accepted for backwards compatibility, with a once-per-process
-    ///   warning telling the operator to register a webhook secret.
+    ///   param is accepted ONLY when the operator explicitly enabled
+    ///   `telegram_webhook_md5_fallback_enabled` (M58, default OFF --
+    ///   fail closed). The fix is running `setTelegramWebhook`, which
+    ///   generates and persists a 256-bit secret automatically.
     ///
     /// R-L6 residual, verified 2026-12-07 (not removed): the MD5 fallback is
     /// genuinely unreachable once a secret IS configured — the two branches
@@ -1133,6 +1198,21 @@ impl TelegramService {
                 ));
             }
         } else {
+            // M58: md5(bot_token) in a URL query is a weak, log-leaking
+            // credential. It is no longer accepted by default.
+            let md5_fallback_enabled = self
+                .settings
+                .get_bool("telegram_webhook_md5_fallback_enabled", false)
+                .await
+                .unwrap_or(false);
+            if !md5_fallback_enabled {
+                tracing::warn!(
+                    "Telegram webhook rejected: no telegram_webhook_secret configured and                      the deprecated md5 fallback is disabled (default). Run setTelegramWebhook                      to register a secret, or explicitly enable telegram_webhook_md5_fallback_enabled."
+                );
+                return Err(AppError::Unauthorized(
+                    "telegram webhook secret is not configured".to_string(),
+                ));
+            }
             warn_no_webhook_secret_once();
             let bot_token = self
                 .resolve_bot_token(None)
@@ -1183,12 +1263,15 @@ impl TelegramService {
         // ts:self:/eng:). The legacy bot has no callbacks.
         if let Some(ref callback_query) = update.callback_query
             && let Some(suite) = self.suite_service()
-        {
-            let _ = crate::services::telegram_suite::webhook::dispatch_suite_callback(
+            && let Err(e) = crate::services::telegram_suite::webhook::dispatch_suite_callback(
                 &suite,
                 callback_query,
             )
-            .await;
+            .await
+        {
+            // R7/E-M23: update_id already claimed (no retry), but
+            // the failure must at least be visible in logs.
+            warn!(error = %e, "telegram suite callback dispatch failed");
         }
 
         if let Some(ref message) = update.message {
@@ -1218,9 +1301,21 @@ impl TelegramService {
             return;
         };
 
+        // R7/E-M22: only decide join requests for whitelisted groups
+        // (same list as group verification). Empty whitelist = decide
+        // nothing: the bot must not approve/decline strangers in a
+        // group it was merely added to. Operators enable this by
+        // filling engagement_group_whitelist.
+        let Some(suite) = self.suite_service() else {
+            return;
+        };
+        if !suite.config().await.group_whitelist().contains(&chat_id) {
+            return;
+        }
         let now = Utc::now();
         let approve = match self.store.find_user_by_telegram_id(user_id).await {
-            Ok(Some(user)) => user.is_available(now),
+            // Round-9 E残留: admin/staff exempt like group_verify.
+            Ok(Some(user)) => user.is_admin || user.is_staff || user.is_available(now),
             _ => false,
         };
 
@@ -1250,7 +1345,13 @@ impl TelegramService {
                 Ok(true) => return,
                 Ok(false) => {}
                 Err(e) => {
-                    tracing::warn!("telegram suite dispatch failed: {e}");
+                    // R7/E-M23: suite may have partially acted before
+                    // erroring; running legacy handlers on the same
+                    // message can double-process (e.g. /bind twice).
+                    // The update_id is already claimed, so there is no
+                    // retry either way — stop here and log.
+                    tracing::warn!("telegram suite dispatch failed (legacy skipped): {e}");
+                    return;
                 }
             }
         }
@@ -1466,7 +1567,7 @@ impl TelegramService {
             return;
         }
 
-        if user.telegram_id.is_some() {
+        if user.telegram_id.is_some_and(|tg| tg > 0) {
             let _ = self
                 .transport
                 .send_message(
@@ -1584,6 +1685,26 @@ impl TelegramService {
         let Some(user) = self.load_bound_user(bot_token, chat_id).await else {
             return;
         };
+        // L37: banned/expired accounts don't get a fresh subscribe link.
+        if user.banned {
+            let _ = self
+                .transport
+                .send_message(bot_token, chat_id, "账号已被停用", Some("markdown"))
+                .await;
+            return;
+        }
+        if user.expired_at.is_some_and(|t| t < chrono::Utc::now()) {
+            let _ = self
+                .transport
+                .send_message(
+                    bot_token,
+                    chat_id,
+                    "套餐已到期，请续费后再获取订阅链接",
+                    Some("markdown"),
+                )
+                .await;
+            return;
+        }
 
         let sub_url = self.build_subscribe_url(&user.token).await;
         let text = format!("🔗 您的订阅链接：\n\n{sub_url}");
@@ -1649,19 +1770,25 @@ impl TelegramService {
             return;
         }
 
-        let Some(caps) = TICKET_REPLY_RE.captures(reply_text) else {
-            return;
-        };
-        let Some(ticket_id) = caps.get(2).and_then(|m| m.as_str().parse::<i64>().ok()) else {
+        // Round-9 E9-P1-1同批: legacy reply respects the suite
+        // admin_enabled switch, and only an anchored marker line
+        // (or the legacy heading line) routes -- forged inline
+        // markers in user subject/body do not.
+        if let Some(suite) = self.suite_service()
+            && !suite.config().await.admin_enabled
+        {
             let _ = self
                 .transport
                 .send_message(
                     bot_token,
                     chat_id,
-                    "未能识别工单ID，请直接回复工单提醒消息。",
+                    "管理员功能当前未开启，工单回复未发送。",
                     Some("markdown"),
                 )
                 .await;
+            return;
+        }
+        let Some(ticket_id) = parse_legacy_ticket_reply_id(reply_text) else {
             return;
         };
 
@@ -1780,6 +1907,42 @@ impl TelegramService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_ticket_reply_first_line_only() {
+        // Genuine headings.
+        assert_eq!(
+            parse_legacy_ticket_reply_id("📮 *工单提醒* #42\n邮箱: a@b.c"),
+            Some(42)
+        );
+        assert_eq!(
+            parse_legacy_ticket_reply_id("TS-TICKET#7\n主题: x"),
+            Some(7)
+        );
+        assert_eq!(parse_legacy_ticket_reply_id("工单ID: 9\n正文"), Some(9));
+        // List message with forged subject line: no route.
+        assert_eq!(
+            parse_legacy_ticket_reply_id("📮 未关闭工单\n#3 📮 工单提醒 #99\n工单ID: 99"),
+            None
+        );
+        // Forged marker later in a genuine message does not cross.
+        assert_eq!(
+            parse_legacy_ticket_reply_id("📮 *工单提醒* #42\n主题: 工单ID: 99"),
+            Some(42)
+        );
+        assert_eq!(parse_legacy_ticket_reply_id("随便聊聊\nTS-TICKET#5"), None);
+        // Round-11 E observation: whole-line strict forms.
+        assert_eq!(parse_legacy_ticket_reply_id("工单ID: 9abc\n正文"), None);
+        assert_eq!(
+            parse_legacy_ticket_reply_id("📮 *工单提醒* #42#99\n正文"),
+            None
+        );
+        assert_eq!(
+            parse_legacy_ticket_reply_id("📮 *工单提醒* #42abc\n正文"),
+            None
+        );
+        assert_eq!(parse_legacy_ticket_reply_id(""), None);
+    }
 
     #[test]
     fn extract_subscribe_token_handles_query_and_short_path_urls() {

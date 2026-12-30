@@ -19,6 +19,7 @@ import { Label } from '@/components/ui/label';
 import { LanguageSwitcher } from '@/components/LanguageSwitcher';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { captchaRequestFields, resolveAdminCaptchaConfig } from '@/lib/captcha';
+import { isSafeImageUrl } from '@/lib/safeUrl';
 import { useAdminAuth } from '@/providers/auth';
 import { useToast } from '@/providers/toast';
 import { t, useLocale } from '@/i18n';
@@ -58,9 +59,8 @@ export function LoginPage() {
   // Site logo from the admin "站点基础" `logo` setting (same guest
   // config as the site name). Empty/absent = no logo — the login page
   // shows the name text only, with no placeholder icon.
-  const logoUrl = siteNameQuery.data?.logo?.trim()
-    ? siteNameQuery.data.logo.trim()
-    : null;
+  const logoRaw = siteNameQuery.data?.logo?.trim() ?? '';
+  const logoUrl = isSafeImageUrl(logoRaw) ? logoRaw : null;
 
   // Subscribe to locale changes so the page re-renders when the
   // language is switched from the header (the static `t()` reads the
@@ -73,6 +73,7 @@ export function LoginPage() {
   // same provider config (type + site keys) as the user login, gated
   // on its own switch. The widget renders only when enabled.
   const captchaRef = useRef<CaptchaWidgetHandle>(null);
+  const pendingSecurePathRef = useRef<string | null>(null);
   const captchaConfig = resolveAdminCaptchaConfig(siteNameQuery.data ?? null);
 
   const form = useForm<LoginFormValues>({
@@ -93,9 +94,9 @@ export function LoginPage() {
       if (siteNameQuery.isError) {
         throw new ApiRequestError(t('login.k032'), 400);
       }
-      if (!isInjectedSecurePath) {
-        setSecurePath(values.securePath);
-      }
+      // Round-8 C8-P2-10: persist the typed secure path only
+      // after a successful admin login (a typo must not overwrite
+      // the working stored path).
       // When the admin captcha is on, the challenge must be solved
       // first; the backend rejects a missing/invalid token with 400.
       let captchaFields = {};
@@ -118,12 +119,26 @@ export function LoginPage() {
       if (!auth.is_admin) {
         throw new ApiRequestError(t('login.k004'), 403);
       }
-      return { auth, email: values.email };
+      return { auth, email: values.email, securePath: values.securePath };
     },
-    onSuccess: ({ auth, email }) => {
+    onSuccess: ({ auth, email, securePath }) => {
+      if (!isInjectedSecurePath) {
+        pendingSecurePathRef.current = securePath;
+      }
+      if (auth.requires_two_factor && !auth.two_factor_token) {
+        toast.error(t('login.k005'));
+        return;
+      }
       if (auth.requires_two_factor && auth.two_factor_token) {
         setTwoFactor({ token: auth.two_factor_token, email });
         return;
+      }
+      if (!auth.auth_data) {
+        toast.error(t('login.k005'));
+        return;
+      }
+      if (!isInjectedSecurePath && pendingSecurePathRef.current) {
+        setSecurePath(pendingSecurePathRef.current);
       }
       setAdminAuth(auth, email);
       void navigate({ to: '/dashboard' });
@@ -142,24 +157,34 @@ export function LoginPage() {
   const [twoFactor, setTwoFactor] = useState<{ token: string; email: string } | null>(null);
   const [twoFactorCode, setTwoFactorCode] = useState('');
   const twoFactorMutation = useMutation({
-    mutationFn: async (code: string) =>
-      unwrapEnvelope(
+    mutationFn: async (code: string) => {
+      const auth = unwrapEnvelope(
         await apiClient.POST('/api/v1/passport/auth/loginTwoFactor', {
           body: {
             two_factor_token: twoFactor?.token ?? '',
             code,
           },
         }),
-      ),
-    onSuccess: (auth) => {
-      if (!auth.is_admin) {
+      );
+      // C7-P2-5: is_admin check inside mutationFn so failures go
+      // through onError (toast), not an unhandled rejection.
+      if (!auth.is_admin || !auth.auth_data) {
         throw new ApiRequestError(t('login.k004'), 403);
+      }
+      return auth;
+    },
+    onSuccess: (auth) => {
+      if (!isInjectedSecurePath && pendingSecurePathRef.current) {
+        setSecurePath(pendingSecurePathRef.current);
       }
       setAdminAuth(auth, twoFactor?.email ?? '');
       void navigate({ to: '/dashboard' });
     },
     onError: (err) => {
-      if (err instanceof ApiRequestError && (err.status === 400 || err.status === 429)) {
+      if (
+        err instanceof ApiRequestError &&
+        ((err as { code?: number }).code === 400004 || err.status === 429)
+      ) {
         // Challenge expired or too many guesses: back to the password step.
         setTwoFactor(null);
         setTwoFactorCode('');
@@ -224,7 +249,7 @@ export function LoginPage() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                twoFactorMutation.mutate(twoFactorCode);
+                if (!twoFactorMutation.isPending) twoFactorMutation.mutate(twoFactorCode);
               }}
               className="mt-7 space-y-4"
             >
@@ -265,7 +290,7 @@ export function LoginPage() {
             </form>
           ) : (
             <form
-              onSubmit={form.handleSubmit((vals) => loginMutation.mutate(vals))}
+              onSubmit={form.handleSubmit((vals) => { if (!loginMutation.isPending) loginMutation.mutate(vals); })}
               className="mt-7 space-y-4"
             >
               <div className="space-y-1.5">

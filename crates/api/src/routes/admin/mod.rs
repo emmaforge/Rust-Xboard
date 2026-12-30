@@ -28,7 +28,7 @@ use xboard_core::security::resolve_real_client_ip;
 use xboard_core::services::admin::dto::{NewAuditLog, SortItem};
 use xboard_core::services::admin::{resolve_audit_action, sanitize_audit_payload};
 
-use crate::response::ApiError;
+use crate::response::{ADMIN_AUDIENCE, ApiError};
 use crate::state::AppState;
 
 const MAX_AUDIT_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -148,6 +148,31 @@ pub fn txt_attachment_response(filename: &str, txt_body: String) -> Response {
     res
 }
 
+fn percent_decode_query_value(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push((hi * 16 + lo) as u8);
+            i += 3;
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Extracts Bearer credential strictly from `Authorization` header (`H2`, `M10`).
 fn extract_raw_credential(req: &Request) -> Option<String> {
     if let Some(val) = req
@@ -233,7 +258,112 @@ pub async fn admin_secure_path_and_audit_middleware(
     }
 
     if req.method() != Method::POST {
-        return next.run(req).await;
+        // M56: sensitive GETs are audit-logged too (secret reveal,
+        // config export, update check has its own explicit record).
+        // Ordinary reads stay unlogged for volume.
+        // `config/serverToken/reveal` is excluded: the service records
+        // its own `config.reveal_server_token` row, so logging it here
+        // too would double-count every reveal.
+        // Round-8 D8-P2-4: gift-card code export is sensitive
+        // (bulk bearer codes); "config/export" has no live route
+        // today and stays as a guard if one returns.
+        // Round-9 D9-P2-6: machine token / install command (embeds
+        // token) / gift-card code list join the sensitive class.
+        // Round-10 D10-P2-3: coupon/fetch (bulk plaintext codes)
+        // joins too (POST variant already has POST audit).
+        // Logged AFTER the handler so success/failure is recorded;
+        // object identifiers are captured from the query.
+        const SENSITIVE_GET_SUFFIXES: &[&str] = &[
+            "config/export",
+            "/reveal",
+            "gift-card/export-codes",
+            "gift-card/codes",
+            "server/machine/getToken",
+            "server/machine/installCommand",
+            "coupon/fetch",
+        ];
+        let sensitive_admin = if req.method() == Method::GET
+            && sub_path != "config/serverToken/reveal"
+            && SENSITIVE_GET_SUFFIXES
+                .iter()
+                .any(|suffix| sub_path.ends_with(suffix))
+            && let Some(raw) = extract_raw_credential(&req)
+            && let Ok(principal) = state.auth.verify_admin_bearer(&raw).await
+        {
+            // Round-10 D10-P2-2: batch_id is a STRING
+            // (`batch_<12 random>`); the old i64 parse never
+            // matched, so the object id was never recorded.
+            // Capture batch_id (sanitized) + numeric object ids.
+            let mut request_data = serde_json::Map::new();
+            if let Some(q) = req.uri().query() {
+                for pair in q.split('&') {
+                    let Some((key, value)) = pair.split_once('=') else {
+                        continue;
+                    };
+                    match key {
+                        "batch_id" | "status" => {
+                            // Round-11 D observation: percent-decode
+                            // first (batch_id=a%2Fb recorded as a2Fb
+                            // before), then sanitize. `status` is the
+                            // gift-code list filter.
+                            let decoded = percent_decode_query_value(value);
+                            let clean: String = decoded
+                                .chars()
+                                .filter(|c| {
+                                    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.')
+                                })
+                                .take(64)
+                                .collect();
+                            if !clean.is_empty() {
+                                request_data.insert(key.to_string(), Value::String(clean));
+                            }
+                        }
+                        "id" | "template_id" | "page" | "per_page" | "current" | "page_size"
+                        | "pageSize" => {
+                            if let Ok(n) = value.parse::<i64>() {
+                                request_data.insert(key.to_string(), Value::from(n));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some((principal.user().id, request_data))
+        } else {
+            None
+        };
+        if let Some((admin_id, request_data)) = sensitive_admin {
+            let real_ip_enabled = state.real_ip_resolve_enabled().await;
+            let client_ip = extract_client_ip(&req, &state, real_ip_enabled);
+            let response = ADMIN_AUDIENCE.scope(true, next.run(req)).await;
+            let action = if response.status().is_success() {
+                resolve_audit_action(&sub_path)
+            } else {
+                format!(
+                    "{}:failed:{}",
+                    resolve_audit_action(&sub_path),
+                    response.status().as_u16()
+                )
+            };
+            let log = NewAuditLog {
+                admin_id,
+                action,
+                method: "GET".to_string(),
+                uri: format!("/api/v2/{{secure_path}}/{sub_path}"),
+                request_data: if request_data.is_empty() {
+                    None
+                } else {
+                    Some(Value::Object(request_data))
+                },
+                ip: client_ip,
+            };
+            if let Err(err) = admin_svc.record_audit_log(log).await {
+                tracing::warn!(error = %err, "Failed to persist sensitive-GET audit log");
+            }
+            return response;
+        }
+        // M01: admin audience sees full error detail.
+        return ADMIN_AUDIENCE.scope(true, next.run(req)).await;
     }
 
     let admin_id_opt = match extract_raw_credential(&req) {
@@ -266,7 +396,7 @@ pub async fn admin_secure_path_and_audit_middleware(
     let sanitized_payload = parse_audit_payload(&content_type, &bytes);
     let rebuilt_req = Request::from_parts(parts, Body::from(bytes));
 
-    let response = next.run(rebuilt_req).await;
+    let response = ADMIN_AUDIENCE.scope(true, next.run(rebuilt_req)).await;
 
     // L-11: log EVERY POST mutation with a known admin, success or failure — a
     // failed mutation (401/403/422/500) is exactly the trail an incident review
@@ -274,7 +404,11 @@ pub async fn admin_secure_path_and_audit_middleware(
     // admin_id to record (`v2_admin_audit_log.admin_id` is NOT NULL), so it is
     // logged as a structured server-log event instead. GET reads are still not
     // logged (volume); that is a deliberate trade-off, see notes-ws1c.md.
-    if let Some(admin_id) = admin_id_opt {
+    // Successful server-token reveal records its own explicit
+    // `config.reveal_server_token` row in the service; logging the
+    // POST here too would double-count. Failed reveals still log.
+    let reveal_success = sub_path == "config/serverToken/reveal" && response.status().is_success();
+    if let Some(admin_id) = admin_id_opt.filter(|_| !reveal_success) {
         let action = if response.status().is_success() {
             resolve_audit_action(&sub_path)
         } else {
@@ -288,7 +422,8 @@ pub async fn admin_secure_path_and_audit_middleware(
             admin_id,
             action,
             method: method_str,
-            uri: full_path,
+            // M08: store the redacted shape, never the real entry path.
+            uri: format!("/api/v2/{{secure_path}}/{sub_path}"),
             request_data: sanitized_payload,
             ip: client_ip,
         };
@@ -297,7 +432,7 @@ pub async fn admin_secure_path_and_audit_middleware(
         }
     } else if !response.status().is_success() {
         tracing::warn!(
-            uri = %full_path,
+            uri = %format!("/api/v2/{{secure_path}}/{sub_path}"),
             method = %method_str,
             ip = ?client_ip,
             status = %response.status(),

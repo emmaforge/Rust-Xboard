@@ -20,36 +20,46 @@ export interface DateTimeRangeValue {
 }
 
 const WEEKDAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
-const MONTH_TITLE = new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric' });
+const MONTH_TITLE = new Intl.DateTimeFormat('en-US', {
+  month: 'long',
+  year: 'numeric',
+  timeZone: 'UTC',
+});
+
+// Round-14 C14-P2-8: the calendar is Beijing (UTC+8 fixed)
+// end to end. Cells carry YMD parts + the Beijing day-start
+// unix second; no browser-local Date ever feeds the Beijing
+// day-boundary helpers (UTC+9..+14 clicks landed a day early).
+const BJ_SEC = 8 * 3600;
+function beijingYearMonth(sec: number): { year: number; month: number } {
+  const d = new Date((sec + BJ_SEC) * 1000);
+  return { year: d.getUTCFullYear(), month: d.getUTCMonth() };
+}
+function beijingNowYearMonth(): { year: number; month: number } {
+  return beijingYearMonth(Math.floor(Date.now() / 1000));
+}
 
 interface MonthCell {
   key: string;
-  date: Date;
+  day: number;
+  dayStartSec: number;
   inMonth: boolean;
 }
 
-/** 6 x 7 calendar grid for one month; weeks start on Sunday (original). */
+/** 6 x 7 calendar grid for one Beijing month; weeks start Sunday. */
 function monthCells(year: number, month: number): MonthCell[] {
-  const first = new Date(year, month, 1);
-  const gridStart = new Date(year, month, 1 - first.getDay());
+  const firstDow = new Date(Date.UTC(year, month, 1)).getUTCDay();
   const cells: MonthCell[] = [];
   for (let i = 0; i < 42; i++) {
-    const d = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + i);
+    const d = new Date(Date.UTC(year, month, 1 - firstDow + i));
     cells.push({
-      key: `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`,
-      date: d,
-      inMonth: d.getMonth() === month,
+      key: `${d.getUTCFullYear()}-${d.getUTCMonth()}-${d.getUTCDate()}`,
+      day: d.getUTCDate(),
+      dayStartSec: Math.floor(d.getTime() / 1000) - BJ_SEC,
+      inMonth: d.getUTCMonth() === month,
     });
   }
   return cells;
-}
-
-function sameDay(a: Date, b: Date): boolean {
-  return (
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate()
-  );
 }
 
 interface FooterDraft {
@@ -128,8 +138,8 @@ export function DateTimeRangePicker({
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState({ top: 0, left: 0, width: 632 });
   const [narrow, setNarrow] = useState(false);
-  const [viewYear, setViewYear] = useState(() => new Date().getFullYear());
-  const [viewMonth, setViewMonth] = useState(() => new Date().getMonth());
+  const [viewYear, setViewYear] = useState(() => beijingNowYearMonth().year);
+  const [viewMonth, setViewMonth] = useState(() => beijingNowYearMonth().month);
   const [pendingEnd, setPendingEnd] = useState(false);
   const [draft, setDraft] = useState<FooterDraft>(() => draftFromValue(value));
 
@@ -157,9 +167,10 @@ export function DateTimeRangePicker({
 
   const openPicker = () => {
     if (disabled) return;
-    const anchor = value.start !== null ? new Date(value.start * 1000) : new Date();
-    setViewYear(anchor.getFullYear());
-    setViewMonth(anchor.getMonth());
+    const anchor =
+      value.start !== null ? beijingYearMonth(value.start) : beijingNowYearMonth();
+    setViewYear(anchor.year);
+    setViewMonth(anchor.month);
     setDraft(draftFromValue(value));
     setPendingEnd(value.start !== null && value.end === null);
     setOpen(true);
@@ -239,9 +250,9 @@ export function DateTimeRangePicker({
   }, [value, open]);
 
   const shiftView = (delta: number) => {
-    const base = new Date(viewYear, viewMonth + delta, 1);
-    setViewYear(base.getFullYear());
-    setViewMonth(base.getMonth());
+    const base = new Date(Date.UTC(viewYear, viewMonth + delta, 1));
+    setViewYear(base.getUTCFullYear());
+    setViewMonth(base.getUTCMonth());
   };
 
   const applyRange = (start: number | null, end: number | null) => {
@@ -253,7 +264,7 @@ export function DateTimeRangePicker({
   };
 
   const handleDayClick = (cell: MonthCell) => {
-    const dayStart = startOfDaySec(Math.floor(cell.date.getTime() / 1000));
+    const dayStart = cell.dayStartSec;
     if (pendingEnd && value.start !== null) {
       const startDay = startOfDaySec(value.start);
       const endTime = value.end !== null ? timeOfDaySec(value.end) : timeOfDaySec(value.start);
@@ -281,9 +292,9 @@ export function DateTimeRangePicker({
     const next = applyPresetRange(value.start, preset);
     onChange(next);
     setPendingEnd(false);
-    const anchor = new Date(next.start * 1000);
-    setViewYear(anchor.getFullYear());
-    setViewMonth(anchor.getMonth());
+    const anchor = beijingYearMonth(next.start);
+    setViewYear(anchor.year);
+    setViewMonth(anchor.month);
   };
 
   /** Footer date/time edits commit as soon as they parse to a full moment. */
@@ -308,13 +319,14 @@ export function DateTimeRangePicker({
     onChange({ start: nextStart, end: nextEnd });
   };
 
-  const startDate = value.start !== null ? new Date(value.start * 1000) : null;
-  const endDate = value.end !== null ? new Date(value.end * 1000) : null;
+  const startDaySec = value.start !== null ? startOfDaySec(value.start) : null;
+  const endDaySec = value.end !== null ? startOfDaySec(value.end) : null;
+  const nextMonth = new Date(Date.UTC(viewYear, viewMonth + 1, 1));
   const months = narrow
     ? [{ year: viewYear, month: viewMonth }]
     : [
         { year: viewYear, month: viewMonth },
-        { year: new Date(viewYear, viewMonth + 1, 1).getFullYear(), month: new Date(viewYear, viewMonth + 1, 1).getMonth() },
+        { year: nextMonth.getUTCFullYear(), month: nextMonth.getUTCMonth() },
       ];
 
   const popup = open
@@ -353,7 +365,7 @@ export function DateTimeRangePicker({
                     {idx === 0 ? (
                       <button
                         type="button"
-                        aria-label="Previous month"
+                        aria-label={t('common.previousMonth')}
                         onClick={() => shiftView(-1)}
                         className="rounded-md p-1 text-secondary hover:bg-subtle hover:text-foreground"
                       >
@@ -363,12 +375,12 @@ export function DateTimeRangePicker({
                       <span className="w-6" />
                     )}
                     <span className="text-sm font-semibold">
-                      {MONTH_TITLE.format(new Date(m.year, m.month, 1))}
+                      {MONTH_TITLE.format(new Date(Date.UTC(m.year, m.month, 1)))}
                     </span>
                     {idx === months.length - 1 ? (
                       <button
                         type="button"
-                        aria-label="Next month"
+                        aria-label={t('common.nextMonth')}
                         onClick={() => shiftView(1)}
                         className="rounded-md p-1 text-secondary hover:bg-subtle hover:text-foreground"
                       >
@@ -387,14 +399,13 @@ export function DateTimeRangePicker({
                   </div>
                   <div className="grid grid-cols-7 text-center text-sm">
                     {monthCells(m.year, m.month).map((cell) => {
-                      const isStart = startDate !== null && sameDay(cell.date, startDate);
-                      const isEnd = endDate !== null && sameDay(cell.date, endDate);
-                      const cellDay = startOfDaySec(Math.floor(cell.date.getTime() / 1000));
+                      const isStart = startDaySec !== null && cell.dayStartSec === startDaySec;
+                      const isEnd = endDaySec !== null && cell.dayStartSec === endDaySec;
                       const inRange =
-                        startDate !== null &&
-                        endDate !== null &&
-                        cellDay > startOfDaySec(value.start ?? 0) &&
-                        cellDay < startOfDaySec(value.end ?? 0) &&
+                        startDaySec !== null &&
+                        endDaySec !== null &&
+                        cell.dayStartSec > startDaySec &&
+                        cell.dayStartSec < endDaySec &&
                         !isStart &&
                         !isEnd;
                       return (
@@ -412,7 +423,7 @@ export function DateTimeRangePicker({
                                 : 'hover:bg-subtle',
                           )}
                         >
-                          {cell.date.getDate()}
+                          {cell.day}
                         </button>
                       );
                     })}
@@ -421,6 +432,7 @@ export function DateTimeRangePicker({
               ))}
             </div>
 
+            {/* C15-P2-8 round15_picker_enter_guard: footer Enter must not submit enclosing form */}
             <div className="mt-4 flex flex-wrap items-end gap-2 border-t border-border pt-3">
               <div className="min-w-0 flex-1">
                 <div className="mb-1 text-xs font-medium text-secondary">{t('marketing.k144')}</div>
@@ -430,6 +442,7 @@ export function DateTimeRangePicker({
                     value={draft.startDate}
                     onChange={(e) => commitFooter({ ...draft, startDate: e.target.value })}
                     onBlur={() => setDraft(draftFromValue(value))}
+                    onKeyDown={(e) => { if (e.key === "Enter") e.preventDefault(); }}
                     className="h-9 min-w-0 flex-1 rounded-md border border-border bg-surface px-2 text-xs text-foreground outline-none focus:border-brand"
                   />
                   <input
@@ -438,6 +451,7 @@ export function DateTimeRangePicker({
                     value={draft.startTime}
                     onChange={(e) => commitFooter({ ...draft, startTime: e.target.value })}
                     onBlur={() => setDraft(draftFromValue(value))}
+                    onKeyDown={(e) => { if (e.key === "Enter") e.preventDefault(); }}
                     className="h-9 w-[104px] shrink-0 rounded-md border border-border bg-surface px-2 text-xs text-foreground outline-none focus:border-brand"
                   />
                 </div>
@@ -451,6 +465,7 @@ export function DateTimeRangePicker({
                     value={draft.endDate}
                     onChange={(e) => commitFooter({ ...draft, endDate: e.target.value })}
                     onBlur={() => setDraft(draftFromValue(value))}
+                    onKeyDown={(e) => { if (e.key === "Enter") e.preventDefault(); }}
                     className="h-9 min-w-0 flex-1 rounded-md border border-border bg-surface px-2 text-xs text-foreground outline-none focus:border-brand"
                   />
                   <input
@@ -459,6 +474,7 @@ export function DateTimeRangePicker({
                     value={draft.endTime}
                     onChange={(e) => commitFooter({ ...draft, endTime: e.target.value })}
                     onBlur={() => setDraft(draftFromValue(value))}
+                    onKeyDown={(e) => { if (e.key === "Enter") e.preventDefault(); }}
                     className="h-9 w-[104px] shrink-0 rounded-md border border-border bg-surface px-2 text-xs text-foreground outline-none focus:border-brand"
                   />
                 </div>

@@ -30,62 +30,21 @@
 //! enforced again while copying, in case the headers lie), and a 1000-entry
 //! cap.
 //!
-//! # Irreducible risk (do not "fix" this away)
+//! # custom_html removed (2026-12-28, owner decision)
 //!
-//! Theme CSS is served on the panel's own origin and the stored theme config
-//! may contain `custom_html` (raw HTML/JS, inherited from the original
-//! Xboard manifest by design). A malicious theme is therefore stored XSS by
-//! construction: it runs with session access. Mitigation is admin-only
-//! upload + a SHA-256 integrity manifest verified on switch + the admin
-//! audit log (the middleware logs every POST mutation) — a **user trust
-//! decision**, not something code can fully solve. Phase 1 ships no theme
-//! JavaScript at all (`.js`/`.mjs`/`.html`/`.wasm` are rejected from
-//! packages and never served from theme directories) so a theme cannot
-//! silently add a new script entry point; `custom_html` is the only script
-//! channel and it comes from the stored, admin-set config, never from theme
-//! files.
-//!
-//! ## R-L16 — `custom_html` escalation, spelled out (open decision: keep-or-remove)
-//!
-//! `custom_html` is an **intentional admin-trust script channel**, not a
-//! bug, but the blast radius must be stated plainly before anyone decides
-//! to keep it:
-//!
-//! * Admin and user SPAs share one origin (same host:7001, admin under
-//!   `/{secure_path}`), and auth tokens live in `localStorage`
-//!   (`xboard_admin_auth`, `xboard_user_auth`), which is origin-scoped,
-//!   not path-scoped. A `custom_html` script running on the user portal can
-//!   therefore read the **admin token** out of `localStorage` and exfiltrate
-//!   it — theme → admin-token theft → full admin access.
-//! * The global CSP (`crates/api/src/lib.rs`) allows
-//!   `script-src 'self' 'unsafe-inline'`, so it is **no backstop** for this
-//!   channel — consistently with `custom_html` being intentional, but the
-//!   CSP must not be read as a mitigation.
-//! * The JSON injection itself is defended (`json_literal_for_script`
-//!   escapes `< > &` and U+2028/2029; `escape_html_attr`; `background_url`
-//!   restricted to `http:`/`https:`) — the risk is the *intended* script
-//!   execution, not an injection bug.
-//!
-//! Consequence: installing a theme, or pasting `custom_html` from an
-//! untrusted source, must be treated with the same care as handing out an
-//! admin password. Whether `custom_html` stays at all is an open decision
-//! for the parent (WS3 custom_html keep-or-remove); this code does not
-//! remove it unilaterally.
-//!
-//! Audit pass 1 H1 (2026-12-09) closed the *manifest-default* half of this:
-//! `theme_config_defaults` never emits `custom_html`, and
-//! `resolve_theme_config` ignores a stored value equal to the manifest
-//! default — so a theme can no longer smuggle a script in without an admin
-//! typing it in the settings UI. The admin-typed channel itself is kept
-//! (task decision), as is the CSP `unsafe-inline` residual (nonce/out-of-band
-//! refactor deferred).
+//! The legacy `custom_html` raw HTML/JS channel is deleted: manifest fields
+//! named `custom_html` are stripped on parse, stored values are ignored and
+//! lazily cleaned, and nothing is injected into the user portal. Theme CSS
+//! still runs on the panel origin (admin-only upload + integrity manifest +
+//! audit log remain the mitigations); theme SVG is served with a sandbox CSP
+//! (see `crates/api/src/spa.rs`) so it cannot script the origin.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -150,6 +109,12 @@ pub struct ThemeConfigField {
     pub select_options: Map<String, Value>,
     #[serde(default)]
     pub default_value: Value,
+    /// Round-30 E30-P2-1 (`round30_theme_bg_default`):
+    /// pre-sanitize manifest default, kept in-memory only
+    /// so resolve can drop a previously SEEDED external
+    /// background_url default from stored config.
+    #[serde(skip)]
+    pub raw_default_value: Value,
 }
 
 fn default_theme_field_type() -> String {
@@ -196,6 +161,7 @@ pub fn builtin_xboard_manifest() -> ThemeManifest {
                 }))
                 .unwrap_or_default(),
                 default_value: json!("default"),
+                raw_default_value: Value::Null,
             },
             ThemeConfigField {
                 field_name: "background_url".to_string(),
@@ -204,14 +170,7 @@ pub fn builtin_xboard_manifest() -> ThemeManifest {
                 placeholder: "请输入背景图片URL".to_string(),
                 select_options: Map::new(),
                 default_value: json!(""),
-            },
-            ThemeConfigField {
-                field_name: "custom_html".to_string(),
-                field_type: "textarea".to_string(),
-                label: "自定义页脚HTML".to_string(),
-                placeholder: "可以实现客服JS代码的加入等".to_string(),
-                select_options: Map::new(),
-                default_value: json!(""),
+                raw_default_value: Value::Null,
             },
         ],
     }
@@ -237,6 +196,35 @@ pub fn is_system_theme(name: &str) -> bool {
     SYSTEM_THEMES
         .iter()
         .any(|s| s.eq_ignore_ascii_case(name.trim()))
+}
+
+/// Round-14 C14/E14 theme mutex (`THEME_MUTATION_LOCK_ROUND14`):
+/// ONE async mutex serializes every theme mutation surface --
+/// upload (install + config seed), switch, delete, config save,
+/// and the generic save_config frontend_theme switch. Before,
+/// only install had a lock, so delete x switch / delete x
+/// re-upload / save x delete could interleave into active
+/// pointing at a deleted theme or orphan config, both sides
+/// reporting success.
+static THEME_MUTATION_LOCK_ROUND14: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(crate) async fn theme_mutation_guard_round14() -> tokio::sync::MutexGuard<'static, ()> {
+    THEME_MUTATION_LOCK_ROUND14.lock().await
+}
+
+/// Round-13 E13-P2-2: a DIFFERENT directory whose name differs
+/// only by case. Theme identity is the exact directory name,
+/// but the config key folds case, so Ocean/ocean would share
+/// one config and delete/reset logic could hit the wrong one.
+fn theme_case_variant_exists(themes_root: &Path, name: &str) -> bool {
+    let Ok(entries) = fs::read_dir(themes_root) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_type().is_ok_and(|ft| ft.is_dir())
+            && e.file_name().to_string_lossy().eq_ignore_ascii_case(name)
+            && e.file_name().to_string_lossy() != name
+    })
 }
 
 pub fn is_builtin_theme(name: &str) -> bool {
@@ -392,111 +380,190 @@ pub fn compare_theme_versions(a: &str, b: &str) -> Ordering {
     sa.len().cmp(&sb.len())
 }
 
-/// Defaults declared by the manifest, as a JSON object.
-///
-/// Audit pass 1 H1: the `custom_html` field is EXCLUDED here. A theme
-/// manifest's `custom_html` default used to flow straight into the
-/// effective config (and from there, verbatim, into the user portal),
-/// so installing + activating a malicious theme was admin takeover with
-/// zero admin input. Only a value the admin typed in the settings UI
-/// (see `filter_theme_config` / `resolve_theme_config`) may ever take
-/// effect as `custom_html`.
+/// R7/C2-L1: `custom_html` and its case/camel variants
+/// (`Custom_HTML`, `customHtml`, `custom-html`) are all the removed
+/// raw-HTML channel — none may be declared, stored, or published.
+pub fn is_custom_html_field(name: &str) -> bool {
+    let normalized: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    normalized == "customhtml"
+}
+
+fn remove_custom_html_variants(obj: &mut Map<String, Value>) {
+    obj.retain(|k, _| !is_custom_html_field(k));
+}
+
+/// Defaults declared by the manifest, as a JSON object. `custom_html` is
+/// removed (owner decision 2026-12-28): it is never emitted, whatever a
+/// manifest declares.
+/// Round-9 E9-P2-2/3: canonical field name + default re-validated
+/// against the field schema. Non-string defaults, overlong strings
+/// and select defaults outside the options fall back (first option
+/// / empty string) instead of being published verbatim.
+pub fn normalized_field_name(field: &ThemeConfigField) -> &str {
+    field.field_name.trim()
+}
+
+/// Round-30 E30-P2-1 (`round30_theme_bg_default`): a
+/// manifest-default background_url may only be a
+/// same-origin relative path. An author-preset external
+/// URL made every visitor fetch the author's server
+/// (the CSS-strip threat model, via config defaults);
+/// admin-typed values are unaffected.
+fn is_external_background_default(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.starts_with("//") || s.starts_with("\\\\") {
+        return true;
+    }
+    // Any scheme (http:, https:, data:, javascript:, ...)
+    let mut chars = s.chars();
+    if let Some(first) = chars.next()
+        && first.is_ascii_alphabetic()
+    {
+        for c in chars {
+            if c == ':' {
+                return true;
+            }
+            if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+                break;
+            }
+        }
+    }
+    false
+}
+
+pub fn sanitized_default(field: &ThemeConfigField) -> Value {
+    if normalized_field_name(field).eq_ignore_ascii_case("background_url")
+        && field
+            .default_value
+            .as_str()
+            .is_some_and(is_external_background_default)
+    {
+        return json!("");
+    }
+    match field.field_type.as_str() {
+        "select" => match field.default_value.as_str() {
+            Some(s) if field.select_options.contains_key(s) => json!(s),
+            _ => field
+                .select_options
+                .keys()
+                .next()
+                .map(|k| json!(k))
+                .unwrap_or_else(|| json!("")),
+        },
+        "textarea" => match field.default_value.as_str() {
+            Some(s) if s.chars().count() <= 65_536 => json!(s),
+            _ => json!(""),
+        },
+        _ => match field.default_value.as_str() {
+            Some(s) if s.chars().count() <= 2048 => json!(s),
+            _ => json!(""),
+        },
+    }
+}
+
+pub fn normalize_manifest(manifest: &mut ThemeManifest) {
+    for field in &mut manifest.configs {
+        field.field_name = field.field_name.trim().to_string();
+        field.raw_default_value = field.default_value.clone();
+        field.default_value = sanitized_default(field);
+    }
+    strip_custom_html_field(manifest);
+}
+
 pub fn theme_config_defaults(manifest: &ThemeManifest) -> Value {
     let mut map = Map::new();
+    let mut seen = std::collections::HashSet::new();
     for field in &manifest.configs {
-        if field.field_name == "custom_html" {
+        let name = normalized_field_name(field);
+        if name.is_empty() || is_custom_html_field(name) {
             continue;
         }
-        map.insert(field.field_name.clone(), field.default_value.clone());
+        if !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        map.insert(name.to_string(), sanitized_default(field));
     }
     Value::Object(map)
 }
 
 /// Resolves the effective config: manifest defaults, overlaid with stored
-/// values for declared fields only (stored leftovers from before schema
-/// filtering are dropped).
-///
-/// H1 (continued): a stored `custom_html` is honoured ONLY when it differs
-/// from the manifest's declared default. Stored configs seeded before this
-/// fix already contain the manifest default (the old `resolve` wrote it
-/// there on upload/save without any admin input), so a plain stored-value
-/// overlay would keep serving the malicious default. An admin who really
-/// types the exact default string verbatim sees it dropped — retype it
-/// with any difference (e.g. a comment) and it applies.
+/// values for declared fields only. Stored `custom_html` is always dropped.
 pub fn resolve_theme_config(manifest: &ThemeManifest, stored: &Value) -> Value {
     let mut out = theme_config_defaults(manifest);
     let Some(obj) = out.as_object_mut() else {
         return out;
     };
     if let Some(stored_obj) = stored.as_object() {
-        let declared: std::collections::HashSet<&str> = manifest
-            .configs
-            .iter()
-            .map(|f| f.field_name.as_str())
-            .collect();
-        let manifest_default_custom_html = manifest
-            .configs
-            .iter()
-            .find(|f| f.field_name == "custom_html")
-            .map(|f| f.default_value.clone());
-        for (k, v) in stored_obj {
-            if !declared.contains(k.as_str()) {
+        // Round-8 E8-P2-10: stored values are re-validated against
+        // the field schema (type/length/select membership); dirty
+        // stored values fall back to the manifest default instead
+        // of being published verbatim.
+        for field in &manifest.configs {
+            if is_custom_html_field(&field.field_name) {
                 continue;
             }
-            if k == "custom_html"
-                && let Some(default) = &manifest_default_custom_html
-                && v == default
+            let Some(v) = stored_obj.get(normalized_field_name(field)) else {
+                continue;
+            };
+            // Round-30 E30-P2-1 (`round30_theme_bg_default`):
+            // stored value identical to the manifest's raw
+            // external default was seeded, not admin-typed
+            // (or is indistinguishable -- chosen side:
+            // drop it, admin can re-save explicitly).
+            if normalized_field_name(field).eq_ignore_ascii_case("background_url")
+                && v == &field.raw_default_value
+                && v.as_str().is_some_and(is_external_background_default)
             {
-                // Stored value is just the manifest default (seeded before
-                // the H1 fix, or never typed by an admin): never effective.
                 continue;
             }
-            obj.insert(k.clone(), v.clone());
+            let valid = match field.field_type.as_str() {
+                "select" => v
+                    .as_str()
+                    .is_some_and(|s| field.select_options.contains_key(s)),
+                "textarea" => v.as_str().is_some_and(|s| s.chars().count() <= 65_536),
+                _ => v.as_str().is_some_and(|s| s.chars().count() <= 2048),
+            };
+            if valid {
+                obj.insert(normalized_field_name(field).to_string(), v.clone());
+            }
         }
     }
+    remove_custom_html_variants(obj);
     Value::Object(obj.clone())
 }
 
-/// R2-L2: one-time cleanup of a pre-fix stored `custom_html` that
-/// equals the manifest default. Returns the stored config with that
-/// key removed, or `None` when nothing needs cleaning.
-///
-/// Why this lives in code, not in a SQL migration: the manifest
-/// default lives on disk (`THEMES_DIR`), not in the database, so no
-/// SQL statement can express "equals the manifest default" — only
-/// code that loads the manifest knows the value to compare against.
-/// `resolve_theme_config` already masks such values at read time, but
-/// the row stays dirty in the DB, and a future theme update that
-/// changes the default would unmask it. `get_theme_config` persists
-/// the cleaned value the first time it sees it; `upload_theme`
-/// already writes back the resolved config on install/upgrade, so
-/// this covers themes that are never re-uploaded. A value the admin
-/// typed that merely differs from the default is never touched.
-/// R3-L2: write-back guard for the `get_theme_config` self-heal.
-/// Persist the cleaned config only when the stored row is still the
-/// dirty value this read saw — an admin save that landed in between
-/// (different value, or the row deleted) must not be overwritten by
-/// the stale cleaned copy. A re-read failure is treated as "changed"
-/// (caller uses `unwrap_or(false)`), so the write is skipped and the
-/// next read retries.
+/// One-time cleanup of any stored `custom_html` (removed feature): returns
+/// the stored config with the key removed, or `None` when absent. Persisted
+/// lazily by `get_theme_config` (write-back guarded by
+/// `theme_cleanup_still_applies` so a concurrent admin save is not clobbered).
 fn theme_cleanup_still_applies(current: Option<&Value>, read_stored: &Value) -> bool {
     current == Some(read_stored)
 }
 
-pub fn strip_default_custom_html(manifest: &ThemeManifest, stored: &Value) -> Option<Value> {
-    let default = manifest
-        .configs
-        .iter()
-        .find(|f| f.field_name == "custom_html")
-        .map(|f| f.default_value.clone())?;
+pub fn strip_stored_custom_html(stored: &Value) -> Option<Value> {
     let obj = stored.as_object()?;
-    if obj.get("custom_html") == Some(&default) {
+    if obj.keys().any(|k| is_custom_html_field(k)) {
         let mut cleaned = obj.clone();
-        cleaned.remove("custom_html");
+        remove_custom_html_variants(&mut cleaned);
         Some(Value::Object(cleaned))
     } else {
         None
     }
+}
+
+/// Strips the removed `custom_html` field from a parsed manifest so it never
+/// reaches the admin UI or the effective config.
+pub fn strip_custom_html_field(manifest: &mut ThemeManifest) {
+    manifest
+        .configs
+        .retain(|f| !is_custom_html_field(&f.field_name));
 }
 
 /// Schema filtering for `saveThemeConfig` (port of the original
@@ -518,16 +585,19 @@ pub fn filter_theme_config(
         return Ok(merged);
     };
     for field in &manifest.configs {
-        let Some(value) = submitted_obj.get(&field.field_name) else {
+        if is_custom_html_field(&field.field_name) {
+            continue;
+        }
+        let Some(value) = submitted_obj.get(normalized_field_name(field)) else {
             continue;
         };
         let accepted: Option<Value> = match field.field_type.as_str() {
+            // R3 C-M7: a select with NO declared options accepts
+            // nothing — arbitrary strings (e.g. theme_color=
+            // "constructor") used to be stored verbatim and later
+            // crashed the frontend palette lookup.
             "select" => match value.as_str() {
-                Some(s)
-                    if field.select_options.is_empty() || field.select_options.contains_key(s) =>
-                {
-                    Some(json!(s))
-                }
+                Some(s) if field.select_options.contains_key(s) => Some(json!(s)),
                 _ => None,
             },
             "input" => value.as_str().and_then(|s| {
@@ -544,22 +614,21 @@ pub fn filter_theme_config(
                     None
                 }
             }),
-            _ => value.as_str().map(|s| json!(s)),
+            // Unknown field_type: same length cap as input, never
+            // unbounded verbatim storage.
+            _ => value.as_str().and_then(|s| {
+                if s.chars().count() <= 2048 {
+                    Some(json!(s))
+                } else {
+                    None
+                }
+            }),
         };
         if let Some(v) = accepted {
-            // R-L4: a submitted `custom_html` equal to the manifest
-            // default is never stored — `resolve_theme_config` already
-            // masks it at read time, but storing it would keep the
-            // malicious default in the DB, where a future theme update
-            // that changes the default would unmask it. (An admin who
-            // really wants that exact string can retype it with any
-            // difference, as at read time.)
-            if field.field_name == "custom_html" && v == field.default_value {
-                continue;
-            }
-            out.insert(field.field_name.clone(), v);
+            out.insert(normalized_field_name(field).to_string(), v);
         }
     }
+    remove_custom_html_variants(out);
     Ok(Value::Object(out.clone()))
 }
 
@@ -630,6 +699,19 @@ fn hash_theme_dir(dir: &Path) -> AppResult<BTreeMap<String, String>> {
     Ok(out)
 }
 
+/// Writes the integrity manifest for a theme directory (install
+/// path; also used by tests building fixture themes).
+pub fn write_theme_integrity(dir: &Path) -> AppResult<()> {
+    let integrity = IntegrityManifest {
+        version: 1,
+        files: hash_theme_dir(dir)?,
+    };
+    let raw = serde_json::to_vec(&integrity)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("生成完整性清单失败: {e}")))?;
+    fs::write(dir.join(INTEGRITY_FILE), raw)
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("写入完整性清单失败: {e}")))
+}
+
 /// Verifies a theme directory against its recorded integrity manifest.
 /// Returns `false` (not an error) on any mismatch, missing file, extra file,
 /// or unreadable manifest — the caller decides how to react.
@@ -654,13 +736,228 @@ pub fn verify_theme_integrity(themes_root: &Path, name: &str) -> bool {
     actual == recorded.files
 }
 
+/// R3 P1-3 (C-M2): request-path integrity cache. Serving used to
+/// hash the whole theme directory twice per HTML request
+/// (`resolve_active_theme_for_serving` then `get_theme_config`),
+/// synchronously on an async worker — an unauthenticated visitor
+/// could amplify one homepage hit into ~128 MiB of reads+SHA-256
+/// for a max-size theme. The cache key is a metadata fingerprint
+/// (relative path + length + mtime-nanos of every entry, symlinks
+/// included): stat-ing is orders of magnitude cheaper than
+/// hashing contents, and any ordinary edit/re-upload changes the
+/// fingerprint and forces a full re-verify. This is tamper
+/// *evidence*, not a boundary against a filesystem writer (who
+/// could rewrite `.integrity.json` itself), so a same-length edit
+/// that also forges mtime-nanos is out of scope.
+type IntegrityCache = Mutex<HashMap<(PathBuf, String), (String, bool, std::time::Instant)>>;
+static INTEGRITY_CACHE: LazyLock<IntegrityCache> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn theme_dir_fingerprint(dir: &Path) -> Option<String> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        for entry in fs::read_dir(&current).ok()? {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let file_type = entry.file_type().ok()?;
+            let rel = path
+                .strip_prefix(dir)
+                .ok()?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if file_type.is_dir() {
+                entries.push(format!("d:{rel}"));
+                stack.push(path);
+            } else {
+                // symlink_metadata: never follow links for the fingerprint.
+                let meta = fs::symlink_metadata(&path).ok()?;
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let kind = if file_type.is_symlink() { "l" } else { "f" };
+                entries.push(format!("{kind}:{rel}:{}:{mtime}", meta.len()));
+            }
+        }
+    }
+    entries.sort();
+    Some(sha256_hex(entries.join("\n").as_bytes()))
+}
+
+/// Cached form of [`verify_theme_integrity`] for request paths.
+/// Falls back to the full check whenever the fingerprint cannot be
+/// taken or has changed.
+pub fn verify_theme_integrity_cached(themes_root: &Path, name: &str) -> bool {
+    verify_theme_integrity_cached_inner(themes_root, name, false)
+}
+
+/// Round-8 E8-P2-6: serve-path variant with a 5s TTL fast path --
+/// the fingerprint walk (stat every file, sync FS on an async
+/// worker) ran on every asset request. Only static asset serving
+/// uses this; switch/config/list paths keep the strict check, so
+/// tamper evidence there is immediate. Serve window is 5s.
+pub fn verify_theme_integrity_cached_fast(themes_root: &Path, name: &str) -> bool {
+    verify_theme_integrity_cached_inner(themes_root, name, true)
+}
+
+fn verify_theme_integrity_cached_inner(themes_root: &Path, name: &str, fast: bool) -> bool {
+    if validate_theme_name(name).is_err() {
+        return false;
+    }
+    let key = (themes_root.to_path_buf(), name.to_string());
+    if fast
+        && let Ok(cache) = INTEGRITY_CACHE.lock()
+        && let Some((_, ok, checked_at)) = cache.get(&key)
+        && checked_at.elapsed() < std::time::Duration::from_secs(5)
+    {
+        return *ok;
+    }
+    let dir = themes_root.join(name);
+    let Some(fingerprint) = theme_dir_fingerprint(&dir) else {
+        return verify_theme_integrity(themes_root, name);
+    };
+    if let Ok(cache) = INTEGRITY_CACHE.lock()
+        && let Some((cached_fp, ok, _)) = cache.get(&key)
+        && *cached_fp == fingerprint
+    {
+        let ok = *ok;
+        drop(cache);
+        if let Ok(mut cache) = INTEGRITY_CACHE.lock()
+            && let Some(entry) = cache.get_mut(&key)
+        {
+            entry.2 = std::time::Instant::now();
+        }
+        return ok;
+    }
+    let ok = verify_theme_integrity(themes_root, name);
+    if let Ok(mut cache) = INTEGRITY_CACHE.lock() {
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key, (fingerprint, ok, std::time::Instant::now()));
+    }
+    ok
+}
+
+/// Round-10 E10-P2-6: manifest configs validation shared by
+/// install and disk read (a hand-placed/tampered config.json gets
+/// the same bounds as an uploaded package). Reserved JS prototype
+/// names are rejected as field names.
+pub fn validate_manifest_configs(manifest: &mut ThemeManifest) -> AppResult<()> {
+    // Round-13 E13-P2-3: manifest.name gets the theme-name
+    // whitelist (1-64) at install AND disk read. Unbounded, a
+    // hand-placed ~1MiB name mismatching its directory was
+    // echoed into a warn on every admin list.
+    validate_theme_name(&manifest.name)?;
+    strip_custom_html_field(manifest);
+    // Round-11 E11-P2-3: manifest display strings get the same
+    // length bounds at install and disk read (a hand-placed
+    // config.json could otherwise ship megabyte labels into
+    // every admin list response).
+    if manifest.description.chars().count() > 1024 {
+        return Err(AppError::validation("主题 description 超过 1024 字符上限"));
+    }
+    if manifest.version.chars().count() > 64 {
+        return Err(AppError::validation("主题 version 超过 64 字符上限"));
+    }
+    // E7-P2-22: configs count/type/name bounds at install.
+    if manifest.configs.len() > 200 {
+        return Err(AppError::validation("主题 configs 配置项超过 200 个上限"));
+    }
+    {
+        let mut seen_fields = std::collections::HashSet::new();
+        for field in &mut manifest.configs {
+            // Round-8 E8-P2-10: trim-normalize field names and cap
+            // default/option sizes (per-field and total).
+            field.field_name = field.field_name.trim().to_string();
+            // Round-12 E12-P2-2: field_name bounds FIRST. It was
+            // checked last while earlier errors echoed it verbatim,
+            // so a ~1MiB field_name + overlong label produced a
+            // ~1MiB error into the API response and every list
+            // warn log. Echoes below are now bounded by the 64 cap.
+            {
+                let name = field.field_name.as_str();
+                if name.is_empty()
+                    || matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "__proto__" | "constructor" | "prototype"
+                    )
+                    || name.len() > 64
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    let shown: String = name.chars().take(64).collect();
+                    return Err(AppError::validation(format!(
+                        "主题 configs 字段名无效: {shown}"
+                    )));
+                }
+            }
+            if field.label.chars().count() > 256 || field.placeholder.chars().count() > 256 {
+                return Err(AppError::validation(format!(
+                    "主题 configs 字段 {} label/placeholder 超过 256 字符上限",
+                    field.field_name
+                )));
+            }
+            if field.select_options.len() > 100 {
+                return Err(AppError::validation(format!(
+                    "主题 configs 字段 {} 选项超过 100 个上限",
+                    field.field_name
+                )));
+            }
+            for (k, v) in &field.select_options {
+                if k.chars().count() > 128 || v.as_str().is_none_or(|s| s.chars().count() > 256) {
+                    return Err(AppError::validation(format!(
+                        "主题 configs 字段 {} 选项无效",
+                        field.field_name
+                    )));
+                }
+            }
+            let default_cap = if field.field_type == "textarea" {
+                65_536
+            } else {
+                2048
+            };
+            if field
+                .default_value
+                .as_str()
+                .is_some_and(|s| s.chars().count() > default_cap)
+            {
+                return Err(AppError::validation(format!(
+                    "主题 configs 字段 {} 默认值过长",
+                    field.field_name
+                )));
+            }
+            let name = field.field_name.trim();
+            if !seen_fields.insert(name.to_ascii_lowercase()) {
+                return Err(AppError::validation(format!(
+                    "主题 configs 字段重复: {name}"
+                )));
+            }
+            if !matches!(field.field_type.as_str(), "select" | "input" | "textarea") {
+                let shown: String = field.field_type.chars().take(64).collect();
+                return Err(AppError::validation(format!(
+                    "主题 configs 字段 {name} 类型不受支持: {shown}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reads and parses a theme's `config.json` from disk.
 fn read_disk_manifest(themes_root: &Path, name: &str) -> AppResult<ThemeManifest> {
     let path = themes_root.join(name).join("config.json");
-    let raw = fs::read(&path)
+    let file = fs::File::open(&path)
         .map_err(|_| AppError::NotFound(format!("主题 {name} 不存在或缺少 config.json")))?;
-    serde_json::from_slice::<ThemeManifest>(&raw)
-        .map_err(|e| AppError::validation(format!("主题 {name} 的 config.json 无效: {e}")))
+    let raw = read_manifest_capped(file, MAX_THEME_MANIFEST_BYTES)?;
+    let mut manifest: ThemeManifest = serde_json::from_slice(&raw)
+        .map_err(|e| AppError::validation(format!("主题 {name} 的 config.json 无效: {e}")))?;
+    validate_manifest_configs(&mut manifest)?;
+    normalize_manifest(&mut manifest);
+    Ok(manifest)
 }
 
 /// Resolves the manifest for a theme name: the built-in manifest for
@@ -688,7 +985,7 @@ fn resolve_manifest_for_requested(themes_root: &Path, name: &str) -> AppResult<T
                 "主题清单名称与目录名不一致（可能已被篡改），请重新上传该主题",
             ));
         }
-        if !verify_theme_integrity(themes_root, name) {
+        if !verify_theme_integrity_cached(themes_root, name) {
             return Err(AppError::validation(
                 "主题文件完整性校验失败（可能已被篡改），请重新上传该主题",
             ));
@@ -698,9 +995,10 @@ fn resolve_manifest_for_requested(themes_root: &Path, name: &str) -> AppResult<T
 }
 
 /// Scans the theme root and returns one info entry per installed theme plus
-/// the built-in entry first. Unparsable directories are skipped (a broken
-/// theme must not break the list). `config` is filled with manifest defaults
-/// here; the service layer overlays stored values.
+/// the built-in entry first. A broken manifest stays as a problem entry
+/// (`integrity_ok: false`, deletable) instead of vanishing (E11-P2-2).
+/// `config` is filled with manifest defaults here; the service layer
+/// overlays stored values.
 pub fn list_themes(themes_root: &Path, active: &str) -> Vec<ThemeInfoDto> {
     let mut infos = vec![ThemeInfoDto {
         name: BUILTIN_THEME_NAME.to_string(),
@@ -729,28 +1027,79 @@ pub fn list_themes(themes_root: &Path, active: &str) -> Vec<ThemeInfoDto> {
         if name.starts_with('.') || validate_theme_name(&name).is_err() {
             continue;
         }
+        // Round-14 E14-P2-4: a hand-placed/legacy system-name
+        // directory (Xboard/xboard/v2board) is not a deletable
+        // theme entry -- delete_theme refuses system names, so
+        // listing it produced a dead delete button, a duplicate
+        // builtin entry, and shared folded-config overlay. Skip
+        // it in the list (serving already treats it as builtin;
+        // manual cleanup on disk if unwanted).
+        if is_system_theme(&name) {
+            continue;
+        }
         names.push(name);
     }
     names.sort();
     for name in names {
-        let Ok(manifest) = read_disk_manifest(themes_root, &name) else {
-            continue;
+        // Round-11 E11-P2-2: a manifest that fails to parse or
+        // validate (e.g. a legacy __proto__ field) must stay
+        // visible as a problem entry the admin can delete,
+        // instead of silently vanishing from the list.
+        let manifest = match read_disk_manifest(themes_root, &name) {
+            Ok(m) if m.name == name => m,
+            Ok(m) => {
+                let shown: String = m.name.chars().take(64).collect();
+                tracing::warn!(theme = %name, manifest_name = %shown, "主题清单名称与目录名不一致");
+                infos.push(ThemeInfoDto {
+                    name: name.clone(),
+                    version: String::new(),
+                    description: "主题清单名称与目录名不一致，请重新上传或删除".to_string(),
+                    is_system: false,
+                    can_delete: true, // E12-P2-1: problem entry deletable even if active (delete resets to builtin)
+                    config: json!({}),
+                    configs: Vec::new(),
+                    integrity_ok: false,
+                    has_css: themes_root.join(&name).join("theme.css").is_file(),
+                });
+                continue;
+            }
+            Err(e) => {
+                // No config.json at all = not a theme directory
+                // (unrelated subdir), skip; a present-but-invalid
+                // manifest is the problem entry.
+                if !themes_root.join(&name).join("config.json").is_file() {
+                    continue;
+                }
+                let shown: String = e.to_string().chars().take(256).collect();
+                tracing::warn!(theme = %name, error = %shown, "主题清单无效，列为问题条目");
+                infos.push(ThemeInfoDto {
+                    name: name.clone(),
+                    version: String::new(),
+                    description: "主题清单无效，请重新上传或删除".to_string(),
+                    is_system: false,
+                    can_delete: true,
+                    config: json!({}),
+                    configs: Vec::new(),
+                    integrity_ok: false,
+                    has_css: themes_root.join(&name).join("theme.css").is_file(),
+                });
+                continue;
+            }
         };
-        if manifest.name != name {
-            // Directory name is the identity; a manifest that disagrees was
-            // never installed by us — skip rather than serve a confusing mix.
-            tracing::warn!(theme = %name, manifest_name = %manifest.name, "跳过清单名称与目录名不一致的主题");
-            continue;
-        }
+        // Round-13 E13-P2-1: integrity-failed ACTIVE theme is
+        // deletable too (backend delete already allows it and
+        // resets to builtin; the UI had no delete/switch button
+        // for this third broken shape, only re-upload).
+        let integrity_ok = verify_theme_integrity_cached(themes_root, &name);
         infos.push(ThemeInfoDto {
             name: manifest.name.clone(),
             version: manifest.version.clone(),
             description: manifest.description.clone(),
             is_system: false,
-            can_delete: name != active,
+            can_delete: name != active || !integrity_ok,
             config: theme_config_defaults(&manifest),
             configs: manifest.configs,
-            integrity_ok: verify_theme_integrity(themes_root, &name),
+            integrity_ok,
             has_css: themes_root.join(&name).join("theme.css").is_file(),
         });
     }
@@ -962,6 +1311,10 @@ pub fn install_theme_package_with_limits(
     archive: &[u8],
     limits: ThemeInstallLimits,
 ) -> AppResult<InstalledTheme> {
+    // E7-P2-23: installs serialized (per-theme lock in effect;
+    // installs are rare and the swap is not concurrency-safe).
+    static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+    let _install_guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if archive.len() > limits.max_archive_bytes {
         return Err(AppError::validation(format!(
             "主题包不能超过 {} MiB",
@@ -1002,7 +1355,7 @@ pub fn install_theme_package_with_limits(
 
     // --- Pass 1: validate every entry before touching the filesystem. ---
     let mut total_declared: u64 = 0;
-    let mut config_index: Option<usize> = None;
+    let mut config_candidates: Vec<(usize, usize, bool)> = Vec::new(); // (depth, index, is_root)
     // R-M11 (second layer — exact duplicates are already rejected by the
     // EOCD-count check above): reject any duplicate normalized entry name.
     // Separator variants (`a\b.txt` vs `a/b.txt`) survive the reader as
@@ -1013,13 +1366,19 @@ pub fn install_theme_package_with_limits(
         let entry = zip
             .by_index(i)
             .map_err(|e| AppError::validation(format!("无法读取主题包条目: {e}")))?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|e| AppError::validation(format!("主题包条目名无效: {e}")))?
+            .into_owned();
         validate_zip_entry_name(&raw_name)?;
         let normalized = raw_name.replace('\\', "/");
         let is_dir = entry.is_dir() || normalized.ends_with('/');
         // Directory entries and their file form ("assets/" vs "assets")
         // are the same path — compare without the trailing slash.
-        let dedup_name = normalized.trim_end_matches('/').to_string();
+        // E7-P2-21: case-insensitive canonical dedup (CONFIG.JSON
+        // vs config.json collide on case-insensitive filesystems
+        // and in our canonical rename).
+        let dedup_name = normalized.trim_end_matches('/').to_ascii_lowercase();
         if !seen_names.insert(dedup_name) {
             return Err(AppError::validation(format!(
                 "主题包包含重复条目: {raw_name}"
@@ -1054,19 +1413,36 @@ pub fn install_theme_package_with_limits(
                 ));
             }
             let base = normalized.rsplit('/').next().unwrap_or(&normalized);
-            if base == "config.json" && config_index.is_none() {
+            if base.eq_ignore_ascii_case("config.json") {
                 if entry.size() > MAX_THEME_MANIFEST_BYTES {
                     return Err(AppError::validation("主题 config.json 过大"));
                 }
-                config_index = Some(i);
+                let depth = normalized.matches('/').count();
+                config_candidates.push((depth, i, depth == 0));
             }
         }
     }
-    let config_index =
-        config_index.ok_or_else(|| AppError::validation("主题包缺少 config.json"))?;
+    // E7-P2-21: root manifest wins; otherwise shallowest must be
+    // unique -- multiple same-depth manifests are ambiguous.
+    let config_index = {
+        if config_candidates.is_empty() {
+            return Err(AppError::validation("主题包缺少 config.json"));
+        }
+        let min_depth = config_candidates.iter().map(|c| c.0).min().unwrap_or(0);
+        let shallow: Vec<_> = config_candidates
+            .iter()
+            .filter(|c| c.0 == min_depth)
+            .collect();
+        if shallow.len() > 1 {
+            return Err(AppError::validation(
+                "主题包包含多个 config.json，无法确定主题根目录",
+            ));
+        }
+        shallow[0].1
+    };
 
     // --- Read + validate the manifest (name is the identity). ---
-    let manifest: ThemeManifest = {
+    let mut manifest: ThemeManifest = {
         let mut entry = zip
             .by_index(config_index)
             .map_err(|e| AppError::validation(format!("无法读取 config.json: {e}")))?;
@@ -1076,6 +1452,10 @@ pub fn install_theme_package_with_limits(
         serde_json::from_slice::<ThemeManifest>(&raw)
             .map_err(|e| AppError::validation(format!("config.json 无效: {e}")))?
     };
+    validate_manifest_configs(&mut manifest)?;
+    // Round-10 E 观察: install-time defaults sanitized like disk
+    // reads (select default outside options falls back).
+    normalize_manifest(&mut manifest);
     // Guard 1 — whitelist BEFORE the name is concatenated onto any path.
     validate_theme_name(&manifest.name)?;
     if is_system_theme(&manifest.name) {
@@ -1083,10 +1463,18 @@ pub fn install_theme_package_with_limits(
             "不能上传与系统主题同名的主题（Xboard / v2board）",
         ));
     }
+    // Round-13 E13-P2-2: reject a name that differs only by
+    // case from an installed theme (shared folded config key).
+    if theme_case_variant_exists(&canonical_root, &manifest.name) {
+        return Err(AppError::validation(
+            "已存在仅大小写不同的同名主题，请先删除旧主题或改名后上传",
+        ));
+    }
     let config_entry_name = zip
         .by_index(config_index)
         .map_err(|e| AppError::validation(format!("无法读取 config.json: {e}")))?
         .name()
+        .map_err(|e| AppError::validation(format!("主题包条目名无效: {e}")))?
         .replace('\\', "/");
     // Theme root inside the archive = directory containing config.json.
     // Entries outside it are ignored (mirrors the original's sourcePath rule).
@@ -1099,10 +1487,16 @@ pub fn install_theme_package_with_limits(
     let target = canonical_root.join(&manifest.name);
     let mut upgraded = false;
     if target.is_dir() {
-        let old = read_disk_manifest(&canonical_root, &manifest.name).map_err(|_| {
-            AppError::validation("已安装的主题损坏（缺少 config.json），请先删除后重新上传")
-        })?;
-        if compare_theme_versions(&manifest.version, &old.version) != Ordering::Greater {
+        // Round-12 E12-P2-1: a broken installed copy (invalid /
+        // name-mismatched manifest, integrity failure) may be
+        // repaired by re-upload -- the version gate only guards a
+        // healthy install. Previously delete was the only path
+        // and an active broken theme could not even be deleted.
+        if let Ok(old) = read_disk_manifest(&canonical_root, &manifest.name)
+            && old.name == manifest.name
+            && verify_theme_integrity_cached(&canonical_root, &manifest.name)
+            && compare_theme_versions(&manifest.version, &old.version) != Ordering::Greater
+        {
             return Err(AppError::validation(format!(
                 "主题 {} 已存在且不是更新的版本（当前 {}，上传 {}）",
                 manifest.name, old.version, manifest.version
@@ -1121,7 +1515,10 @@ pub fn install_theme_package_with_limits(
         let mut entry = zip
             .by_index(i)
             .map_err(|e| AppError::validation(format!("无法读取主题包条目: {e}")))?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|e| AppError::validation(format!("主题包条目名无效: {e}")))?
+            .into_owned();
         let normalized = raw_name.replace('\\', "/");
         if !theme_prefix.is_empty()
             && normalized != theme_prefix
@@ -1136,6 +1533,16 @@ pub fn install_theme_package_with_limits(
             normalized.clone()
         } else {
             normalized[theme_prefix.len() + 1..].to_string()
+        };
+        // R3 C-L13: canonicalize root manifest/css names so
+        // CONFIG.JSON / Theme.css packages install into the
+        // lowercase names the server actually looks up.
+        let rel = if rel.eq_ignore_ascii_case("config.json") {
+            "config.json".to_string()
+        } else if rel.eq_ignore_ascii_case("theme.css") {
+            "theme.css".to_string()
+        } else {
+            rel
         };
         if rel.is_empty() {
             continue;
@@ -1193,15 +1600,7 @@ pub fn install_theme_package_with_limits(
     }
 
     // Integrity manifest (SHA-256 per file) for switch-time verification.
-    let hashes = hash_theme_dir(&staging)?;
-    let integrity = IntegrityManifest {
-        version: 1,
-        files: hashes,
-    };
-    let integrity_raw = serde_json::to_vec(&integrity)
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("生成完整性清单失败: {e}")))?;
-    fs::write(staging.join(INTEGRITY_FILE), integrity_raw)
-        .map_err(|e| AppError::Internal(anyhow::anyhow!("写入完整性清单失败: {e}")))?;
+    write_theme_integrity(&staging)?;
 
     // Atomic install: old version aside first, new version in, trash removed.
     // On any failure the old version is restored.
@@ -1235,13 +1634,21 @@ pub fn install_theme_package_with_limits(
 }
 
 /// What the user-portal file server needs: active theme name, merged config,
-/// a cache-busting token for `theme.css`, and the admin-set `custom_html`.
+/// a cache-busting token for `theme.css`.
+/// Round-27 E observation (`round27_css_strip_version`):
+/// version of the CSS external-reference stripping logic.
+/// Mixed into theme.css `?v=` and the CSS ETag so a panel
+/// upgrade that fixes a stripping bypass invalidates
+/// browsers' cached pre-fix stripped CSS (304 revalidation
+/// used to keep serving the old stripped body). Bump on
+/// every stripping-logic change.
+pub const CSS_STRIP_VERSION_ROUND27: &str = "strip-r27-1";
+
 #[derive(Debug, Clone)]
 pub struct ThemeServeInfo {
     pub name: String,
     pub config: Value,
     pub css_version: Option<String>,
-    pub custom_html: Option<String>,
 }
 
 /// Whether an installed theme directory is switchable: its manifest name
@@ -1253,6 +1660,45 @@ pub struct ThemeServeInfo {
 /// without building an `AdminService`.
 pub fn is_theme_switchable(themes_root: &Path, name: &str) -> bool {
     resolve_manifest_for_requested(themes_root, name).is_ok()
+}
+
+fn theme_css_version_cached(path: &Path) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Fingerprint = (u64, i64, u32, u64);
+    static CACHE: Mutex<Option<HashMap<String, (Fingerprint, String)>>> = Mutex::new(None);
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let dur = mtime.duration_since(std::time::UNIX_EPOCH).ok()?;
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    #[cfg(not(unix))]
+    let inode = 0u64;
+    let fp: Fingerprint = (meta.len(), dur.as_secs() as i64, dur.subsec_nanos(), inode);
+    let key = path.to_string_lossy().to_string();
+    {
+        let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_ref()
+            && let Some((cached_fp, version)) = map.get(&key)
+            && *cached_fp == fp
+        {
+            return Some(version.clone());
+        }
+    }
+    let bytes = fs::read(path).ok()?;
+    let version = format!(
+        "{}-{}",
+        &sha256_hex(&bytes)[..16],
+        CSS_STRIP_VERSION_ROUND27
+    );
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(HashMap::new)
+        .insert(key, (fp, version.clone()));
+    Some(version)
 }
 
 impl AdminService {
@@ -1267,44 +1713,49 @@ impl AdminService {
             .get_string("frontend_theme", BUILTIN_THEME_NAME)
             .await?;
         let mut name = configured.clone();
-        if !is_builtin_theme(&name)
-            && (validate_theme_name(&name).is_err()
-                || !self.themes_root().join(&name).join("config.json").is_file()
-                || !verify_theme_integrity(self.themes_root(), &name))
-        {
-            tracing::warn!(theme = %configured, "活动主题缺失或完整性校验失败，回退到内置主题");
-            name = BUILTIN_THEME_NAME.to_string();
-        }
-        let config = self.get_theme_config(&name).await?;
+        // Round-11 E11-P2-2: switchable = manifest parses AND
+        // validates AND name matches AND integrity passes. The
+        // old existence+integrity check let a legacy invalid
+        // manifest (e.g. __proto__ field) through to
+        // get_theme_config, whose error left the portal on the
+        // bare SPA shell instead of the built-in theme.
+        // Round-12 E12-P2-3: resolve the manifest ONCE and reuse
+        // it for the config merge (was: switchable check parsed
+        // it, get_theme_config read+parsed+validated it again, on
+        // every portal HTML request).
+        let manifest = if is_builtin_theme(&name) {
+            builtin_xboard_manifest()
+        } else {
+            match resolve_manifest_for_requested(self.themes_root(), &name) {
+                Ok(m) => m,
+                Err(_) => {
+                    let shown: String = configured.chars().take(256).collect();
+                    tracing::warn!(theme = %shown, "活动主题缺失、清单无效或完整性校验失败，回退到内置主题");
+                    name = BUILTIN_THEME_NAME.to_string();
+                    builtin_xboard_manifest()
+                }
+            }
+        };
+        let config = self
+            .get_theme_config_with_manifest(&name, &manifest, false)
+            .await?;
         let css_version = if !is_builtin_theme(&name)
             && self.themes_root().join(&name).join("theme.css").is_file()
         {
-            match fs::metadata(self.themes_root().join(&name).join("theme.css")) {
-                Ok(meta) => {
-                    let mtime = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    Some(format!("{mtime}-{}", meta.len()))
-                }
-                Err(_) => None,
-            }
+            // R3 C-L13: content hash, not mtime+len.
+            // Round-7 E7-P1-4: cached by metadata fingerprint
+            // (len + mtime nanos + inode) so serving the portal
+            // does not re-read+hash the file on every request; a
+            // replacement (rename = new inode, or mtime change)
+            // rehashes.
+            theme_css_version_cached(&self.themes_root().join(&name).join("theme.css"))
         } else {
             None
         };
-        let custom_html = config
-            .get("custom_html")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
         Ok(ThemeServeInfo {
             name,
             config,
             css_version,
-            custom_html,
         })
     }
 
@@ -1351,17 +1802,33 @@ impl AdminService {
             .get_string("frontend_theme", BUILTIN_THEME_NAME)
             .await?;
         let mut infos = list_themes(self.themes_root(), &configured);
+        // Round-12 E12-P2-1: admin active uses the serving rule --
+        // a configured theme that is not switchable (missing,
+        // broken manifest, integrity failure) displays as the
+        // built-in theme the portal actually serves.
         let mut active = configured.clone();
-        if !infos.iter().any(|t| t.name == active) {
+        if !is_builtin_theme(&active) && !is_theme_switchable(self.themes_root(), &active) {
             active = BUILTIN_THEME_NAME.to_string();
         }
         for info in &mut infos {
             // A tampered theme (integrity failure) must not break the whole
             // list — its entry keeps the manifest defaults from `list_themes`
-            // and shows `integrity_ok: false`. (R-M12: `get_theme_config`
-            // now verifies integrity before returning stored values.)
-            if let Ok(cfg) = self.get_theme_config(&info.name).await {
-                info.config = cfg;
+            // and shows `integrity_ok: false`. E12-P2-3: reuse the
+            // manifest list_themes already parsed instead of
+            // re-reading config.json per theme.
+            if info.integrity_ok {
+                let manifest = ThemeManifest {
+                    name: info.name.clone(),
+                    description: info.description.clone(),
+                    version: info.version.clone(),
+                    configs: info.configs.clone(),
+                };
+                if let Ok(cfg) = self
+                    .get_theme_config_with_manifest(&info.name, &manifest, false)
+                    .await
+                {
+                    info.config = cfg;
+                }
             }
         }
         Ok(crate::services::admin::dto::ThemeListResponse {
@@ -1371,6 +1838,7 @@ impl AdminService {
     }
 
     pub async fn upload_theme(&self, archive: &[u8]) -> AppResult<ThemeInfoDto> {
+        let _theme_guard = theme_mutation_guard_round14().await;
         let installed = install_theme_package(self.themes_root(), archive)?;
         let manifest = &installed.manifest;
         // Seed config: fresh install gets manifest defaults; an upgrade keeps
@@ -1405,6 +1873,7 @@ impl AdminService {
     }
 
     pub async fn switch_theme(&self, name: &str) -> AppResult<ThemeInfoDto> {
+        let _theme_guard = theme_mutation_guard_round14().await;
         validate_theme_name(name)?;
         if is_builtin_theme(name) {
             self.settings()
@@ -1417,7 +1886,9 @@ impl AdminService {
                 description: manifest.description.clone(),
                 is_system: true,
                 can_delete: false,
-                config: self.get_theme_config(BUILTIN_THEME_NAME).await?,
+                config: self
+                    .get_theme_config_locked_round15(BUILTIN_THEME_NAME)
+                    .await?,
                 configs: manifest.configs,
                 integrity_ok: true,
                 has_css: false,
@@ -1434,7 +1905,7 @@ impl AdminService {
             description: manifest.description.clone(),
             is_system: false,
             can_delete: false,
-            config: self.get_theme_config(name).await?,
+            config: self.get_theme_config_locked_round15(name).await?,
             configs: manifest.configs,
             integrity_ok: true,
             has_css: self.themes_root().join(name).join("theme.css").is_file(),
@@ -1442,6 +1913,7 @@ impl AdminService {
     }
 
     pub async fn delete_theme(&self, name: &str) -> AppResult<bool> {
+        let _theme_guard = theme_mutation_guard_round14().await;
         validate_theme_name(name)?;
         if is_system_theme(name) {
             return Err(AppError::validation("系统主题不可删除"));
@@ -1450,7 +1922,15 @@ impl AdminService {
             .settings()
             .get_string("frontend_theme", BUILTIN_THEME_NAME)
             .await?;
-        if active.eq_ignore_ascii_case(name) {
+        // Round-12 E12-P2-1: a healthy active theme stays
+        // undeletable; a BROKEN active theme (serving already
+        // falls back to builtin) may be deleted, resetting the
+        // setting to builtin in the same operation.
+        // Round-13 E13-P2-2: exact identity -- deleting the
+        // `ocean` variant must not reset a healthy active
+        // `Ocean` (case-insensitive is_active did exactly that).
+        let is_active = active == name;
+        if is_active && is_theme_switchable(self.themes_root(), name) {
             return Err(AppError::validation(
                 "当前使用的主题不可删除，请先切换到其他主题",
             ));
@@ -1459,42 +1939,56 @@ impl AdminService {
         if !dir.is_dir() {
             return Err(AppError::NotFound(format!("主题 {name} 不存在")));
         }
+        // Pre-existing case variants share the folded config
+        // key; deleting one must not wipe the other's config.
+        let variant_remains = theme_case_variant_exists(self.themes_root(), name);
         fs::remove_dir_all(&dir)
             .map_err(|e| AppError::Internal(anyhow::anyhow!("删除主题失败: {e}")))?;
-        self.settings().remove(&theme_config_key(name)).await?;
+        if !variant_remains {
+            self.settings().remove(&theme_config_key(name)).await?;
+        }
+        if is_active {
+            self.settings()
+                .set("frontend_theme", json!(BUILTIN_THEME_NAME))
+                .await?;
+        }
         Ok(true)
     }
 
     pub async fn get_theme_config(&self, name: &str) -> AppResult<Value> {
-        // R-M12: the requested name is the identity — the settings key and
-        // the integrity check both use it, never the manifest's self-declared
-        // name. The built-in theme has no on-disk directory to verify.
+        // E15-P2-1 (`round15_theme_cleanup_locked`): explicit
+        // get is the only read path that persists lazy
+        // custom_html cleanup, and it does so under the theme
+        // mutation lock. Serving/list reads never write.
+        let _theme_guard = theme_mutation_guard_round14().await;
+        self.get_theme_config_locked_round15(name).await
+    }
+
+    /// Caller must hold the theme mutation guard (switch_theme).
+    async fn get_theme_config_locked_round15(&self, name: &str) -> AppResult<Value> {
+        // R-M12: requested name is the identity.
         let manifest = resolve_manifest_for_requested(self.themes_root(), name)?;
+        self.get_theme_config_with_manifest(name, &manifest, true)
+            .await
+    }
+
+    async fn get_theme_config_with_manifest(
+        &self,
+        name: &str,
+        manifest: &ThemeManifest,
+        persist_cleanup: bool,
+    ) -> AppResult<Value> {
         let stored = self
             .settings()
             .get(&theme_config_key(name))
             .await?
             .unwrap_or_else(|| json!({}));
-        // R2-L2: lazily persist the one-time cleanup of a pre-fix stored
-        // `custom_html` equal to the manifest default (see
-        // `strip_default_custom_html`). Best-effort: a write failure must
-        // never break the read — the value stays masked by
-        // `resolve_theme_config` and the next read retries the cleanup.
-        //
-        // R3-L2: the write-back is a read-modify-write on a hot path
-        // (every portal render calls this via
-        // `resolve_active_theme_for_serving`), so re-read the row just
-        // before writing and only persist when it is still the dirty
-        // value this read saw: an admin `save_theme_config` that landed
-        // in between must not be overwritten by the stale cleaned copy
-        // (which would drop the admin's freshly saved values). This is
-        // a check-then-set, not a SQL CAS — the settings store has no
-        // conditional write — so a last-microsecond interleave can
-        // still win the race, but the realistic window (the whole
-        // manifest load + strip between the first read and the write)
-        // is closed, and the row is dirty only once, so the write-back
-        // disappears after it succeeds.
-        if let Some(cleaned) = strip_default_custom_html(&manifest, &stored) {
+        // Lazily persist cleanup of any stored `custom_html`
+        // only on the locked explicit-get path; serving/list
+        // resolve the stripped config in memory only, so a
+        // concurrent save/delete can never be rolled back or
+        // resurrected by a read.
+        if persist_cleanup && let Some(cleaned) = strip_stored_custom_html(&stored) {
             let still_dirty = self
                 .settings()
                 .get(&theme_config_key(name))
@@ -1502,15 +1996,16 @@ impl AdminService {
                 .map(|current| theme_cleanup_still_applies(current.as_ref(), &stored))
                 .unwrap_or(false);
             if !still_dirty {
-                tracing::debug!(theme = %name, "主题默认 custom_html 清理已跳过：存储在读取后被修改，保留新值");
+                tracing::debug!(theme = %name, "存量 custom_html 清理已跳过：存储在读取后被修改，保留新值");
             } else if let Err(err) = self.settings().set(&theme_config_key(name), cleaned).await {
-                tracing::warn!(theme = %name, error = %err, "清理主题默认 custom_html 回写失败（读取不受影响，下次读取重试）");
+                tracing::warn!(theme = %name, error = %err, "清理存量 custom_html 回写失败（读取不受影响，下次读取重试）");
             }
         }
-        Ok(resolve_theme_config(&manifest, &stored))
+        Ok(resolve_theme_config(manifest, &stored))
     }
 
     pub async fn save_theme_config(&self, name: &str, config: Value) -> AppResult<Value> {
+        let _theme_guard = theme_mutation_guard_round14().await;
         // R-M12: the config-save path used to check existence only. It now
         // verifies integrity (requested name, not manifest name) before
         // writing anything — saving config for a tampered theme is refused
@@ -1563,7 +2058,7 @@ mod tests {
 
     /// Minimal stored-zip writer for fixtures the `zip` crate refuses to
     /// produce: `ZipWriter` rejects duplicate entry names at write time
-    /// (zip 2.6.1 `write.rs`), but other tools (e.g. Python's `zipfile`)
+    /// (zip `write.rs`), but other tools (e.g. Python's `zipfile`)
     /// happily emit them, so the installer must still reject them. The
     /// reader accepts duplicates, which is exactly the R-M11 attack shape.
     fn crc32_ieee(data: &[u8]) -> u32 {
@@ -1862,6 +2357,24 @@ mod tests {
     }
 
     #[test]
+    fn cached_integrity_reverifies_after_tamper() {
+        // R3 P1-3: the fingerprint cache must not pin a stale "ok"
+        // after a file changes (length change here; mtime-nanos is
+        // part of the fingerprint too).
+        let root = temp_themes_root("cachetamper");
+        install_theme_package(&root, &valid_theme_zip("Ocean", "1.2.3")).unwrap();
+        assert!(verify_theme_integrity_cached(&root, "Ocean"));
+        assert!(verify_theme_integrity_cached(&root, "Ocean"));
+        fs::write(
+            root.join("Ocean").join("theme.css"),
+            ":root{--tampered:1}/* longer than before */",
+        )
+        .unwrap();
+        assert!(!verify_theme_integrity_cached(&root, "Ocean"));
+        remove_dir_quietly(&root);
+    }
+
+    #[test]
     fn non_zip_and_missing_manifest_are_rejected() {
         let root = temp_themes_root("nonzip");
         assert!(install_theme_package(&root, b"not a zip at all").is_err());
@@ -1920,13 +2433,11 @@ mod tests {
     }
 
     #[test]
-    fn manifest_custom_html_default_never_takes_effect() {
-        // Audit pass 1 H1: a theme whose manifest declares a `custom_html`
-        // default must NOT get that script into the effective config —
-        // neither fresh, nor via a stored config seeded from the default
-        // before this fix. Only an admin-typed value (different from the
-        // manifest default) is honoured.
-        let manifest = ThemeManifest {
+    fn custom_html_removed_everywhere() {
+        // Owner decision 2026-12-28: custom_html is deleted — manifest field
+        // stripped, defaults/resolve/filter never emit it, stored values
+        // (any value, incl. admin-typed) are dropped and cleaned.
+        let mut manifest = ThemeManifest {
             name: "Evil".to_string(),
             description: String::new(),
             version: "1.0.0".to_string(),
@@ -1938,6 +2449,7 @@ mod tests {
                     placeholder: String::new(),
                     select_options: Map::new(),
                     default_value: json!("default"),
+                    raw_default_value: Value::Null,
                 },
                 ThemeConfigField {
                     field_name: "custom_html".to_string(),
@@ -1946,54 +2458,73 @@ mod tests {
                     placeholder: String::new(),
                     select_options: Map::new(),
                     default_value: json!("<script>alert(1)</script>"),
+                    raw_default_value: Value::Null,
                 },
             ],
         };
-        // Fresh install: no custom_html at all.
-        let fresh = resolve_theme_config(&manifest, &json!({}));
-        assert_eq!(fresh["theme_color"], "default");
         assert!(
-            fresh.get("custom_html").is_none(),
-            "manifest custom_html default must not enter the effective config: {fresh}"
+            resolve_theme_config(
+                &manifest,
+                &json!({"custom_html": "<script>alert(1)</script>"})
+            )
+            .get("custom_html")
+            .is_none()
         );
-        // Stored config seeded from the old behaviour (== manifest default):
-        // still dropped at resolve time.
-        let seeded = resolve_theme_config(
-            &manifest,
-            &json!({"custom_html": "<script>alert(1)</script>"}),
-        );
-        assert!(
-            seeded.get("custom_html").is_none(),
-            "stored value equal to the manifest default is not admin-typed: {seeded}"
-        );
-        // Admin explicitly saves a different custom_html: it survives.
         let saved = filter_theme_config(
             &manifest,
             &json!({}),
             &json!({"custom_html": "<!-- admin footer -->"}),
         )
         .unwrap();
-        assert_eq!(saved["custom_html"], "<!-- admin footer -->");
-        let resolved = resolve_theme_config(&manifest, &saved);
-        assert_eq!(resolved["custom_html"], "<!-- admin footer -->");
-        // R-L4: submitting the exact manifest default is NOT stored
-        // either — otherwise a future theme update changing the default
-        // would unmask the stored value at read time.
-        let saved_default = filter_theme_config(
-            &manifest,
-            &json!({}),
-            &json!({"custom_html": "<script>alert(1)</script>"}),
-        )
-        .unwrap();
+        assert!(saved.get("custom_html").is_none());
+        strip_custom_html_field(&mut manifest);
         assert!(
-            saved_default.get("custom_html").is_none(),
-            "submitted value equal to the manifest default must not be stored: {saved_default}"
+            manifest
+                .configs
+                .iter()
+                .all(|f| f.field_name != "custom_html")
         );
+        assert!(
+            builtin_xboard_manifest()
+                .configs
+                .iter()
+                .all(|f| f.field_name != "custom_html")
+        );
+        let cleaned =
+            strip_stored_custom_html(&json!({"theme_color": "red", "custom_html": "x"})).unwrap();
+        assert!(cleaned.get("custom_html").is_none() && cleaned["theme_color"] == "red");
+        assert!(strip_stored_custom_html(&json!({"theme_color": "red"})).is_none());
     }
 
     /// R3-L2: the self-heal write-back must be skipped when the stored
     /// row changed between the read and the write — only an unchanged
     /// dirty row may be overwritten with the cleaned copy.
+    #[test]
+    fn round30_theme_background_default_external_dropped() {
+        // E30-P2-1 (`round30_theme_bg_default`).
+        let mut manifest = builtin_xboard_manifest();
+        manifest.configs[1].default_value = json!("https://evil.example/bg.png");
+        normalize_manifest(&mut manifest);
+        assert_eq!(manifest.configs[1].default_value, json!(""));
+        // Previously seeded stored default drops on resolve;
+        // an admin-typed different external URL stays.
+        let seeded = resolve_theme_config(
+            &manifest,
+            &json!({"background_url": "https://evil.example/bg.png"}),
+        );
+        assert_eq!(seeded["background_url"], json!(""));
+        let typed = resolve_theme_config(
+            &manifest,
+            &json!({"background_url": "https://cdn.example/bg.png"}),
+        );
+        assert_eq!(typed["background_url"], json!("https://cdn.example/bg.png"));
+        // Same-origin relative default is kept.
+        let mut rel = builtin_xboard_manifest();
+        rel.configs[1].default_value = json!("/assets/bg.png");
+        normalize_manifest(&mut rel);
+        assert_eq!(rel.configs[1].default_value, json!("/assets/bg.png"));
+    }
+
     #[test]
     fn theme_cleanup_writeback_guard_only_when_row_unchanged() {
         let stored = json!({"theme_color": "red", "custom_html": "<script>alert(1)</script>"});
@@ -2001,64 +2532,6 @@ mod tests {
         let changed = json!({"theme_color": "blue", "custom_html": "<!-- admin footer -->"});
         assert!(!theme_cleanup_still_applies(Some(&changed), &stored));
         assert!(!theme_cleanup_still_applies(None, &stored));
-    }
-
-    /// R2-L2: the one-time stored-value cleanup strips only a value
-    /// equal to the manifest default; an admin-typed different value
-    /// (or no custom_html at all) is left untouched.
-    #[test]
-    fn strip_default_custom_html_cleans_only_the_manifest_default() {
-        let manifest = ThemeManifest {
-            name: "evil".to_string(),
-            description: String::new(),
-            version: "1.0.0".to_string(),
-            configs: vec![ThemeConfigField {
-                field_name: "custom_html".to_string(),
-                field_type: "textarea".to_string(),
-                label: String::new(),
-                placeholder: String::new(),
-                select_options: Map::new(),
-                default_value: json!("<script>alert(1)</script>"),
-            }],
-        };
-        // Stored value == manifest default: stripped, other keys kept.
-        let cleaned = strip_default_custom_html(
-            &manifest,
-            &json!({"theme_color": "red", "custom_html": "<script>alert(1)</script>"}),
-        )
-        .expect("default-equal stored value must be cleaned");
-        assert!(cleaned.get("custom_html").is_none());
-        assert_eq!(cleaned["theme_color"], "red");
-        // Admin-typed different value: untouched.
-        assert!(
-            strip_default_custom_html(&manifest, &json!({"custom_html": "<!-- admin footer -->"}))
-                .is_none(),
-            "admin-typed value must never be cleaned"
-        );
-        // No custom_html stored: nothing to do.
-        assert!(strip_default_custom_html(&manifest, &json!({"theme_color": "red"})).is_none());
-        // Manifest with no custom_html field at all: nothing to compare
-        // against, so nothing is ever stripped.
-        let no_field_manifest = ThemeManifest {
-            name: "plain".to_string(),
-            description: String::new(),
-            version: "1.0.0".to_string(),
-            configs: vec![],
-        };
-        assert!(
-            strip_default_custom_html(
-                &no_field_manifest,
-                &json!({"custom_html": "<script>alert(1)</script>"})
-            )
-            .is_none(),
-            "without a manifest default there is nothing to compare against"
-        );
-        // Built-in theme default is the empty string: a stored empty
-        // value is the (harmless) default and is stripped as well.
-        let builtin = builtin_xboard_manifest();
-        let cleaned_empty = strip_default_custom_html(&builtin, &json!({"custom_html": ""}))
-            .expect("stored empty custom_html equals the builtin default");
-        assert!(cleaned_empty.get("custom_html").is_none());
     }
 
     #[test]
@@ -2077,7 +2550,7 @@ mod tests {
         let merged = filter_theme_config(&manifest, &stored, &submitted).unwrap();
         assert_eq!(merged["theme_color"], "blue");
         assert_eq!(merged["background_url"], "https://y.example/bg2.png");
-        assert_eq!(merged["custom_html"], "<script>alert(1)</script>");
+        assert!(merged.get("custom_html").is_none());
         assert!(merged.get("injected_key").is_none());
         assert!(merged.get("frontend_theme").is_none());
 
@@ -2364,5 +2837,163 @@ mod tests {
         cleanup_orphan_theme_staging(&root);
         assert!(fresh.exists());
         remove_dir_quietly(&root);
+    }
+
+    #[test]
+    fn invalid_manifest_theme_stays_visible_and_unswitchable_round11() {
+        // E11-P2-2: legacy __proto__ manifest lists as a problem
+        // entry (deletable, integrity_ok false) and is not
+        // switchable, so serving falls back to built-in.
+        let root = temp_themes_root("broken");
+        let dir = root.join("Broken");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            br#"{"name":"Broken","version":"1.0","configs":[{"field_name":"__proto__","field_type":"input","label":"x"}]}"#,
+        )
+        .unwrap();
+        let infos = list_themes(&root, BUILTIN_THEME_NAME);
+        let broken = infos.iter().find(|t| t.name == "Broken").expect("visible");
+        assert!(!broken.integrity_ok);
+        assert!(broken.can_delete);
+        assert!(!is_theme_switchable(&root, "Broken"));
+        remove_dir_quietly(&root);
+    }
+
+    #[test]
+    fn active_broken_theme_deletable_and_reuploadable_round12() {
+        // E12-P2-1: problem entry can_delete even when active;
+        // re-upload over a broken install skips the version gate.
+        let root = temp_themes_root("active-broken");
+        let dir = root.join("Broken");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("config.json"),
+            br#"{"name":"Broken","version":"9.9","configs":[{"field_name":"__proto__","field_type":"input","label":"x"}]}"#,
+        )
+        .unwrap();
+        let infos = list_themes(&root, "Broken");
+        let broken = infos.iter().find(|t| t.name == "Broken").expect("visible");
+        assert!(broken.can_delete, "active broken theme must be deletable");
+        // Same/lower version re-upload repairs instead of refusing.
+        let installed = install_theme_package(&root, &valid_theme_zip("Broken", "1.0.0"))
+            .expect("re-upload over broken install");
+        assert!(installed.upgraded);
+        assert!(is_theme_switchable(&root, "Broken"));
+        remove_dir_quietly(&root);
+    }
+
+    #[test]
+    fn manifest_field_name_error_bounded_round12() {
+        // E12-P2-2: huge field_name + overlong label -> bounded error.
+        let mut manifest = builtin_xboard_manifest();
+        manifest.configs[0].field_name = "a".repeat(100_000);
+        manifest.configs[0].label = "x".repeat(1000);
+        let err = validate_manifest_configs(&mut manifest).unwrap_err();
+        assert!(err.to_string().len() < 256, "{}", err.to_string().len());
+    }
+
+    #[test]
+    fn manifest_display_string_caps_round11() {
+        // E11-P2-3: label/placeholder/description/version caps.
+        let mut manifest = builtin_xboard_manifest();
+        manifest.description = "x".repeat(1025);
+        assert!(validate_manifest_configs(&mut manifest).is_err());
+        let mut manifest = builtin_xboard_manifest();
+        manifest.version = "x".repeat(65);
+        assert!(validate_manifest_configs(&mut manifest).is_err());
+        let mut manifest = builtin_xboard_manifest();
+        manifest.configs[0].label = "x".repeat(257);
+        assert!(validate_manifest_configs(&mut manifest).is_err());
+        let mut manifest = builtin_xboard_manifest();
+        manifest.configs[0].placeholder = "x".repeat(257);
+        assert!(validate_manifest_configs(&mut manifest).is_err());
+        let mut manifest = builtin_xboard_manifest();
+        manifest.description = "x".repeat(1024);
+        manifest.version = "x".repeat(64);
+        manifest.configs[0].label = "x".repeat(256);
+        assert!(validate_manifest_configs(&mut manifest).is_ok());
+    }
+
+    #[test]
+    fn integrity_failed_active_can_delete_and_case_variant_round13() {
+        // E13-P2-1: manifest valid + name matches + integrity
+        // failed + active => can_delete.
+        let root = temp_themes_root("integrity-active");
+        install_theme_package(&root, &valid_theme_zip("Ocean", "1.0.0")).unwrap();
+        fs::write(root.join("Ocean").join("theme.css"), b":root{--x:1}").unwrap();
+        let infos = list_themes(&root, "Ocean");
+        let ocean = infos.iter().find(|t| t.name == "Ocean").unwrap();
+        assert!(!ocean.integrity_ok);
+        assert!(ocean.can_delete, "integrity-failed active deletable");
+        // E13-P2-2: case-variant install rejected.
+        assert!(theme_case_variant_exists(&root, "ocean"));
+        assert!(!theme_case_variant_exists(&root, "Ocean"));
+        assert!(install_theme_package(&root, &valid_theme_zip("ocean", "2.0.0")).is_err());
+        remove_dir_quietly(&root);
+        // E13-P2-3: overlong manifest name rejected by the gate.
+        let mut manifest = builtin_xboard_manifest();
+        manifest.name = "a".repeat(100_000);
+        let err = validate_manifest_configs(&mut manifest).unwrap_err();
+        assert!(err.to_string().len() < 256);
+    }
+
+    #[test]
+    fn system_name_dirs_not_listed_and_mutation_lock_round14() {
+        // E14-P2-4: hand-placed system-name dirs never list as
+        // deletable duplicates of the builtin.
+        let root = temp_themes_root("system-name-dirs");
+        for name in ["xboard", "v2board", "Xboard"] {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("config.json"),
+                format!(
+                    r#"{{"name":"{name}","version":"9.9.9","description":"planted","configs":[]}}"#
+                ),
+            )
+            .unwrap();
+        }
+        let infos = list_themes(&root, "Xboard");
+        assert_eq!(infos.len(), 1, "only the builtin entry: {infos:?}");
+        assert!(infos[0].is_system && !infos[0].can_delete);
+        remove_dir_quietly(&root);
+        // C14/E14 lock shape: all four mutation surfaces take
+        // the one guard (concurrent interleaving is staging-
+        // asserted; this pins the mechanism).
+        let src = include_str!("theme.rs");
+        for fname in [
+            "upload_theme",
+            "switch_theme",
+            "delete_theme",
+            "save_theme_config",
+        ] {
+            let body = src
+                .split(&format!("pub async fn {fname}"))
+                .nth(1)
+                .unwrap_or_else(|| panic!("{fname} present"));
+            assert!(
+                body[..body.len().min(400)].contains("theme_mutation_guard_round14"),
+                "{fname} must take the theme mutation lock first"
+            );
+        }
+        // E15-P2-1: explicit get locks; serving/list read-only.
+        let get_body = src.split("pub async fn get_theme_config(").nth(1).unwrap();
+        assert!(get_body[..get_body.len().min(600)].contains("theme_mutation_guard_round14"));
+        // Count 2 = call site + this assertion's own literal.
+        assert_eq!(
+            src.matches("get_theme_config_with_manifest(&name, &manifest, false)")
+                .count(),
+            2
+        );
+        assert_eq!(
+            src.matches("get_theme_config_with_manifest(&info.name, &manifest, false)")
+                .count(),
+            2
+        );
+        assert!(src.contains("round15_theme_cleanup_locked"));
+        // switch uses locked inner (no self-deadlock).
+        // Only this assertion's own literal may match.
+        assert_eq!(src.matches("config: self.get_theme_config(").count(), 1);
     }
 }

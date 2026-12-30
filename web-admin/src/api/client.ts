@@ -9,7 +9,7 @@ export const ADMIN_SECURE_PATH_STORAGE_KEY = 'xboard_admin_secure_path';
 export const ADMIN_UNAUTHORIZED_EVENT = 'xboard:admin-unauthorized';
 
 export interface StoredAdminSession {
-  token: string;
+  // M07: subscription token deliberately not persisted.
   authData: string;
   email: string;
 }
@@ -52,17 +52,13 @@ export function readStoredAdminAuth(): StoredAdminSession | null {
       typeof parsed === 'object' &&
       parsed !== null &&
       'authData' in parsed &&
-      'token' in parsed &&
-      typeof parsed.authData === 'string' &&
-      typeof parsed.token === 'string'
+      typeof parsed.authData === 'string'
     ) {
       const email =
         'email' in parsed && typeof parsed.email === 'string' ? parsed.email : 'admin';
-      return {
-        token: parsed.token,
-        authData: parsed.authData,
-        email,
-      };
+      const session = { authData: parsed.authData, email };
+      if ('token' in parsed) writeStoredAdminAuth(session);
+      return session;
     }
     return null;
   } catch {
@@ -96,8 +92,27 @@ const authMiddleware: Middleware = {
     }
     return request;
   },
-  async onResponse({ response }) {
-    if (response.status === 401 || response.status === 403) {
+  async onResponse({ request, response }) {
+    // C7-P2-4: only admin API paths clear the session on 401 --
+    // a failed login/guest call must not kill a live session.
+    let isAdminPath = false;
+    try {
+      const pathname = new URL(request.url).pathname;
+      isAdminPath = pathname.startsWith(`/api/v2/${encodeURIComponent(getSecurePath())}/`) ||
+        pathname.startsWith(`/api/v2/${getSecurePath()}/`);
+    } catch {
+      isAdminPath = false;
+    }
+    let authFailure = response.status === 401 && isAdminPath;
+    if (response.status === 403 && isAdminPath && readStoredAdminAuth()) {
+      try {
+        const body = (await response.clone().json()) as { code?: unknown };
+        authFailure = body.code === 403000 || body.code === '403000';
+      } catch {
+        authFailure = false;
+      }
+    }
+    if (authFailure) {
       writeStoredAdminAuth(null);
       window.dispatchEvent(new CustomEvent(ADMIN_UNAUTHORIZED_EVENT));
     }
@@ -105,8 +120,37 @@ const authMiddleware: Middleware = {
   },
 };
 
+// Round-6 V7 (C-M9): bounded requests, no infinite spinner.
+// C7-P2-10: combine caller signal (react-query cancel) with the
+// timeout instead of replacing it. Implemented with a manual
+// AbortController (same as web-user) instead of AbortSignal.any /
+// AbortSignal.timeout: AbortSignal.any only exists on Safari/iOS
+// 17.4+, and on older Safari (e.g. iOS 17.1 / 16.x) calling it
+// throws before the request is even sent, which broke every admin
+// API call on those devices (site config load failed, brand fell
+// back to "Xboard", login blocked).
+export function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  timeoutMs = 30_000,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort();
+    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+  return fetch(input, { ...init, signal: controller.signal }).finally(() => {
+    window.clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  });
+}
+
 export const apiClient = createClient<paths>({
   baseUrl: import.meta.env.VITE_API_BASE_URL ?? '',
+  fetch: fetchWithTimeout,
 });
 
 apiClient.use(authMiddleware);
@@ -169,13 +213,28 @@ export async function fetchAdminAttachment(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, {
+  const res = await fetchWithTimeout(url, {
     method: options.method ?? 'POST',
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
   const text = await res.text();
+  // C7-P2-4: attachment path mirrors middleware auth handling.
+  if (res.status === 401) {
+    writeStoredAdminAuth(null);
+    window.dispatchEvent(new CustomEvent(ADMIN_UNAUTHORIZED_EVENT));
+  } else if (res.status === 403) {
+    try {
+      const parsed = JSON.parse(text) as { code?: unknown };
+      if (parsed.code === 403000 || parsed.code === '403000') {
+        writeStoredAdminAuth(null);
+        window.dispatchEvent(new CustomEvent(ADMIN_UNAUTHORIZED_EVENT));
+      }
+    } catch {
+      // not JSON -- business refusal, keep session
+    }
+  }
   if (!res.ok) {
     try {
       const parsed: unknown = JSON.parse(text);

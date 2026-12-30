@@ -1,0 +1,12 @@
+# Daily backup at 03:30 local time (host timezone), catch up after downtime.
+[Unit]
+Description=Daily xboard-rust database backup
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=15min
+Unit=xboard-backup.service
+
+[Install]
+WantedBy=timers.target

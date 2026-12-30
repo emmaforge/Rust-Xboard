@@ -22,11 +22,12 @@ export function ForgotPasswordPage() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [cooldown, setCooldown] = useState(0);
   const captchaRef = useRef<CaptchaWidgetHandle>(null);
+  const sendingRef = useRef(false);
 
   const guestConfig = useQuery({
     queryKey: ['guest', 'comm', 'config'],
     queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/guest/comm/config')),
-    staleTime: 300_000,
+    staleTime: 30_000,
   });
 
   useEffect(() => {
@@ -51,6 +52,7 @@ export function ForgotPasswordPage() {
         await apiClient.POST('/api/v1/passport/comm/sendEmailVerify', {
           body: {
             email: email.trim(),
+            purpose: 'reset',
             ...captchaRequestFields(captcha.type, token),
           },
         }),
@@ -67,13 +69,27 @@ export function ForgotPasswordPage() {
   });
 
   const handleSendCode = async () => {
+    if (sendingRef.current || sendCodeMutation.isPending) return;
+    sendingRef.current = true;
+    try {
+      await handleSendCodeInner();
+    } finally {
+      sendingRef.current = false;
+    }
+  };
+
+  const handleSendCodeInner = async () => {
     // G-M1: same config-error block as the login page (P3-M3) — the
     // guest config failed to load, so `captcha.enabled` is unknown;
     // sending now would go out with no token and fail with a bare
     // captcha error. Block until the config loads (retry above).
     // (`forget` itself needs no captcha, but it is unreachable
     // without the send-code step when captcha is on.)
-    if (guestConfig.isError) return;
+    if ((guestConfig.isError || guestConfig.isLoading)) return;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+      toast.error(t('auth.emailPlaceholder'));
+      return;
+    }
     if (!captcha.enabled) {
       sendCodeMutation.mutate(null);
       return;
@@ -116,7 +132,8 @@ export function ForgotPasswordPage() {
     // config the send-code step is blocked, so the reset is
     // unreachable in the normal flow; block here too rather than
     // letting the form submit into a dead end.
-    if (guestConfig.isError) return;
+    if (resetMutation.isPending) return;
+    if ((guestConfig.isError || guestConfig.isLoading)) return;
     if (password !== confirmPassword) {
       toast.error(t('auth.passwordMismatch'));
       return;
@@ -167,7 +184,7 @@ export function ForgotPasswordPage() {
             autoComplete="email"
             required
             value={email}
-            onChange={(e) => setEmail(e.target.value)}
+            onChange={(e) => { setEmail(e.target.value); setCooldown(0); }}
             placeholder={t('auth.emailPlaceholder')}
           />
         </div>
@@ -186,7 +203,7 @@ export function ForgotPasswordPage() {
             <Button
               type="button"
               variant="outline"
-              disabled={!email.trim() || cooldown > 0 || sendCodeMutation.isPending || guestConfig.isError}
+              disabled={!email.trim() || cooldown > 0 || sendCodeMutation.isPending || (guestConfig.isError || guestConfig.isLoading)}
               onClick={() => void handleSendCode()}
               className="shrink-0 tabular-nums"
             >
@@ -228,7 +245,7 @@ export function ForgotPasswordPage() {
         <Button
           type="submit"
           className="w-full"
-          disabled={resetMutation.isPending || guestConfig.isError}
+          disabled={resetMutation.isPending || (guestConfig.isError || guestConfig.isLoading)}
         >
           {t('auth.resetBtn')}
         </Button>

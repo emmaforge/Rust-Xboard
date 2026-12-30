@@ -63,12 +63,25 @@ export function LogCleanupDialog({
   const [deleting, setDeleting] = useState(false);
   const toast = useToast();
 
-  // `datetime-local` gives a wall-clock time in the admin's local zone;
-  // the backend cutoff is UTC, so convert. Empty = no custom date.
-  const customBeforeIso =
-    allowCustomBefore && customBefore.trim() !== ''
-      ? new Date(customBefore).toISOString()
-      : undefined;
+  // Round-8 C8-P2-5: the custom cutoff is entered as Beijing
+  // wall-clock time (panel display timezone), converted to UTC
+  // here regardless of the browser's zone.
+  const customBeforeIso = (() => {
+    if (!allowCustomBefore || customBefore.trim() === '') return undefined;
+    const m = customBefore.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+    if (!m) return undefined;
+    const utc = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) - 8 * 3600_000;
+    return new Date(utc).toISOString();
+  })();
+
+  // Reset range/custom on every open (a stale 'all' from last time
+  // must not greet the admin).
+  useEffect(() => {
+    if (open) {
+      setRange('30d');
+      setCustomBefore('');
+    }
+  }, [open ]);
 
   // The parent usually passes an inline `cleanup` closure; keep it in a ref
   // so the preview effect only re-runs on open/range/date changes.
@@ -116,7 +129,7 @@ export function LogCleanupDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
+    <Dialog open={open} onOpenChange={(next) => !next && !deleting && onClose()}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t('logCleanup.k017', { logName })}</DialogTitle>
@@ -133,6 +146,7 @@ export function LogCleanupDialog({
                   type="button"
                   variant={range === r ? 'default' : 'outline'}
                   size="sm"
+                  disabled={deleting}
                   onClick={() => setRange(r)}
                 >
                   {t(RANGE_LABEL_KEY[r])}
@@ -150,6 +164,7 @@ export function LogCleanupDialog({
                 type="datetime-local"
                 className="w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground"
                 value={customBefore}
+                disabled={deleting}
                 onChange={(e) => setCustomBefore(e.target.value)}
               />
               <p className="mt-1 text-xs text-muted">{t('logCleanup.k019')}</p>

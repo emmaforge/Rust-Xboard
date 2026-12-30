@@ -104,11 +104,25 @@ impl JobRunner {
         )
         .await;
         self.tasks.set_dispatcher(dispatcher.clone());
+
+        // L16: if scheduler construction/start fails, drain the
+        // already-spawned worker pool instead of leaking it (a retry
+        // of start() would otherwise double the workers).
+        let sched = match build_cron_scheduler(Arc::clone(&self.tasks)).await {
+            Ok(sched) => sched,
+            Err(err) => {
+                drop(dispatcher);
+                pool.drain(std::time::Duration::from_secs(15)).await;
+                return Err(err);
+            }
+        };
+        if let Err(err) = sched.start().await {
+            drop(dispatcher);
+            pool.drain(std::time::Duration::from_secs(15)).await;
+            return Err(err.into());
+        }
         self.dispatcher = Some(dispatcher);
         self.worker_pool = Some(pool);
-
-        let sched = build_cron_scheduler(Arc::clone(&self.tasks)).await?;
-        sched.start().await?;
         self.metrics.mark_scheduler_started();
         self.tasks.touch_heartbeat(Utc::now()).await;
         self.scheduler = Some(sched);
@@ -119,12 +133,31 @@ impl JobRunner {
 
     /// Gracefully stops the cron scheduler and drains in-flight async workers (up to 15s timeout).
     pub async fn shutdown(&mut self) -> anyhow::Result<()> {
+        self.shutdown_within(std::time::Duration::from_secs(20))
+            .await
+    }
+
+    /// Round-5 U3: shutdown inside a caller-owned total budget.
+    /// Scheduler stop is itself time-bounded (it used to be
+    /// unbounded, then workers drained up to 15s more, blowing
+    /// systemd TimeoutStopSec=30 after a 25s serve drain).
+    pub async fn shutdown_within(&mut self, budget: std::time::Duration) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + budget;
         if let Some(mut sched) = self.scheduler.take() {
-            sched.shutdown().await?;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let sched_budget = remaining.min(std::time::Duration::from_secs(5));
+            match tokio::time::timeout(sched_budget, sched.shutdown()).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    tracing::warn!("cron scheduler shutdown exceeded its budget; continuing");
+                }
+            }
         }
         self.dispatcher.take();
         if let Some(pool) = self.worker_pool.take() {
-            pool.drain(std::time::Duration::from_secs(15)).await;
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            pool.drain(remaining.min(std::time::Duration::from_secs(15)))
+                .await;
         }
         self.metrics.mark_shutdown();
         info!("xboard-jobs scheduler and worker pool stopped");
@@ -138,6 +171,17 @@ pub const MINUTE_SLOT_LOCK_TTL_SECS: u64 = 120;
 /// Slot lock TTL for every-5-minute (`timestamp / 300`) cron jobs: strictly exceeds the 300s slot window.
 pub const FIVE_MINUTE_SLOT_LOCK_TTL_SECS: u64 = 360;
 /// Slot lock TTL for daily (`%Y-%m-%d`) cron jobs: covers the entire 24-hour UTC date slot.
+///
+/// L40 slot-key confirmation: daily slot keys use the UTC calendar
+/// date of the firing instant. That is intentional and safe -- each
+/// daily job fires once per UTC date at its fixed cron time (the
+/// Beijing wall-clock times in the comments below), so the key is
+/// unique per scheduled run and identical across replicas. It is a
+/// lock key, not a business date: business-day accounting (daily
+/// statistics window, `v2_cron_daily_run` catch-up) uses Beijing
+/// dates separately. Do not "fix" these keys to Beijing dates
+/// without a deploy-day plan: a key change mid-day would let the
+/// job run twice that day.
 pub const DAILY_SLOT_LOCK_TTL_SECS: u64 = 86_400;
 
 /// Builds a `tokio_cron_scheduler::JobScheduler` containing all 10 Xboard periodic jobs
@@ -304,7 +348,8 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                     let slot = format!("slot:job:daily_statistics:{}", now.format("%Y-%m-%d"));
                     if let Err(err) =
                         run_once_per_slot(t.lock(), &slot, DAILY_SLOT_LOCK_TTL_SECS, || async {
-                            t.run_daily_statistics(now).await
+                            let outcome = t.run_daily_statistics(now).await;
+                            t.run_daily_tracked("daily_statistics", now, outcome).await
                         })
                         .await
                     {
@@ -327,7 +372,8 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                     let slot = format!("slot:job:send_remind:{}", now.format("%Y-%m-%d"));
                     if let Err(err) =
                         run_once_per_slot(t.lock(), &slot, DAILY_SLOT_LOCK_TTL_SECS, || async {
-                            t.run_send_remind(now).await
+                            let outcome = t.run_send_remind(now).await;
+                            t.run_daily_tracked("send_remind", now, outcome).await
                         })
                         .await
                     {
@@ -350,7 +396,8 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                     let slot = format!("slot:job:reset_log:{}", now.format("%Y-%m-%d"));
                     if let Err(err) =
                         run_once_per_slot(t.lock(), &slot, DAILY_SLOT_LOCK_TTL_SECS, || async {
-                            t.run_reset_log(now).await
+                            let outcome = t.run_reset_log(now).await;
+                            t.run_daily_tracked("reset_log", now, outcome).await
                         })
                         .await
                     {
@@ -401,7 +448,8 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                     );
                     if let Err(err) =
                         run_once_per_slot(t.lock(), &slot, DAILY_SLOT_LOCK_TTL_SECS, || async {
-                            t.run_subscribe_guard_cleanup(now).await
+                            let outcome = t.run_subscribe_guard_cleanup(now).await;
+                            t.run_daily_tracked("subscribe_guard_cleanup", now, outcome).await
                         })
                         .await
                     {
@@ -454,7 +502,8 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                     );
                     if let Err(err) =
                         run_once_per_slot(t.lock(), &slot, DAILY_SLOT_LOCK_TTL_SECS, || async {
-                            t.run_telegram_suite_reminders(now).await
+                            let outcome = t.run_telegram_suite_reminders(now).await;
+                            t.run_daily_tracked("telegram_reminders", now, outcome).await
                         })
                         .await
                     {
@@ -552,7 +601,8 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                     let slot = format!("slot:job:telegram_suite_ranks:{}", now.format("%Y-%m-%d"));
                     if let Err(err) =
                         run_once_per_slot(t.lock(), &slot, DAILY_SLOT_LOCK_TTL_SECS, || async {
-                            t.run_telegram_suite_ranks(now).await
+                            let outcome = t.run_telegram_suite_ranks(now).await;
+                            t.run_daily_tracked("telegram_ranks", now, outcome).await
                         })
                         .await
                     {
@@ -576,7 +626,8 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                         format!("slot:job:telegram_suite_reports:{}", now.format("%Y-%m-%d"));
                     if let Err(err) =
                         run_once_per_slot(t.lock(), &slot, DAILY_SLOT_LOCK_TTL_SECS, || async {
-                            t.run_telegram_suite_reports(now).await
+                            let outcome = t.run_telegram_suite_reports(now).await;
+                            t.run_daily_tracked("telegram_reports", now, outcome).await
                         })
                         .await
                     {
@@ -601,7 +652,8 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                     let slot = format!("slot:job:cleanup_ticket_images:{}", now.format("%Y-%m-%d"));
                     if let Err(err) =
                         run_once_per_slot(t.lock(), &slot, DAILY_SLOT_LOCK_TTL_SECS, || async {
-                            t.run_cleanup_ticket_images().await
+                            let outcome = t.run_cleanup_ticket_images().await;
+                            t.run_daily_tracked("cleanup_ticket_images", now, outcome).await
                         })
                         .await
                     {
@@ -632,6 +684,25 @@ pub async fn build_cron_scheduler(tasks: Arc<ScheduledTasks>) -> anyhow::Result<
                         .await
                     {
                         error!(error = %err, detail = %err.log_detail(), "telegram-suite:chat-cleanup failed");
+                    }
+                })
+            })?)
+            .await?;
+    }
+
+    // M17: daily catch-up sweep every 10 minutes — runs any daily
+    // job whose Beijing time passed today without a recorded
+    // success (downtime or earlier failure). Also runs shortly after
+    // startup via the first tick.
+    {
+        let t = Arc::clone(&tasks);
+        sched
+            .add(Job::new_async("0 */10 * * * *", move |_id, _l| {
+                let t = Arc::clone(&t);
+                Box::pin(async move {
+                    let ran = t.run_daily_catchup(Utc::now()).await;
+                    if !ran.is_empty() {
+                        info!(jobs = ?ran, "daily catch-up completed");
                     }
                 })
             })?)
@@ -1324,6 +1395,7 @@ mod tests {
                     machine_load_deleted: 20,
                     job_run_log_deleted: 0,
                     expired_gift_cards_marked: 3,
+                    risk_events_deleted: 0,
                 })
             })
         }
@@ -1674,7 +1746,7 @@ mod tests {
     async fn telegram_suite_jobs_noop_when_suite_not_installed() {
         // The harness TelegramStore has no suite tables, so
         // `suite_service()` is None and every suite job must return
-        // Ok(None) without touching the database or the Bot API.
+        // Ok(Some(0)) (R6 P1-27 checked no-op) without touching the database or the Bot API.
         let (tasks, _lock, _maint, _mail_tx, _tg_tx, _stat, _nodes, _metrics, _deps) =
             build_harness();
         let now = Utc::now();
@@ -1683,43 +1755,49 @@ mod tests {
                 .run_telegram_suite_reminders(now)
                 .await
                 .unwrap()
-                .is_none()
+                .is_some_and(|n| n == 0)
         );
         assert!(
             tasks
                 .run_telegram_suite_alerts(now)
                 .await
                 .unwrap()
-                .is_none()
+                .is_some_and(|n| n == 0)
         );
         assert!(
             tasks
                 .run_telegram_suite_broadcast(now)
                 .await
                 .unwrap()
-                .is_none()
+                .is_some_and(|n| n == 0)
         );
         assert!(
             tasks
                 .run_telegram_suite_delivery(now)
                 .await
                 .unwrap()
-                .is_none()
+                .is_some_and(|n| n == 0)
         );
-        assert!(tasks.run_telegram_suite_ranks(now).await.unwrap().is_none());
+        assert!(
+            tasks
+                .run_telegram_suite_ranks(now)
+                .await
+                .unwrap()
+                .is_some_and(|n| n == 0)
+        );
         assert!(
             tasks
                 .run_telegram_suite_reports(now)
                 .await
                 .unwrap()
-                .is_none()
+                .is_some_and(|n| n == 0)
         );
         assert!(
             tasks
                 .run_telegram_suite_chat_cleanup(now)
                 .await
                 .unwrap()
-                .is_none()
+                .is_some_and(|n| n == 0)
         );
     }
 
@@ -1732,14 +1810,14 @@ mod tests {
         assert_eq!(tasks.run_cleanup_ticket_images().await.unwrap(), Some(7));
         assert_eq!(*maint.ticket_image_cleanup_calls.lock().unwrap(), 1);
 
-        // Disabled (retention 0): skipped with Ok(None) and the store
-        // is never called — no job-run record is written either.
+        // Disabled (retention 0): checked no-op Ok(Some(0)) (R6 P1-27) and the store
+        // is never called.
         let (tasks, _lock, maint, _mail_tx, _tg_tx, _stat, _nodes, _metrics, _deps) =
             build_harness_inner(SuiteHarness {
                 extra_settings: vec![("ticket_image_retention_days".to_string(), "0".to_string())],
                 ..Default::default()
             });
-        assert_eq!(tasks.run_cleanup_ticket_images().await.unwrap(), None);
+        assert_eq!(tasks.run_cleanup_ticket_images().await.unwrap(), Some(0));
         assert_eq!(*maint.ticket_image_cleanup_calls.lock().unwrap(), 0);
     }
 
@@ -2154,6 +2232,7 @@ mod tests {
             AsyncJob::TrafficFetch {
                 server_id: 5,
                 traffic: HashMap::from([("101".into(), json!([1024, 2048]))]),
+                batch_id: Some("test-batch-1".into()),
             },
             AsyncJob::StatDaily {
                 target_date: Utc::now(),

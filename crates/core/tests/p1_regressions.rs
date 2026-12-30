@@ -13,10 +13,10 @@ use xboard_core::models::{Order, Payment};
 use xboard_core::payments::{NotifyRequest, PaymentGatewayRegistry, join_raw_sorted, md5_hex};
 use xboard_core::redis_pool::RuntimeRedisCache;
 use xboard_core::services::admin::dto::{
-    AdminTicketDetailDto, AdminTicketMessageDto, AdminUserDto,
+    AdminTicketDetailDto, AdminTicketMessageDto, AdminTicketUserBriefDto, NormalizedPlanSave,
 };
 use xboard_core::services::admin::pg_store::PgRedisAdminStore;
-use xboard_core::services::admin::store::AdminStore;
+use xboard_core::services::admin::store::{AdminStore, NormalizedPaymentSave};
 use xboard_core::services::admin_ops::{
     AdminOpsService, AdminOpsStore, COMMISSION_STATUS_INVALID, COMMISSION_STATUS_ISSUING,
     COMMISSION_STATUS_PENDING, COMMISSION_STATUS_VALID, PgRedisAdminOpsStore,
@@ -70,73 +70,112 @@ fn p1_commission_state_machine_blocks_duplicate_approval_and_uncompleted_orders(
     // 1. Non-completed orders cannot be approved (0 -> 1)
     let pending_order = sample_order(Order::STATUS_PENDING, COMMISSION_STATUS_PENDING, 100);
     assert!(
-        validate_admin_commission_transition(&pending_order, COMMISSION_STATUS_ISSUING, false)
-            .is_err()
+        validate_admin_commission_transition(
+            &pending_order,
+            COMMISSION_STATUS_ISSUING,
+            false,
+            false
+        )
+        .is_err()
     );
     let cancelled_order = sample_order(Order::STATUS_CANCELLED, COMMISSION_STATUS_PENDING, 100);
     assert!(
-        validate_admin_commission_transition(&cancelled_order, COMMISSION_STATUS_ISSUING, false)
-            .is_err()
+        validate_admin_commission_transition(
+            &cancelled_order,
+            COMMISSION_STATUS_ISSUING,
+            false,
+            false
+        )
+        .is_err()
     );
 
     // 2. Completed order without inviter or positive commission cannot be approved
     let mut no_inviter = sample_order(Order::STATUS_COMPLETED, COMMISSION_STATUS_PENDING, 100);
     no_inviter.invite_user_id = None;
     assert!(
-        validate_admin_commission_transition(&no_inviter, COMMISSION_STATUS_ISSUING, false)
+        validate_admin_commission_transition(&no_inviter, COMMISSION_STATUS_ISSUING, false, false)
             .is_err()
     );
     let zero_comm = sample_order(Order::STATUS_COMPLETED, COMMISSION_STATUS_PENDING, 0);
     assert!(
-        validate_admin_commission_transition(&zero_comm, COMMISSION_STATUS_ISSUING, false).is_err()
+        validate_admin_commission_transition(&zero_comm, COMMISSION_STATUS_ISSUING, false, false)
+            .is_err()
     );
 
     // 3. Valid completed order transitions 0 -> 1
     let completed = sample_order(Order::STATUS_COMPLETED, COMMISSION_STATUS_PENDING, 100);
     assert!(
-        validate_admin_commission_transition(&completed, COMMISSION_STATUS_ISSUING, false).is_ok()
+        validate_admin_commission_transition(&completed, COMMISSION_STATUS_ISSUING, false, false)
+            .is_ok()
     );
     // Rejecting pending/issuing is allowed (0 -> 3, 1 -> 3)
     assert!(
-        validate_admin_commission_transition(&completed, COMMISSION_STATUS_INVALID, false).is_ok()
+        validate_admin_commission_transition(&completed, COMMISSION_STATUS_INVALID, false, false)
+            .is_ok()
     );
     let issuing = sample_order(Order::STATUS_COMPLETED, COMMISSION_STATUS_ISSUING, 100);
     assert!(
-        validate_admin_commission_transition(&issuing, COMMISSION_STATUS_INVALID, false).is_ok()
+        validate_admin_commission_transition(&issuing, COMMISSION_STATUS_INVALID, false, false)
+            .is_ok()
+    );
+    // Round-8 A8-P2-1 (P1): clawed-back commission can never be
+    // restored to pending/issuing, but invalidating stays allowed.
+    assert!(
+        validate_admin_commission_transition(&completed, COMMISSION_STATUS_ISSUING, false, true)
+            .is_err()
+    );
+    assert!(
+        validate_admin_commission_transition(&completed, COMMISSION_STATUS_PENDING, false, true)
+            .is_err()
+    );
+    assert!(
+        validate_admin_commission_transition(&completed, COMMISSION_STATUS_INVALID, false, true)
+            .is_ok()
     );
     // Duplicate approval 1 -> 1 is blocked
     assert!(
-        validate_admin_commission_transition(&issuing, COMMISSION_STATUS_ISSUING, false).is_err()
+        validate_admin_commission_transition(&issuing, COMMISSION_STATUS_ISSUING, false, false)
+            .is_err()
     );
 
     // 4. Direct admin set to VALID (2) or out-of-range status is forbidden
     assert!(
-        validate_admin_commission_transition(&completed, COMMISSION_STATUS_VALID, false).is_err()
+        validate_admin_commission_transition(&completed, COMMISSION_STATUS_VALID, false, false)
+            .is_err()
     );
-    assert!(validate_admin_commission_transition(&completed, 99, false).is_err());
+    assert!(validate_admin_commission_transition(&completed, 99, false, false).is_err());
 
     // 5. Once settled (status=2, existing commission log, or actual_commission_balance > 0),
     //    reverting back to 1 (replaying approve) or any other state is strictly rejected.
     let settled = sample_order(Order::STATUS_COMPLETED, COMMISSION_STATUS_VALID, 100);
     assert!(
-        validate_admin_commission_transition(&settled, COMMISSION_STATUS_ISSUING, false).is_err()
+        validate_admin_commission_transition(&settled, COMMISSION_STATUS_ISSUING, false, false)
+            .is_err()
     );
     assert!(
-        validate_admin_commission_transition(&settled, COMMISSION_STATUS_PENDING, false).is_err()
+        validate_admin_commission_transition(&settled, COMMISSION_STATUS_PENDING, false, false)
+            .is_err()
     );
     assert!(
-        validate_admin_commission_transition(&settled, COMMISSION_STATUS_INVALID, false).is_err()
+        validate_admin_commission_transition(&settled, COMMISSION_STATUS_INVALID, false, false)
+            .is_err()
     );
 
     // Even if status column were still 0, an existing ledger row or actual_commission_balance blocks re-approval
     assert!(
-        validate_admin_commission_transition(&completed, COMMISSION_STATUS_ISSUING, true).is_err()
+        validate_admin_commission_transition(&completed, COMMISSION_STATUS_ISSUING, true, false)
+            .is_err()
     );
     let mut already_paid_amt = completed.clone();
     already_paid_amt.actual_commission_balance = Some(100);
     assert!(
-        validate_admin_commission_transition(&already_paid_amt, COMMISSION_STATUS_ISSUING, false)
-            .is_err()
+        validate_admin_commission_transition(
+            &already_paid_amt,
+            COMMISSION_STATUS_ISSUING,
+            false,
+            false
+        )
+        .is_err()
     );
 }
 
@@ -302,14 +341,16 @@ async fn p1_disabled_payment_channel_blocks_new_checkout_and_callbacks() {
         form: BTreeMap::new(),
         raw_body: Vec::new(),
     };
-    let err = svc
+    // T4/P1-2: verified callback on disabled channel -> reconciliation, never settles.
+    let outcome = svc
         .verify_notify("EPay", "epay-disabled-01", &req)
         .await
-        .expect_err("disabled channel must reject signed in-flight callbacks");
-    assert!(
-        err.to_string().contains("gate is not enable"),
-        "unexpected error: {err}"
-    );
+        .expect("verified disabled-channel callback is recorded, not dropped");
+    assert!(matches!(
+        outcome,
+        xboard_core::services::payment::PaymentNotifyOutcome::Reconciliation { ref reason, .. }
+            if reason == "channel_disabled"
+    ));
 
     // 3. Driver spoofing is still rejected even when disabled
     assert!(
@@ -468,8 +509,10 @@ async fn audit5_pay_fails_closed_without_app_url_and_host_origin() {
         .pay(&payment, "ORD-AUDIT5-1", 1000, 42, None)
         .await
         .expect_err("checkout without app_url or Host must fail closed");
+    // T4: user-facing error is fuzzed; internal config names must
+    // not leak (全模糊提示).
     assert!(
-        err.to_string().contains("app_url"),
+        err.to_string().contains("支付暂时不可用") && !err.to_string().contains("app_url"),
         "unexpected error: {err}"
     );
 
@@ -588,47 +631,9 @@ async fn get_stripe_public_key_is_gated_by_channel_and_plugin() {
 #[test]
 fn p1_admin_ticket_detail_dto_serializes_flat_top_level_fields_consumed_by_frontend() {
     let now = Utc::now();
-    let user_dto = AdminUserDto {
+    let user_dto = AdminTicketUserBriefDto {
         id: 2,
-        invite_user_id: None,
-        invite_user: None,
-        telegram_id: None,
         email: "member@example.com".to_string(),
-        balance: 12.5,
-        balance_cents: 1250,
-        discount: None,
-        commission_type: 0,
-        commission_rate: None,
-        commission_balance: 0.0,
-        commission_balance_cents: 0,
-        t: None,
-        u: 0,
-        d: 0,
-        total_used: 0,
-        transfer_enable: 1024,
-        banned: false,
-        is_admin: false,
-        is_staff: false,
-        last_login_at: None,
-        last_login_ip: None,
-        uuid: Uuid::new_v4(),
-        group_id: Some(1),
-        group: None,
-        plan_id: Some(1),
-        plan: None,
-        speed_limit: None,
-        device_limit: None,
-        online_count: 0,
-        last_online_at: None,
-        remind_expire: true,
-        remind_traffic: true,
-        token: "0123456789abcdef0123456789abcdef".to_string(),
-        subscribe_url: "https://panel.example.com/s/0123456789abcdef0123456789abcdef".to_string(),
-        expired_at: None,
-        next_reset_at: None,
-        remarks: None,
-        created_at: now,
-        updated_at: now,
     };
 
     let dto = AdminTicketDetailDto {
@@ -680,6 +685,10 @@ fn p1_admin_ticket_detail_dto_serializes_flat_top_level_fields_consumed_by_front
     assert_eq!(val["subject"], "Node connectivity issue");
     assert_eq!(val["status"], 0);
     assert_eq!(val["user"]["email"], "member@example.com");
+    assert!(
+        val["user"].get("token").is_none(),
+        "ticket user brief must not carry subscribe token"
+    );
     assert_eq!(val["messages"].as_array().unwrap().len(), 2);
     assert_eq!(val["messages"][0]["is_me"], true);
     assert_eq!(val["messages"][0]["is_admin"], false);
@@ -729,7 +738,7 @@ async fn connect_pg_schema(schema_name: &str) -> Option<sqlx::PgPool> {
             let schema = s.clone();
             Box::pin(async move {
                 sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                    "SET search_path TO {schema}, public;"
+                    "SET search_path TO {schema}, public; SET application_name TO '{schema}';"
                 )))
                 .execute(conn)
                 .await?;
@@ -750,6 +759,7 @@ async fn connect_pg_schema(schema_name: &str) -> Option<sqlx::PgPool> {
         include_str!("../../../migrations/20261201000008_manual_paid_flag.sql"),
         include_str!("../../../migrations/20261206000001_payment_attempt_currency.sql"),
         include_str!("../../../migrations/20261208000011_plan_force_update.sql"),
+        include_str!("../../../migrations/20261228000001_batch3_payment_jobs_traffic.sql"),
     ] {
         sqlx::raw_sql(sql)
             .execute(&pool)
@@ -2016,14 +2026,15 @@ async fn pg_ar_at_concurrent_duplicate_settlements_credit_once() {
     assert_eq!(buyer_plan, Some(plan_id));
 }
 
-/// L-3 (PostgreSQL-backed; skipped without TEST_DATABASE_URL): settlement
-/// matches ONLY the latest checkout attempt, by exact amount. Two checkouts
-/// on the SAME channel with a fee change in between leave attempts
-/// [1050 (latest), 1000]; an over-paid callback (1100) and a callback for the
-/// superseded 1000 attempt must both be rejected — the old `>=` fallback
-/// settled the first and exact-matched the second.
+/// M05 (PostgreSQL-backed; skipped without TEST_DATABASE_URL; supersedes
+/// L-3): settlement recognises ANY unexpired checkout attempt by exact
+/// amount. Two checkouts on the SAME channel with a fee change in between
+/// leave attempts [1050 (latest), 1000]; an over-paid callback (1100) is
+/// rejected, the older 1000 attempt settles (user paid on the old page),
+/// and a second distinct payment afterwards is duplicate/pending-refund —
+/// the order opens exactly once.
 #[tokio::test]
-async fn pg_l3_settlement_matches_only_latest_attempt_exact() {
+async fn pg_m05_settlement_matches_any_unexpired_attempt_exact() {
     let Some(pool) = connect_pg_schema("test_p1_l3_settlement").await else {
         return;
     };
@@ -2129,11 +2140,18 @@ async fn pg_l3_settlement_matches_only_latest_attempt_exact() {
         over_err.to_string().contains("amount mismatch"),
         "unexpected error: {over_err}"
     );
-    // Callback for the superseded 1000 attempt: also rejected.
-    let stale_err = order_store
+    // The order is still pending after the rejected over-paid callback.
+    let status: i16 = sqlx::query_scalar("SELECT status FROM v2_order WHERE trade_no = 'PG-L3-1'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, Order::STATUS_PENDING);
+
+    // M05: callback for the older (still unexpired) 1000 attempt settles.
+    let settled = order_store
         .mark_paid_and_open_tx(
             "PG-L3-1".into(),
-            "CB-L3-STALE".into(),
+            "CB-L3-OLD".into(),
             Some(1000),
             Some(pay_a.id),
             Some("CNY".to_string()),
@@ -2142,20 +2160,12 @@ async fn pg_l3_settlement_matches_only_latest_attempt_exact() {
             now,
         )
         .await
-        .expect_err("superseded-attempt callback must be rejected");
-    assert!(
-        stale_err.to_string().contains("amount mismatch"),
-        "unexpected error: {stale_err}"
-    );
-    // The order is still pending after both rejected callbacks.
-    let status: i16 = sqlx::query_scalar("SELECT status FROM v2_order WHERE trade_no = 'PG-L3-1'")
-        .fetch_one(&pool)
-        .await
         .unwrap();
-    assert_eq!(status, Order::STATUS_PENDING);
+    assert!(matches!(settled, PaidOutcome::Opened { .. }));
 
-    // Exact match on the latest attempt settles normally.
-    let settled = order_store
+    // A second distinct payment (latest attempt amount) must NOT open
+    // again; it is recorded as duplicate pending-refund.
+    let dup = order_store
         .mark_paid_and_open_tx(
             "PG-L3-1".into(),
             "CB-L3-OK".into(),
@@ -2168,7 +2178,18 @@ async fn pg_l3_settlement_matches_only_latest_attempt_exact() {
         )
         .await
         .unwrap();
-    assert!(matches!(settled, PaidOutcome::Opened { .. }));
+    assert!(
+        !matches!(dup, PaidOutcome::Opened { .. }),
+        "duplicate payment must not open twice: {dup:?}"
+    );
+    let dup_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM v2_payment_reconciliation \
+         WHERE trade_no = 'PG-L3-1' AND status = 'pending_refund'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(dup_rows >= 1, "duplicate payment must be pending-refund");
 }
 
 /// WS4 Phase 0 (PostgreSQL-backed; skipped without TEST_DATABASE_URL):
@@ -2365,9 +2386,10 @@ async fn pg_processing_deadletter_and_cancel_exit() {
     .unwrap();
 
     // Two PROCESSING orders whose plan does not exist, so `open` fails with
-    // "订阅不存在": one 7h old (past the 6h dead-letter age), one 1h old.
-    for (trade_no, age_hours) in [("PG-DL-OLD", 7), ("PG-DL-YOUNG", 1)] {
-        let paid_at = now - Duration::hours(age_hours);
+    // "订阅不存在": one 7h old (past the M04 30min dead-letter age), one
+    // 10min old (still inside the retry window).
+    for (trade_no, age_minutes) in [("PG-DL-OLD", 420), ("PG-DL-YOUNG", 10)] {
+        let paid_at = now - Duration::minutes(age_minutes);
         sqlx::query(
             r#"
             INSERT INTO v2_order (user_id, plan_id, "type", period, trade_no, total_amount, status, payment_id, paid_at, created_at)
@@ -2420,7 +2442,7 @@ async fn pg_processing_deadletter_and_cancel_exit() {
             .is_none()
     );
 
-    // First sweep: both broken opens error, only the 7h-old one dead-letters.
+    // First sweep: both broken opens error, only the past-30min one dead-letters.
     let report = admin_ops
         .process_pending_and_processing_orders(now)
         .await
@@ -2523,8 +2545,8 @@ async fn pg_giftcard_lifetime_and_plan_additive() {
             "INSERT INTO v2_user (email, password, token, uuid, plan_id, expired_at, transfer_enable, device_limit) VALUES ($1, 'h', $2, $3, $4, $5, $6, $7) RETURNING id",
         )
         .bind(email)
-        .bind("d".repeat(32))
-        .bind(Uuid::new_v4().to_string())
+        .bind(Uuid::new_v4().simple().to_string())
+        .bind(Uuid::new_v4())
         .bind(plan_id)
         .bind(expired_at)
         .bind(transfer_enable)
@@ -2716,8 +2738,8 @@ async fn pg_plan_force_sync_skips_expired_banned_and_topped_up() {
             "INSERT INTO v2_user (email, password, token, uuid, plan_id, group_id, expired_at, banned, transfer_enable, device_limit, speed_limit) VALUES ($1, 'h', $2, $3, $4, $5, $6, $7, $8, 2, 100) RETURNING id",
         )
         .bind(email)
-        .bind("e".repeat(32))
-        .bind(Uuid::new_v4().to_string())
+        .bind(Uuid::new_v4().simple().to_string())
+        .bind(Uuid::new_v4())
         .bind(plan_id)
         .bind(group_id)
         .bind(expired_at)
@@ -2801,6 +2823,8 @@ async fn pg_plan_force_sync_skips_expired_banned_and_topped_up() {
                 capacity_limit: None,
                 tags: vec![],
                 force_update: true,
+                carry_prices_cents: BTreeMap::new(),
+                carry_transfer_bytes: None,
             })
             .await
             .unwrap()
@@ -2843,6 +2867,123 @@ async fn pg_plan_force_sync_skips_expired_banned_and_topped_up() {
 
 /// Audit #13: reconciliation list (status filter, newest first) and status
 /// update (`pending_refund` -> `refunded`/`confirmed` only, once).
+/// Round-26 A26-P2-1 (`round26_carry_equal_in_tx`): carry-equal
+/// re-verification inside the write transaction. Injection:
+/// admin B corrects the dirty stored value first; admin A's
+/// stale carry save afterwards must be loud-rejected and the
+/// dirty value must not resurrect. Normal carry (still equal)
+/// still saves. Skipped without TEST_DATABASE_URL.
+#[tokio::test]
+async fn pg_round26_carry_equal_in_tx() {
+    let Some(pool) = connect_pg_schema("test_round26_carry_equal").await else {
+        return;
+    };
+    let store = PgRedisAdminStore::new(pool.clone(), RuntimeRedisCache::disabled());
+    let gb: i64 = 1024 * 1024 * 1024;
+    // Plan with dirty stored prices: unknown key + negative cents.
+    let plan_id: i64 = sqlx::query_scalar(
+        "INSERT INTO v2_plan (transfer_enable, name, prices) VALUES ($1, 'P', \
+         '{\"monthly\":1000,\"weird\":-500}'::jsonb) RETURNING id",
+    )
+    .bind(10 * gb)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let plan_spec = |name: &str, carry: BTreeMap<String, i64>| {
+        let mut prices = BTreeMap::new();
+        prices.insert("monthly".to_string(), 1000);
+        for (k, v) in &carry {
+            prices.insert(k.clone(), *v);
+        }
+        NormalizedPlanSave {
+            id: Some(plan_id),
+            name: name.to_string(),
+            content: None,
+            reset_traffic_method: None,
+            transfer_enable_bytes: 10 * gb,
+            prices_cents: prices,
+            group_id: None,
+            speed_limit: None,
+            device_limit: None,
+            capacity_limit: None,
+            tags: vec![],
+            force_update: false,
+            carry_prices_cents: carry,
+            carry_transfer_bytes: None,
+        }
+    };
+    let mut carry = BTreeMap::new();
+    carry.insert("weird".to_string(), -500);
+    // Normal rename with still-equal carry: saves.
+    assert!(
+        store
+            .save_plan(&plan_spec("P2", carry.clone()))
+            .await
+            .unwrap()
+    );
+    // Admin B corrects the dirty value away.
+    sqlx::query("UPDATE v2_plan SET prices = '{\"monthly\":1000}'::jsonb WHERE id = $1")
+        .bind(plan_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Admin A's stale carry save: loud-rejected, no resurrection.
+    assert!(store.save_plan(&plan_spec("P3", carry)).await.is_err());
+    let prices: Json<BTreeMap<String, i64>> =
+        sqlx::query_scalar("SELECT prices FROM v2_plan WHERE id = $1")
+            .bind(plan_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!prices.0.contains_key("weird"), "dirty price resurrected");
+
+    // Payment with out-of-range fee + non-object config.
+    let pay_id: i64 = sqlx::query_scalar(
+        "INSERT INTO v2_payment (uuid, payment, name, config, handling_fee_fixed, \
+         handling_fee_percent_bps, enable) VALUES ('carry001', 'alipay', 'A', \
+         '\"dirty\"'::jsonb, 99999999, 20000, FALSE) RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let pay_spec = |name: &str| NormalizedPaymentSave {
+        id: Some(pay_id),
+        uuid: "carry001".to_string(),
+        payment: "alipay".to_string(),
+        name: name.to_string(),
+        icon: None,
+        config: json!("dirty"),
+        notify_domain: None,
+        handling_fee_fixed: Some(99_999_999),
+        handling_fee_percent_bps: Some(20_000),
+        carry_fee_fixed: Some(99_999_999),
+        carry_fee_percent_bps: Some(20_000),
+        carry_config: Some(json!("dirty")),
+        submitted_config: None,
+    };
+    // Still-equal carry rename: saves.
+    assert!(store.save_payment(&pay_spec("A2")).await.unwrap());
+    // Admin B corrects fee + config.
+    sqlx::query(
+        "UPDATE v2_payment SET handling_fee_fixed = 100, handling_fee_percent_bps = 100, \
+         config = '{}'::jsonb WHERE id = $1",
+    )
+    .bind(pay_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Stale carry: loud-rejected, corrected values stay.
+    assert!(store.save_payment(&pay_spec("A3")).await.is_err());
+    let (fixed, bps): (Option<i64>, Option<i32>) = sqlx::query_as(
+        "SELECT handling_fee_fixed, handling_fee_percent_bps FROM v2_payment WHERE id = $1",
+    )
+    .bind(pay_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((fixed, bps), (Some(100), Some(100)));
+}
+
 #[tokio::test]
 async fn pg_payment_reconciliation_list_and_update() {
     let Some(pool) = connect_pg_schema("test_p1_reconciliation_ui").await else {
@@ -3385,4 +3526,1895 @@ async fn pg_node_status_counts_lists_all_bad_nodes() {
         .collect::<Vec<String>>(),
         "every bad node must be listed, not just the first 5"
     );
+}
+
+/// Round-19 A19-P2-1 (PostgreSQL-backed; skipped without
+/// TEST_DATABASE_URL): FK KEY SHARE edges in the global lock
+/// order. Three concurrent shapes, each looped with fresh
+/// rows to force interleavings; NO outcome may be a
+/// deadlock (40P01) -- business outcomes only.
+///   1. assign (plan FOR UPDATE -> buyer+inviter) x gift
+///      plan grant (plan KEY SHARE -> users) same buyer+plan.
+///   2. assign x clawback snapshot restore (snapshot plan
+///      KEY SHARE -> users) same buyer, assign plan ==
+///      snapshot plan.
+///   3. mutual-invite assign (buyer U, inviter I<U) x gift
+///      redeem by I (id-ordered user locks I -> U).
+#[tokio::test]
+// Round-22 staging merge (`round22_pg_test_bindings`): uuid
+// columns bind Uuid values (not text, 42804) and every
+// make_user token is unique (23505) -- shipped test must
+// run green as-is under TEST_DATABASE_URL, no temp copy.
+async fn pg_round19_fk_key_share_lock_order_no_deadlock() {
+    use xboard_core::services::admin::dto::OrderClawbackRequest;
+    use xboard_core::services::admin_ops::{AssignOrderLockedRound18, NewAssignedOrder};
+
+    let Some(pool) = connect_pg_schema("test_round19_fk_key_share").await else {
+        return;
+    };
+    let now = Utc::now();
+    let group_id: i64 =
+        sqlx::query_scalar("INSERT INTO v2_server_group (name) VALUES ('default') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut plan_ids = Vec::new();
+    for name in ["P1", "P2"] {
+        let pid: i64 = sqlx::query_scalar(
+            "INSERT INTO v2_plan (group_id, transfer_enable, name, prices) VALUES ($1, 100, $2, '{\"month_price\":1000}'::jsonb) RETURNING id",
+        )
+        .bind(group_id)
+        .bind(name)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        plan_ids.push(pid);
+    }
+    let (plan_a, plan_b) = (plan_ids[0], plan_ids[1]);
+
+    async fn make_user(
+        pool: &sqlx::PgPool,
+        email: String,
+        invite_user_id: Option<i64>,
+        plan_id: Option<i64>,
+        group_id: i64,
+    ) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO v2_user (email, password, token, uuid, invite_user_id, plan_id, group_id, expired_at) VALUES ($1, 'h', $2, $3, $4, $5, $6, NOW() + INTERVAL '30 days') RETURNING id",
+        )
+        .bind(email)
+        .bind(Uuid::new_v4().simple().to_string())
+        .bind(Uuid::new_v4())
+        .bind(invite_user_id)
+        .bind(plan_id)
+        .bind(group_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+    async fn make_plan_code(pool: &sqlx::PgPool, code: &str, plan_id: i64) {
+        let tpl_id: i64 = sqlx::query_scalar(
+            "INSERT INTO v2_gift_card_template (name, \"type\", rewards, admin_id) VALUES ($1, 1, $2::jsonb, 1) RETURNING id",
+        )
+        .bind(format!("tpl-{code}"))
+        .bind(format!(r#"{{"plan_id": {plan_id}, "expire_days": 30}}"#))
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO v2_gift_card_code (template_id, code, status, max_usage) VALUES ($1, $2, 0, 1)",
+        )
+        .bind(tpl_id)
+        .bind(code)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    fn assert_no_deadlock<T: std::fmt::Debug>(res: &AppResult<T>, shape: &str) {
+        if let Err(err) = res {
+            let text = format!("{err:?} {}", err.log_detail());
+            assert!(
+                !text.contains("deadlock") && !text.contains("40P01"),
+                "{shape}: deadlock leaked: {text}"
+            );
+        }
+    }
+    let assign_req = |user_id: i64, plan_id: i64, trade_no: String| {
+        (
+            AssignOrderLockedRound18 {
+                user_id,
+                plan_id,
+                period: "month_price".to_string(),
+                total_amount: 1000,
+                trade_no: trade_no.clone(),
+                commission_first_time_enable: false,
+                invite_commission_pct: 10,
+                now,
+            },
+            NewAssignedOrder {
+                invite_user_id: None,
+                user_id,
+                plan_id,
+                order_type: 1,
+                period: "month_price".to_string(),
+                trade_no,
+                total_amount: 1000,
+                commission_balance: 0,
+            },
+        )
+    };
+
+    let ops_store = Arc::new(PgRedisAdminOpsStore::new(pool.clone()));
+    let gift_store = PgGiftCardStore::new(pool.clone());
+    let admin_store = PgRedisAdminStore::new(pool.clone(), RuntimeRedisCache::disabled());
+
+    for i in 0..20 {
+        // Shape 1: assign x gift plan grant, same buyer + plan.
+        let buyer = make_user(
+            &pool,
+            format!("r19-s1-{i}@example.com"),
+            None,
+            None,
+            group_id,
+        )
+        .await;
+        make_plan_code(&pool, &format!("R19-S1-{i}"), plan_a).await;
+        let (req, spec) = assign_req(buyer, plan_a, format!("R19S1-{i}"));
+        let (assign_res, gift_res) = tokio::join!(
+            ops_store.assign_order_locked_round18(&req, &spec),
+            gift_store.redeem_tx(buyer, format!("R19-S1-{i}"), None, None, 1, now),
+        );
+        assert_no_deadlock(&assign_res, "assign x gift");
+        assert_no_deadlock(&gift_res, "assign x gift");
+        assert!(gift_res.is_ok(), "gift grant must succeed: {gift_res:?}");
+
+        // Shape 2: assign(plan_b) x clawback restoring snapshot plan_b.
+        let buyer2 = make_user(
+            &pool,
+            format!("r19-s2-{i}@example.com"),
+            None,
+            Some(plan_a),
+            group_id,
+        )
+        .await;
+        let order_id: i64 = sqlx::query_scalar(
+            "INSERT INTO v2_order (user_id, plan_id, \"type\", period, trade_no, total_amount, status) VALUES ($1, $2, 1, 'month_price', $3, 1000, 3) RETURNING id",
+        )
+        .bind(buyer2)
+        .bind(plan_a)
+        .bind(format!("R19S2-OLD-{i}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO v2_order_open_snapshot (order_id, user_id, plan_id, group_id, expired_at, transfer_enable) VALUES ($1, $2, $3, $4, NOW() + INTERVAL '10 days', 100)",
+        )
+        .bind(order_id)
+        .bind(buyer2)
+        .bind(plan_b)
+        .bind(group_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (req2, spec2) = assign_req(buyer2, plan_b, format!("R19S2-{i}"));
+        let claw_req = OrderClawbackRequest {
+            reconciliation_id: None,
+            trade_no: Some(format!("R19S2-OLD-{i}")),
+            gateway_refund_no: format!("GW-{i}"),
+            refund_amount: Some(1000),
+            confirm_refund_returned: true,
+        };
+        let (assign_res2, claw_res) = tokio::join!(
+            ops_store.assign_order_locked_round18(&req2, &spec2),
+            admin_store.clawback_order(claw_req, None),
+        );
+        assert_no_deadlock(&assign_res2, "assign x clawback");
+        assert_no_deadlock(&claw_res, "assign x clawback");
+        assert!(claw_res.is_ok(), "clawback must succeed: {claw_res:?}");
+
+        // Shape 3: mutual invite. I created first (I < U),
+        // U.invite = I, I.invite = U. Assign to U (locks
+        // plan -> I,U id order) x gift redeem by I (locks
+        // I,U id order, grants plan_a).
+        let inviter = make_user(
+            &pool,
+            format!("r19-s3-i-{i}@example.com"),
+            None,
+            None,
+            group_id,
+        )
+        .await;
+        let buyer3 = make_user(
+            &pool,
+            format!("r19-s3-u-{i}@example.com"),
+            Some(inviter),
+            None,
+            group_id,
+        )
+        .await;
+        sqlx::query("UPDATE v2_user SET invite_user_id = $1 WHERE id = $2")
+            .bind(buyer3)
+            .bind(inviter)
+            .execute(&pool)
+            .await
+            .unwrap();
+        make_plan_code(&pool, &format!("R19-S3-{i}"), plan_a).await;
+        let (req3, spec3) = assign_req(buyer3, plan_a, format!("R19S3-{i}"));
+        let (assign_res3, gift_res3) = tokio::join!(
+            ops_store.assign_order_locked_round18(&req3, &spec3),
+            gift_store.redeem_tx(inviter, format!("R19-S3-{i}"), None, None, 1, now),
+        );
+        assert_no_deadlock(&assign_res3, "mutual-invite assign x gift");
+        assert_no_deadlock(&gift_res3, "mutual-invite assign x gift");
+    }
+}
+
+/// Round-20 A20-P2-1/2 (PostgreSQL-backed; skipped without
+/// TEST_DATABASE_URL -- LOCAL RUN WITHOUT PG IS VACUOUS, staging
+/// MUST run with TEST_DATABASE_URL): FK KEY SHARE edges the
+/// round-19 sweep missed, each with a lock-holder barrier
+/// (test tx holds the contended row, both racers are observed
+/// blocked in pg_stat_activity, then released). No outcome may
+/// be a deadlock (40P01); business results asserted per shape.
+/// Applies the FULL migration set first (the shared harness
+/// list predates the snapshot/clawback FK migration, so the
+/// round-19 shapes are re-run here under real FKs, incl. the
+/// mystery-pool gift grant).
+///   1. upgrade open (snapshot writes OLD plan) x assign(old)
+///   2. top-up open (snapshot writes CURRENT plan) x assign(cur)
+///   3. clawback (inviter<buyer, admin set) x assign(buyer)
+///   4. update_user plan change x assign(new plan)
+///   5. gift redeem with invite changed mid-flight x mutual gift
+///   6. round-19 shapes 1-3 + mystery-pool plan grant x assign
+#[tokio::test]
+async fn pg_round20_fk_key_share_lock_order_no_deadlock() {
+    use xboard_core::services::admin::dto::{NormalizedUserUpdate, OrderClawbackRequest};
+    use xboard_core::services::admin_ops::{
+        AdminOrderOpenPolicy, AssignOrderLockedRound18, NewAssignedOrder,
+    };
+
+    let Some(pool) = connect_pg_schema("test_round20_fk_key_share").await else {
+        return;
+    };
+    // Remaining migrations not in the shared harness list, in
+    // filename order (20261208000011 / 20261228000001 already
+    // applied by the harness).
+    for sql in [
+        include_str!("../../../migrations/20261201000009_queue_claim_indexes_and_dedup.sql"),
+        include_str!("../../../migrations/20261204000001_cache_pending_invalidation.sql"),
+        include_str!("../../../migrations/20261206000002_plugin_phase0.sql"),
+        include_str!("../../../migrations/20261208000001_session_ip_user_agent.sql"),
+        include_str!("../../../migrations/20261208000002_user_login_log.sql"),
+        include_str!("../../../migrations/20261208000003_subscribe_guard.sql"),
+        include_str!("../../../migrations/20261208000004_job_run_log.sql"),
+        include_str!("../../../migrations/20261208000005_subscribe_risk.sql"),
+        include_str!("../../../migrations/20261208000006_telegram_suite.sql"),
+        include_str!("../../../migrations/20261208000007_topup_plan_fk.sql"),
+        include_str!("../../../migrations/20261208000008_telegram_suite_bigint.sql"),
+        include_str!("../../../migrations/20261208000009_ticket_message_images.sql"),
+        include_str!("../../../migrations/20261208000010_admin_two_factor.sql"),
+        include_str!("../../../migrations/20261209000001_telegram_suite_chat_cleanup.sql"),
+        include_str!("../../../migrations/20261209000002_telegram_suite_chat_cleanup_claim.sql"),
+        include_str!("../../../migrations/20261228000002_batch5_db_admin.sql"),
+        include_str!("../../../migrations/20261228000003_round2_r4_import_export.sql"),
+        include_str!("../../../migrations/20261228000004_round3_audit_secret_scrub.sql"),
+        include_str!("../../../migrations/20261228000005_round3_not_valid_visibility.sql"),
+        include_str!("../../../migrations/20261228000006_round4_audit_scrub_full.sql"),
+        include_str!("../../../migrations/20261228000007_round5_audit_scrub_decryption.sql"),
+        include_str!("../../../migrations/20261229000001_round6_mux_scrub.sql"),
+        include_str!("../../../migrations/20261229000002_round7_scrub.sql"),
+        include_str!("../../../migrations/20261229000003_round8_scrub_checks.sql"),
+        include_str!("../../../migrations/20261229000004_round9_scrub_checks.sql"),
+        include_str!("../../../migrations/20261229000005_round10_scrub_checks.sql"),
+        include_str!("../../../migrations/20261229000006_round11_scrub_checks.sql"),
+        include_str!("../../../migrations/20261229000007_round15_coupon_marker_backfill.sql"),
+    ] {
+        sqlx::raw_sql(sql)
+            .execute(&pool)
+            .await
+            .expect("apply remaining migration");
+    }
+
+    let now = Utc::now();
+    let group_id: i64 =
+        sqlx::query_scalar("INSERT INTO v2_server_group (name) VALUES ('default') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let mut plan_ids = Vec::new();
+    for name in ["P1", "P2"] {
+        let pid: i64 = sqlx::query_scalar(
+            "INSERT INTO v2_plan (group_id, transfer_enable, name, prices) VALUES ($1, 100, $2, '{\"month_price\":1000}'::jsonb) RETURNING id",
+        )
+        .bind(group_id)
+        .bind(name)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        plan_ids.push(pid);
+    }
+    let (plan_a, plan_b) = (plan_ids[0], plan_ids[1]);
+    let admin_id: i64 = sqlx::query_scalar(
+        "INSERT INTO v2_user (email, password, token, uuid, is_admin) VALUES ('r20-admin@example.com', 'h', $1, $2, TRUE) RETURNING id",
+    )
+    .bind(Uuid::new_v4().simple().to_string())
+    .bind(Uuid::new_v4())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    async fn make_user(
+        pool: &sqlx::PgPool,
+        email: String,
+        invite_user_id: Option<i64>,
+        plan_id: Option<i64>,
+        group_id: i64,
+    ) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO v2_user (email, password, token, uuid, invite_user_id, plan_id, group_id, expired_at) VALUES ($1, 'h', $2, $3, $4, $5, $6, NOW() + INTERVAL '30 days') RETURNING id",
+        )
+        .bind(email)
+        .bind(Uuid::new_v4().simple().to_string())
+        .bind(Uuid::new_v4())
+        .bind(invite_user_id)
+        .bind(plan_id)
+        .bind(group_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+    async fn make_order(
+        pool: &sqlx::PgPool,
+        user_id: i64,
+        plan_id: i64,
+        order_type: i16,
+        status: i16,
+        trade_no: &str,
+    ) -> i64 {
+        sqlx::query_scalar(
+            "INSERT INTO v2_order (user_id, plan_id, \"type\", period, trade_no, total_amount, status) VALUES ($1, $2, $3, 'month_price', $4, 1000, $5) RETURNING id",
+        )
+        .bind(user_id)
+        .bind(plan_id)
+        .bind(order_type)
+        .bind(trade_no)
+        .bind(status)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+    async fn make_code(pool: &sqlx::PgPool, code: &str, rewards: String, special: Option<String>) {
+        let card_type: i16 = if special.is_some() { 3 } else { 1 };
+        let tpl_id: i64 = sqlx::query_scalar(
+            "INSERT INTO v2_gift_card_template (name, \"type\", rewards, special_config, admin_id) VALUES ($1, $4, $2::jsonb, $3::jsonb, 1) RETURNING id",
+        )
+        .bind(format!("tpl-{code}"))
+        .bind(rewards)
+        .bind(special)
+        .bind(card_type)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO v2_gift_card_code (template_id, code, status, max_usage) VALUES ($1, $2, 0, 1)",
+        )
+        .bind(tpl_id)
+        .bind(code)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    fn assert_no_deadlock<T: std::fmt::Debug>(res: &AppResult<T>, shape: &str) {
+        if let Err(err) = res {
+            let text = format!("{err:?} {}", err.log_detail());
+            assert!(
+                !text.contains("deadlock") && !text.contains("40P01"),
+                "{shape}: deadlock leaked: {text}"
+            );
+        }
+    }
+    /// Barrier: wait until at least `n` backends OF THIS TEST
+    /// (application_name = test schema, round-21 A21-P2-3
+    /// `round21_pg_wait_blocked_scoped`) are lock-blocked --
+    /// never count other tests'/the whole database's waits.
+    async fn wait_blocked(pool: &sqlx::PgPool, n: i64) {
+        for _ in 0..200 {
+            let blocked: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND application_name = current_setting('application_name')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("barrier: racers never blocked (wanted {n})");
+    }
+
+    /// Round-23 A23-P2-2 (`round23_pg_advisory_wait_assert`):
+    /// wait until at least `n` backends of this test are blocked
+    /// specifically on an ADVISORY lock. The first racer holds
+    /// the money-graph advisory and blocks on the holder row, so
+    /// a correctly-joined later racer MUST queue on advisory
+    /// before touching any row. If either side drops the join,
+    /// nobody queues on advisory and this times out red --
+    /// deterministic, unlike hoping the old ring forms.
+    async fn wait_advisory_blocked(pool: &sqlx::PgPool, n: i64) {
+        for _ in 0..200 {
+            let blocked: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*)::bigint FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'advisory' AND pid <> pg_backend_pid() AND application_name = current_setting('application_name')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("barrier: racers never advisory-blocked (wanted {n})");
+    }
+    let assign_req = |user_id: i64, plan_id: i64, trade_no: String| {
+        (
+            AssignOrderLockedRound18 {
+                user_id,
+                plan_id,
+                period: "month_price".to_string(),
+                total_amount: 1000,
+                trade_no: trade_no.clone(),
+                commission_first_time_enable: false,
+                invite_commission_pct: 10,
+                now,
+            },
+            NewAssignedOrder {
+                invite_user_id: None,
+                user_id,
+                plan_id,
+                order_type: 1,
+                period: "month_price".to_string(),
+                trade_no,
+                total_amount: 1000,
+                commission_balance: 0,
+            },
+        )
+    };
+    let open_policy = AdminOrderOpenPolicy {
+        system_reset_method: 1,
+        new_order_event_id: 0,
+        renew_order_event_id: 0,
+        change_order_event_id: 0,
+    };
+
+    let ops_store = Arc::new(PgRedisAdminOpsStore::new(pool.clone()));
+    let admin_store = Arc::new(PgRedisAdminStore::new(
+        pool.clone(),
+        RuntimeRedisCache::disabled(),
+    ));
+
+    for i in 0..5 {
+        // Shape 1: upgrade open (buyer on plan_a, order -> plan_b)
+        // x assign(plan_a). Barrier holds plan_a FOR UPDATE.
+        let buyer = make_user(
+            &pool,
+            format!("r20-s1-{i}@example.com"),
+            None,
+            Some(plan_a),
+            group_id,
+        )
+        .await;
+        let tno = format!("R20S1-{i}");
+        make_order(&pool, buyer, plan_b, 3, 1, &tno).await;
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_plan WHERE id = $1 FOR UPDATE")
+            .bind(plan_a)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let (req, spec) = assign_req(buyer, plan_a, format!("R20S1A-{i}"));
+        let ops = ops_store.clone();
+        let assign_task =
+            tokio::spawn(async move { ops.assign_order_locked_round18(&req, &spec).await });
+        let ops2 = ops_store.clone();
+        let tno2 = tno.clone();
+        let open_task =
+            tokio::spawn(async move { ops2.open_order_tx(&tno2, now, open_policy).await });
+        wait_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+        let assign_res = assign_task.await.unwrap();
+        let open_res = open_task.await.unwrap();
+        assert_no_deadlock(&assign_res, "upgrade open x assign(old)");
+        assert_no_deadlock(&open_res, "upgrade open x assign(old)");
+        assert!(open_res.is_ok(), "upgrade open must succeed: {open_res:?}");
+        let snap_plan: Option<i64> =
+            sqlx::query_scalar("SELECT plan_id FROM v2_order_open_snapshot WHERE user_id = $1")
+                .bind(buyer)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(snap_plan, Some(plan_a), "snapshot keeps pre-open plan");
+
+        // Shape 2: top-up open (buyer on plan_a) x assign(plan_a).
+        let buyer2 = make_user(
+            &pool,
+            format!("r20-s2-{i}@example.com"),
+            None,
+            Some(plan_a),
+            group_id,
+        )
+        .await;
+        let tno = format!("R20S2-{i}");
+        make_order(&pool, buyer2, 0, 5, 1, &tno).await;
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_plan WHERE id = $1 FOR UPDATE")
+            .bind(plan_a)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let (req, spec) = assign_req(buyer2, plan_a, format!("R20S2A-{i}"));
+        let ops = ops_store.clone();
+        let assign_task =
+            tokio::spawn(async move { ops.assign_order_locked_round18(&req, &spec).await });
+        let ops2 = ops_store.clone();
+        let tno2 = tno.clone();
+        let open_task =
+            tokio::spawn(async move { ops2.open_order_tx(&tno2, now, open_policy).await });
+        wait_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+        let assign_res = assign_task.await.unwrap();
+        let open_res = open_task.await.unwrap();
+        assert_no_deadlock(&assign_res, "topup open x assign(cur)");
+        assert_no_deadlock(&open_res, "topup open x assign(cur)");
+        assert!(open_res.is_ok(), "topup open must succeed: {open_res:?}");
+        let balance: i64 = sqlx::query_scalar("SELECT balance FROM v2_user WHERE id = $1")
+            .bind(buyer2)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(balance, 1000, "topup credited exactly once");
+
+        // Shape 3: clawback (inviter < buyer, admin set, snapshot
+        // plan_b, commission log) x assign(plan_b, same buyer).
+        // Barrier holds buyer FOR UPDATE.
+        let inviter = make_user(
+            &pool,
+            format!("r20-s3-i-{i}@example.com"),
+            None,
+            None,
+            group_id,
+        )
+        .await;
+        let buyer3 = make_user(
+            &pool,
+            format!("r20-s3-{i}@example.com"),
+            Some(inviter),
+            Some(plan_a),
+            group_id,
+        )
+        .await;
+        let tno = format!("R20S3-{i}");
+        let order_id = make_order(&pool, buyer3, plan_a, 1, 3, &tno).await;
+        sqlx::query(
+            "INSERT INTO v2_order_open_snapshot (order_id, user_id, plan_id, group_id, expired_at, transfer_enable) VALUES ($1, $2, $3, $4, NOW() + INTERVAL '10 days', 100)",
+        )
+        .bind(order_id)
+        .bind(buyer3)
+        .bind(plan_b)
+        .bind(group_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE v2_user SET commission_balance = 100 WHERE id = $1")
+            .bind(inviter)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO v2_commission_log (invite_user_id, user_id, trade_no, order_amount, get_amount) VALUES ($1, $2, $3, 1000, 100)",
+        )
+        .bind(inviter)
+        .bind(buyer3)
+        .bind(&tno)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(buyer3)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let claw_req = OrderClawbackRequest {
+            reconciliation_id: None,
+            trade_no: Some(tno.clone()),
+            gateway_refund_no: format!("GW20-{i}"),
+            refund_amount: Some(1000),
+            confirm_refund_returned: true,
+        };
+        let adm = admin_store.clone();
+        let claw_task =
+            tokio::spawn(async move { adm.clawback_order(claw_req, Some(admin_id)).await });
+        let (req, spec) = assign_req(buyer3, plan_b, format!("R20S3A-{i}"));
+        let ops = ops_store.clone();
+        let assign_task =
+            tokio::spawn(async move { ops.assign_order_locked_round18(&req, &spec).await });
+        wait_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+        let claw_res = claw_task.await.unwrap();
+        let assign_res = assign_task.await.unwrap();
+        assert_no_deadlock(&claw_res, "clawback x assign");
+        assert_no_deadlock(&assign_res, "clawback x assign");
+        assert!(claw_res.is_ok(), "clawback must succeed: {claw_res:?}");
+        let anchor_admin: Option<i64> =
+            sqlx::query_scalar("SELECT admin_id FROM v2_order_clawback WHERE order_id = $1")
+                .bind(order_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(anchor_admin, Some(admin_id));
+        // Round-21 A21-P2-3: business assertions -- commission
+        // really recovered (100 clawed, inviter balance drained,
+        // no debt), entitlement restored to snapshot plan_b
+        // (assign also targets plan_b, so either order lands
+        // there; a clawback that skipped restore + assign
+        // failure would leave plan_a).
+        let (comm_clawed, comm_debt): (i64, i64) = sqlx::query_as(
+            "SELECT commission_clawed, commission_debt FROM v2_order_clawback WHERE order_id = $1",
+        )
+        .bind(order_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((comm_clawed, comm_debt), (100, 0), "commission recovered");
+        let inv_comm: i64 =
+            sqlx::query_scalar("SELECT commission_balance FROM v2_user WHERE id = $1")
+                .bind(inviter)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(inv_comm, 0, "inviter commission balance drained");
+        let buyer_plan: Option<i64> =
+            sqlx::query_scalar("SELECT plan_id FROM v2_user WHERE id = $1")
+                .bind(buyer3)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(buyer_plan, Some(plan_b), "entitlement on snapshot plan");
+
+        // Shape 4 (round-21 A21-P2-3 barrier redesign): holder
+        // locks the BUYER; assign(plan_b) takes plan_b FOR
+        // UPDATE then blocks on buyer; only then update_user
+        // starts. New code: update's plan KEY SHARE queues
+        // behind assign's plan lock, buyer untouched -- release
+        // lets assign finish, then update. Old code: update
+        // locked buyer first (queued behind assign), then its
+        // FK KEY SHARE on plan_b waited assign while assign
+        // waited buyer -- the ring CAN form (queue order
+        // dependent), so old code can go red here; the old
+        // barrier (holder on plan_b, both queue on plan) could
+        // never form it. 5 iterations.
+        let buyer4 = make_user(
+            &pool,
+            format!("r20-s4-{i}@example.com"),
+            None,
+            Some(plan_a),
+            group_id,
+        )
+        .await;
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(buyer4)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let (req, spec) = assign_req(buyer4, plan_b, format!("R20S4A-{i}"));
+        let ops = ops_store.clone();
+        let assign_task =
+            tokio::spawn(async move { ops.assign_order_locked_round18(&req, &spec).await });
+        wait_blocked(&pool, 1).await;
+        let spec_upd = NormalizedUserUpdate {
+            id: buyer4,
+            plan_id: Some(Some(plan_b)),
+            ..Default::default()
+        };
+        let adm = admin_store.clone();
+        let upd_task = tokio::spawn(async move { adm.update_user(&spec_upd, false).await });
+        // Round-23: update MUST queue on advisory behind assign.
+        wait_advisory_blocked(&pool, 1).await;
+        hold.commit().await.unwrap();
+        let upd_res = upd_task.await.unwrap();
+        let assign_res = assign_task.await.unwrap();
+        assert_no_deadlock(&upd_res, "update_user x assign");
+        assert_no_deadlock(&assign_res, "update_user x assign");
+        assert!(upd_res.is_ok(), "update_user must succeed: {upd_res:?}");
+        let cur_plan: Option<i64> = sqlx::query_scalar("SELECT plan_id FROM v2_user WHERE id = $1")
+            .bind(buyer4)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cur_plan, Some(plan_b));
+
+        // Shape 5: gift redeem by U while admin changes U.invite
+        // I1 -> I2 (I2 < U) mid-flight, x gift redeem by I2
+        // (I2.invite = U, mutual). Barrier tx holds U and has
+        // already written the new invite (uncommitted).
+        let i2 = make_user(
+            &pool,
+            format!("r20-s5-i2-{i}@example.com"),
+            None,
+            None,
+            group_id,
+        )
+        .await;
+        let i1 = make_user(
+            &pool,
+            format!("r20-s5-i1-{i}@example.com"),
+            None,
+            None,
+            group_id,
+        )
+        .await;
+        let buyer5 = make_user(
+            &pool,
+            format!("r20-s5-{i}@example.com"),
+            Some(i1),
+            None,
+            group_id,
+        )
+        .await;
+        sqlx::query("UPDATE v2_user SET invite_user_id = $1 WHERE id = $2")
+            .bind(buyer5)
+            .bind(i2)
+            .execute(&pool)
+            .await
+            .unwrap();
+        make_code(
+            &pool,
+            &format!("R20-S5-{i}"),
+            format!(r#"{{"plan_id": {plan_a}, "expire_days": 30}}"#),
+            None,
+        )
+        .await;
+        make_code(
+            &pool,
+            &format!("R20-S5B-{i}"),
+            format!(r#"{{"plan_id": {plan_a}, "expire_days": 30}}"#),
+            None,
+        )
+        .await;
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("UPDATE v2_user SET invite_user_id = $1 WHERE id = $2")
+            .bind(i2)
+            .bind(buyer5)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let pool_a = pool.clone();
+        let code_a = format!("R20-S5-{i}");
+        let gift_a = tokio::spawn(async move {
+            PgGiftCardStore::new(pool_a)
+                .redeem_tx(buyer5, code_a, None, None, 1, now)
+                .await
+        });
+        let pool_b = pool.clone();
+        let code_b = format!("R20-S5B-{i}");
+        let gift_b = tokio::spawn(async move {
+            PgGiftCardStore::new(pool_b)
+                .redeem_tx(i2, code_b, None, None, 1, now)
+                .await
+        });
+        wait_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+        let gift_a_res = gift_a.await.unwrap();
+        let gift_b_res = gift_b.await.unwrap();
+        assert_no_deadlock(&gift_a_res, "gift invite-change x mutual gift");
+        assert_no_deadlock(&gift_b_res, "gift invite-change x mutual gift");
+        assert!(gift_a_res.is_ok(), "gift U must succeed: {gift_a_res:?}");
+        assert!(gift_b_res.is_ok(), "gift I2 must succeed: {gift_b_res:?}");
+        let usage_invite: Option<i64> =
+            sqlx::query_scalar("SELECT invite_user_id FROM v2_gift_card_usage WHERE user_id = $1")
+                .bind(buyer5)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(usage_invite, Some(i2), "usage records the NEW inviter");
+
+        // Shape 6a (round-19 shape 1 under real FKs): assign x
+        // gift plan grant, same buyer + plan.
+        let buyer6 = make_user(
+            &pool,
+            format!("r20-s6-{i}@example.com"),
+            None,
+            None,
+            group_id,
+        )
+        .await;
+        make_code(
+            &pool,
+            &format!("R20-S6-{i}"),
+            format!(r#"{{"plan_id": {plan_a}, "expire_days": 30}}"#),
+            None,
+        )
+        .await;
+        let (req, spec) = assign_req(buyer6, plan_a, format!("R20S6A-{i}"));
+        // Round-21 A21-P2-3: barrier -- hold plan_a so both
+        // racers are observed blocked before release.
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_plan WHERE id = $1 FOR UPDATE")
+            .bind(plan_a)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let ops6 = ops_store.clone();
+        let assign_task =
+            tokio::spawn(async move { ops6.assign_order_locked_round18(&req, &spec).await });
+        let pool6 = pool.clone();
+        let gift_task = tokio::spawn(async move {
+            PgGiftCardStore::new(pool6)
+                .redeem_tx(buyer6, format!("R20-S6-{i}"), None, None, 1, now)
+                .await
+        });
+        wait_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+        let assign_res = assign_task.await.unwrap();
+        let gift_res = gift_task.await.unwrap();
+        assert_no_deadlock(&assign_res, "r19 assign x gift");
+        assert_no_deadlock(&gift_res, "r19 assign x gift");
+        assert!(gift_res.is_ok(), "gift grant must succeed: {gift_res:?}");
+
+        // Shape 6b: mystery-pool plan grant (plan only inside
+        // special_config.random_rewards) x assign(same plan).
+        let buyer7 = make_user(
+            &pool,
+            format!("r20-s6b-{i}@example.com"),
+            None,
+            None,
+            group_id,
+        )
+        .await;
+        make_code(
+            &pool,
+            &format!("R20-S6B-{i}"),
+            "{}".to_string(),
+            Some(format!(
+                r#"{{"random_rewards": [{{"weight": 1, "plan_id": {plan_a}, "expire_days": 30}}]}}"#
+            )),
+        )
+        .await;
+        let (req, spec) = assign_req(buyer7, plan_a, format!("R20S6B-{i}"));
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_plan WHERE id = $1 FOR UPDATE")
+            .bind(plan_a)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let ops7 = ops_store.clone();
+        let assign_task =
+            tokio::spawn(async move { ops7.assign_order_locked_round18(&req, &spec).await });
+        let pool7 = pool.clone();
+        let gift_task = tokio::spawn(async move {
+            PgGiftCardStore::new(pool7)
+                .redeem_tx(buyer7, format!("R20-S6B-{i}"), None, None, 1, now)
+                .await
+        });
+        wait_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+        let assign_res = assign_task.await.unwrap();
+        let gift_res = gift_task.await.unwrap();
+        assert_no_deadlock(&assign_res, "assign x mystery gift");
+        assert_no_deadlock(&gift_res, "assign x mystery gift");
+        assert!(gift_res.is_ok(), "mystery grant must succeed: {gift_res:?}");
+        let cur_plan: Option<i64> = sqlx::query_scalar("SELECT plan_id FROM v2_user WHERE id = $1")
+            .bind(buyer7)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(cur_plan, Some(plan_a), "mystery pool granted the plan");
+    }
+
+    // ===== Round-21 A21 shapes (same harness/FKs) =====
+    // Shape 7: GATEWAY open (open_processing_order_tx ->
+    // open_order_inner) of an upgrade carrying surplus x
+    // clawback of the surplus source. Barrier holds buyer:
+    // gateway pre-locks order rows then waits buyer; clawback
+    // of source waits its row. Old gateway flipped surplus
+    // after buyer lock -- ring with source clawback.
+    for i in 0..5 {
+        let buyer = make_user(
+            &pool,
+            format!("r21-s7-{i}@example.com"),
+            None,
+            Some(plan_a),
+            group_id,
+        )
+        .await;
+        let src_tno = format!("R21S7SRC-{i}");
+        let src_id = make_order(&pool, buyer, plan_a, 1, 3, &src_tno).await;
+        let up_tno = format!("R21S7UP-{i}");
+        let up_id = make_order(&pool, buyer, plan_b, 3, 1, &up_tno).await;
+        sqlx::query(
+            "UPDATE v2_order SET surplus_amount = 500, surplus_order_ids = $1::jsonb WHERE id = $2",
+        )
+        .bind(format!("[{src_id}]"))
+        .bind(up_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(buyer)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let order_store = PgOrderStore::new(pool.clone());
+        let gw_task = tokio::spawn(async move {
+            order_store
+                .open_processing_order_tx(up_id, OrderPolicyConfig::default(), now)
+                .await
+        });
+        wait_blocked(&pool, 1).await;
+        let claw_req = OrderClawbackRequest {
+            reconciliation_id: None,
+            trade_no: Some(src_tno.clone()),
+            gateway_refund_no: format!("GW21S7-{i}"),
+            refund_amount: Some(1000),
+            confirm_refund_returned: true,
+        };
+        let adm = admin_store.clone();
+        let claw_task =
+            tokio::spawn(async move { adm.clawback_order(claw_req, Some(admin_id)).await });
+        wait_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+        let gw_res = gw_task.await.unwrap();
+        let claw_res = claw_task.await.unwrap();
+        assert_no_deadlock(&gw_res, "gateway surplus open x clawback source");
+        assert_no_deadlock(&claw_res, "gateway surplus open x clawback source");
+        // Exactly one self-consistent outcome: source either
+        // discounted (open won, clawback commission-only/err)
+        // or clawed (clawback won); upgrade opened at most once.
+        let src_status: i16 = sqlx::query_scalar("SELECT status FROM v2_order WHERE id = $1")
+            .bind(src_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            src_status == 4 || src_status == 5,
+            "source discounted or clawed, got {src_status}"
+        );
+    }
+
+    // Shape 8: clawback of upgrade (restores surplus row) x
+    // clawback of the surplus row itself. Barrier holds buyer.
+    for i in 0..5 {
+        let buyer = make_user(
+            &pool,
+            format!("r21-s8-{i}@example.com"),
+            None,
+            Some(plan_b),
+            group_id,
+        )
+        .await;
+        let src_tno = format!("R21S8SRC-{i}");
+        let src_id = make_order(&pool, buyer, plan_a, 1, 4, &src_tno).await;
+        let up_tno = format!("R21S8UP-{i}");
+        let up_id = make_order(&pool, buyer, plan_b, 3, 3, &up_tno).await;
+        sqlx::query(
+            "UPDATE v2_order SET surplus_amount = 500, surplus_order_ids = $1::jsonb WHERE id = $2",
+        )
+        .bind(format!("[{src_id}]"))
+        .bind(up_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO v2_order_open_snapshot (order_id, user_id, plan_id, group_id, expired_at, transfer_enable) VALUES ($1, $2, $3, $4, NOW() + INTERVAL '10 days', 100)")
+            .bind(up_id).bind(buyer).bind(plan_a).bind(group_id).execute(&pool).await.unwrap();
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(buyer)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let req_a = OrderClawbackRequest {
+            reconciliation_id: None,
+            trade_no: Some(up_tno.clone()),
+            gateway_refund_no: format!("GW21S8A-{i}"),
+            refund_amount: Some(1000),
+            confirm_refund_returned: true,
+        };
+        let adm = admin_store.clone();
+        let task_a = tokio::spawn(async move { adm.clawback_order(req_a, Some(admin_id)).await });
+        wait_blocked(&pool, 1).await;
+        let req_b = OrderClawbackRequest {
+            reconciliation_id: None,
+            trade_no: Some(src_tno.clone()),
+            gateway_refund_no: format!("GW21S8B-{i}"),
+            refund_amount: Some(1000),
+            confirm_refund_returned: true,
+        };
+        let adm2 = admin_store.clone();
+        let task_b = tokio::spawn(async move { adm2.clawback_order(req_b, Some(admin_id)).await });
+        wait_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+        let res_a = task_a.await.unwrap();
+        let res_b = task_b.await.unwrap();
+        assert_no_deadlock(&res_a, "clawback upgrade x clawback surplus");
+        assert_no_deadlock(&res_b, "clawback upgrade x clawback surplus");
+        assert!(res_a.is_ok(), "upgrade claw must succeed: {res_a:?}");
+        assert!(res_b.is_ok(), "source claw must succeed: {res_b:?}");
+        // Round-22 A22-P2-2: final-state assertions, not just
+        // no-deadlock. Upgrade clawed (5) or still completed
+        // (3); source clawed (5) or restored completed (3) or
+        // still discounted (4) -- never a torn pair where the
+        // upgrade is clawed AND the source stays discounted
+        // with no clawback anchor.
+        let (up_st, src_st): (i16, i16) = sqlx::query_as(
+            "SELECT (SELECT status FROM v2_order WHERE id = $1), (SELECT status FROM v2_order WHERE id = $2)",
+        )
+        .bind(up_id)
+        .bind(src_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(up_st == 3 || up_st == 5, "upgrade final {up_st}");
+        assert!(
+            src_st == 3 || src_st == 4 || src_st == 5,
+            "source final {src_st}"
+        );
+        assert_eq!((up_st, src_st), (5, 5), "both clawed final state");
+    }
+
+    // Shape 9: double update_user demote/ban union order.
+    // Two extra admins; demote one x ban the other (union =
+    // target+inviter+all admins id order). Barrier holds the
+    // smaller admin row so both queue in union order.
+    for i in 0..5 {
+        let adm_a: i64 = sqlx::query_scalar("INSERT INTO v2_user (email, password, token, uuid, is_admin) VALUES ($1, 'h', $2, $3, TRUE) RETURNING id")
+            .bind(format!("r21-s9a-{i}@example.com")).bind(Uuid::new_v4().simple().to_string()).bind(Uuid::new_v4()).fetch_one(&pool).await.unwrap();
+        let adm_b: i64 = sqlx::query_scalar("INSERT INTO v2_user (email, password, token, uuid, is_admin) VALUES ($1, 'h', $2, $3, TRUE) RETURNING id")
+            .bind(format!("r21-s9b-{i}@example.com")).bind(Uuid::new_v4().simple().to_string()).bind(Uuid::new_v4()).fetch_one(&pool).await.unwrap();
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(adm_a.min(adm_b))
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let spec_a = NormalizedUserUpdate {
+            id: adm_a,
+            is_admin: Some(false),
+            invite_user_id: Some(Some(adm_b)),
+            ..Default::default()
+        };
+        let adm = admin_store.clone();
+        let task_a = tokio::spawn(async move { adm.update_user(&spec_a, false).await });
+        // Round-22 A22-P2-2: sequential spawn + observe the
+        // first racer blocked before spawning the second, so
+        // the interleave is staged, not scheduler luck.
+        wait_blocked(&pool, 1).await;
+        let spec_b = NormalizedUserUpdate {
+            id: adm_b,
+            banned: Some(true),
+            ..Default::default()
+        };
+        let adm2 = admin_store.clone();
+        let task_b = tokio::spawn(async move { adm2.update_user(&spec_b, false).await });
+        wait_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+        let res_a = task_a.await.unwrap();
+        let res_b = task_b.await.unwrap();
+        assert_no_deadlock(&res_a, "double update_user union");
+        assert_no_deadlock(&res_b, "double update_user union");
+        // Last-admin guard: root admin_id remains, so both may
+        // land; never a deadlock, never panel lockout.
+        let usable: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM v2_user WHERE is_admin = TRUE AND banned = FALSE",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(usable >= 1, "at least one usable admin remains");
+        // Round-22 A22-P2-2: both updates land (root admin
+        // remains usable) and the final state is exact.
+        assert!(res_a.is_ok(), "demote must succeed: {res_a:?}");
+        assert!(res_b.is_ok(), "ban must succeed: {res_b:?}");
+        let (a_admin, b_banned): (bool, bool) = sqlx::query_as(
+            "SELECT (SELECT is_admin FROM v2_user WHERE id = $1), (SELECT banned FROM v2_user WHERE id = $2)",
+        )
+        .bind(adm_a)
+        .bind(adm_b)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(!a_admin, "adm_a demoted");
+        assert!(b_banned, "adm_b banned");
+    }
+
+    // Round-26 staging-merged P2 (`round26_pg_coupon_show_fixture`):
+    // shapes 1-19 fixture-default audit (third same-family
+    // truncation: shape10 transfer -> shape11 quota -> shape13
+    // coupon show). Every success assertion vs schema defaults:
+    // 1-2 open (order status seeded, no purchase validation);
+    // 3/8 clawback (snapshot/commission seeded); 4 update_user;
+    // 5-6 gift (template status DEFAULT TRUE, code status 0);
+    // 7 either-order, no dual-success assert; 9 demote/ban;
+    // 10 create-reject: coupon now show=TRUE so the rejection
+    // is provably the cleared entitlement (validate_plan_purchase
+    // runs before coupon validation; plan_a show/sell FALSE +
+    // renew + unavailable subscription), not Invalid coupon;
+    // 11 transfer_enable seeded; 12 open; 13 create: plan_b
+    // show/sell flipped below + coupon show=TRUE (the staging
+    // round25 panic: show DEFAULT FALSE made create unreachable);
+    // 14 free-cancel (coupon show=TRUE, create genuinely races);
+    // 15 claw+drop (coupon show=TRUE same family); 16 assign
+    // plan_b sellable + register (invite status FALSE = unused);
+    // 17/18 destroy + reply-reject (ticket status 0 seeded);
+    // 19 reply + create/withdraw-reject (commission seeded for
+    // the withdraw sub-shape). Coupon limit_plan_ids/limit_period/
+    // limit_use_with_user all NULL = unrestricted. Local no PG:
+    // shapes 13-19 still need the staging whole-test rerun.
+    // Shape 10: repeat clawback coupon heal x create-order.
+    // Round-23 barrier redesign: holder holds the BUYER (not
+    // the coupon -- that let clawback queue first and the old
+    // ring could never form). Clawback first (advisory+order+
+    // coupon, waits buyer); create MUST queue on advisory.
+    for i in 0..5 {
+        let buyer = make_user(
+            &pool,
+            format!("r21-s10-{i}@example.com"),
+            None,
+            Some(plan_a),
+            group_id,
+        )
+        .await;
+        let coupon_id: i64 = sqlx::query_scalar("INSERT INTO v2_coupon (code, name, \"type\", value, show, limit_use, started_at, ended_at) VALUES ($1, 'r21', 1, 100, TRUE, 5, NOW() - INTERVAL '1 day', NOW() + INTERVAL '30 days') RETURNING id")
+            .bind(format!("R21C-{i}")).fetch_one(&pool).await.unwrap();
+        let tno = format!("R21S10-{i}");
+        let oid = make_order(&pool, buyer, plan_a, 1, 5, &tno).await;
+        sqlx::query(
+            "UPDATE v2_order SET coupon_id = $1, coupon_limit_deducted = TRUE WHERE id = $2",
+        )
+        .bind(coupon_id)
+        .bind(oid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO v2_order_clawback (order_id, trade_no, user_id, admin_id, gateway_refund_no, entitlement_action) VALUES ($1, $2, $3, $4, $5, 'restored_snapshot')")
+            .bind(oid).bind(&tno).bind(buyer).bind(admin_id).bind(format!("GW21S10-{i}")).execute(&pool).await.unwrap();
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(buyer)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let req = OrderClawbackRequest {
+            reconciliation_id: None,
+            trade_no: Some(tno.clone()),
+            gateway_refund_no: format!("GW21S10R-{i}"),
+            refund_amount: Some(1000),
+            confirm_refund_returned: true,
+        };
+        let adm = admin_store.clone();
+        let claw_task = tokio::spawn(async move { adm.clawback_order(req, Some(admin_id)).await });
+        wait_blocked(&pool, 1).await;
+        let order_store = PgOrderStore::new(pool.clone());
+        let code = format!("R21C-{i}");
+        let create_task = tokio::spawn(async move {
+            order_store
+                .create_order_tx(
+                    buyer,
+                    OrderSaveRequest {
+                        plan_id: plan_a,
+                        period: "month_price".to_string(),
+                        coupon_code: Some(code),
+                    },
+                    OrderPolicyConfig::default(),
+                    now,
+                )
+                .await
+        });
+        wait_advisory_blocked(&pool, 1).await;
+        hold.commit().await.unwrap();
+        let claw_res = claw_task.await.unwrap();
+        let create_res = create_task.await.unwrap();
+        assert_no_deadlock(&claw_res, "repeat clawback heal x create coupon");
+        assert_no_deadlock(&create_res, "repeat clawback heal x create coupon");
+        let marker: bool =
+            sqlx::query_scalar("SELECT coupon_limit_deducted FROM v2_order WHERE id = $1")
+                .bind(oid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(!marker, "heal cleared deducted marker exactly once");
+        // Round-24 staging-merged P2 (`round24_pg_shape10_serial_final`):
+        // advisory serialization makes clawback deterministically
+        // first; it clears the buyer's entitlement, so the queued
+        // create MUST then fail cleanly on subscription availability
+        // (staging round23 proved double-success unreachable: create
+        // returned a business expiry error, no 40P01). Assert the
+        // serial final state instead: no deadlock (above), clawback
+        // succeeds, create is a clean business rejection, heal
+        // marker cleared exactly once (above), coupon limit is
+        // heal-only +1 (5 -> 6, rejected create deducts nothing),
+        // and no second order row was created for the buyer.
+        let limit_use: Option<i32> =
+            sqlx::query_scalar("SELECT limit_use FROM v2_coupon WHERE id = $1")
+                .bind(coupon_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(claw_res.is_ok(), "claw heal must succeed: {claw_res:?}");
+        assert!(
+            create_res.is_err(),
+            "create after serial clawback must be cleanly rejected: {create_res:?}"
+        );
+        assert_eq!(limit_use, Some(6), "coupon limit heal-only");
+        let buyer_orders: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM v2_order WHERE user_id = $1")
+                .bind(buyer)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(buyer_orders, 1, "rejected create left no order row");
+    }
+
+    // ===== Round-22 A22 shapes (`round22_pg_shapes`) =====
+    // Old-code-red reasoning (non-deterministic, staging
+    // must run): shapes 11-14 stage the exact interleaves
+    // the round-22 audit rings need -- holder barrier +
+    // sequential spawn + wait_blocked between racers. On
+    // pre-round22 code the first racer holds its first row
+    // class and waits the holder, the second takes the
+    // complementary class and waits the first; releasing
+    // the holder closes the ring (40P01) in the staged
+    // order. Queue order can still vary, so red on old
+    // code is probable, not guaranteed -- labelled as such.
+    // Shape 11: GATEWAY top-up open x assign(current plan).
+    for i in 0..5 {
+        let buyer = make_user(
+            &pool,
+            format!("r22-s11-{i}@example.com"),
+            None,
+            Some(plan_a),
+            group_id,
+        )
+        .await;
+        // Round-25 staging-merged P2 (`round25_pg_shape11_fixture`):
+        // the fixture plan is not show/sell (schema defaults), so a
+        // same-plan assign takes the renew path, which requires an
+        // available subscription -- make_user leaves
+        // transfer_enable = 0, making `assign must succeed`
+        // deterministically unreachable (staging round24 panic).
+        // Seed a live quota so assign is genuinely reachable. Scoped
+        // to this shape: a global fixture change would flip shape
+        // 10's serial final state (create after clawback).
+        sqlx::query("UPDATE v2_user SET transfer_enable = 100 WHERE id = $1")
+            .bind(buyer)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let tno = format!("R22S11-{i}");
+        let top_id = make_order(&pool, buyer, 0, 5, 1, &tno).await;
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_plan WHERE id = $1 FOR UPDATE")
+            .bind(plan_a)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let order_store = PgOrderStore::new(pool.clone());
+        let gw_task = tokio::spawn(async move {
+            order_store
+                .open_processing_order_tx(top_id, OrderPolicyConfig::default(), now)
+                .await
+        });
+        wait_blocked(&pool, 1).await;
+        let (req, spec) = assign_req(buyer, plan_a, format!("R22S11A-{i}"));
+        let ops = ops_store.clone();
+        let assign_task =
+            tokio::spawn(async move { ops.assign_order_locked_round18(&req, &spec).await });
+        wait_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+        let gw_res = gw_task.await.unwrap();
+        let assign_res = assign_task.await.unwrap();
+        assert_no_deadlock(&gw_res, "gateway topup open x assign(cur)");
+        assert_no_deadlock(&assign_res, "gateway topup open x assign(cur)");
+        assert!(gw_res.is_ok(), "gateway topup must succeed: {gw_res:?}");
+        assert!(assign_res.is_ok(), "assign must succeed: {assign_res:?}");
+        let balance: i64 = sqlx::query_scalar("SELECT balance FROM v2_user WHERE id = $1")
+            .bind(buyer)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(balance, 1000, "gateway topup credited exactly once");
+    }
+    // Shape 12: shape-7 variant, snapshot plan == target
+    // plan (buyer already on plan_b, source snapshot plan_b).
+    for i in 0..5 {
+        let buyer = make_user(
+            &pool,
+            format!("r22-s12-{i}@example.com"),
+            None,
+            Some(plan_b),
+            group_id,
+        )
+        .await;
+        let src_tno = format!("R22S12SRC-{i}");
+        let src_id = make_order(&pool, buyer, plan_b, 1, 3, &src_tno).await;
+        sqlx::query("INSERT INTO v2_order_open_snapshot (order_id, user_id, plan_id, group_id, expired_at, transfer_enable) VALUES ($1, $2, $3, $4, NOW() + INTERVAL '10 days', 100)")
+            .bind(src_id).bind(buyer).bind(plan_b).bind(group_id).execute(&pool).await.unwrap();
+        let up_tno = format!("R22S12UP-{i}");
+        let up_id = make_order(&pool, buyer, plan_b, 3, 1, &up_tno).await;
+        sqlx::query(
+            "UPDATE v2_order SET surplus_amount = 500, surplus_order_ids = $1::jsonb WHERE id = $2",
+        )
+        .bind(format!("[{src_id}]"))
+        .bind(up_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(buyer)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let order_store = PgOrderStore::new(pool.clone());
+        let gw_task = tokio::spawn(async move {
+            order_store
+                .open_processing_order_tx(up_id, OrderPolicyConfig::default(), now)
+                .await
+        });
+        wait_blocked(&pool, 1).await;
+        let claw_req = OrderClawbackRequest {
+            reconciliation_id: None,
+            trade_no: Some(src_tno.clone()),
+            gateway_refund_no: format!("GW22S12-{i}"),
+            refund_amount: Some(1000),
+            confirm_refund_returned: true,
+        };
+        let adm = admin_store.clone();
+        let claw_task =
+            tokio::spawn(async move { adm.clawback_order(claw_req, Some(admin_id)).await });
+        wait_advisory_blocked(&pool, 1).await;
+        hold.commit().await.unwrap();
+        let gw_res = gw_task.await.unwrap();
+        let claw_res = claw_task.await.unwrap();
+        assert_no_deadlock(&gw_res, "open x clawback snapshot=target");
+        assert!(gw_res.is_ok(), "gateway open must succeed: {gw_res:?}");
+        assert_no_deadlock(&claw_res, "open x clawback snapshot=target");
+        let src_status: i16 = sqlx::query_scalar("SELECT status FROM v2_order WHERE id = $1")
+            .bind(src_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            src_status == 4 || src_status == 5,
+            "source discounted or clawed, got {src_status}"
+        );
+    }
+    // Shape 13: three-way open x clawback-with-coupon x
+    // create same coupon + same target plan.
+    // Round-25 staging-merged P2 (`round25_pg_shape11_fixture`):
+    // same-family unreachable-assertion audit for shapes 12-18.
+    // Shape 13's create (buyer2, no plan, buying plan_b) and shape
+    // 16's assign (inviter plan_a -> plan_b) are NEW purchases of a
+    // plan the fixture left show/sell = FALSE, so both success
+    // assertions were deterministically unreachable too. Flip
+    // plan_b sellable from here on (shapes 1-12 already ran; shape
+    // 10's serial final state is untouched). Shapes 12/14/15/17/18
+    // success assertions do not pass purchase validation (open /
+    // clawback / ticket / destroy paths) and were audited reachable
+    // as-is.
+    sqlx::query("UPDATE v2_plan SET show = TRUE, sell = TRUE WHERE id = $1")
+        .bind(plan_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for i in 0..5 {
+        let buyer = make_user(
+            &pool,
+            format!("r22-s13-{i}@example.com"),
+            None,
+            Some(plan_a),
+            group_id,
+        )
+        .await;
+        let buyer2 = make_user(
+            &pool,
+            format!("r22-s13b-{i}@example.com"),
+            None,
+            None,
+            group_id,
+        )
+        .await;
+        let coupon_id: i64 = sqlx::query_scalar("INSERT INTO v2_coupon (code, name, \"type\", value, show, limit_use, started_at, ended_at) VALUES ($1, 'r22', 1, 100, TRUE, 5, NOW() - INTERVAL '1 day', NOW() + INTERVAL '30 days') RETURNING id")
+            .bind(format!("R22C13-{i}")).fetch_one(&pool).await.unwrap();
+        let src_tno = format!("R22S13SRC-{i}");
+        let src_id = make_order(&pool, buyer, plan_a, 1, 3, &src_tno).await;
+        sqlx::query(
+            "UPDATE v2_order SET coupon_id = $1, coupon_limit_deducted = TRUE WHERE id = $2",
+        )
+        .bind(coupon_id)
+        .bind(src_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let up_tno = format!("R22S13UP-{i}");
+        let up_id = make_order(&pool, buyer, plan_b, 3, 1, &up_tno).await;
+        sqlx::query(
+            "UPDATE v2_order SET surplus_amount = 500, surplus_order_ids = $1::jsonb WHERE id = $2",
+        )
+        .bind(format!("[{src_id}]"))
+        .bind(up_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(buyer)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let order_store = PgOrderStore::new(pool.clone());
+        let gw_task = tokio::spawn(async move {
+            order_store
+                .open_processing_order_tx(up_id, OrderPolicyConfig::default(), now)
+                .await
+        });
+        wait_blocked(&pool, 1).await;
+        let claw_req = OrderClawbackRequest {
+            reconciliation_id: None,
+            trade_no: Some(src_tno.clone()),
+            gateway_refund_no: format!("GW22S13-{i}"),
+            refund_amount: Some(1000),
+            confirm_refund_returned: true,
+        };
+        let adm = admin_store.clone();
+        let claw_task =
+            tokio::spawn(async move { adm.clawback_order(claw_req, Some(admin_id)).await });
+        wait_blocked(&pool, 2).await;
+        let order_store2 = PgOrderStore::new(pool.clone());
+        let code = format!("R22C13-{i}");
+        let create_task = tokio::spawn(async move {
+            order_store2
+                .create_order_tx(
+                    buyer2,
+                    OrderSaveRequest {
+                        plan_id: plan_b,
+                        period: "month_price".to_string(),
+                        coupon_code: Some(code),
+                    },
+                    OrderPolicyConfig::default(),
+                    now,
+                )
+                .await
+        });
+        wait_advisory_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+        let gw_res = gw_task.await.unwrap();
+        let claw_res = claw_task.await.unwrap();
+        let create_res = create_task.await.unwrap();
+        assert_no_deadlock(&gw_res, "three-way open");
+        assert!(gw_res.is_ok(), "three-way open must succeed: {gw_res:?}");
+        assert!(
+            create_res.is_ok(),
+            "three-way create must succeed: {create_res:?}"
+        );
+        assert_no_deadlock(&claw_res, "three-way clawback");
+        assert_no_deadlock(&create_res, "three-way create");
+        let limit_use: Option<i32> =
+            sqlx::query_scalar("SELECT limit_use FROM v2_coupon WHERE id = $1")
+                .bind(coupon_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            matches!(limit_use, Some(4..=6)),
+            "coupon limit net sane, got {limit_use:?}"
+        );
+    }
+    // Shape 14: admin free inline-cancel x create same
+    // coupon + same plan.
+    for i in 0..5 {
+        let buyer = make_user(
+            &pool,
+            format!("r22-s14-{i}@example.com"),
+            None,
+            Some(plan_a),
+            group_id,
+        )
+        .await;
+        let buyer2 = make_user(
+            &pool,
+            format!("r22-s14b-{i}@example.com"),
+            None,
+            None,
+            group_id,
+        )
+        .await;
+        let coupon_id: i64 = sqlx::query_scalar("INSERT INTO v2_coupon (code, name, \"type\", value, show, limit_use, started_at, ended_at) VALUES ($1, 'r22', 1, 100, TRUE, 5, NOW() - INTERVAL '1 day', NOW() + INTERVAL '30 days') RETURNING id")
+            .bind(format!("R22C14-{i}")).fetch_one(&pool).await.unwrap();
+        let src_tno = format!("R22S14SRC-{i}");
+        let src_id = make_order(&pool, buyer, plan_a, 1, 5, &src_tno).await;
+        sqlx::query("INSERT INTO v2_order_clawback (order_id, trade_no, user_id, admin_id, gateway_refund_no, entitlement_action) VALUES ($1, $2, $3, $4, $5, 'restored_snapshot')")
+            .bind(src_id).bind(&src_tno).bind(buyer).bind(admin_id).bind(format!("GW22S14-{i}")).execute(&pool).await.unwrap();
+        let free_tno = format!("R22S14FREE-{i}");
+        let free_id = make_order(&pool, buyer, plan_b, 3, 1, &free_tno).await;
+        sqlx::query("UPDATE v2_order SET total_amount = 0, coupon_id = $1, coupon_limit_deducted = TRUE, surplus_amount = 500, surplus_order_ids = $2::jsonb WHERE id = $3")
+            .bind(coupon_id).bind(format!("[{src_id}]")).bind(free_id).execute(&pool).await.unwrap();
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(buyer)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let ops = ops_store.clone();
+        let free_tno2 = free_tno.clone();
+        let open_task =
+            tokio::spawn(async move { ops.open_order_tx(&free_tno2, now, open_policy).await });
+        wait_blocked(&pool, 1).await;
+        let order_store = PgOrderStore::new(pool.clone());
+        let code = format!("R22C14-{i}");
+        let create_task = tokio::spawn(async move {
+            order_store
+                .create_order_tx(
+                    buyer2,
+                    OrderSaveRequest {
+                        plan_id: plan_b,
+                        period: "month_price".to_string(),
+                        coupon_code: Some(code),
+                    },
+                    OrderPolicyConfig::default(),
+                    now,
+                )
+                .await
+        });
+        wait_blocked(&pool, 2).await;
+        hold.commit().await.unwrap();
+        let open_res = open_task.await.unwrap();
+        let create_res = create_task.await.unwrap();
+        assert_no_deadlock(&open_res, "admin free inline-cancel x create");
+        assert_no_deadlock(&create_res, "admin free inline-cancel x create");
+        let free_status: i16 = sqlx::query_scalar("SELECT status FROM v2_order WHERE id = $1")
+            .bind(free_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(free_status, 2, "free order cancelled inline");
+    }
+    // ===== Round-23 A23 shapes 15-17 (`round23_pg_shapes`) =====
+    // Each stages holder-row + first racer (advisory, waits
+    // holder) + second racer that MUST advisory-queue. A
+    // dropped advisory join on either side makes the advisory
+    // wait time out red (reasoning labelled; local no PG).
+    // Shape 15: drop referenced coupon x clawback its order.
+    for i in 0..5 {
+        let buyer = make_user(
+            &pool,
+            format!("r23-s15-{i}@example.com"),
+            None,
+            Some(plan_a),
+            group_id,
+        )
+        .await;
+        let coupon_id: i64 = sqlx::query_scalar("INSERT INTO v2_coupon (code, name, \"type\", value, show, limit_use, started_at, ended_at) VALUES ($1, 'r23', 1, 100, TRUE, 5, NOW() - INTERVAL '1 day', NOW() + INTERVAL '30 days') RETURNING id")
+            .bind(format!("R23C15-{i}")).fetch_one(&pool).await.unwrap();
+        let tno = format!("R23S15-{i}");
+        let oid = make_order(&pool, buyer, plan_a, 1, 3, &tno).await;
+        sqlx::query(
+            "UPDATE v2_order SET coupon_id = $1, coupon_limit_deducted = TRUE WHERE id = $2",
+        )
+        .bind(coupon_id)
+        .bind(oid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(buyer)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let req = OrderClawbackRequest {
+            reconciliation_id: None,
+            trade_no: Some(tno.clone()),
+            gateway_refund_no: format!("GW23S15-{i}"),
+            refund_amount: Some(1000),
+            confirm_refund_returned: true,
+        };
+        let adm = admin_store.clone();
+        let claw_task = tokio::spawn(async move { adm.clawback_order(req, Some(admin_id)).await });
+        wait_blocked(&pool, 1).await;
+        let adm2 = admin_store.clone();
+        let drop_task = tokio::spawn(async move { adm2.drop_coupon(coupon_id).await });
+        wait_advisory_blocked(&pool, 1).await;
+        hold.commit().await.unwrap();
+        let claw_res = claw_task.await.unwrap();
+        let drop_res = drop_task.await.unwrap();
+        assert_no_deadlock(&claw_res, "drop coupon x clawback");
+        assert_no_deadlock(&drop_res, "drop coupon x clawback");
+        assert!(claw_res.is_ok(), "claw must succeed: {claw_res:?}");
+        assert!(drop_res.unwrap(), "coupon dropped after claw");
+        let left: Option<i64> = sqlx::query_scalar("SELECT coupon_id FROM v2_order WHERE id = $1")
+            .bind(oid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, None, "cascade nulled order coupon");
+    }
+    // Shape 16: invite registration (try-out plan) x assign
+    // inviter onto same plan.
+    for i in 0..5 {
+        use xboard_core::services::passport::{
+            CreateUserSpec, PassportStore, PgRedisPassportStore,
+        };
+        let inviter = make_user(
+            &pool,
+            format!("r23-s16inv-{i}@example.com"),
+            None,
+            Some(plan_a),
+            group_id,
+        )
+        .await;
+        let code = format!("R23INV{i}");
+        sqlx::query("INSERT INTO v2_invite_code (user_id, code, status) VALUES ($1, $2, FALSE)")
+            .bind(inviter)
+            .bind(&code)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(inviter)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let (req, spec) = assign_req(inviter, plan_b, format!("R23S16A-{i}"));
+        let ops = ops_store.clone();
+        let assign_task =
+            tokio::spawn(async move { ops.assign_order_locked_round18(&req, &spec).await });
+        wait_blocked(&pool, 1).await;
+        let pool2 = pool.clone();
+        let email = format!("r23-s16new-{i}@example.com");
+        let reg_task = tokio::spawn(async move {
+            PgRedisPassportStore::new(pool2)
+                .create_user_transactional(CreateUserSpec {
+                    email,
+                    password_hash: "h".to_string(),
+                    invite_code: Some(code),
+                    invite_force: true,
+                    invite_never_expire: false,
+                    uuid: Uuid::new_v4(),
+                    subscription_token: Uuid::new_v4().simple().to_string(),
+                    remind_expire: false,
+                    remind_traffic: false,
+                    plan_id: Some(plan_b),
+                    group_id: Some(group_id),
+                    transfer_enable: 100,
+                    speed_limit: None,
+                    device_limit: None,
+                    expired_at: None,
+                    last_login_ip: None,
+                })
+                .await
+        });
+        wait_advisory_blocked(&pool, 1).await;
+        hold.commit().await.unwrap();
+        let assign_res = assign_task.await.unwrap();
+        let reg_res = reg_task.await.unwrap();
+        assert_no_deadlock(&assign_res, "register x assign inviter");
+        assert_no_deadlock(&reg_res, "register x assign inviter");
+        assert!(assign_res.is_ok(), "assign must succeed: {assign_res:?}");
+        let new_user = reg_res.expect("register must succeed");
+        assert_eq!(new_user.invite_user_id, Some(inviter));
+        assert_eq!(new_user.plan_id, Some(plan_b));
+    }
+    // Shape 17: user ticket reply x destroy_user.
+    for i in 0..5 {
+        use xboard_core::services::ticket::{PgTicketStore, TicketStore};
+        let victim = make_user(
+            &pool,
+            format!("r23-s17-{i}@example.com"),
+            None,
+            None,
+            group_id,
+        )
+        .await;
+        let ticket_id: i64 = sqlx::query_scalar("INSERT INTO v2_ticket (user_id, subject, level, status, reply_status, last_reply_user_id) VALUES ($1, 'r23', 0, 0, 0, $1) RETURNING id")
+            .bind(victim).fetch_one(&pool).await.unwrap();
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(victim)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let adm = admin_store.clone();
+        let destroy_task = tokio::spawn(async move { adm.destroy_user(victim).await });
+        wait_blocked(&pool, 1).await;
+        let pool2 = pool.clone();
+        let reply_task = tokio::spawn(async move {
+            PgTicketStore::new(pool2)
+                .reply_user_ticket_tx(victim, ticket_id, "hi".to_string(), Vec::new(), false)
+                .await
+        });
+        wait_advisory_blocked(&pool, 1).await;
+        hold.commit().await.unwrap();
+        let destroy_res = destroy_task.await.unwrap();
+        let reply_res = reply_task.await.unwrap();
+        assert_no_deadlock(&destroy_res, "reply x destroy");
+        assert_no_deadlock(&reply_res, "reply x destroy");
+        assert!(destroy_res.unwrap(), "user destroyed first");
+        assert!(reply_res.is_err(), "reply after destroy must fail cleanly");
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM v2_user WHERE id = $1")
+            .bind(victim)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+    // Shape 18 (`round24_ticket_third_reply_advisory`): staff reply
+    // via the admin_ops third implementation x destroy_user(staff).
+    // Holder holds staff; destroy first (advisory, waits staff);
+    // admin_ops reply MUST queue on advisory -- if that path ever
+    // loses the advisory lock it takes the ticket row and waits
+    // the staff KEY SHARE, nobody waits advisory, and
+    // wait_advisory_blocked times out (deterministic red), instead
+    // of the old ticket<->user ring closing as 40P01.
+    for i in 0..5 {
+        let owner = make_user(
+            &pool,
+            format!("r24-s18-owner-{i}@example.com"),
+            None,
+            None,
+            group_id,
+        )
+        .await;
+        let staff = make_user(
+            &pool,
+            format!("r24-s18-staff-{i}@example.com"),
+            None,
+            None,
+            group_id,
+        )
+        .await;
+        let ticket_id: i64 = sqlx::query_scalar("INSERT INTO v2_ticket (user_id, subject, level, status, reply_status, last_reply_user_id) VALUES ($1, 'r24', 0, 0, 0, $2) RETURNING id")
+            .bind(owner).bind(staff).fetch_one(&pool).await.unwrap();
+        let mut hold = pool.begin().await.unwrap();
+        sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+            .bind(staff)
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let adm = admin_store.clone();
+        let destroy_task = tokio::spawn(async move { adm.destroy_user(staff).await });
+        wait_blocked(&pool, 1).await;
+        let ops = ops_store.clone();
+        let reply_task = tokio::spawn(async move {
+            ops.add_ticket_reply_tx(ticket_id, staff, "hi", Vec::new(), true)
+                .await
+        });
+        wait_advisory_blocked(&pool, 1).await;
+        hold.commit().await.unwrap();
+        let destroy_res = destroy_task.await.unwrap();
+        let reply_res = reply_task.await.unwrap();
+        assert_no_deadlock(&destroy_res, "admin_ops reply x destroy staff");
+        assert_no_deadlock(&reply_res, "admin_ops reply x destroy staff");
+        assert!(destroy_res.unwrap(), "staff destroyed first");
+        assert!(
+            reply_res.is_err(),
+            "reply by destroyed staff must fail cleanly"
+        );
+        let left: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM v2_user WHERE id = $1")
+            .bind(staff)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+        // Ticket survives (owner intact); no reply message landed.
+        let msgs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM v2_ticket_message WHERE ticket_id = $1",
+        )
+        .bind(ticket_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(msgs, 0, "destroyed staff reply left no message");
+    }
+    // Shape 19 (`round25_ticket_create_advisory`): user reply to an
+    // open ticket x create-ticket / withdraw-ticket by the same
+    // user. Holder holds the user row; reply first (advisory +
+    // ticket lock, message INSERT waits the user FK KEY SHARE);
+    // create/withdraw MUST queue on advisory -- if either entry
+    // loses the advisory join it waits the user FOR UPDATE
+    // instead, nobody waits advisory, and wait_advisory_blocked
+    // times out (deterministic red) instead of the old
+    // user<->ticket ring closing as 40P01. Serial final state:
+    // reply succeeds, create/withdraw is then cleanly rejected
+    // (an open ticket already exists), exactly one ticket and
+    // one message for the user.
+    for i in 0..5 {
+        use xboard_core::services::ticket::{PgTicketStore, TicketStore};
+        for withdraw in [false, true] {
+            let user = make_user(
+                &pool,
+                format!("r25-s19-{i}-{withdraw}@example.com"),
+                None,
+                None,
+                group_id,
+            )
+            .await;
+            if withdraw {
+                sqlx::query("UPDATE v2_user SET commission_balance = 10000 WHERE id = $1")
+                    .bind(user)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let ticket_id: i64 = sqlx::query_scalar("INSERT INTO v2_ticket (user_id, subject, level, status, reply_status, last_reply_user_id) VALUES ($1, 'r25', 0, 0, 0, $1) RETURNING id")
+                .bind(user).fetch_one(&pool).await.unwrap();
+            let mut hold = pool.begin().await.unwrap();
+            sqlx::query("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+                .bind(user)
+                .execute(&mut *hold)
+                .await
+                .unwrap();
+            let pool2 = pool.clone();
+            let reply_task = tokio::spawn(async move {
+                PgTicketStore::new(pool2)
+                    .reply_user_ticket_tx(user, ticket_id, "hi".to_string(), Vec::new(), false)
+                    .await
+            });
+            wait_blocked(&pool, 1).await;
+            let pool3 = pool.clone();
+            let create_task = tokio::spawn(async move {
+                let store = PgTicketStore::new(pool3);
+                if withdraw {
+                    store
+                        .create_withdraw_ticket_tx(
+                            user,
+                            "withdraw".to_string(),
+                            "alipay".to_string(),
+                            "user@example.com".to_string(),
+                            100,
+                            10000,
+                            0,
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    store
+                        .create_ticket_tx(
+                            user,
+                            "new".to_string(),
+                            0,
+                            "hello".to_string(),
+                            Vec::new(),
+                        )
+                        .await
+                        .map(|_| ())
+                }
+            });
+            wait_advisory_blocked(&pool, 1).await;
+            hold.commit().await.unwrap();
+            let reply_res = reply_task.await.unwrap();
+            let create_res = create_task.await.unwrap();
+            assert_no_deadlock(&reply_res, "reply x create/withdraw ticket");
+            assert_no_deadlock(&create_res, "reply x create/withdraw ticket");
+            assert!(reply_res.is_ok(), "reply must succeed: {reply_res:?}");
+            assert!(
+                create_res.is_err(),
+                "create after serial reply must be cleanly rejected \
+                 (open ticket exists): {create_res:?}"
+            );
+            let (tickets, messages): (i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*)::bigint FROM v2_ticket WHERE user_id = $1), \
+                        (SELECT COUNT(*)::bigint FROM v2_ticket_message WHERE user_id = $1)",
+            )
+            .bind(user)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(tickets, 1, "exactly the original ticket remains");
+            assert_eq!(messages, 1, "exactly the reply message landed");
+        }
+    }
 }

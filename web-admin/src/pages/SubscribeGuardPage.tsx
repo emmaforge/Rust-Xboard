@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Ban, Download, Globe, ShieldAlert, Users } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { AlertTriangle, Ban, Download, Globe, Users } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
 import {
   ApiRequestError,
   adminPathParams,
@@ -9,6 +9,7 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
+import { PageHero } from '@/components/layout/PageHero';
 import { Switch, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import {
@@ -23,10 +24,49 @@ import { Label } from '@/components/ui/label';
 import { formatDateTime } from '@/lib/format';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
+import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
 
 type LogRow = Schemas['SubscribeLogItemDto'];
 type AbuseRow = Schemas['SubscribeAbuseItemDto'];
 type UserStatRow = Schemas['SubscribeUserStatDto'];
+// C15-P2-6 (`round15_config_numeric_strict`): numeric fields keep
+// raw text while typing; strict conversion at save/clean.
+type GuardForm = Omit<
+  Schemas['SubscribeGuardConfigDto'],
+  'max_unique_ips' | 'time_window_hours' | 'rate_limit_seconds' | 'log_retention_days'
+> & {
+  max_unique_ips: number | string;
+  time_window_hours: number | string;
+  rate_limit_seconds: number | string;
+  log_retention_days: number | string;
+};
+function strictInt(raw: number | string, lo: number, hi: number): number | null {
+  const text = String(raw).trim();
+  if (!/^\d+$/.test(text)) return null;
+  const n = Number(text);
+  return n >= lo && n <= hi ? n : null;
+}
+
+// C16-P2-5 (`round16_raw_snapshot_normalize`): raw-text numeric
+// fields ("5") must compare equal to the converted body (5),
+// otherwise the form never clears after a successful save.
+function sameConfigSnapshot(
+  cur: Record<string, unknown>,
+  body: Record<string, unknown>,
+): boolean {
+  const numericKeys = new Set(['max_unique_ips','time_window_hours','rate_limit_seconds','log_retention_days']);
+  const keys = new Set([...Object.keys(cur), ...Object.keys(body)]);
+  for (const k of keys) {
+    const a = cur[k];
+    const b = body[k];
+    if (numericKeys.has(k)) {
+      if (String(a).trim() === '' || Number(String(a).trim()) !== b) return false;
+    } else if (JSON.stringify(a) !== JSON.stringify(b)) {
+      return false;
+    }
+  }
+  return true;
+}
 
 /** `{ip, region, count}` entries stored in an abuse row's `ip_list` JSON. */
 function abuseIpList(value: unknown): { ip: string; region?: string | null; count: number }[] {
@@ -55,12 +95,12 @@ function actionLabel(action: string): string {
 
 function dateToStartTs(date: string): number | undefined {
   if (!date) return undefined;
-  return Math.floor(new Date(`${date}T00:00:00`).getTime() / 1000);
+  return Math.floor(new Date(`${date}T00:00:00+08:00`).getTime() / 1000);
 }
 
 function dateToEndTs(date: string): number | undefined {
   if (!date) return undefined;
-  return Math.floor(new Date(`${date}T23:59:59`).getTime() / 1000);
+  return Math.floor(new Date(`${date}T23:59:59+08:00`).getTime() / 1000);
 }
 
 export function SubscribeGuardPage() {
@@ -100,6 +140,8 @@ export function SubscribeGuardPage() {
   } | null>(null);
   const [cleanDays, setCleanDays] = useState('30');
   const [confirmClean, setConfirmClean] = useState(false);
+  // C16-P2-4 (`round16_dialog_session`)
+  const cleanSessionRef = useRef(0);
 
   const invalidateGuard = () => {
     void queryClient.invalidateQueries({ queryKey: ['admin', 'subscribe-guard'] });
@@ -195,7 +237,7 @@ export function SubscribeGuardPage() {
       ),
   });
 
-  const [configForm, setConfigForm] = useState<Schemas['SubscribeGuardConfigDto'] | null>(null);
+  const [configForm, setConfigForm] = useState<GuardForm | null>(null);
   const config = configForm ?? configQuery.data ?? null;
 
   const banMutation = useMutation({
@@ -206,11 +248,13 @@ export function SubscribeGuardPage() {
           body: { user_id },
         }),
       ),
-    onSuccess: () => {
+    onSuccess: (_data, user_id) => {
       toast.success(t('subscribeGuard.k004'));
-      setConfirmBan(null);
-      setDetailLog(null);
-      setDetailUser(null);
+      // Round-14 C14-P2-3: identity close -- a late success must
+      // not close a newly opened confirm for another user.
+      setConfirmBan((cur) => (cur?.user_id === user_id ? null : cur));
+      setDetailLog((cur) => (cur?.user_id === user_id ? null : cur));
+      setDetailUser((cur) => (cur?.user_id === user_id ? null : cur));
       invalidateGuard();
     },
     onError: (err) => {
@@ -226,11 +270,11 @@ export function SubscribeGuardPage() {
           body: { user_id },
         }),
       ),
-    onSuccess: () => {
+    onSuccess: (_data, user_id) => {
       toast.success(t('subscribeGuard.k006'));
-      setConfirmUnban(null);
-      setDetailLog(null);
-      setDetailUser(null);
+      setConfirmUnban((cur) => (cur?.user_id === user_id ? null : cur));
+      setDetailLog((cur) => (cur?.user_id === user_id ? null : cur));
+      setDetailUser((cur) => (cur?.user_id === user_id ? null : cur));
       invalidateGuard();
     },
     onError: (err) => {
@@ -239,19 +283,19 @@ export function SubscribeGuardPage() {
   });
 
   const cleanMutation = useMutation({
-    mutationFn: async (days: number) =>
+    mutationFn: async (vars: { days: number; session: number }) =>
       unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/system/subscribe-guard/clean-logs', {
           params: { path: adminPathParams() },
-          body: { days },
+          body: { days: vars.days },
         }),
       ),
-    onSuccess: (data) => {
+    onSuccess: (data, vars) => {
       // clean-logs returns `ApiEnvelope<Value>` (`{deleted: n}`); the
       // generated type is `{}` so the count is read via a narrow cast.
       const deleted = (data as unknown as { deleted?: number } | null)?.deleted ?? 0;
       toast.success(t('subscribeGuard.k084', { v0: deleted }));
-      setConfirmClean(false);
+      if (cleanSessionRef.current === vars.session) setConfirmClean(false);
       invalidateGuard();
     },
     onError: (err) => {
@@ -267,9 +311,19 @@ export function SubscribeGuardPage() {
           body,
         }),
       ),
-    onSuccess: () => {
+    onSuccess: (_data, body) => {
       toast.success(t('subscribeGuard.k009'));
-      setConfigForm(null);
+      // Round-14 C14-P2-5: snapshot compare -- edits made while
+      // saving survive (only clear an unchanged form).
+      setConfigForm((cur) =>
+        cur !== null &&
+        sameConfigSnapshot(
+          cur as unknown as Record<string, unknown>,
+          body as unknown as Record<string, unknown>,
+        )
+          ? null
+          : cur,
+      );
       invalidateGuard();
     },
     onError: (err) => {
@@ -277,23 +331,30 @@ export function SubscribeGuardPage() {
     },
   });
 
+  // Round-14 C14-P2-3: ban/unban share one mutex.
+  const banMutex = useActionMutex();
+  const banPending = useMutexPendingList(banMutex, 'subscribe-guard-ban', [
+    banMutation.isPending,
+    unbanMutation.isPending,
+  ]);
+
   const logColumns = useMemo<ColumnDef<LogRow>[]>(
     () => [
       {
         accessorKey: 'created_at',
         header: t('common.time'),
         cell: ({ row }) => (
-          <span className="text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
+          <span className="text-sm text-secondary">{formatDateTime(row.original.created_at)}</span>
         ),
       },
       {
         accessorKey: 'email',
         header: t('loginLogs.k002'),
         cell: ({ row }) => (
-          <span className="text-xs font-medium">
+          <span className="text-sm font-medium">
             {row.original.email ?? '—'}
             {row.original.user_id === null && (
-              <span className="ml-1 text-muted">{t('loginLogs.k003')}</span>
+              <span className="ml-1 text-secondary">{t('loginLogs.k003')}</span>
             )}
           </span>
         ),
@@ -302,21 +363,21 @@ export function SubscribeGuardPage() {
         accessorKey: 'ip',
         header: 'IP',
         cell: ({ row }) => (
-          <span className="font-mono text-xs text-secondary">{row.original.ip}</span>
+          <span className="font-mono text-sm text-secondary">{row.original.ip}</span>
         ),
       },
       {
         accessorKey: 'ip_region',
         header: t('subscribeGuard.k010'),
         cell: ({ row }) => (
-          <span className="text-xs text-secondary">{row.original.ip_region ?? t('common.unknown')}</span>
+          <span className="text-sm text-secondary">{row.original.ip_region ?? t('common.unknown')}</span>
         ),
       },
       {
         accessorKey: 'client',
         header: t('subscribeGuard.k011'),
         cell: ({ row }) => (
-          <span className="text-xs text-secondary">{row.original.client}</span>
+          <span className="text-sm text-secondary">{row.original.client}</span>
         ),
       },
       {
@@ -324,11 +385,11 @@ export function SubscribeGuardPage() {
         header: t('loginLogs.k006'),
         cell: ({ row }) =>
           row.original.success ? (
-            <span className="rounded bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+            <span className="rounded bg-success/10 px-2.5 py-1 text-sm font-semibold text-success">
               {t('subscribeGuard.k058')}
             </span>
           ) : (
-            <span className="rounded bg-danger/10 px-2 py-0.5 text-xs font-medium text-danger">
+            <span className="rounded bg-danger/10 px-2 py-0.5 text-sm font-medium text-danger">
               {t('updates.k007')}
             </span>
           ),
@@ -337,7 +398,7 @@ export function SubscribeGuardPage() {
         accessorKey: 'failure_reason',
         header: t('loginLogs.k007'),
         cell: ({ row }) => (
-          <span className="text-xs text-secondary">{row.original.failure_reason ?? '—'}</span>
+          <span className="text-sm text-secondary">{row.original.failure_reason ?? '—'}</span>
         ),
       },
       {
@@ -348,7 +409,6 @@ export function SubscribeGuardPage() {
             <Button
               type="button"
               variant="ghost"
-              size="sm"
               onClick={(e) => {
                 e.stopPropagation();
                 setDetailLog(row.original);
@@ -362,11 +422,10 @@ export function SubscribeGuardPage() {
                 <Button
                   type="button"
                   variant="ghost"
-                  size="sm"
                   className="text-success hover:text-success"
                   onClick={(e) => {
                     e.stopPropagation();
-                    setConfirmUnban({
+                    if (!banPending) setConfirmUnban({
                       user_id: row.original.user_id!,
                       email: row.original.email,
                     });
@@ -378,11 +437,10 @@ export function SubscribeGuardPage() {
                 <Button
                   type="button"
                   variant="ghost"
-                  size="sm"
                   className="text-danger hover:text-danger"
                   onClick={(e) => {
                     e.stopPropagation();
-                    setConfirmBan({
+                    if (!banPending) setConfirmBan({
                       user_id: row.original.user_id!,
                       email: row.original.email,
                     });
@@ -395,7 +453,7 @@ export function SubscribeGuardPage() {
         ),
       },
     ],
-    [],
+    [banPending],
   );
 
   const statsColumns = useMemo<ColumnDef<UserStatRow>[]>(
@@ -404,7 +462,7 @@ export function SubscribeGuardPage() {
         accessorKey: 'email',
         header: t('loginLogs.k002'),
         cell: ({ row }) => (
-          <span className="text-xs font-medium">{row.original.email ?? '—'}</span>
+          <span className="text-sm font-medium">{row.original.email ?? '—'}</span>
         ),
       },
       {
@@ -414,8 +472,8 @@ export function SubscribeGuardPage() {
           <span
             className={
               row.original.unique_ips >= 5
-                ? 'text-xs font-semibold text-danger'
-                : 'text-xs font-medium text-foreground'
+                ? 'text-sm font-semibold text-danger'
+                : 'text-sm font-medium text-foreground'
             }
           >
             {row.original.unique_ips}
@@ -426,14 +484,14 @@ export function SubscribeGuardPage() {
         accessorKey: 'total_pulls',
         header: t('subscribeGuard.k013'),
         cell: ({ row }) => (
-          <span className="text-xs text-secondary">{row.original.total_pulls}</span>
+          <span className="text-sm text-secondary">{row.original.total_pulls}</span>
         ),
       },
       {
         accessorKey: 'last_pull',
         header: t('subscribeGuard.k014'),
         cell: ({ row }) => (
-          <span className="text-xs text-secondary">{formatDateTime(row.original.last_pull)}</span>
+          <span className="text-sm text-secondary">{formatDateTime(row.original.last_pull)}</span>
         ),
       },
       {
@@ -444,7 +502,6 @@ export function SubscribeGuardPage() {
             <Button
               type="button"
               variant="ghost"
-              size="sm"
               onClick={() => {
                 setDetailUser({
                   user_id: row.original.user_id,
@@ -460,10 +517,9 @@ export function SubscribeGuardPage() {
               <Button
                 type="button"
                 variant="ghost"
-                size="sm"
                 className="text-success hover:text-success"
                 onClick={() =>
-                  setConfirmUnban({ user_id: row.original.user_id, email: row.original.email })
+                  (!banPending && setConfirmUnban({ user_id: row.original.user_id, email: row.original.email }))
                 }
               >
                 {t('subscribeGuard.k070')}
@@ -472,10 +528,9 @@ export function SubscribeGuardPage() {
               <Button
                 type="button"
                 variant="ghost"
-                size="sm"
                 className="text-danger hover:text-danger"
                 onClick={() =>
-                  setConfirmBan({ user_id: row.original.user_id, email: row.original.email })
+                  (!banPending && setConfirmBan({ user_id: row.original.user_id, email: row.original.email }))
                 }
               >
                 {t('subscribeGuard.k071')}
@@ -485,7 +540,7 @@ export function SubscribeGuardPage() {
         ),
       },
     ],
-    [],
+    [banPending],
   );
 
   const abuseColumns = useMemo<ColumnDef<AbuseRow>[]>(
@@ -494,28 +549,28 @@ export function SubscribeGuardPage() {
         accessorKey: 'created_at',
         header: t('subscribeGuard.k015'),
         cell: ({ row }) => (
-          <span className="text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
+          <span className="text-sm text-secondary">{formatDateTime(row.original.created_at)}</span>
         ),
       },
       {
         accessorKey: 'email',
         header: t('loginLogs.k002'),
         cell: ({ row }) => (
-          <span className="text-xs font-medium">{row.original.email ?? '—'}</span>
+          <span className="text-sm font-medium">{row.original.email ?? '—'}</span>
         ),
       },
       {
         accessorKey: 'unique_ip_count',
         header: t('subscribeGuard.k012'),
         cell: ({ row }) => (
-          <span className="text-xs font-semibold text-danger">{row.original.unique_ip_count}</span>
+          <span className="text-sm font-semibold text-danger">{row.original.unique_ip_count}</span>
         ),
       },
       {
         accessorKey: 'action_taken',
         header: t('subscribeGuard.k016'),
         cell: ({ row }) => (
-          <span className="text-xs text-secondary">{actionLabel(row.original.action_taken)}</span>
+          <span className="text-sm text-secondary">{actionLabel(row.original.action_taken)}</span>
         ),
       },
       {
@@ -524,7 +579,7 @@ export function SubscribeGuardPage() {
         cell: ({ row }) => {
           const ips = abuseIpList(row.original.ip_list);
           return (
-            <span className="font-mono text-xs text-secondary">
+            <span className="font-mono text-sm text-secondary">
               {ips
                 .slice(0, 3)
                 .map((i) => i.ip)
@@ -542,7 +597,6 @@ export function SubscribeGuardPage() {
             <Button
               type="button"
               variant="ghost"
-              size="sm"
               onClick={() => {
                 setDetailUser({
                   user_id: row.original.user_id,
@@ -558,10 +612,9 @@ export function SubscribeGuardPage() {
               <Button
                 type="button"
                 variant="ghost"
-                size="sm"
                 className="text-success hover:text-success"
                 onClick={() =>
-                  setConfirmUnban({ user_id: row.original.user_id, email: row.original.email })
+                  (!banPending && setConfirmUnban({ user_id: row.original.user_id, email: row.original.email }))
                 }
               >
                 {t('subscribeGuard.k070')}
@@ -570,10 +623,9 @@ export function SubscribeGuardPage() {
               <Button
                 type="button"
                 variant="ghost"
-                size="sm"
                 className="text-danger hover:text-danger"
                 onClick={() =>
-                  setConfirmBan({ user_id: row.original.user_id, email: row.original.email })
+                  (!banPending && setConfirmBan({ user_id: row.original.user_id, email: row.original.email }))
                 }
               >
                 {t('subscribeGuard.k071')}
@@ -583,7 +635,7 @@ export function SubscribeGuardPage() {
         ),
       },
     ],
-    [],
+    [banPending],
   );
 
   const d = dashboardQuery.data;
@@ -601,33 +653,32 @@ export function SubscribeGuardPage() {
   ];
 
   return (
-    <div className="space-y-5">
-      <div>
-        <h1 className="flex items-center gap-2 text-xl font-semibold text-foreground">
-          <ShieldAlert className="h-5 w-5 text-brand" />
-          {t('shell.k015')}
-        </h1>
-        <p className="mt-1 text-xs text-secondary">
-          {t('subscribeGuard.k080')}
-        </p>
-      </div>
+    <div className="space-y-6">
+      
+      <PageHero
+        title={t('shell.k015')}
+        description={t('subscribeGuard.k080')}
+        statValue={d?.suspicious_users ?? '—'}
+        statLabel={t('subscribeGuard.k022')}
+      />
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
-        {statCards.map((card) => (
-          <div key={card.label} className="xb-surface rounded-2xl p-5">
-            <div className="flex items-center justify-between text-xs font-medium text-secondary">
-              <span>{card.label}</span>
-              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-soft text-brand">
-                <card.icon className="h-4 w-4" />
+      {/* Shield console strip: one ink band, ruled cells, no card confetti */}
+      <section className="xb-hero-stat overflow-hidden rounded-[1.25rem]">
+        <div className="grid grid-cols-2 gap-px bg-white/10 sm:grid-cols-3 xl:grid-cols-5">
+          {statCards.map((card) => (
+            <div key={card.label} className="xb-hero-stat p-5 sm:p-6">
+              <div className="flex items-center justify-between gap-2">
+                <span className="xb-hero-stat-label text-sm font-semibold">{card.label}</span>
+                <card.icon className="h-4 w-4 shrink-0 text-brand-bright" />
               </div>
+              <div className="mt-3 font-display text-[2.25rem] leading-none font-[750] tabular-nums">
+                {card.value}
+              </div>
+              <p className="xb-hero-stat-label mt-2 text-sm leading-relaxed">{card.hint}</p>
             </div>
-            <div className="mt-3 text-2xl font-bold text-foreground tabular-nums">
-              {card.value}
-            </div>
-            <p className="mt-2.5 text-xs text-muted">{card.hint}</p>
-          </div>
-        ))}
-      </div>
+          ))}
+        </div>
+      </section>
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as typeof tab)}>
         <TabsList>
@@ -638,7 +689,7 @@ export function SubscribeGuardPage() {
         </TabsList>
 
         <TabsContent value="logs" className="mt-5 space-y-4">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
             <div className="w-64">
               <Input
                 placeholder={t('subscribeGuard.k031')}
@@ -670,7 +721,7 @@ export function SubscribeGuardPage() {
                 setLogsPage(1);
               }}
             />
-            <span className="text-xs text-muted">{t('subscribeGuard.k032')}</span>
+            <span className="text-sm text-secondary">{t('subscribeGuard.k032')}</span>
             <Input
               type="date"
               className="w-40"
@@ -690,8 +741,8 @@ export function SubscribeGuardPage() {
               <Button
                 type="button"
                 variant="outline"
-                size="sm"
-                onClick={() => setConfirmClean(true)}
+                disabled={cleanMutation.isPending}
+                onClick={() => { if (cleanMutation.isPending) return; cleanSessionRef.current += 1; setConfirmClean(true); }}
               >
                 {t('subscribeGuard.k079')}
               </Button>
@@ -711,7 +762,7 @@ export function SubscribeGuardPage() {
         </TabsContent>
 
         <TabsContent value="users" className="mt-5 space-y-4">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
             <Select
               className="w-36"
               value={String(statsHours)}
@@ -736,7 +787,7 @@ export function SubscribeGuardPage() {
               <option value="3">{t('subscribeGuard.k038')}</option>
               <option value="5">{t('subscribeGuard.k039')}</option>
             </Select>
-            <p className="text-xs text-muted">{t('subscribeGuard.k040')}</p>
+            <p className="text-sm text-secondary">{t('subscribeGuard.k040')}</p>
           </div>
           <DataTable
             columns={statsColumns}
@@ -752,7 +803,7 @@ export function SubscribeGuardPage() {
         </TabsContent>
 
         <TabsContent value="abuse" className="mt-5 space-y-4">
-          <div className="flex flex-wrap items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
             <div className="w-64">
               <Input
                 placeholder={t('subscribeGuard.k041')}
@@ -786,9 +837,10 @@ export function SubscribeGuardPage() {
               </Button>
             </div>
           ) : config === null ? (
-            <p className="text-xs text-muted">{t('subscribeGuard.k042')}</p>
+            <p className="text-sm text-secondary">{t('subscribeGuard.k042')}</p>
           ) : (
-            <div className="xb-surface max-w-3xl space-y-4 rounded-2xl p-5">
+            <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_320px]">
+            <div className="space-y-5 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-7">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div>
                   <Label>{t('subscribeGuard.k043')}</Label>
@@ -797,10 +849,10 @@ export function SubscribeGuardPage() {
                     min={1}
                     value={config.max_unique_ips}
                     onChange={(e) =>
-                      setConfigForm({ ...config, max_unique_ips: Number(e.target.value) || 1 })
+                      setConfigForm({ ...config, max_unique_ips: e.target.value })
                     }
                   />
-                  <p className="mt-1 text-xs text-muted">{t('subscribeGuard.k044')}</p>
+                  <p className="mt-1 text-sm text-secondary">{t('subscribeGuard.k044')}</p>
                 </div>
                 <div>
                   <Label>{t('subscribeGuard.k045')}</Label>
@@ -809,7 +861,7 @@ export function SubscribeGuardPage() {
                     min={1}
                     value={config.time_window_hours}
                     onChange={(e) =>
-                      setConfigForm({ ...config, time_window_hours: Number(e.target.value) || 1 })
+                      setConfigForm({ ...config, time_window_hours: e.target.value })
                     }
                   />
                 </div>
@@ -821,6 +873,13 @@ export function SubscribeGuardPage() {
                       setConfigForm({ ...config, action_mode: e.target.value })
                     }
                   >
+                    {!['auto_ban', 'reset_only', 'alert_only'].includes(
+                      config.action_mode,
+                    ) && (
+                      <option value={config.action_mode}>
+                        {config.action_mode}
+                      </option>
+                    )}
                     <option value="auto_ban">{t('subscribeGuard.k047')}</option>
                     <option value="reset_only">{t('subscribeGuard.k048')}</option>
                     <option value="alert_only">{t('subscribeGuard.k049')}</option>
@@ -833,10 +892,10 @@ export function SubscribeGuardPage() {
                     min={0}
                     value={config.rate_limit_seconds}
                     onChange={(e) =>
-                      setConfigForm({ ...config, rate_limit_seconds: Number(e.target.value) || 0 })
+                      setConfigForm({ ...config, rate_limit_seconds: e.target.value })
                     }
                   />
-                  <p className="mt-1 text-xs text-muted">{t('subscribeGuard.k051')}</p>
+                  <p className="mt-1 text-sm text-secondary">{t('subscribeGuard.k051')}</p>
                 </div>
                 <div>
                   <Label>{t('subscribeGuard.k052')}</Label>
@@ -845,10 +904,10 @@ export function SubscribeGuardPage() {
                     min={0}
                     value={config.log_retention_days}
                     onChange={(e) =>
-                      setConfigForm({ ...config, log_retention_days: Number(e.target.value) || 0 })
+                      setConfigForm({ ...config, log_retention_days: e.target.value })
                     }
                   />
-                  <p className="mt-1 text-xs text-muted">{t('subscribeGuard.k053')}</p>
+                  <p className="mt-1 text-sm text-secondary">{t('subscribeGuard.k053')}</p>
                 </div>
                 <div>
                   <Label>{t('subscribeGuard.k054')}</Label>
@@ -866,10 +925,10 @@ export function SubscribeGuardPage() {
                   onChange={(e) => setConfigForm({ ...config, ip_whitelist: e.target.value })}
                   placeholder={'203.0.113.9\n198.51.100.0/24'}
                 />
-                <p className="mt-1 text-xs text-muted">{t('subscribeGuard.k056')}</p>
+                <p className="mt-1 text-sm text-secondary">{t('subscribeGuard.k056')}</p>
               </div>
-              <div className="flex flex-wrap items-center gap-6">
-                <label className="flex items-center gap-2 text-xs">
+              <div className="grid gap-3 sm:grid-cols-3">
+                <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
                   <Switch
                     checked={config.enable_subnet_grouping}
                     onCheckedChange={(v) =>
@@ -878,7 +937,7 @@ export function SubscribeGuardPage() {
                   />
                   {t('subscribeGuard.k078')}
                 </label>
-                <label className="flex items-center gap-2 text-xs">
+                <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
                   <Switch
                     checked={config.enable_telegram_notify}
                     onCheckedChange={(v) =>
@@ -887,7 +946,7 @@ export function SubscribeGuardPage() {
                   />
                   {t('subscribeGuard.k077')}
                 </label>
-                <label className="flex items-center gap-2 text-xs">
+                <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
                   <Switch
                     checked={config.exclude_admin}
                     onCheckedChange={(v) => setConfigForm({ ...config, exclude_admin: v })}
@@ -898,7 +957,43 @@ export function SubscribeGuardPage() {
               <div className="flex items-center gap-3">
                 <Button
                   type="button"
-                  onClick={() => saveConfigMutation.mutate(config)}
+                  onClick={() => {
+                    // Round-26 C26-P2-1 form6 + round-27 ranges aligned to backend: untouched
+                    // stored numerics carry verbatim; only
+                    // edited fields are strict-validated, so
+                    // an out-of-range stored value cannot
+                    // block an adjacent toggle save.
+                    const stored = configQuery.data;
+                    const carry = (
+                      key: 'max_unique_ips' | 'time_window_hours' |
+                        'rate_limit_seconds' | 'log_retention_days',
+                      lo: number,
+                      hi: number,
+                    ) =>
+                      stored && String(config[key]) === String(stored[key])
+                        ? stored[key]
+                        : strictInt(config[key], lo, hi);
+                    const maxUniqueIps = carry('max_unique_ips', 1, 1000);
+                    const timeWindowHours = carry('time_window_hours', 1, 720);
+                    const rateLimitSeconds = carry('rate_limit_seconds', 0, 86400);
+                    const logRetentionDays = carry('log_retention_days', 0, 3650);
+                    if (
+                      maxUniqueIps === null ||
+                      timeWindowHours === null ||
+                      rateLimitSeconds === null ||
+                      logRetentionDays === null
+                    ) {
+                      toast.error(t('settings.k002'));
+                      return;
+                    }
+                    saveConfigMutation.mutate({
+                      ...config,
+                      max_unique_ips: maxUniqueIps,
+                      time_window_hours: timeWindowHours,
+                      rate_limit_seconds: rateLimitSeconds,
+                      log_retention_days: logRetentionDays,
+                    });
+                  }}
                   disabled={saveConfigMutation.isPending}
                 >
                   {t('themes.k004')}
@@ -909,9 +1004,33 @@ export function SubscribeGuardPage() {
                   </Button>
                 )}
               </div>
-              <p className="text-xs text-muted">
+              <p className="text-sm leading-relaxed text-secondary">
                 {t('subscribeGuard.k074')}
               </p>
+            </div>
+            {/* Live summary rail: the shield as currently dialled in */}
+            <aside className="xb-hero-stat rounded-[1.25rem] p-6 xl:sticky xl:top-24">
+              <p className="xb-hero-stat-label text-sm font-semibold">{t('plugins.k015')}</p>
+              <div className="mt-3 font-display text-2xl font-[750]">{actionLabel(config.action_mode)}</div>
+              <dl className="mt-5 space-y-3 border-t border-white/15 pt-5 text-sm">
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="xb-hero-stat-label">{t('subscribeGuard.k043')}</dt>
+                  <dd className="font-display text-xl font-[750] tabular-nums">{config.max_unique_ips}</dd>
+                </div>
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="xb-hero-stat-label">{t('subscribeGuard.k045')}</dt>
+                  <dd className="font-display text-xl font-[750] tabular-nums">{config.time_window_hours}</dd>
+                </div>
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="xb-hero-stat-label">{t('subscribeGuard.k050')}</dt>
+                  <dd className="font-display text-xl font-[750] tabular-nums">{config.rate_limit_seconds}</dd>
+                </div>
+                <div className="flex items-baseline justify-between gap-3">
+                  <dt className="xb-hero-stat-label">{t('subscribeGuard.k052')}</dt>
+                  <dd className="font-display text-xl font-[750] tabular-nums">{config.log_retention_days}</dd>
+                </div>
+              </dl>
+            </aside>
             </div>
           )}
         </TabsContent>
@@ -941,24 +1060,24 @@ export function SubscribeGuardPage() {
           </DialogHeader>
           <div className="mt-5 space-y-5">
             {detailLog !== null && (
-              <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
-                <dt className="text-muted">{t('common.time')}</dt>
+              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-3 text-[0.9375rem]">
+                <dt className="text-secondary">{t('common.time')}</dt>
                 <dd>{formatDateTime(detailLog.created_at)}</dd>
-                <dt className="text-muted">IP</dt>
+                <dt className="text-secondary">IP</dt>
                 <dd className="font-mono">{detailLog.ip}</dd>
-                <dt className="text-muted">{t('subscribeGuard.k010')}</dt>
+                <dt className="text-secondary">{t('subscribeGuard.k010')}</dt>
                 <dd>{detailLog.ip_region ?? t('common.unknown')}</dd>
-                <dt className="text-muted">{t('subscribeGuard.k011')}</dt>
+                <dt className="text-secondary">{t('subscribeGuard.k011')}</dt>
                 <dd>{detailLog.client}</dd>
-                <dt className="text-muted">{t('loginLogs.k006')}</dt>
+                <dt className="text-secondary">{t('loginLogs.k006')}</dt>
                 <dd>
                   {detailLog.success
                     ? t('subscribeGuard.k058')
                     : t('subscribeGuard.k082', { v0: detailLog.failure_reason ?? t('subscribeGuard.k059') })}
                 </dd>
-                <dt className="text-muted">{t('subscribeGuard.k060')}</dt>
+                <dt className="text-secondary">{t('subscribeGuard.k060')}</dt>
                 <dd className="font-mono">{detailLog.token_prefix ?? '—'}</dd>
-                <dt className="col-span-2 text-muted">{t('subscribeGuard.k061')}</dt>
+                <dt className="col-span-2 text-secondary">{t('subscribeGuard.k061')}</dt>
                 <dd className="col-span-2 break-all font-mono text-secondary">
                   {detailLog.user_agent ?? '—'}
                 </dd>
@@ -969,11 +1088,11 @@ export function SubscribeGuardPage() {
                 {t('subscribeGuard.k073', { v0: statsHours })}
               </h3>
               {detailQuery.isLoading ? (
-                <p className="mt-2 text-xs text-muted">{t('themes.k011')}</p>
+                <p className="mt-2 text-sm text-secondary">{t('themes.k011')}</p>
               ) : detailQuery.data === undefined ? (
-                <p className="mt-2 text-xs text-muted">{t('subscribeGuard.k062')}</p>
+                <p className="mt-2 text-sm text-secondary">{t('subscribeGuard.k062')}</p>
               ) : (
-                <div className="mt-2 space-y-1 text-xs">
+                <div className="mt-2 space-y-1 text-sm">
                   <p className="text-secondary">
                     {t('subscribeGuard.k072', { v0: detailQuery.data.unique_ips, v1: detailQuery.data.total_pulls })}
                   </p>
@@ -985,7 +1104,7 @@ export function SubscribeGuardPage() {
                       <span className="font-mono">{ip.ip}</span>
                       <span className="text-secondary">{ip.region ?? t('common.unknown')}</span>
                       <span className="text-secondary">×{ip.pull_count}</span>
-                      <span className="text-muted">{formatDateTime(ip.last_pull)}</span>
+                      <span className="text-secondary">{formatDateTime(ip.last_pull)}</span>
                     </div>
                   ))}
                 </div>
@@ -997,10 +1116,9 @@ export function SubscribeGuardPage() {
                   <Button
                     type="button"
                     variant="outline"
-                    size="sm"
                     className="text-success hover:text-success"
                     onClick={() =>
-                      setConfirmUnban({
+                      !banPending && setConfirmUnban({
                         user_id: detailUserId,
                         email: detailLog?.email ?? detailUser?.email ?? undefined,
                       })
@@ -1014,9 +1132,8 @@ export function SubscribeGuardPage() {
                   <Button
                     type="button"
                     variant="danger"
-                    size="sm"
                     onClick={() =>
-                      setConfirmBan({
+                      !banPending && setConfirmBan({
                         user_id: detailUserId,
                         email: detailLog?.email ?? detailUser?.email ?? undefined,
                       })
@@ -1031,7 +1148,7 @@ export function SubscribeGuardPage() {
       </Dialog>
 
       {/* 封禁确认 */}
-      <Dialog open={confirmBan !== null} onOpenChange={(open) => !open && setConfirmBan(null)}>
+      <Dialog open={confirmBan !== null} onOpenChange={(open) => !open && !banPending && setConfirmBan(null)}>
         <DrawerContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t('subscribeGuard.k063')}</DialogTitle>
@@ -1042,14 +1159,14 @@ export function SubscribeGuardPage() {
             </DialogDescription>
           </DialogHeader>
           <div className="mt-5 flex justify-end gap-2">
-            <Button type="button" variant="ghost" onClick={() => setConfirmBan(null)}>
+            <Button type="button" variant="ghost" disabled={banPending} onClick={() => { if (!banPending) setConfirmBan(null); }}>
               {t('users.k091')}
             </Button>
             <Button
               type="button"
               variant="danger"
-              disabled={banMutation.isPending}
-              onClick={() => confirmBan && banMutation.mutate(confirmBan.user_id)}
+              disabled={banPending}
+              onClick={() => { if (!banPending && confirmBan) banMutation.mutate(confirmBan.user_id); }}
             >
               {t('subscribeGuard.k069')}
             </Button>
@@ -1058,7 +1175,7 @@ export function SubscribeGuardPage() {
       </Dialog>
 
       {/* 解封确认 */}
-      <Dialog open={confirmUnban !== null} onOpenChange={(open) => !open && setConfirmUnban(null)}>
+      <Dialog open={confirmUnban !== null} onOpenChange={(open) => !open && !banPending && setConfirmUnban(null)}>
         <DrawerContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t('subscribeGuard.k064')}</DialogTitle>
@@ -1069,13 +1186,13 @@ export function SubscribeGuardPage() {
             </DialogDescription>
           </DialogHeader>
           <div className="mt-5 flex justify-end gap-2">
-            <Button type="button" variant="ghost" onClick={() => setConfirmUnban(null)}>
+            <Button type="button" variant="ghost" disabled={banPending} onClick={() => { if (!banPending) setConfirmUnban(null); }}>
               {t('users.k091')}
             </Button>
             <Button
               type="button"
-              disabled={unbanMutation.isPending}
-              onClick={() => confirmUnban && unbanMutation.mutate(confirmUnban.user_id)}
+              disabled={banPending}
+              onClick={() => { if (!banPending && confirmUnban) unbanMutation.mutate(confirmUnban.user_id); }}
             >
               {t('subscribeGuard.k068')}
             </Button>
@@ -1084,23 +1201,26 @@ export function SubscribeGuardPage() {
       </Dialog>
 
       {/* 清理日志确认 */}
-      <Dialog open={confirmClean} onOpenChange={setConfirmClean}>
+      <Dialog open={confirmClean} onOpenChange={(o) => { if (!o && cleanMutation.isPending) return; if (!o) cleanSessionRef.current += 1; setConfirmClean(o); }}>
         <DrawerContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t('subscribeGuard.k065')}</DialogTitle>
             <DialogDescription>
-              {t('subscribeGuard.k067', { v0: cleanDays || '30' })}
+              {t('subscribeGuard.k067', { v0: strictInt(cleanDays, 0, 36500) ?? '—' })}
             </DialogDescription>
           </DialogHeader>
           <div className="mt-5 flex justify-end gap-2">
-            <Button type="button" variant="ghost" onClick={() => setConfirmClean(false)}>
+            <Button type="button" variant="ghost" disabled={cleanMutation.isPending} onClick={() => { if (!cleanMutation.isPending) { cleanSessionRef.current += 1; setConfirmClean(false); } }}>
               {t('users.k091')}
             </Button>
             <Button
               type="button"
               variant="danger"
-              disabled={cleanMutation.isPending}
-              onClick={() => cleanMutation.mutate(Number(cleanDays) || 30)}
+              disabled={cleanMutation.isPending || strictInt(cleanDays, 0, 36500) === null}
+              onClick={() => {
+                const days = strictInt(cleanDays, 0, 36500);
+                if (days !== null) cleanMutation.mutate({ days, session: cleanSessionRef.current });
+              }}
             >
               {t('subscribeGuard.k066')}
             </Button>

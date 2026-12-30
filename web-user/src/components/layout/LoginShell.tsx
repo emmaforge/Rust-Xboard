@@ -27,7 +27,10 @@ const MOBILE_BREAKPOINT = '(max-width: 900px)';
 /// `url("…")`.
 function sanitizeBackgroundUrl(raw: string | null | undefined): string | null {
   const u = raw?.trim();
-  return u && /^https?:\/\//i.test(u) ? u.replace(/"/g, '') : null;
+  // L23: strip backslashes too (CSS escape breakout), reject controls.
+  return u && /^https?:\/\//i.test(u) && !/[\u0000-\u001f\u007f]/.test(u)
+    ? u.replace(/["\\]/g, '')
+    : null;
 }
 
 function readCachedBackgroundUrl(key: string): string | null {
@@ -76,7 +79,10 @@ export function LoginShell({ children, logo, description, appName, background, b
   // Empty/blank names fall back to the default brand so the header and
   // footer never render blank — but only after loading finishes. While
   // loading, `undefined` means "not known yet", not "empty".
-  const brandName = appName?.trim() ? appName : (cachedBranding().app_name || (loading ? '' : 'Xboard')); if(appName?.trim()) cacheBranding(appName, logo);
+  const brandName = appName?.trim() ? appName : (cachedBranding().app_name || (loading ? '' : 'Xboard'));
+  useEffect(() => {
+    if (configReady) cacheBranding(appName, logo);
+  }, [configReady, appName, logo]);
   // Footer is the site description verbatim — no "© {year}" prefix, no
   // site name, no concatenation. Empty (or still loading) renders
   // nothing: no fallback to the name or to 'Xboard'.
@@ -235,6 +241,14 @@ export function LoginShell({ children, logo, description, appName, background, b
     else setPhase('gradient');
   }, [loading, configReady, displayedUrl]);
 
+  // Hard cap on the wait phase: a hung guest-config request must not
+  // leave a blank page forever.
+  useEffect(() => {
+    if (phase !== 'wait') return;
+    const timer = window.setTimeout(() => setPhase('gradient'), 4000);
+    return () => window.clearTimeout(timer);
+  }, [phase]);
+
   // While the background is unknown or still preloading, render only
   // the solid page-base color (`.login-stage` without the gradient
   // class): no gradient, no form — the form appears together with the
@@ -261,7 +275,7 @@ export function LoginShell({ children, logo, description, appName, background, b
               hardcoded `<i>` placeholder used to draw the blue orbit mark
               here even when no logo was set. With no icon element the
               flex gap contributes nothing, so the name sits flush left. */}
-          {logo?.trim() ? <img src={logo.trim()} alt="" /> : null}{brandName}
+          {logo?.trim() && (/^https:\/\//i.test(logo.trim()) || (logo.trim().startsWith('/') && !logo.trim().startsWith('//'))) ? <img src={logo.trim()} alt="" referrerPolicy="no-referrer" /> : null}{brandName}
         </div>
         <TopControls />
       </header>

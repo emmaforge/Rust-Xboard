@@ -447,7 +447,8 @@ class TestContentStats(ExportCase):
         tokens = {t["id"]: t for t in recs["access_tokens"]}
         self.assertEqual(set(tokens), {1, 4})
         self.assertEqual(tokens[1]["abilities"], ["*"])
-        self.assertEqual(tokens[4]["abilities"], ["*"])
+        # D-M35: damaged abilities must not upgrade to full access.
+        self.assertEqual(tokens[4]["abilities"], [])
         self.assertEqual(manifest["kinds"]["access_tokens"]["dropped_other"],
                          1)  # non-user tokenable_type
         stats = {s["id"]: s for s in recs["stats"]}
@@ -667,6 +668,31 @@ class TestEdgeAndManifest(ExportCase):
         self.assertEqual(user["email"], "solo@example.com")
         self.assertTrue(any("parent_id" in n
                             for n in manifest["schema_notes"]))
+
+    def test_telegram_id_nonpositive_not_duplicate(self):
+        # D7-P1-1: telegram_id 0/-5 = unbound; two such users must
+        # both export (nulled), not quarantine as duplicates.
+        extra = (
+            "INSERT INTO `v2_user` (`id`, `telegram_id`, `email`, "
+            "`password`, `uuid`, `token`, `created_at`, `updated_at`) VALUES\n"
+            "(11,0,'zero@example.com','x',"
+            "'22222222-2222-4222-8222-222222222222',"
+            "'b1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4',1700000000,1700000000),\n"
+            "(12,-5,'neg@example.com','x',"
+            "'33333333-3333-4333-8333-333333333333',"
+            "'c1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4',1700000000,1700000000);\n"
+        )
+        manifest, _b, recs, quar = self.run_ok(
+            "no_parent_id_user.sql", extra_sql=extra)
+        emails = {u["email"]: u for u in recs["users"]}
+        self.assertEqual(set(emails), {"solo@example.com",
+                                       "zero@example.com",
+                                       "neg@example.com"})
+        self.assertIsNone(emails["zero@example.com"]["telegram_id"])
+        self.assertIsNone(emails["neg@example.com"]["telegram_id"])
+        self.assertEqual(quar, [])
+        self.assertEqual(
+            manifest["extra_counts"].get("telegram_id_nonpositive_nulled"), 2)
 
     def test_malformed_row_counted_not_misaligned(self):
         manifest, bundle, recs, quar = self.run_ok("malformed_row.sql")
@@ -1626,15 +1652,16 @@ INSERT INTO `migrations` (`id`, `migration`, `batch`) VALUES
                          "Laravel bookkeeping; no PG equivalent")
 
     def test_settings_duplicate_names(self):
-        """Extras (6): duplicate v2_settings.name rows — first wins and
-        the duplicate is counted as dropped_other, not silently lost."""
+        """Extras (6): duplicate v2_settings.name rows — winner matches
+        the batch-5 DB rule (exact-lowercase, then latest updated_at,
+        then id; D-M37) and the loser is counted dropped_other."""
         extra = """
 INSERT INTO `v2_settings` (`id`, `group`, `type`, `name`, `value`, `created_at`, `updated_at`) VALUES
 (9,'general','site','app_name','Duplicate Panel','2023-11-14 22:13:20','2023-11-14 22:13:20');
 """
         manifest, bundle, _recs, _quar = self.run_ok(
             "v1_kinds.sql", extra_sql=extra)
-        self.assertEqual(bundle["settings"]["app_name"], "Test Panel")
+        self.assertEqual(bundle["settings"]["app_name"], "Duplicate Panel")
         self.assertEqual(manifest["kinds"]["settings"]["dropped_other"], 1)
         dropped = manifest["dropped_other_rows"]["settings"]
         self.assertEqual(len(dropped), 1)
@@ -1837,7 +1864,10 @@ INSERT INTO `v2_stat_server` (`id`, `server_id`, `server_type`, `u`, `d`, `recor
         _manifest, _bundle, recs, quar = self.run_ok(
             "v1_kinds.sql", extra_sql=extra, retention_all=False)
         by_id = {r["id"]: r for r in recs["stat_servers"]}
-        # Rows 1 ('d') + 2 ('D' folded to 'd') both export.
+        # Rows 1 ('d') + 2 ('D' folded to 'd') both export; they
+        # share the target unique key, and the IMPORTER folds them
+        # into one summed row (R3 P1-9 aggregate_stat_servers) —
+        # exporting both is the contract, aborting was the bug.
         self.assertEqual(set(by_id), {1, 2})
         self.assertEqual(by_id[2]["record_type"], "d")
         # Row 3 ('x') is quarantined, not exported.
@@ -1979,6 +2009,142 @@ INSERT INTO `v2_user` (`id`, `email`, `password`, `is_admin`, `created_at`, `upd
             "--override-admin-password", "TestAdminPass123!"])
         self.assertEqual(proc.returncode, 2)
         self.assertIn("already used by user id 10", proc.stderr)
+
+
+class TestRound2R4(ExportCase):
+    """Round-2 R4: quarantine cascade, dump parser forms, negative
+    money, dedup winner, output safety."""
+
+    def test_quarantined_parent_cascades_to_children(self):
+        # User 14 is quarantined (duplicate email). Their ticket and
+        # its message must quarantine too, not export and abort the
+        # import on FK (D-H4) -- even though tickets precede users in
+        # dump order here via extra_sql placement.
+        extra = """
+CREATE TABLE `v2_ticket` (
+  `id` int NOT NULL, `user_id` int NOT NULL, `subject` varchar(255) NOT NULL,
+  `level` int NOT NULL DEFAULT '0', `status` int NOT NULL DEFAULT '0',
+  `reply_status` int NOT NULL DEFAULT '1', `last_reply_user_id` int DEFAULT NULL,
+  `created_at` int NOT NULL, `updated_at` int NOT NULL,
+  PRIMARY KEY (`id`)) ENGINE=InnoDB;
+INSERT INTO `v2_ticket` (`id`, `user_id`, `subject`, `level`, `status`, `reply_status`, `last_reply_user_id`, `created_at`, `updated_at`) VALUES
+(90,14,'dup user ticket',0,0,0,NULL,1700000000,1700000000);
+CREATE TABLE `v2_ticket_message` (
+  `id` int NOT NULL, `user_id` int NOT NULL, `ticket_id` int NOT NULL,
+  `message` text NOT NULL, `created_at` int NOT NULL,
+  `updated_at` int NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB;
+INSERT INTO `v2_ticket_message` (`id`, `user_id`, `ticket_id`, `message`, `created_at`, `updated_at`) VALUES
+(90,10,90,'reply on dup ticket',1700000000,1700000000);
+"""
+        _manifest, _bundle, recs, quar = self.run_ok(
+            "v1_kinds.sql", extra_sql=extra)
+        self.assertNotIn(90, {t["id"] for t in recs.get("tickets", [])})
+        self.assertNotIn(
+            90, {m["id"] for m in recs.get("ticket_messages", [])})
+        reasons = {(q["kind"], q["source_id"]): q["reason"] for q in quar}
+        self.assertEqual(reasons[("tickets", 90)], "dangling_user_id")
+        self.assertEqual(
+            reasons[("ticket_messages", 90)], "dangling_ticket_id")
+
+    def test_parser_mysql_forms(self):
+        # Doubled-quote escape, introducers, schema-qualified INSERT,
+        # unquoted CREATE columns, ON DUPLICATE KEY UPDATE (D-M31).
+        dump = self.write_dump("""
+USE panel;
+CREATE TABLE panel.v2_notice (
+  id int NOT NULL, sort int, title varchar(255), content text,
+  show tinyint, img_url varchar(512), tags text,
+  created_at int, updated_at int, PRIMARY KEY (id));
+INSERT INTO `panel`.`v2_notice` (`id`, `sort`, `title`, `content`, `show`, `img_url`, `tags`, `created_at`, `updated_at`) VALUES
+(1,0,'it''s fine',_utf8mb4'body',1,NULL,'[]',1700000000,1700000000),
+(2,0,N'national','x',1,NULL,'[]',1700000000,1700000000)
+ON DUPLICATE KEY UPDATE title=VALUES(title);
+""")
+        proc, out = self.run_export(dump, "bundle")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        _m, bundle, _r, _q = self.load_bundle(out)
+        titles = {n["id"]: n["title"] for n in bundle["notices"]}
+        self.assertEqual(titles, {1: "it's fine", 2: "national"})
+
+    def test_negative_balance_quarantines(self):
+        extra = """
+INSERT INTO `v2_user` (`id`, `email`, `password`, `balance`, `created_at`, `updated_at`) VALUES
+(50,'neg@example.com','hash',-100,1700000000,1700000000);
+"""
+        _m, _b, recs, quar = self.run_ok("v1_kinds.sql", extra_sql=extra)
+        self.assertNotIn(50, {u.get("id") for u in recs.get("users", [])})
+        reasons = {(q["kind"], q["source_id"]): q["reason"] for q in quar}
+        self.assertEqual(reasons[("users", 50)], "negative_balance")
+
+    def test_dedup_lowest_id_wins_out_of_order(self):
+        # Dump order 60 then 59 with the same email: 59 must win
+        # (importer processes in id order; D-M32).
+        extra = """
+INSERT INTO `v2_user` (`id`, `email`, `password`, `created_at`, `updated_at`) VALUES
+(60,'same@example.com','hash',1700000000,1700000000),
+(59,'SAME@example.com','hash',1700000000,1700000000);
+"""
+        _m, _b, recs, quar = self.run_ok("v1_kinds.sql", extra_sql=extra)
+        ids = {u.get("id") for u in recs.get("users", [])}
+        self.assertIn(59, ids)
+        self.assertNotIn(60, ids)
+
+    def test_negative_days_rejected(self):
+        dump = self.build_dump("v1_kinds.sql")
+        proc, _out = self.run_export(
+            dump, "bundle", extra_args=["--stat-days", "-1"],
+            retention_all=False)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("--stat-days must be >= 0", proc.stderr)
+
+    def test_validate_bundle_non_dict_manifest(self):
+        bundle = self.tmp / "bad"
+        bundle.mkdir()
+        (bundle / "manifest.json").write_text("[1,2]")
+        ok, errors = em.validate_bundle(bundle)
+        self.assertFalse(ok)
+        self.assertTrue(any("not a JSON object" in e for e in errors))
+
+
+
+class TestAuditSanitizeRound4T3(unittest.TestCase):
+    """D4-M1/M2/L10: exporter scrubs audit payload + uri."""
+
+    def test_payload_five_shapes(self):
+        raw = {
+            "key_content": "-----BEGIN PRIVATE KEY-----\nx",
+            "password": "pw",
+            "foo_psk": "psk",
+            "Key_Content": "pem-ish",
+            "auth_token": "tok",
+            "items": [
+                "-----BEGIN PRIVATE KEY-----\nx",
+                "keep",
+                ["-----BEGIN EC PRIVATE KEY-----\nx", 7],
+            ],
+            "name": "node-1",
+            "protocol_settings": {"encryption": {
+                "enabled": True,
+                "encryption": "client-public",
+                "decryption": "server-private"}},
+        }
+        self.assertEqual(
+            em.sanitize_audit_payload(raw),
+            {"items": ["keep", [7]], "name": "node-1",
+             "protocol_settings": {"encryption": {
+                 "enabled": True, "encryption": "client-public"}}})
+
+    def test_uri(self):
+        self.assertEqual(
+            em.sanitize_audit_uri(
+                "/api/v2/real-secure/server/manage/save?token=abc#x"),
+            "/api/v2/{secure_path}/server/manage/save")
+        self.assertEqual(
+            em.sanitize_audit_uri("/api/v1/real-secure/user/fetch"),
+            "/api/v1/{secure_path}/user/fetch")
+        self.assertEqual(
+            em.sanitize_audit_uri("/server/manage/sort"),
+            "/server/manage/sort")
 
 
 if __name__ == "__main__":

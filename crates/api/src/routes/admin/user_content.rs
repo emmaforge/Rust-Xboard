@@ -10,9 +10,10 @@ use xboard_core::error::AppError;
 use xboard_core::services::admin::dto::{
     AdminNoticeDto, AdminSetInviteUserRequest, AdminTicketQuery, AdminTicketReplyRequest,
     AdminUserBulkScopeRequest, AdminUserDto, AdminUserGenerateOutcome, AdminUserGenerateRequest,
-    AdminUserQuery, AdminUserSendMailRequest, AdminUserUpdateRequest, BatchSetBannedRequest,
-    BatchUserResult, IdRequest, IdsRequest, KnowledgeFetchQuery, KnowledgeSaveRequest,
-    LogCleanupRequest, LogCleanupResultDto, NoticeSaveRequest, PaginatedData, TicketReplyResultDto,
+    AdminUserQuery, AdminUserSendMailRequest, AdminUserUpdateRequest, BatchDestroyUsersRequest,
+    BatchSetBannedRequest, BatchUserResult, DestroyUserRequest, IdRequest, IdsRequest,
+    KnowledgeFetchQuery, KnowledgeSaveRequest, LogCleanupRequest, LogCleanupResultDto,
+    NoticeSaveRequest, PaginatedData, TicketReplyResultDto,
 };
 use xboard_core::services::statistical::{
     ServerRankItemDto, StatDashboardResponse, StatOrderQuery, StatOrderResponse,
@@ -20,9 +21,7 @@ use xboard_core::services::statistical::{
     StatUserPageResponse, StatUserQuery, TrafficRankResponse,
 };
 use xboard_core::services::ticket::TicketImageUploadResponse;
-use xboard_core::services::ticket_image::{
-    TICKET_IMAGE_MAX_BYTES, store_ticket_image, validate_attached_urls,
-};
+use xboard_core::services::ticket_image::{TICKET_IMAGE_MAX_BYTES, validate_attached_urls};
 use xboard_core::services::traffic_reset_admin::{
     ManualTrafficResetRequest, ManualTrafficResetResult, TrafficResetLogFilter,
     TrafficResetLogsResponse, TrafficResetStatsDto, UserTrafficResetHistoryResponse,
@@ -322,7 +321,7 @@ pub async fn user_set_invite_user(
     tag = "AdminUser",
     security(("bearer_auth" = [])),
     params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
-    request_body = IdRequest,
+    request_body = DestroyUserRequest,
     responses(
         (status = 200, description = "User and related records destroyed", body = ApiEnvelope<bool>)
     )
@@ -331,9 +330,12 @@ pub async fn user_destroy(
     State(state): State<AppState>,
     Path(_secure_path): Path<String>,
     AdminUser(_admin): AdminUser,
-    FlexibleBody(req): FlexibleBody<IdRequest>,
+    FlexibleBody(req): FlexibleBody<DestroyUserRequest>,
 ) -> ApiResult<Json<ApiEnvelope<bool>>> {
-    let ok = state.admin_service()?.destroy_user(req.id).await?;
+    let ok = state
+        .admin_service()?
+        .destroy_user(req.id, req.confirm_destroy)
+        .await?;
     Ok(ApiEnvelope::success(ok))
 }
 
@@ -368,7 +370,7 @@ pub async fn user_batch_set_banned(
     tag = "AdminUser",
     security(("bearer_auth" = [])),
     params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
-    request_body = IdsRequest,
+    request_body = BatchDestroyUsersRequest,
     responses(
         (status = 200, description = "Per-item destroy outcomes", body = ApiEnvelope<BatchUserResult>)
     )
@@ -377,9 +379,12 @@ pub async fn user_batch_destroy(
     State(state): State<AppState>,
     Path(_secure_path): Path<String>,
     AdminUser(_admin): AdminUser,
-    FlexibleBody(req): FlexibleBody<IdsRequest>,
+    FlexibleBody(req): FlexibleBody<BatchDestroyUsersRequest>,
 ) -> ApiResult<Json<ApiEnvelope<BatchUserResult>>> {
-    let data = state.admin_service()?.batch_destroy_users(&req.ids).await?;
+    let data = state
+        .admin_service()?
+        .batch_destroy_users(&req.ids, req.confirm_destroy)
+        .await?;
     Ok(ApiEnvelope::success(data))
 }
 
@@ -991,7 +996,7 @@ pub async fn ticket_fetch_post(
 pub async fn admin_ticket_upload_image(
     State(state): State<AppState>,
     Path(_secure_path): Path<String>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     mut multipart: Multipart,
 ) -> ApiResult<Json<ApiEnvelope<TicketImageUploadResponse>>> {
     if !state.admin_service()?.ticket_image_upload_enabled().await? {
@@ -1028,7 +1033,12 @@ pub async fn admin_ticket_upload_image(
     };
     // Validates (size + magic bytes), compresses and stores in one step;
     // any failure rejects the upload and nothing is stored.
-    let (url, size) = store_ticket_image(&state.static_dirs.uploads_dir, &data).await?;
+    let (url, size) = xboard_core::services::ticket_image::store_ticket_image_owned(
+        &state.static_dirs.uploads_dir,
+        &data,
+        Some(admin.user().id),
+    )
+    .await?;
     Ok(ApiEnvelope::success(TicketImageUploadResponse {
         url,
         size,

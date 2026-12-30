@@ -1,7 +1,7 @@
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
+import { ApiRequestError, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
 import { CaptchaWidget, type CaptchaWidgetHandle } from '@/components/CaptchaWidget';
 import { LoginShell } from '@/components/layout/LoginShell';
 import { captchaRequestFields, resolveCaptchaConfig } from '@/lib/captcha';
@@ -14,6 +14,21 @@ import { useAuth } from '@/providers/auth';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
 
+// Round-5 U5: magic-link exchange lives outside the component.
+// StrictMode double-mount / leaving the page mid-flight used to
+// discard the response after the one-time token was consumed.
+let magicExchangePromise: Promise<unknown> | null = null;
+let magicExchangeToken: string | null = null;
+// Round-6 V5 (C-M7): 2FA challenge survives leaving/remounting.
+let magicTwoFactorToken: string | null = null;
+if (typeof window !== 'undefined') {
+  window.addEventListener('xboard:logout', () => {
+    magicTwoFactorToken = null;
+    magicExchangePromise = null;
+    magicExchangeToken = null;
+  });
+}
+
 export function LoginPage() {
   const { t } = useI18n();
   const { setAuthFromResponse } = useAuth();
@@ -25,15 +40,32 @@ export function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [magicEmail, setMagicEmail] = useState('');
   const captchaRef = useRef<CaptchaWidgetHandle>(null);
+  const submittingRef = useRef(false);
+  const [twoFactorToken, setTwoFactorTokenState] = useState<string | null>(magicTwoFactorToken);
+  const setTwoFactorToken = (v: string | null) => {
+    magicTwoFactorToken = v;
+    setTwoFactorTokenState(v);
+  };
+  const [twoFactorCode, setTwoFactorCode] = useState('');
 
   const guestConfig = useQuery({
     queryKey: ['guest', 'comm', 'config'],
     queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/guest/comm/config')),
-    staleTime: 300_000,
+    staleTime: 30_000,
   });
 
-  // Automatically exchange `?verify=` magic link token if present in URL
+  const magicExchangeStartedRef = useRef(false);
+  const tRef = useRef(t);
+  tRef.current = t;
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
+
+  // Automatically exchange `?verify=` magic link token if present in URL.
+  // One-shot: i18n dictionary loads change `t` identity and must not
+  // re-exchange the single-use token; strip it from the URL first so
+  // back/refresh cannot replay it either.
   useEffect(() => {
+    if (magicExchangeStartedRef.current) return;
     const params = new URLSearchParams(window.location.search);
     // Legacy mail links carried the token in the hash fragment
     // (`#/login?verify=…`); accept both shapes.
@@ -42,36 +74,66 @@ export function LoginPage() {
     );
     const verifyToken = params.get('verify') ?? hashParams.get('verify');
     if (!verifyToken) return;
+    magicExchangeStartedRef.current = true;
+    params.delete('verify');
+    const cleanSearch = params.toString();
+    window.history.replaceState(
+      null,
+      '',
+      `${window.location.pathname}${cleanSearch ? `?${cleanSearch}` : ''}`,
+    );
 
-    let cancelled = false;
+    if (!magicExchangePromise || magicExchangeToken !== verifyToken) {
+      magicExchangeToken = verifyToken;
+      magicExchangePromise = apiClient
+        .GET('/api/v1/passport/auth/token2Login', {
+          params: { query: { verify: verifyToken } },
+        })
+        .then((res) => unwrapEnvelope(res));
+    }
     void (async () => {
       try {
-        const authData = unwrapEnvelope(
-          await apiClient.GET('/api/v1/passport/auth/token2Login', {
-            params: { query: { verify: verifyToken } },
-          }),
-        );
-        if (!cancelled) {
-          setAuthFromResponse(authData);
-          void navigate({ to: '/dashboard' });
+        const authData = (await magicExchangePromise) as Schemas['AuthDataResponse'] & {
+          requires_two_factor?: boolean;
+          two_factor_token?: string | null;
+        };
+        if (authData.requires_two_factor) {
+          if (authData.two_factor_token) setTwoFactorToken(authData.two_factor_token);
+          else toastRef.current.error(tRef.current('Request failed, please try again later'));
+          return;
         }
+        setTwoFactorToken(null);
+        setAuthFromResponse(authData);
+        void navigate({ to: '/dashboard', replace: true });
       } catch (err) {
-        if (!cancelled && err instanceof ApiRequestError) {
-          toast.error(t(err.message));
+        // Network errors toast too (not just ApiRequestError).
+        toastRef.current.error(
+          err instanceof ApiRequestError
+            ? tRef.current(err.message)
+            : tRef.current('Request failed, please try again later'),
+        );
+      } finally {
+        // Settle cleanup: a failed exchange can retry with a fresh
+        // link; a succeeded one cannot replay from the cache.
+        if (magicExchangeToken === verifyToken) {
+          magicExchangePromise = null;
+          magicExchangeToken = null;
         }
       }
     })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [navigate, setAuthFromResponse, t, toast]);
+  }, [navigate, setAuthFromResponse]);
 
   // Captcha config from the guest endpoint. Both tabs carry the
   // challenge (anti-abuse for login); the backend verifies the token
   // before any credential check — `login()` and, since R-L7,
   // `loginWithMailLink` too.
+  // Password login is gated by the admin captcha switch (admins log in
+  // here too); the magic-link tab uses the user switch.
   const captcha = useMemo(
+    () => resolveCaptchaConfig(guestConfig.data, 'admin'),
+    [guestConfig.data],
+  );
+  const magicCaptcha = useMemo(
     () => resolveCaptchaConfig(guestConfig.data),
     [guestConfig.data],
   );
@@ -88,6 +150,10 @@ export function LoginPage() {
         }),
       ),
     onSuccess: (authData) => {
+      if (authData.requires_two_factor && !authData.two_factor_token) {
+        toast.error(t('Request failed, please try again later'));
+        return;
+      }
       if (authData.requires_two_factor && authData.two_factor_token) {
         // Admin account with 2FA: finish the challenge here instead of
         // bouncing the owner to the admin console — the same account
@@ -95,6 +161,7 @@ export function LoginPage() {
         setTwoFactorToken(authData.two_factor_token);
         return;
       }
+      setTwoFactorToken(null);
       setAuthFromResponse(authData);
       void navigate({ to: '/dashboard' });
     },
@@ -105,8 +172,6 @@ export function LoginPage() {
     onSettled: () => captchaRef.current?.reset(),
   });
 
-  const [twoFactorToken, setTwoFactorToken] = useState<string | null>(null);
-  const [twoFactorCode, setTwoFactorCode] = useState('');
   const twoFactorMutation = useMutation({
     mutationFn: async (code: string) =>
       unwrapEnvelope(
@@ -115,11 +180,19 @@ export function LoginPage() {
         }),
       ),
     onSuccess: (authData) => {
+      setTwoFactorToken(null);
+      setTwoFactorCode('');
       setAuthFromResponse(authData);
       void navigate({ to: '/dashboard' });
     },
     onError: (err) => {
-      if (err instanceof ApiRequestError && (err.status === 400 || err.status === 429)) {
+      if (err instanceof ApiRequestError && err.code === 400003) {
+        // Wrong code: challenge stays alive, only clear the input.
+        setTwoFactorCode('');
+      } else if (
+        err instanceof ApiRequestError &&
+        (err.code === 400004 || err.status === 429)
+      ) {
         setTwoFactorToken(null);
         setTwoFactorCode('');
       }
@@ -134,7 +207,7 @@ export function LoginPage() {
           body: {
             email: magicEmail.trim(),
             redirect: '/dashboard',
-            ...captchaRequestFields(captcha.type, token),
+            ...captchaRequestFields(magicCaptcha.type, token),
           },
         }),
       ),
@@ -150,11 +223,22 @@ export function LoginPage() {
 
   const handlePasswordSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    // Round-8 C8-P2-11: guard the captcha getToken window.
+    if (submittingRef.current || loginMutation.isPending) return;
+    submittingRef.current = true;
+    try {
+      await handlePasswordSubmitInner();
+    } finally {
+      submittingRef.current = false;
+    }
+  };
+
+  const handlePasswordSubmitInner = async () => {
     // P3-M3: the guest config failed to load, so `captcha.enabled`
     // is unknown — submitting now would send no token and fail with
     // a bare captcha error. Block until the config loads (retry
     // above) instead.
-    if (guestConfig.isError) return;
+    if ((guestConfig.isError || guestConfig.isLoading)) return;
     if (!email.trim() || !password) return;
     if (!captcha.enabled) {
       loginMutation.mutate(null);
@@ -174,14 +258,24 @@ export function LoginPage() {
 
   const handleMagicSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || magicLinkMutation.isPending) return;
+    submittingRef.current = true;
+    try {
+      await handleMagicSubmitInner();
+    } finally {
+      submittingRef.current = false;
+    }
+  };
+
+  const handleMagicSubmitInner = async () => {
     // P3-M3: same config-error block as the password submit above.
-    if (guestConfig.isError) return;
+    if ((guestConfig.isError || guestConfig.isLoading)) return;
     if (!magicEmail.trim()) return;
-    if (!captcha.enabled) {
+    if (!magicCaptcha.enabled) {
       magicLinkMutation.mutate(null);
       return;
     }
-    if (!captcha.type || !captcha.siteKey) {
+    if (!magicCaptcha.type || !magicCaptcha.siteKey) {
       toast.error(t('auth.captchaNotConfigured'));
       return;
     }
@@ -233,7 +327,7 @@ export function LoginPage() {
           className="space-y-4"
           onSubmit={(e) => {
             e.preventDefault();
-            twoFactorMutation.mutate(twoFactorCode.trim());
+            if (!twoFactorMutation.isPending) twoFactorMutation.mutate(twoFactorCode.trim());
           }}
         >
           <div className="space-y-1.5">
@@ -309,7 +403,7 @@ export function LoginPage() {
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder={t('auth.passwordPlaceholder')}
               />
-                <button type="button" className="login-reveal" aria-label={t('login.showPassword')} aria-pressed={showPassword} onClick={() => setShowPassword(!showPassword)}>
+                <button type="button" className="login-reveal" aria-label={showPassword ? t('login.hidePassword') : t('login.showPassword')} aria-pressed={showPassword} onClick={() => setShowPassword(!showPassword)}>
                   {showPassword ? <EyeOff /> : <Eye />}
                 </button>
               </div>
@@ -320,7 +414,7 @@ export function LoginPage() {
             <Button
               type="submit"
               className="w-full"
-              disabled={loginMutation.isPending || guestConfig.isError}
+              disabled={loginMutation.isPending || (guestConfig.isError || guestConfig.isLoading)}
             >
               {t('auth.signInBtn')} <ArrowRight size={20} aria-hidden="true" />
             </Button>
@@ -346,12 +440,12 @@ export function LoginPage() {
               </div>
             </div>
 
-            {captcha.enabled && <CaptchaWidget ref={captchaRef} config={captcha} />}
+            {magicCaptcha.enabled && <CaptchaWidget ref={captchaRef} config={magicCaptcha} />}
 
             <Button
               type="submit"
               className="w-full"
-              disabled={magicLinkMutation.isPending || guestConfig.isError}
+              disabled={magicLinkMutation.isPending || (guestConfig.isError || guestConfig.isLoading)}
             >
               {t('auth.sendMagicLinkBtn')}
             </Button>

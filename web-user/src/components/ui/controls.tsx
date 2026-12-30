@@ -13,10 +13,11 @@ export function Progress({
   value?: number;
   indicatorClassName?: string;
 }) {
-  const clamped = Math.max(0, Math.min(100, value));
+  const clamped = Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
   return (
     <ProgressPrimitive.Root
       className={cn('relative h-2.5 w-full overflow-hidden rounded-full bg-subtle', className)}
+      value={clamped}
       {...props}
     >
       <ProgressPrimitive.Indicator
@@ -103,7 +104,7 @@ export function SegmentedControl<T extends string>({
 }) {
   return (
     <div
-      role="tablist"
+      role="radiogroup"
       className={cn(
         'inline-flex flex-wrap items-center gap-0.5 rounded-xl border border-border/80 bg-subtle/85 p-1',
         className,
@@ -115,8 +116,8 @@ export function SegmentedControl<T extends string>({
           <button
             key={opt.value}
             type="button"
-            role="tab"
-            aria-selected={active}
+            role="radio"
+            aria-checked={active}
             onClick={() => onChange(opt.value)}
             className={cn(
               'rounded-lg px-3 py-1.5 text-xs font-medium transition-[background-color,color,box-shadow] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] cursor-pointer select-none',

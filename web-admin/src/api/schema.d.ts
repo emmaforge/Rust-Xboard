@@ -246,6 +246,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/passport/auth/logout": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/passport/auth/logout` — Revoke the current session
+         *     server-side (M07); idempotent for an already-dead session.
+         */
+        post: operations["logout"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/passport/auth/register": {
         parameters: {
             query?: never;
@@ -1176,14 +1196,14 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        get?: never;
+        put?: never;
         /**
          * Returns the stored `server_token` in full. `config/fetch` deliberately
          *     masks it (F-25), so provisioning a node needs this dedicated reveal
          *     (admin only; the reveal is recorded in the admin audit log).
          */
-        get: operations["config_reveal_server_token"];
-        put?: never;
-        post?: never;
+        post: operations["config_reveal_server_token"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1878,6 +1898,28 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["order_paid"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v2/{secure_path}/order/reconciliation/clawback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * M03: one-click clawback of entitlements + commission after the
+         *     operator refunded / confirmed a chargeback at the gateway. The
+         *     panel itself never calls a gateway refund API. Idempotent per order;
+         *     the admin audit middleware records the POST.
+         */
+        post: operations["reconciliation_clawback"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4471,6 +4513,8 @@ export interface components {
             /** Format: date-time */
             updated_at: string;
             uuid: string;
+            /** Format: int32 */
+            handling_fee_percent_bps?: number | null;
         };
         AdminPlanDto: {
             /** Format: int64 */
@@ -4515,6 +4559,16 @@ export interface components {
             transfer_enable: number;
             /** Format: int64 */
             transfer_enable_bytes: number;
+            /**
+             * Format: int64
+             * @description Round-26 C26-P2-1 form2 (`round26_plan_small_bytes`):
+             *     stored `transfer_enable` verbatim. Values in
+             *     (0, 1MiB) are ambiguous (legacy GiB count vs exact
+             *     bytes); the DTO heuristic reads them as GiB, so the
+             *     admin UI must warn and require re-entering the quota
+             *     instead of silently exploding a 512KiB plan on rename.
+             */
+            transfer_enable_raw: number;
             /** Format: date-time */
             updated_at: string;
             /** Format: int64 */
@@ -4743,6 +4797,17 @@ export interface components {
             /** Format: int32 */
             discount?: number | null;
             email?: string | null;
+            /**
+             * Format: int64
+             * @description R3 P1-14 field-level optimistic lock: when the admin edits
+             *     balance/commission, the opened cents value rides along and
+             *     the update 409s if a concurrent credit landed meanwhile,
+             *     instead of silently overwriting it. Whole-row updated_at
+             *     cannot serve here (traffic reports bump it constantly).
+             */
+            expected_balance_cents?: number | null;
+            /** Format: int64 */
+            expected_commission_balance_cents?: number | null;
             /** Format: int64 */
             expired_at?: number | null;
             /** Format: int64 */
@@ -4763,6 +4828,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_AdminOrderDetailDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: components["schemas"]["AdminOrderItemDto"] & {
                 invite_user?: unknown;
                 surplus_orders: components["schemas"]["AdminOrderItemDto"][];
@@ -4774,6 +4844,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_AdminUserDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /**
                  * Format: double
@@ -4852,6 +4927,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_AuditLogPageDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 data: components["schemas"]["AuditLogItemDto"][];
                 /** Format: int64 */
@@ -4863,6 +4943,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_AuthDataResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /**
              * @description Authentication payload returned on successful register, login, or magic-link verify
              *     (`App\Services\AuthService::generateAuthData`).
@@ -4881,6 +4966,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_BTreeMap_String_PaymentFormFieldDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 [key: string]: {
                     description: string;
@@ -4897,6 +4987,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_BTreeMap_i16_String: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 [key: string]: string;
             };
@@ -4906,6 +5001,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_BatchUserResult: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** @description Aggregate result of a batch user operation. */
             data?: {
                 /** Format: int64 */
@@ -4920,6 +5020,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_CheckLoginResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 is_admin?: boolean | null;
                 is_login: boolean;
@@ -4930,6 +5035,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_ClientAppVersionResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: components["schemas"]["ModernAppVersionDto"] | components["schemas"]["LegacyAppVersionDto"];
             error?: unknown;
             message: string;
@@ -4937,6 +5047,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_CouponDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** @description Response DTO aligned 1:1 with `App\Http\Resources\CouponResource`. */
             data?: {
                 code: string;
@@ -4969,6 +5084,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_EchKeyPair: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** @description PEM-encoded ECH (Encrypted Client Hello) key pair returned by `GET /server/manage/generateEchKey`. */
             data?: {
                 config: string;
@@ -4980,6 +5100,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_FailedJobsPageDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current: number;
@@ -4995,6 +5120,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_GiftCardCheckResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 can_redeem: boolean;
                 code_info: components["schemas"]["GiftCardCodeInfoDto"];
@@ -5012,6 +5142,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_GiftCardRedeemResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 invite_rewards?: unknown;
                 message: string;
@@ -5024,6 +5159,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_GiftCardStatisticsDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 daily_usages: components["schemas"]["GiftCardDailyUsageDto"][];
                 total_stats: components["schemas"]["GiftCardTotalStatsDto"];
@@ -5035,6 +5175,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_GiftCardTypesResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 types: {
                     [key: string]: string;
@@ -5046,6 +5191,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_GiftCardUsageDetailDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 code: string;
                 /** Format: int64 */
@@ -5069,6 +5219,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_GuestCommConfig: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** @description Public site configuration returned by `GET /api/v1/guest/comm/config`. */
             data?: {
                 app_description?: string | null;
@@ -5078,7 +5233,6 @@ export interface components {
                  *     frontend had no way to follow a renamed site.
                  */
                 app_name: string;
-                app_url?: string | null;
                 captcha_type: string;
                 email_whitelist_suffix: components["schemas"]["EmailWhitelistField"];
                 /**
@@ -5124,7 +5278,6 @@ export interface components {
                 is_recaptcha: number;
                 logo?: string | null;
                 recaptcha_site_key?: string | null;
-                recaptcha_v3_score_threshold: unknown;
                 recaptcha_v3_site_key?: string | null;
                 tos_url?: string | null;
                 turnstile_site_key?: string | null;
@@ -5135,6 +5288,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_HealthStatus: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /**
                  * @description Database reachability as observed by THIS process: `"ok"` when a
@@ -5147,6 +5305,12 @@ export interface components {
                 database: string;
                 service: string;
                 status: string;
+                /**
+                 * @description Running release version (M50: the self-update health gate
+                 *     requires the NEW version to answer, so an old process still
+                 *     serving 200 cannot pass the gate).
+                 */
+                version: string;
             };
             error?: unknown;
             message: string;
@@ -5154,6 +5318,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_InviteFetchResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 codes: components["schemas"]["InviteCodeDto"][];
                 /** @description `[registered_count, valid_commission, pending_commission, commission_rate, available_commission]` */
@@ -5165,6 +5334,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_JobRunLogPageDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 data: components["schemas"]["JobRunLogItemDto"][];
                 /** Format: int64 */
@@ -5176,6 +5350,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_KnowledgeFetchResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: components["schemas"]["KnowledgeDto"] | {
                 [key: string]: components["schemas"]["KnowledgeDto"][];
             };
@@ -5185,6 +5364,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_LogCleanupResultDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /**
              * @description Outcome of a manual log cleanup: `matched` rows are in the chosen range
              *     (what the preview shows); `deleted` rows were actually removed (0 on a
@@ -5202,6 +5386,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_LoginResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /**
              * @description Response body for `POST /passport/auth/login`. `token`/`auth_data` are
              *     empty while a second factor is pending (kept as required strings so
@@ -5221,6 +5410,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_MachineInstallCommandDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 command: string;
             };
@@ -5230,6 +5424,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_MachineTokenDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 token: string;
             };
@@ -5239,6 +5438,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_MailLogPageDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 data: components["schemas"]["MailLogItemDto"][];
                 /** Format: int64 */
@@ -5250,6 +5454,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_MailTemplateDetail: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 content: string;
                 customized: boolean;
@@ -5265,6 +5474,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_ManualTrafficResetResult: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 email: string;
                 /** Format: date-time */
@@ -5280,6 +5494,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Option_DeliveryRow: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 attempts: number;
@@ -5302,6 +5521,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Option_NoticeDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 content: string;
                 /** Format: int64 */
@@ -5322,7 +5546,48 @@ export interface components {
             status: string;
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
+        ApiEnvelope_OrderClawbackResultDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
+            data?: {
+                /**
+                 * @description True when this order was already clawed back earlier; nothing
+                 *     was changed again (idempotent repeat click).
+                 */
+                already_done: boolean;
+                /** Format: int64 */
+                balance_clawed: number;
+                /** Format: int64 */
+                balance_debt: number;
+                /** Format: int64 */
+                balance_restored: number;
+                /** Format: int64 */
+                clawback_id: number;
+                /** Format: int64 */
+                commission_clawed: number;
+                /** Format: int64 */
+                commission_debt: number;
+                entitlement_action: string;
+                /** Format: int64 */
+                order_id: number;
+                trade_no: string;
+                /** Format: int64 */
+                user_id: number;
+            };
+            error?: unknown;
+            message: string;
+            status: string;
+        };
+        /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_OrderDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** @description Order response DTO aligned 1:1 with `App\Http\Resources\OrderResource`. */
             data?: {
                 /** Format: int64 */
@@ -5383,6 +5648,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PageDto_AuditRow: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current: number;
@@ -5409,6 +5679,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PageDto_BroadcastRow: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current: number;
@@ -5443,6 +5718,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PageDto_CheckinRow: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current: number;
@@ -5469,6 +5749,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PageDto_DeliveryRow: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current: number;
@@ -5499,6 +5784,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PageDto_JackpotRow: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current: number;
@@ -5526,6 +5816,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PageDto_ReportRow: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current: number;
@@ -5549,6 +5844,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PaginatedData_AdminCouponDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current_page: number;
@@ -5590,6 +5890,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PaginatedData_AdminOrderItemDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current_page: number;
@@ -5655,6 +5960,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PaginatedData_AdminUserDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current_page: number;
@@ -5743,6 +6053,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PaginatedData_GiftCardCodeDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current_page: number;
@@ -5784,6 +6099,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PaginatedData_GiftCardTemplateDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current_page: number;
@@ -5829,6 +6149,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PaginatedData_GiftCardUsageDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current_page: number;
@@ -5859,6 +6184,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_PaginatedData_PaymentReconciliationDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 current_page: number;
@@ -5866,6 +6196,11 @@ export interface components {
                     callback_no: string;
                     /** Format: date-time */
                     created_at: string;
+                    gateway_refund_no?: string | null;
+                    /** Format: date-time */
+                    handled_at?: string | null;
+                    /** Format: int64 */
+                    handled_by?: number | null;
                     /** Format: int64 */
                     id: number;
                     notes?: string | null;
@@ -5876,8 +6211,10 @@ export interface components {
                     /** Format: int64 */
                     paid_amount: number;
                     /** Format: int64 */
-                    payment_id: number;
+                    payment_id?: number | null;
                     reason: string;
+                    /** Format: int64 */
+                    refund_amount?: number | null;
                     status: string;
                     trade_no: string;
                     /** Format: date-time */
@@ -5898,6 +6235,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_QueueStatsDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 failedJobs: number;
@@ -5920,6 +6262,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_RedisCacheStatusDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** @description Admin-facing runtime status for optional Redis caching (`GET/POST /system/redisCache`). */
             data?: {
                 /** @description Whether the runtime connects in native Redis Cluster mode (`redis_cluster_enable`). */
@@ -5947,6 +6294,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_SetTelegramWebhookResult: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /**
                  * @description Whether the bot command menu (`setMyCommands`) registered
@@ -5966,6 +6318,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_StatDashboardResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 activeUsers: number;
@@ -6013,6 +6370,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_StatOrderResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 list: unknown[];
                 summary: components["schemas"]["StatOrderSummaryDto"];
@@ -6023,6 +6385,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_StatOverrideResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 commission_last_month_payout: number;
@@ -6056,6 +6423,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_StatUserPageResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 data: components["schemas"]["StatUserItemDto"][];
                 /** Format: int64 */
@@ -6067,6 +6439,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_String: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: string;
             error?: unknown;
             message: string;
@@ -6074,6 +6451,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_SubscribeAbusePageDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 data: components["schemas"]["SubscribeAbuseItemDto"][];
                 /** Format: int64 */
@@ -6085,6 +6467,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_SubscribeGuardConfigDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /**
              * @description Guard configuration as shown on the admin page. `ip_whitelist` is the
              *     raw textarea content (one IP or CIDR per line).
@@ -6111,6 +6498,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_SubscribeGuardDashboardDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** @description Dashboard statistics (mirrors the original plugin's `dashboard` endpoint). */
             data?: {
                 /**
@@ -6145,6 +6537,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_SubscribeLogPageDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 data: components["schemas"]["SubscribeLogItemDto"][];
                 /** Format: int64 */
@@ -6156,6 +6553,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_SubscribeRiskBurnPageDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 data: components["schemas"]["SubscribeRiskBurnItemDto"][];
                 /** Format: int64 */
@@ -6167,6 +6569,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_SubscribeRiskConfigDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /**
              * @description Risk-control configuration as shown on the admin page — the 16
              *     keys of the original plugin's `config.json`, in the same order and
@@ -6206,6 +6613,11 @@ export interface components {
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_SubscribeRiskDashboardDto: {
             /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
+            /**
              * @description Original `RiskAdminController::dashboard`: today's allows/blocks,
              *     pending burn countdowns, total events.
              */
@@ -6225,6 +6637,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_SubscribeRiskEventPageDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 data: components["schemas"]["SubscribeRiskEventItemDto"][];
                 /** Format: int64 */
@@ -6236,6 +6653,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_SubscribeUserIpDetailDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** @description `None` when the user was deleted. */
                 email?: string | null;
@@ -6255,6 +6677,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_SubscribeUserStatsPageDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 data: components["schemas"]["SubscribeUserStatDto"][];
                 /** Format: int64 */
@@ -6266,6 +6693,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_SystemStatusDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 horizon: boolean;
                 schedule: boolean;
@@ -6278,6 +6710,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TelegramBotInfoDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 username: string;
             };
@@ -6287,6 +6724,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TelegramSuiteConfigDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 items: components["schemas"]["TelegramSuiteConfigItemDto"][];
                 values: components["schemas"]["TelegramSuiteConfig"];
@@ -6297,6 +6739,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TelegramSuiteConfigSaveDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 saved: string[];
                 values: components["schemas"]["TelegramSuiteConfig"];
@@ -6307,6 +6754,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TelegramSuiteDashboardDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 bound_users: number;
@@ -6323,6 +6775,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TelegramSuiteRepushRanksDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** @description The 00:05 run date that was replayed (CST, `YYYY-MM-DD`). */
                 date: string;
@@ -6344,6 +6801,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TelegramSuiteRestoreDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 applied: boolean;
                 changes: string[];
@@ -6354,6 +6816,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TelegramSuiteSyncDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 synced: boolean;
             };
@@ -6363,6 +6830,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_ThemeInfoDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 can_delete: boolean;
                 /** @description Effective config: manifest defaults overlaid with stored values. */
@@ -6383,6 +6855,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_ThemeListResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 active: string;
                 themes: components["schemas"]["ThemeInfoDto"][];
@@ -6393,6 +6870,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TicketFetchResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: components["schemas"]["TicketDto"] | components["schemas"]["TicketDto"][];
             error?: unknown;
             message: string;
@@ -6400,6 +6882,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TicketImageUploadResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** @description Response of `POST /api/v1/user/ticket/upload`. */
             data?: {
                 /** @description Stored file size in bytes (after server-side compression). */
@@ -6416,6 +6903,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TicketReplyResultDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /**
              * @description Outcome of an admin ticket reply. The reply itself is always saved;
              *     `mail_sent` reports the owner notification mail only: `Some(true)`
@@ -6434,6 +6926,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TrafficRankResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 data: components["schemas"]["TrafficRankItemDto"][];
                 timestamp: string;
@@ -6444,6 +6941,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TrafficResetLogsResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 data: components["schemas"]["TrafficResetLogItemDto"][];
                 pagination: components["schemas"]["TrafficResetPaginationDto"];
@@ -6454,6 +6956,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TrafficResetStatsDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 auto_resets: number;
@@ -6471,6 +6978,11 @@ export interface components {
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TwoFactorConfirmResponse: {
             /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
+            /**
              * @description Response body for `POST .../twoFactor/confirm` — the 10 recovery codes,
              *     shown exactly once; the server never returns them again.
              */
@@ -6483,6 +6995,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TwoFactorSetupResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /**
              * @description Setup response: QR code (SVG) + manual-entry secret + otpauth URL.
              *     The secret is shown exactly here — the server never returns it again.
@@ -6498,6 +7015,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_TwoFactorStatus: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** @description Two-factor status for one admin (admin settings page). */
             data?: {
                 /** @description This admin has confirmed 2FA. */
@@ -6524,6 +7046,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_UpdateActionResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** @description Immediate response to `execute` / `rollback`: the detached step runs on. */
             data?: {
                 message: string;
@@ -6536,6 +7063,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_UpdateInfo: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /**
              * @description API projection of the engine's `UpdateInfo`: the engine's fields plus
              *     the channel/configured diagnostics the admin UI needs.
@@ -6569,12 +7101,47 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_UpdateStatusResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** @description Live update status: on-disk CLI state overlaid on the `update.*` settings. */
             data?: {
                 backup_path?: string | null;
                 current_version: string;
                 /** @description Last failure message, verbatim, when `state == failed`. */
                 error?: string | null;
+                /**
+                 * @description Round-7 F7-P2-2: true while the rollback acceptance marker
+                 *     (data/migrate-allow-unknown.env) is in effect -- the panel
+                 *     is running an old binary against newer applied migrations
+                 *     and the operator still owes the restore-or-forward choice.
+                 */
+                migration_unknown_accepted: boolean;
+                /**
+                 * @description Round-8 F8-P2-1: the legacy systemd drop-in (second
+                 *     acceptance source, root-only removal) is still present.
+                 *     `migration_unknown_accepted` already includes it; this field
+                 *     distinguishes the source so the operator knows a marker
+                 *     delete alone will not restore fail-closed.
+                 */
+                migration_unknown_legacy_dropin: boolean;
+                /**
+                 * @description Round-8 B8-P1-2: another API instance holds the
+                 *     single-instance advisory lock against this database.
+                 */
+                multi_instance_detected: boolean;
+                /**
+                 * @description Round-9 B9-P2-8: "single" | "detected" | "unknown"
+                 *     (guard could not verify -- distinct from proven single).
+                 */
+                multi_instance_status: string;
+                /**
+                 * @description Round-9 F9-P1-2: polkit rule missing/unreadable/stale
+                 *     reason; None when both units' grants verified.
+                 */
+                polkit_rule_stale?: string | null;
                 /** @description Human-readable current step (CLI `detail`/`step`, or `update.progress`). */
                 progress?: string | null;
                 state: components["schemas"]["UpdateState"];
@@ -6587,6 +7154,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_UserCommConfigDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /**
                  * @description Site name from the admin "站点基础" `app_name` setting (default
@@ -6626,6 +7198,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_UserInfoDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 avatar_url: string;
                 /** Format: int64 */
@@ -6661,6 +7238,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_UserLoginLogPageDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 data: components["schemas"]["UserLoginLogItemDto"][];
                 /** Format: int64 */
@@ -6672,6 +7254,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_UserPlanFetchResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** @description Response payload for `GET /api/v1/user/plan/fetch` (either single plan or list). */
             data?: components["schemas"]["PublicPlanDto"] | components["schemas"]["PublicPlanDto"][];
             error?: unknown;
@@ -6680,6 +7267,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_UserSubscribeDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 d: number;
@@ -6712,6 +7304,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_UserTrafficResetHistoryResponse: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 history: components["schemas"]["UserTrafficResetHistoryItem"][];
                 user: components["schemas"]["UserTrafficResetSummary"];
@@ -6722,6 +7319,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Value: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: unknown;
             error?: unknown;
             message: string;
@@ -6729,6 +7331,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_ActiveSessionDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 abilities: string[];
                 /** Format: int64 */
@@ -6759,6 +7366,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_AdminNoticeDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 content: string;
                 /** Format: date-time */
@@ -6780,6 +7392,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_AdminPaymentDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 config: unknown;
                 /** Format: date-time */
@@ -6808,6 +7425,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_AdminPlanDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 active_users_count: number;
@@ -6851,6 +7473,16 @@ export interface components {
                 transfer_enable: number;
                 /** Format: int64 */
                 transfer_enable_bytes: number;
+                /**
+                 * Format: int64
+                 * @description Round-26 C26-P2-1 form2 (`round26_plan_small_bytes`):
+                 *     stored `transfer_enable` verbatim. Values in
+                 *     (0, 1MiB) are ambiguous (legacy GiB count vs exact
+                 *     bytes); the DTO heuristic reads them as GiB, so the
+                 *     admin UI must warn and require re-entering the quota
+                 *     instead of silently exploding a 512KiB plan on rename.
+                 */
+                transfer_enable_raw: number;
                 /** Format: date-time */
                 updated_at: string;
                 /** Format: int64 */
@@ -6862,6 +7494,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_AdminServerDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /**
                  * Format: int32
@@ -6937,6 +7574,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_MachineLoadHistoryItemDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: double */
                 cpu: number;
@@ -6961,6 +7603,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_MailTemplateListItem: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 customized: boolean;
                 label: string;
@@ -6975,6 +7622,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_OrderDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 actual_commission_balance?: number | null;
@@ -7034,6 +7686,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_PaymentMethodItemDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /**
                  * Format: int64
@@ -7053,6 +7710,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_PluginInfoDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 author: string;
                 can_be_deleted: boolean;
@@ -7074,6 +7736,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_PluginTypeDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 description: string;
                 icon: string;
@@ -7086,8 +7753,19 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_PublicPlanDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 capacity_limit?: components["schemas"]["CapacityLimitDisplay"] | null;
+                /**
+                 * Format: int64
+                 * @description L20: remaining slots (limit − active subscribers) when known;
+                 *     `capacity_limit` above is the TOTAL limit (legacy shape).
+                 */
+                capacity_remaining?: number | null;
                 content: string;
                 /** Format: int64 */
                 created_at: number;
@@ -7122,7 +7800,10 @@ export interface components {
                 three_year_price?: number | null;
                 /**
                  * Format: int64
-                 * @description Traffic quota displayed in GB (converted from DB bytes if stored in bytes >= 1 GiB)
+                 * @description Traffic quota in GB integer (NOT bytes; round-5 U5 — the
+                 *     frontend rendered this as bytes and showed "100 B" for a
+                 *     100 GB plan). Dashboard subscription transfer_enable IS
+                 *     bytes; the two must not be unified.
                  */
                 transfer_enable: number;
                 /** Format: int64 */
@@ -7138,6 +7819,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_QueueWorkloadItemDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 length: number;
                 name: string;
@@ -7151,6 +7837,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_ServerGroupDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: date-time */
                 created_at: string;
@@ -7170,6 +7861,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_ServerMachineDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: date-time */
                 created_at: string;
@@ -7192,6 +7888,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_ServerMachineNodeDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 enabled: boolean;
                 host: string;
@@ -7210,6 +7911,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_ServerRankItemDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 d: number;
@@ -7228,6 +7934,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_ServerRouteDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 action: string;
                 action_value?: string | null;
@@ -7246,6 +7957,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_String: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: string[];
             error?: unknown;
             message: string;
@@ -7253,6 +7969,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_TrafficLogDto: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: {
                 /** Format: int64 */
                 d: number;
@@ -7270,6 +7991,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_Vec_i64: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: number[];
             error?: unknown;
             message: string;
@@ -7277,6 +8003,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_VlessencKeyPair: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /**
              * @description A matching VLESS Encryption keypair, byte-for-byte the same shape
              *     `xray vlessenc` prints: the server `decryption` string and the client
@@ -7296,6 +8027,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_bool: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             data?: boolean;
             error?: unknown;
             message: string;
@@ -7303,6 +8039,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_i16: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** Format: int32 */
             data?: number;
             error?: unknown;
@@ -7311,6 +8052,11 @@ export interface components {
         };
         /** @description Standard JSON response envelope aligned with legacy `App\Helpers\ApiResponse`. */
         ApiEnvelope_u64: {
+            /**
+             * Format: int32
+             * @description Machine-readable error code; null on success.
+             */
+            code?: number | null;
             /** Format: int64 */
             data?: number;
             error?: unknown;
@@ -7376,6 +8122,11 @@ export interface components {
             is_admin: boolean;
             /** @description 32-char subscription token (`user.token`) */
             token: string;
+        };
+        /** @description Batch form of [`DestroyUserRequest`] (same confirmation bar). */
+        BatchDestroyUsersRequest: {
+            confirm_destroy?: boolean;
+            ids: number[];
         };
         /**
          * @description Request body for batch ban / unban by explicit id list.
@@ -7537,6 +8288,19 @@ export interface components {
             /** Format: int64 */
             updated_at: number;
         };
+        /**
+         * @description M22: destroying a user is irreversible (no soft delete, by
+         *     decision) and now also refuses users with balances/financial
+         *     history. The request must carry an explicit second confirmation
+         *     (`confirm_destroy: true`, set by the admin UI's confirm dialog)
+         *     so a stray/scripted POST cannot delete an account; the POST is
+         *     recorded in `v2_admin_audit_log` by the audit middleware.
+         */
+        DestroyUserRequest: {
+            confirm_destroy?: boolean;
+            /** Format: int64 */
+            id: number;
+        };
         /** @description PEM-encoded ECH (Encrypted Client Hello) key pair returned by `GET /server/manage/generateEchKey`. */
         EchKeyPair: {
             config: string;
@@ -7548,6 +8312,17 @@ export interface components {
          */
         EmailWhitelistField: number | string[];
         ExecuteUpdateRequest: {
+            /**
+             * @description H12 step-up: TOTP/recovery code, required when the admin has
+             *     2FA enabled. Never logged/audited.
+             */
+            code?: string | null;
+            /**
+             * @description H12 step-up: admin password re-entry is REQUIRED to execute or
+             *     roll back an update (a stolen session alone must not be able
+             *     to trigger code replacement). Never logged/audited.
+             */
+            password?: string | null;
             /** @description Release tag to install (e.g. `v0.3.0`); omitted => latest from check. */
             tag?: string | null;
         };
@@ -7879,7 +8654,6 @@ export interface components {
              *     frontend had no way to follow a renamed site.
              */
             app_name: string;
-            app_url?: string | null;
             captcha_type: string;
             email_whitelist_suffix: components["schemas"]["EmailWhitelistField"];
             /**
@@ -7925,7 +8699,6 @@ export interface components {
             is_recaptcha: number;
             logo?: string | null;
             recaptcha_site_key?: string | null;
-            recaptcha_v3_score_threshold: unknown;
             recaptcha_v3_site_key?: string | null;
             tos_url?: string | null;
             turnstile_site_key?: string | null;
@@ -7942,6 +8715,12 @@ export interface components {
             database: string;
             service: string;
             status: string;
+            /**
+             * @description Running release version (M50: the self-update health gate
+             *     requires the NEW version to answer, so an old process still
+             *     serving 200 cannot pass the gate).
+             */
+            version: string;
         };
         IdRequest: {
             /** Format: int64 */
@@ -8273,6 +9052,11 @@ export interface components {
          *     every node that is not bound to a machine.
          */
         NodeAuthRequireMachineTokenRequest: {
+            /**
+             * @description TOTP/recovery code when 2FA is enabled (R3 P1-19: this
+             *     endpoint previously checked the password only).
+             */
+            code?: string | null;
             enabled: boolean;
             password: string;
         };
@@ -8311,9 +9095,55 @@ export interface components {
         };
         /** @description Request body for `POST /api/v1/user/order/checkout`. */
         OrderCheckoutRequest: {
+            /**
+             * @description M05: client-generated idempotency key (one per checkout click
+             *     intent). Re-sending the same key reuses the recorded attempt
+             *     instead of inserting a new one / creating a second gateway
+             *     session for the same intent.
+             */
+            idempotency_key?: string | null;
             /** Format: int64 */
             method?: number | null;
             trade_no: string;
+        };
+        /**
+         * @description M03 one-click clawback request (admin only). The operator must have
+         *     already refunded / confirmed the chargeback at the gateway and pass
+         *     its refund number plus an explicit confirmation.
+         */
+        OrderClawbackRequest: {
+            confirm_refund_returned: boolean;
+            gateway_refund_no: string;
+            /** Format: int64 */
+            reconciliation_id?: number | null;
+            /** Format: int64 */
+            refund_amount?: number | null;
+            trade_no?: string | null;
+        };
+        OrderClawbackResultDto: {
+            /**
+             * @description True when this order was already clawed back earlier; nothing
+             *     was changed again (idempotent repeat click).
+             */
+            already_done: boolean;
+            /** Format: int64 */
+            balance_clawed: number;
+            /** Format: int64 */
+            balance_debt: number;
+            /** Format: int64 */
+            balance_restored: number;
+            /** Format: int64 */
+            clawback_id: number;
+            /** Format: int64 */
+            commission_clawed: number;
+            /** Format: int64 */
+            commission_debt: number;
+            entitlement_action: string;
+            /** Format: int64 */
+            order_id: number;
+            trade_no: string;
+            /** Format: int64 */
+            user_id: number;
         };
         /** @description Order response DTO aligned 1:1 with `App\Http\Resources\OrderResource`. */
         OrderDto: {
@@ -8431,6 +9261,15 @@ export interface components {
         /** @description Checkout payload returned to the client (`OrderController@checkout`). */
         PaymentPayResult: {
             data: unknown;
+            /**
+             * Format: int64
+             * @description Round-7 A7-P2-7: payable snapshot (incl. handling fee) for
+             *     THIS attempt/session, set by checkout. Display surfaces
+             *     (TG) must use it, not the order's current handling_amount,
+             *     which a later web checkout on another channel rewrites.
+             *     Serialized so the idempotency cache keeps it on cache hits.
+             */
+            payable_cents?: number | null;
             /** Format: int32 */
             type: number;
         };
@@ -8446,6 +9285,11 @@ export interface components {
             callback_no: string;
             /** Format: date-time */
             created_at: string;
+            gateway_refund_no?: string | null;
+            /** Format: date-time */
+            handled_at?: string | null;
+            /** Format: int64 */
+            handled_by?: number | null;
             /** Format: int64 */
             id: number;
             notes?: string | null;
@@ -8456,8 +9300,10 @@ export interface components {
             /** Format: int64 */
             paid_amount: number;
             /** Format: int64 */
-            payment_id: number;
+            payment_id?: number | null;
             reason: string;
+            /** Format: int64 */
+            refund_amount?: number | null;
             status: string;
             trade_no: string;
             /** Format: date-time */
@@ -8473,8 +9319,16 @@ export interface components {
             status?: string | null;
         };
         PaymentReconciliationUpdateRequest: {
+            /**
+             * @description M03 registration metadata: the gateway refund number the
+             *     operator obtained OUTSIDE the panel. Marking `refunded` only
+             *     registers that fact locally; it never calls a gateway refund API.
+             */
+            gateway_refund_no?: string | null;
             /** Format: int64 */
             id: number;
+            /** Format: int64 */
+            refund_amount?: number | null;
             status: string;
         };
         PaymentSaveRequest: {
@@ -8533,6 +9387,11 @@ export interface components {
              * @description Quota in GB (`>= 1`), multiplied by `1_073_741_824` into exact `BIGINT` bytes.
              */
             transfer_enable: number;
+            /** Format: int64 */
+            transfer_enable_bytes?: number | null;
+            prices_verbatim_cents?: {
+                [key: string]: number;
+            };
         };
         PluginCodeRequest: {
             code: string;
@@ -8568,6 +9427,12 @@ export interface components {
          */
         PublicPlanDto: {
             capacity_limit?: components["schemas"]["CapacityLimitDisplay"] | null;
+            /**
+             * Format: int64
+             * @description L20: remaining slots (limit − active subscribers) when known;
+             *     `capacity_limit` above is the TOTAL limit (legacy shape).
+             */
+            capacity_remaining?: number | null;
             content: string;
             /** Format: int64 */
             created_at: number;
@@ -8602,7 +9467,10 @@ export interface components {
             three_year_price?: number | null;
             /**
              * Format: int64
-             * @description Traffic quota displayed in GB (converted from DB bytes if stored in bytes >= 1 GiB)
+             * @description Traffic quota in GB integer (NOT bytes; round-5 U5 — the
+             *     frontend rendered this as bytes and showed "100 B" for a
+             *     100 GB plan). Dashboard subscription transfer_enable IS
+             *     bytes; the two must not be unified.
              */
             transfer_enable: number;
             /** Format: int64 */
@@ -8683,6 +9551,11 @@ export interface components {
             period_key: string;
             period_type: string;
         };
+        /** @description Step-up body for rollback (same H12 rule as execute). */
+        RollbackUpdateRequest: {
+            code?: string | null;
+            password?: string | null;
+        };
         SaveThemeConfigRequest: {
             config: unknown;
             name: string;
@@ -8690,6 +9563,11 @@ export interface components {
         /** @description Request body for `POST /passport/comm/sendEmailVerify`. */
         SendEmailVerifyRequest: {
             email: string;
+            /**
+             * @description L04: code purpose (`register` | `reset`); omitted = `general`
+             *     (legacy senders), which both flows still accept as fallback.
+             */
+            purpose?: string | null;
             recaptcha_data?: string | null;
             recaptcha_v3_token?: string | null;
             turnstile_token?: string | null;
@@ -8837,6 +9715,8 @@ export interface components {
             sorts?: components["schemas"]["SortItem"][];
         };
         SetTelegramWebhookRequest: {
+            code?: string | null;
+            password?: string | null;
             telegram_bot_token?: string | null;
         };
         SetTelegramWebhookResult: {
@@ -8986,6 +9866,16 @@ export interface components {
             page_size?: number | null;
             /** Format: int64 */
             user_id: number;
+        };
+        /**
+         * @description Step-up re-authentication fields for sensitive admin actions
+         *     (R3 P1-19): password always, plus TOTP/recovery code when the
+         *     admin has 2FA enabled. Verified by `TwoFactorService::verify_step_up`
+         *     in the route layer, bound to the session admin.
+         */
+        StepUpRequest: {
+            code?: string | null;
+            password?: string | null;
         };
         StripePublicKeyRequest: {
             /** Format: int64 */
@@ -9783,6 +10673,11 @@ export interface components {
          *     authenticator app that scanned the setup QR code.
          */
         TwoFactorConfirmRequest: {
+            /**
+             * @description L06: confirm re-checks the login password (pending setups
+             *     also expire after 10 minutes).
+             */
+            password?: string | null;
             verification_token: string;
         };
         /**
@@ -9910,6 +10805,36 @@ export interface components {
             current_version: string;
             /** @description Last failure message, verbatim, when `state == failed`. */
             error?: string | null;
+            /**
+             * @description Round-7 F7-P2-2: true while the rollback acceptance marker
+             *     (data/migrate-allow-unknown.env) is in effect -- the panel
+             *     is running an old binary against newer applied migrations
+             *     and the operator still owes the restore-or-forward choice.
+             */
+            migration_unknown_accepted: boolean;
+            /**
+             * @description Round-8 F8-P2-1: the legacy systemd drop-in (second
+             *     acceptance source, root-only removal) is still present.
+             *     `migration_unknown_accepted` already includes it; this field
+             *     distinguishes the source so the operator knows a marker
+             *     delete alone will not restore fail-closed.
+             */
+            migration_unknown_legacy_dropin: boolean;
+            /**
+             * @description Round-8 B8-P1-2: another API instance holds the
+             *     single-instance advisory lock against this database.
+             */
+            multi_instance_detected: boolean;
+            /**
+             * @description Round-9 B9-P2-8: "single" | "detected" | "unknown"
+             *     (guard could not verify -- distinct from proven single).
+             */
+            multi_instance_status: string;
+            /**
+             * @description Round-9 F9-P1-2: polkit rule missing/unreadable/stale
+             *     reason; None when both units' grants verified.
+             */
+            polkit_rule_stale?: string | null;
             /** @description Human-readable current step (CLI `detail`/`step`, or `update.progress`). */
             progress?: string | null;
             state: components["schemas"]["UpdateState"];
@@ -10620,6 +11545,33 @@ export interface operations {
             };
             /** @description Cooldown active */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    logout: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Session revoked */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_bool"];
+                };
+            };
+            /** @description Missing or expired authorization token */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12029,7 +12981,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StepUpRequest"];
+            };
+        };
         responses: {
             /** @description Current node communication key (admin only) */
             200: {
@@ -12052,7 +13008,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StepUpRequest"];
+            };
+        };
         responses: {
             /** @description Newly generated node communication key (old key invalid immediately) */
             200: {
@@ -13356,6 +14316,33 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_bool"];
+                };
+            };
+        };
+    };
+    reconciliation_clawback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Dynamic admin secure path */
+                secure_path: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OrderClawbackRequest"];
+            };
+        };
+        responses: {
+            /** @description Clawback result (already_done=true on repeat) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiEnvelope_OrderClawbackResultDto"];
                 };
             };
         };
@@ -17557,6 +18544,13 @@ export interface operations {
                     "application/json": components["schemas"]["ApiEnvelope_UpdateActionResponse"];
                 };
             };
+            /** @description Step-up re-authentication failed (password, plus 2FA code when enabled) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Channel not configured, update already in progress, or target not newer */
             422: {
                 headers: {
@@ -17576,7 +18570,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RollbackUpdateRequest"];
+            };
+        };
         responses: {
             /** @description Detached rollback step started; poll /update/status for progress */
             200: {
@@ -17586,6 +18584,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiEnvelope_UpdateActionResponse"];
                 };
+            };
+            /** @description Step-up re-authentication failed (password, plus 2FA code when enabled) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Rollback already in progress, or no previous version/backup exists */
             422: {
@@ -17658,7 +18663,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["IdsRequest"];
+                "application/json": components["schemas"]["BatchDestroyUsersRequest"];
             };
         };
         responses: {
@@ -17766,7 +18771,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["IdRequest"];
+                "application/json": components["schemas"]["DestroyUserRequest"];
             };
         };
         responses: {

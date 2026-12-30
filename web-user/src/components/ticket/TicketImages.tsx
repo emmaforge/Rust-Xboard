@@ -1,6 +1,14 @@
 import { ChevronLeft, ChevronRight, ImagePlus, Loader2, RotateCw, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ApiRequestError, readStoredAuth } from '@/api/client';
+import {
+  ApiRequestError,
+  extractErrorCode,
+  extractErrorMessage,
+  readStoredAuth,
+  UNAUTHORIZED_EVENT,
+  writeStoredAuth,
+} from '@/api/client';
+import { isSafeImageUrl } from '@/lib/safeUrl';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
@@ -16,7 +24,7 @@ export interface UploadedTicketImage {
 
 interface PendingImage {
   key: string;
-  file: File;
+  file?: File;
   previewUrl: string;
   progress: number;
   status: 'uploading' | 'done' | 'error';
@@ -27,9 +35,12 @@ interface PendingImage {
 function uploadTicketImage(
   file: File,
   onProgress: (pct: number) => void,
+  registerXhr: (xhr: XMLHttpRequest) => void,
 ): Promise<UploadedTicketImage> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    registerXhr(xhr);
+    xhr.timeout = 60_000;
     const base = import.meta.env.VITE_API_BASE_URL ?? '';
     xhr.open('POST', `${base}/api/v1/user/ticket/upload`);
     const session = readStoredAuth();
@@ -42,15 +53,22 @@ function uploadTicketImage(
         const payload = JSON.parse(xhr.responseText) as {
           status?: string;
           message?: string;
+          code?: number | null;
           data?: UploadedTicketImage | null;
         };
+        const code = extractErrorCode(payload);
+        if (xhr.status === 401 || (xhr.status === 403 && (code === null || code === 403000))) {
+          writeStoredAuth(null);
+          window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
+        }
         if (xhr.status >= 200 && xhr.status < 300 && payload.data?.url) {
           resolve(payload.data);
         } else {
           reject(
             new ApiRequestError(
-              payload.message ?? 'Request failed, please try again later',
+              extractErrorMessage(payload),
               xhr.status,
+              extractErrorCode(payload),
             ),
           );
         }
@@ -60,6 +78,9 @@ function uploadTicketImage(
     };
     xhr.onerror = () =>
       reject(new ApiRequestError('Request failed, please try again later', xhr.status || 0));
+    xhr.ontimeout = () =>
+      reject(new ApiRequestError('Request failed, please try again later', 0));
+    xhr.onabort = () => reject(new ApiRequestError('aborted', 0));
     const form = new FormData();
     form.append('file', file);
     xhr.send(form);
@@ -76,10 +97,12 @@ function uploadTicketImage(
 export function TicketImageUploader({
   value,
   onChange,
+  onUploadingChange,
   disabled,
 }: {
   value: string[];
   onChange: (urls: string[]) => void;
+  onUploadingChange?: (uploading: boolean) => void;
   disabled?: boolean;
 }) {
   const { t } = useI18n();
@@ -90,6 +113,37 @@ export function TicketImageUploader({
   itemsRef.current = items;
   const valueRef = useRef(value);
   valueRef.current = value;
+  const xhrsRef = useRef(new Map<string, XMLHttpRequest>());
+  const mountedRef = useRef(true);
+
+  // Controlled sync: parent clearing `value` (after a successful
+  // submit) must clear done thumbnails too, and externally supplied
+  // URLs appear as done items. Uploading/error items are untouched.
+  useEffect(() => {
+    setItems((prev) => {
+      const kept = prev.filter(
+        (it) => it.status !== 'done' || (it.url !== undefined && value.includes(it.url)),
+      );
+      const known = new Set(kept.map((it) => it.url).filter(Boolean));
+      const added: PendingImage[] = value
+        .filter((url) => !known.has(url))
+        .map((url) => ({
+          key: `ext-${url}`,
+          previewUrl: url,
+          progress: 100,
+          status: 'done' as const,
+          url,
+        }));
+      if (kept.length === prev.length && added.length === 0) return prev;
+      const next = [...kept, ...added];
+      itemsRef.current = next;
+      return next;
+    });
+  }, [value]);
+
+  useEffect(() => {
+    onUploadingChange?.(items.some((it) => it.status === 'uploading'));
+  }, [items, onUploadingChange]);
 
   const emit = useCallback(
     (nextItems: PendingImage[]) => {
@@ -101,37 +155,62 @@ export function TicketImageUploader({
     [onChange],
   );
 
+  // Round-5 U5: itemsRef is the synchronous truth. Completion
+  // callbacks used to build `next` from a render-time snapshot, so
+  // two near-simultaneous completions overwrote each other and one
+  // image stayed "uploading" forever (submit permanently disabled).
+  const updateItems = useCallback(
+    (fn: (prev: PendingImage[]) => PendingImage[], emitAfter = false) => {
+      const next = fn(itemsRef.current);
+      itemsRef.current = next;
+      setItems(next);
+      if (emitAfter) emit(next);
+    },
+    [emit],
+  );
+
   const startUpload = useCallback(
     (item: PendingImage) => {
-      void uploadTicketImage(item.file, (pct) => {
-        setItems((prev) =>
-          prev.map((it) => (it.key === item.key ? { ...it, progress: pct } : it)),
-        );
-      })
+      if (!item.file) return;
+      void uploadTicketImage(
+        item.file,
+        (pct) => {
+          updateItems((prev) =>
+            prev.map((it) => (it.key === item.key ? { ...it, progress: pct } : it)),
+          );
+        },
+        (xhr) => xhrsRef.current.set(item.key, xhr),
+      )
         .then((uploaded) => {
-          setItems((prev) => {
-            const next = prev.map((it) =>
-              it.key === item.key
-                ? { ...it, status: 'done' as const, progress: 100, url: uploaded.url }
-                : it,
-            );
-            emit(next);
-            return next;
-          });
+          xhrsRef.current.delete(item.key);
+          if (!mountedRef.current) return;
+          if (!itemsRef.current.some((it) => it.key === item.key)) return;
+          updateItems(
+            (prev) =>
+              prev.map((it) =>
+                it.key === item.key
+                  ? { ...it, status: 'done' as const, progress: 100, url: uploaded.url }
+                  : it,
+              ),
+            true,
+          );
         })
         .catch((err: unknown) => {
+          xhrsRef.current.delete(item.key);
+          if (!mountedRef.current) return;
+          if (err instanceof ApiRequestError && err.message === 'aborted') return;
           const message =
             err instanceof ApiRequestError
               ? t(err.message)
               : t('Request failed, please try again later');
-          setItems((prev) =>
+          updateItems((prev) =>
             prev.map((it) =>
               it.key === item.key ? { ...it, status: 'error' as const, error: message } : it,
             ),
           );
         });
     },
-    [emit, t],
+    [t, updateItems],
   );
 
   const handleSelect = (files: FileList | null) => {
@@ -160,22 +239,20 @@ export function TicketImageUploader({
       });
     }
     if (next.length === 0) return;
-    setItems((prev) => [...prev, ...next]);
+    updateItems((prev) => [...prev, ...next]);
     next.forEach(startUpload);
   };
 
   const removeItem = (key: string) => {
-    setItems((prev) => {
-      const target = prev.find((it) => it.key === key);
-      if (target) URL.revokeObjectURL(target.previewUrl);
-      const next = prev.filter((it) => it.key !== key);
-      emit(next);
-      return next;
-    });
+    xhrsRef.current.get(key)?.abort();
+    xhrsRef.current.delete(key);
+    const target = itemsRef.current.find((it) => it.key === key);
+    if (target?.file) URL.revokeObjectURL(target.previewUrl);
+    updateItems((prev) => prev.filter((it) => it.key !== key), true);
   };
 
   const retryItem = (item: PendingImage) => {
-    setItems((prev) =>
+    updateItems((prev) =>
       prev.map((it) =>
         it.key === item.key ? { ...it, status: 'uploading' as const, progress: 0, error: undefined } : it,
       ),
@@ -183,13 +260,21 @@ export function TicketImageUploader({
     startUpload(item);
   };
 
-  // Revoke previews on unmount.
-  useEffect(
-    () => () => {
-      itemsRef.current.forEach((it) => URL.revokeObjectURL(it.previewUrl));
-    },
-    [],
-  );
+  // Abort uploads and revoke previews on unmount.
+  useEffect(() => {
+    mountedRef.current = true;
+    const xhrs = xhrsRef.current;
+    return () => {
+      mountedRef.current = false;
+      xhrs.forEach((xhr) => xhr.abort());
+      xhrs.clear();
+      itemsRef.current.forEach((it) => {
+        if (it.file) URL.revokeObjectURL(it.previewUrl);
+      });
+      onUploadingChange?.(false);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const full = items.length >= MAX_TICKET_IMAGES;
 
@@ -284,21 +369,21 @@ export function TicketMessageImages({
 }) {
   const { t } = useI18n();
   const [failed, setFailed] = useState<Set<string>>(new Set());
-  const all = [...images, ...linkedImages];
+  const all = [...images, ...linkedImages].filter((url) => isSafeImageUrl(url));
   if (all.length === 0) return null;
   return (
     <div className="mt-2 flex flex-wrap gap-2">
       {all.map((url, idx) =>
         failed.has(url) ? (
           <div
-            key={url}
+            key={`${url}-${idx}`}
             className="flex h-20 w-20 items-center justify-center rounded-lg border border-border bg-subtle px-2 text-center text-[11px] text-muted"
           >
             {t('ticket.image.loadFailed')}
           </div>
         ) : (
           <button
-            key={url}
+            key={`${url}-${idx}`}
             type="button"
             onClick={() => onPreview(all, idx)}
             className="h-20 w-20 cursor-pointer overflow-hidden rounded-lg border border-border bg-subtle transition-opacity hover:opacity-85"
@@ -307,6 +392,7 @@ export function TicketMessageImages({
               src={url}
               alt=""
               loading="lazy"
+              referrerPolicy="no-referrer"
               onError={() => setFailed((prev) => new Set(prev).add(url))}
               className="h-full w-full object-cover"
             />
@@ -353,6 +439,7 @@ export function TicketImageLightbox({
       className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black/85 p-4 [touch-action:pinch-zoom]"
       onClick={onClose}
       role="dialog"
+      aria-modal="true"
       aria-label={t('ticket.image.preview')}
     >
       <div className="flex w-full max-w-3xl items-center justify-between text-white">
@@ -374,9 +461,10 @@ export function TicketImageLightbox({
             size="sm"
             disabled={index === 0}
             onClick={() => onIndexChange(index - 1)}
+            aria-label={t('common.prevPage')}
             className="shrink-0 text-white hover:bg-white/15 disabled:opacity-30"
           >
-            <ChevronLeft className="h-5 w-5" />
+            <ChevronLeft className="h-5 w-5 rtl:rotate-180" />
           </Button>
         )}
         {failed ? (
@@ -387,6 +475,7 @@ export function TicketImageLightbox({
           <img
             src={current}
             alt=""
+            referrerPolicy="no-referrer"
             onError={() => setFailed(true)}
             className="max-h-[80dvh] max-w-full rounded-lg object-contain"
           />
@@ -397,12 +486,14 @@ export function TicketImageLightbox({
             size="sm"
             disabled={index === urls.length - 1}
             onClick={() => onIndexChange(index + 1)}
+            aria-label={t('common.nextPage')}
             className="shrink-0 text-white hover:bg-white/15 disabled:opacity-30"
           >
-            <ChevronRight className="h-5 w-5" />
+            <ChevronRight className="h-5 w-5 rtl:rotate-180" />
           </Button>
         )}
       </div>
+      {isSafeImageUrl(current) && (
       <a
         href={current}
         target="_blank"
@@ -412,6 +503,7 @@ export function TicketImageLightbox({
       >
         {current}
       </a>
+      )}
     </div>
   );
 }

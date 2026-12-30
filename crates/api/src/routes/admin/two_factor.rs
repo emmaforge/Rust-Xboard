@@ -26,6 +26,10 @@ use crate::state::AppState;
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct TwoFactorConfirmRequest {
     pub verification_token: String,
+    /// L06: confirm re-checks the login password (pending setups
+    /// also expire after 10 minutes).
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 /// Request body for `POST .../twoFactor/disable` — password re-check plus
@@ -196,7 +200,11 @@ pub async fn two_factor_confirm(
 ) -> ApiResult<Json<ApiEnvelope<TwoFactorConfirmResponse>>> {
     let codes = state
         .two_factor_service()?
-        .confirm(admin.user().id, &req.verification_token)
+        .confirm(
+            admin.user().id,
+            &req.verification_token,
+            req.password.as_deref(),
+        )
         .await?;
     Ok(ApiEnvelope::success(TwoFactorConfirmResponse {
         recovery_codes: codes,

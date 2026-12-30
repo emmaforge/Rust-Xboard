@@ -106,6 +106,23 @@ impl IpCidr {
         }
     }
 
+    /// Prefix length (bits).
+    pub fn prefix_len(&self) -> u32 {
+        match self {
+            Self::V4 { mask, .. } => mask.count_ones(),
+            Self::V6 { mask, .. } => mask.count_ones(),
+        }
+    }
+
+    /// M54: a trusted-proxy range wider than /16 (v4) or /32 (v6) is
+    /// almost certainly a misconfiguration worth a loud warning.
+    pub fn is_overly_wide(&self) -> bool {
+        match self {
+            Self::V4 { .. } => self.prefix_len() < 16,
+            Self::V6 { .. } => self.prefix_len() < 32,
+        }
+    }
+
     pub fn contains(&self, ip: IpAddr) -> bool {
         let canonical = match ip {
             IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -118,6 +135,19 @@ impl IpCidr {
             (Self::V4 { network, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == network,
             (Self::V6 { network, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == network,
             _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for IpCidr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::V4 { network, .. } => {
+                write!(f, "{}/{}", Ipv4Addr::from(*network), self.prefix_len())
+            }
+            Self::V6 { network, .. } => {
+                write!(f, "{}/{}", Ipv6Addr::from(*network), self.prefix_len())
+            }
         }
     }
 }
@@ -420,11 +450,34 @@ pub fn is_forbidden_ssrf_v6(v6: Ipv6Addr) -> bool {
         return is_forbidden_ssrf_v4(mapped_v4);
     }
     let segs = v6.segments();
+    // M51: transition mechanisms embedding an IPv4 address -- the
+    // embedded address decides. NAT64 64:ff9b::/96 (and the local-use
+    // 64:ff9b:1::/48), 6to4 2002::/16, Teredo 2001::/32 (server v4 in
+    // bits 32-64), and the deprecated IPv4-compatible ::a.b.c.d form
+    // must not smuggle 127.0.0.1 / 169.254.169.254 past the v4 rules.
+    let embedded_v4 =
+        |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+    if segs[0] == 0x0064 && segs[1] == 0xff9b {
+        // 64:ff9b::/96 well-known NAT64; 64:ff9b:1::/48 local-use.
+        return is_forbidden_ssrf_v4(embedded_v4(segs[6], segs[7]));
+    }
+    if segs[0] == 0x2002 {
+        return is_forbidden_ssrf_v4(embedded_v4(segs[1], segs[2]));
+    }
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        // Teredo: server IPv4 in segments 2-3.
+        return is_forbidden_ssrf_v4(embedded_v4(segs[2], segs[3]));
+    }
+    if segs[..6] == [0, 0, 0, 0, 0, 0] && (segs[6] != 0 || segs[7] > 1) {
+        // IPv4-compatible ::a.b.c.d (excluding :: and ::1, handled below).
+        return is_forbidden_ssrf_v4(embedded_v4(segs[6], segs[7]));
+    }
     v6.is_unspecified()                       // ::
         || v6.is_loopback()                   // ::1
         || v6.is_multicast()                  // ff00::/8
         || (segs[0] & 0xfe00) == 0xfc00       // fc00::/7 Unique Local
         || (segs[0] & 0xffc0) == 0xfe80       // fe80::/10 Link-Local
+        || (segs[0] & 0xffc0) == 0xfec0       // fec0::/10 site-local (deprecated)
         || (segs[0] == 0x2001 && segs[1] == 0x0db8) // 2001:db8::/32 Documentation
 }
 
@@ -530,6 +583,65 @@ pub async fn ensure_safe_outbound_url(
     }
 
     Ok(parsed)
+}
+
+/// M51 pinned resolution: resolve ONCE, validate every address, and
+/// return the validated socket addresses so the caller can pin the
+/// connection to them (reqwest `resolve_to_addrs`) instead of letting
+/// the transport re-resolve -- closing the DNS-rebinding TOCTOU that
+/// resolve-then-check leaves open. Returns `(url, host, addrs)`.
+pub async fn resolve_pinned_outbound_url(
+    raw: &str,
+    allow_http: bool,
+) -> AppResult<(Url, String, Vec<SocketAddr>)> {
+    let parsed = validate_public_http_url(raw.trim(), allow_http)?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| AppError::validation("URL 缺少有效主机名"))?
+        .trim_matches(['[', ']'])
+        .to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_forbidden_ssrf_ip(ip) {
+            return Err(AppError::validation("禁止访问内网或回环地址"));
+        }
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        let addrs: Vec<SocketAddr> = lookup_host((host.as_str(), port))
+            .await
+            .map_err(|_| AppError::business(502, 502, "无法解析目标网关域名"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(AppError::business(502, 502, "目标网关域名无有效解析记录"));
+        }
+        for addr in &addrs {
+            if is_forbidden_ssrf_ip(addr.ip()) {
+                return Err(AppError::validation(
+                    "目标域名解析到了受禁止的内网或元数据地址",
+                ));
+            }
+        }
+        addrs
+    };
+    Ok((parsed, host, addrs))
+}
+
+/// Builds a reqwest client pinned to `addrs` for `host` (M51), so the
+/// TCP connection goes to a validated address while TLS SNI/cert
+/// verification still use the hostname. Redirects are disabled --
+/// callers re-validate each hop through
+/// [`resolve_pinned_outbound_url`].
+pub fn pinned_http_client(
+    host: &str,
+    addrs: &[SocketAddr],
+    timeout: std::time::Duration,
+) -> AppResult<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, addrs)
+        .build()
+        .map_err(|e| AppError::business(502, 502, format!("无法构建出站客户端：{e}")))
 }
 
 /// Resolves a BARE hostname (no URL — e.g. an SMTP host) and rejects it when
@@ -902,9 +1014,41 @@ pub fn redact_uri_query(raw_uri: &str) -> String {
     format!("{path}?{}", redacted_pairs.join("&"))
 }
 
+/// L32: standards-shaped `If-None-Match` weak comparison against a
+/// bare (unquoted) etag value. Handles `*`, comma lists, quoted and
+/// `W/`-prefixed tags; a substring of a longer tag never matches
+/// (the old `contains` check 304'd on partial collisions).
+pub fn if_none_match_matches(header_value: &str, etag: &str) -> bool {
+    let etag = etag.trim().trim_matches('"');
+    if etag.is_empty() {
+        return false;
+    }
+    header_value.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        if candidate == "*" {
+            return true;
+        }
+        let candidate = candidate.strip_prefix("W/").unwrap_or(candidate).trim();
+        candidate.trim_matches('"') == etag
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn if_none_match_weak_comparison() {
+        assert!(if_none_match_matches("\"abc\"", "abc"));
+        assert!(if_none_match_matches("W/\"abc\"", "abc"));
+        assert!(if_none_match_matches("\"x\", \"abc\"", "abc"));
+        assert!(if_none_match_matches("*", "abc"));
+        assert!(if_none_match_matches("abc", "abc"));
+        assert!(!if_none_match_matches("\"abcd\"", "abc"));
+        assert!(!if_none_match_matches("\"xabc\"", "abc"));
+        assert!(!if_none_match_matches("", "abc"));
+        assert!(!if_none_match_matches("\"abc\"", ""));
+    }
 
     #[test]
     fn jwt_secret_strength_rejects_placeholders_and_short_secrets() {
@@ -1512,5 +1656,27 @@ mod tests {
             true,
         );
         assert_eq!(got.as_deref(), Some("127.0.0.1"));
+    }
+
+    #[test]
+    fn embedded_v4_transition_addresses_rejected() {
+        for ip in [
+            "64:ff9b::7f00:1",    // NAT64 -> 127.0.0.1
+            "64:ff9b::a9fe:a9fe", // NAT64 -> 169.254.169.254
+            "2002:7f00:1::",      // 6to4 -> 127.0.0.1
+            "2001:0:7f00:1::",    // Teredo server 127.0.0.1
+            "::7f00:1",           // v4-compatible 127.0.0.1
+            "fec0::1",            // site-local
+        ] {
+            assert!(
+                is_forbidden_ssrf_ip(ip.parse().unwrap()),
+                "{ip} must be forbidden"
+            );
+        }
+        // Public embedded addresses stay allowed.
+        assert!(!is_forbidden_ssrf_ip("64:ff9b::808:808".parse().unwrap()));
+        assert!(!is_forbidden_ssrf_ip(
+            "2606:4700:4700::1111".parse().unwrap()
+        ));
     }
 }

@@ -32,6 +32,15 @@ pub enum PaymentNotifyOutcome {
     Ignored {
         custom_result: String,
     },
+    Reconciliation {
+        payment_id: i64,
+        reason: String,
+        trade_no: Option<String>,
+        callback_no: String,
+        amount_cents: i64,
+        currency: Option<String>,
+        custom_result: String,
+    },
 }
 
 /// Public payment method item returned by `GET /api/v1/user/order/getPaymentMethod`.
@@ -50,25 +59,29 @@ pub struct PaymentMethodItemDto {
 
 impl From<&Payment> for PaymentMethodItemDto {
     fn from(p: &Payment) -> Self {
-        let handling_fee_percent = p.handling_fee_percent_bps.map(|bps| {
-            // Convert integer basis points (`100` = `1.00%`) to exact decimal JSON number without drift
-            let whole = bps / 100;
-            let frac = (bps % 100).abs();
-            if frac == 0 {
-                Value::from(whole)
-            } else {
-                let s = format!("{whole}.{frac:02}")
-                    .trim_end_matches('0')
-                    .trim_end_matches('.')
-                    .to_string();
-                serde_json::from_str::<Value>(&s).unwrap_or_else(|_| Value::from(whole))
-            }
-        });
+        // Round-8 D8-P2-6: display clamps like the compute side.
+        let handling_fee_percent = p
+            .handling_fee_percent_bps
+            .map(|bps| bps.clamp(0, 10_000))
+            .map(|bps| {
+                // Convert integer basis points (`100` = `1.00%`) to exact decimal JSON number without drift
+                let whole = bps / 100;
+                let frac = (bps % 100).abs();
+                if frac == 0 {
+                    Value::from(whole)
+                } else {
+                    let s = format!("{whole}.{frac:02}")
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_string();
+                    serde_json::from_str::<Value>(&s).unwrap_or_else(|_| Value::from(whole))
+                }
+            });
         Self {
             id: p.id,
             name: p.name.clone(),
             icon: p.icon.clone(),
-            handling_fee_fixed: p.handling_fee_fixed,
+            handling_fee_fixed: p.handling_fee_fixed.map(|f| f.clamp(0, 10_000_000)),
             handling_fee_percent,
         }
     }
@@ -82,8 +95,11 @@ pub fn compute_handling_amount(
     handling_fee_fixed: Option<i64>,
     handling_fee_percent_bps: Option<i32>,
 ) -> Option<i64> {
-    let fixed = handling_fee_fixed.unwrap_or(0).max(0);
-    let bps = i64::from(handling_fee_percent_bps.unwrap_or(0).max(0));
+    // Round-10 A附带②: cap fixed fee on compute side too (bps parity).
+    let fixed = handling_fee_fixed.unwrap_or(0).clamp(0, 10_000_000);
+    // Round-7 D7-P1-2: clamp bps at 100% on the compute side too --
+    // a stored/imported bps > 10000 must never charge >100% fee.
+    let bps = i64::from(handling_fee_percent_bps.unwrap_or(0).clamp(0, 10_000));
     if fixed == 0 && bps == 0 {
         return None;
     }
@@ -95,20 +111,24 @@ pub fn compute_handling_amount(
     Some(percent_fee.saturating_add(fixed))
 }
 
-/// Builds the full gateway callback URL, honoring per-payment `notify_domain` overrides (`PaymentService::pay`).
+/// Builds the full gateway callback URL, honoring per-payment
+/// `notify_domain` overrides. M01: the URL carries only the opaque payment
+/// uuid — never the driver/method name (user-visible in some gateway
+/// forms). The legacy `notify/{method}/{uuid}` route stays accepted for
+/// in-flight checkouts; `method` is kept in the signature for callers.
 pub fn build_notify_url(
     base_url: &str,
     notify_domain: Option<&str>,
-    method: &str,
+    _method: &str,
     uuid: &str,
 ) -> String {
-    let path = format!("/api/v1/guest/payment/notify/{method}/{uuid}");
+    let path = format!("/api/v1/guest/payment/notify/{uuid}");
     if let Some(domain) = notify_domain.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(parsed) = Url::parse(domain) {
-            let origin = match (parsed.host_str(), parsed.port()) {
-                (Some(h), Some(p)) => format!("{}://{h}:{p}", parsed.scheme()),
-                (Some(h), None) => format!("{}://{h}", parsed.scheme()),
-                _ => domain.trim_end_matches('/').to_string(),
+            let origin = if parsed.host_str().is_some() {
+                parsed.origin().ascii_serialization()
+            } else {
+                domain.trim_end_matches('/').to_string()
             };
             return format!("{origin}{path}");
         }
@@ -233,6 +253,10 @@ impl PaymentService {
         let rows = self.store.list_enabled_payments().await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
+            // T4/A4-L3: deleted/unknown driver never listed.
+            if self.registry.resolve(&row.payment).is_none() {
+                continue;
+            }
             if !self.plugin_gate_allows(&row.payment).await? {
                 continue;
             }
@@ -295,7 +319,7 @@ impl PaymentService {
             .get("stripe_pk_live")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| AppError::business(400, 400, "stripe_pk_live is not configured"))
+            .ok_or_else(|| AppError::business(400, 400, "支付暂时不可用，请稍后重试"))
     }
 
     /// Loads an enabled payment channel by ID. Besides the channel's own
@@ -333,7 +357,7 @@ impl PaymentService {
     /// "payment method is unavailable").
     async fn plugin_gate_allows(&self, method: &str) -> AppResult<bool> {
         let Some(gw) = self.registry.resolve(method) else {
-            return Ok(true);
+            return Ok(false);
         };
         let Some(plugin) = PluginRegistry::find_payment_plugin(gw.code(), gw.aliases()) else {
             return Ok(true);
@@ -409,11 +433,7 @@ impl PaymentService {
                 match host_origin {
                     Some(url) => url,
                     None => {
-                        return Err(AppError::business(
-                            400,
-                            400,
-                            "app_url is not configured and no trusted https request Host is available; set app_url in site settings (Admin → Settings), or serve the panel over https behind a reverse proxy in TRUSTED_PROXIES (loopback proxies are trusted by default)",
-                        ));
+                        return Err(AppError::business(400, 400, "支付暂时不可用，请稍后重试"));
                     }
                 }
             }
@@ -451,19 +471,33 @@ impl PaymentService {
             app_name,
         };
 
-        gw.pay(&ctx, &payment.config.0).await
+        let result = gw.pay(&ctx, &payment.config.0).await?;
+        // M10: redirect-type results must be https URLs (no credentials) —
+        // a compromised/misconfigured gateway must not hand the browser a
+        // javascript:/data:/http: navigation target.
+        if result.pay_type == 1 {
+            let url = result.data.as_str().unwrap_or("");
+            let ok = url::Url::parse(url).is_ok_and(|u| {
+                u.scheme() == "https"
+                    && u.host_str().is_some()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+            });
+            if !ok {
+                tracing::warn!(method = %payment.payment, "gateway returned non-https redirect URL; refusing");
+                return Err(AppError::business(400, 400, "支付暂时不可用，请稍后重试"));
+            }
+        }
+        Ok(result)
     }
 
     /// Verifies an incoming asynchronous gateway webhook/callback (`PaymentService::notify`).
     /// Strictly enforces:
     /// 1. Payment row exists by `uuid`
     /// 2. `method` matches configured `payment.payment` (prevents driver spoofing)
-    /// 3. Channel is enabled (`enable == true`) — F-07: disabling a channel is the
-    ///    admin's incident-response kill-switch (mirrors upstream
-    ///    `PaymentService::notify`: `if (!$this->config['enable']) throw new
-    ///    ApiException('gate is not enable')`). In-flight checkouts on a disabled
-    ///    channel do NOT settle; their orders time out after the 2 h window and a
-    ///    later verified callback lands in reconciliation instead.
+    /// 3. Disabled channel (T4/P1-2): signature is verified first;
+    ///    a verified callback never settles but is recorded for
+    ///    reconciliation, so paid evidence is not lost.
     /// 4. Cryptographic signature verification passes against `payment.config`
     ///
     /// Downstream `OrderService::mark_paid_and_open_verified` strictly verifies that `payment.id`
@@ -480,12 +514,17 @@ impl PaymentService {
             .await?
             .ok_or_else(|| AppError::business(400, 400, "payment not found"))?;
 
-        if !payment.payment.eq_ignore_ascii_case(method.trim()) {
-            return Err(AppError::business(400, 400, "payment method mismatch"));
-        }
-
-        if !payment.enable {
-            return Err(AppError::business(400, 400, "gate is not enable"));
+        // Empty method = new uuid-only notify URL: driver derives from the
+        // payment row itself. Legacy URLs still must match exactly.
+        // Round-7 A7-P2-6: compare canonical names both sides -- a
+        // legacy in-flight URL (StripeCheckout) must match the
+        // canonicalized stored driver (Stripe), not 400-retry.
+        if !method.trim().is_empty() {
+            let want = crate::plugins::forms::canonical_payment_method(method.trim());
+            let have = crate::plugins::forms::canonical_payment_method(&payment.payment);
+            if want.is_none() || want != have {
+                return Err(AppError::business(400, 400, "payment method mismatch"));
+            }
         }
 
         let gw = self
@@ -493,7 +532,25 @@ impl PaymentService {
             .resolve(&payment.payment)
             .ok_or_else(|| AppError::business(400, 400, "payment method is unavailable"))?;
 
+        // T4/P1-2: disabled channel = kill-switch for settlement,
+        // not for evidence. Verify signature first; a verified
+        // terminal callback on a disabled channel is recorded as
+        // reconciliation (never settles); unverified is rejected
+        // by the driver before reaching here.
         match gw.verify_notify(req, &payment.config.0).await? {
+            NotifyOutcome::Verified(notify) if !payment.enable => {
+                Ok(PaymentNotifyOutcome::Reconciliation {
+                    payment_id: payment.id,
+                    reason: "channel_disabled".to_string(),
+                    trade_no: Some(notify.trade_no),
+                    callback_no: notify.callback_no,
+                    amount_cents: notify.paid_amount_cents,
+                    currency: notify.currency,
+                    custom_result: notify
+                        .custom_result
+                        .unwrap_or_else(|| "success".to_string()),
+                })
+            }
             NotifyOutcome::Verified(notify) => Ok(PaymentNotifyOutcome::Verified {
                 payment_id: payment.id,
                 notify,
@@ -501,6 +558,22 @@ impl PaymentService {
             NotifyOutcome::Ignored { custom_result } => {
                 Ok(PaymentNotifyOutcome::Ignored { custom_result })
             }
+            NotifyOutcome::Reconciliation {
+                reason,
+                trade_no,
+                callback_no,
+                amount_cents,
+                currency,
+                custom_result,
+            } => Ok(PaymentNotifyOutcome::Reconciliation {
+                payment_id: payment.id,
+                reason,
+                trade_no,
+                callback_no,
+                amount_cents,
+                currency,
+                custom_result,
+            }),
         }
     }
 }
@@ -514,7 +587,7 @@ mod notify_url_tests {
         // Fallback base is a path-bearing app_url: origin only.
         assert_eq!(
             build_notify_url("https://panel.example.com/app/", None, "alipay", "uuid-1"),
-            "https://panel.example.com/api/v1/guest/payment/notify/alipay/uuid-1"
+            "https://panel.example.com/api/v1/guest/payment/notify/uuid-1"
         );
         // Dedicated notify domain wins and is origin-normalized.
         assert_eq!(
@@ -524,12 +597,12 @@ mod notify_url_tests {
                 "alipay",
                 "uuid-1"
             ),
-            "https://hook.example.com/api/v1/guest/payment/notify/alipay/uuid-1"
+            "https://hook.example.com/api/v1/guest/payment/notify/uuid-1"
         );
         // Bare origin unchanged.
         assert_eq!(
             build_notify_url("https://panel.example.com", None, "epay", "uuid-2"),
-            "https://panel.example.com/api/v1/guest/payment/notify/epay/uuid-2"
+            "https://panel.example.com/api/v1/guest/payment/notify/uuid-2"
         );
     }
 }

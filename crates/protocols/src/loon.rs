@@ -5,7 +5,8 @@ use serde_json::Value;
 use crate::helpers::{
     extract_alpn, extract_vless_encryption, extract_xhttp_extra, extract_xhttp_host, first_str,
     json_bool, json_i64, json_str, parse_plugin_opts, parse_vless_encryption_parts,
-    sanitize_conf_token, string_vec, subscription_userinfo_value, xray_range_to_string,
+    sanitize_conf_name, sanitize_conf_token, string_vec, subscription_userinfo_value,
+    xray_range_to_string,
 };
 use crate::{
     ClientProtocolFlag, NodeConfig, ProtocolError, RenderedSubscription, UserSubscriptionInfo,
@@ -19,7 +20,7 @@ pub fn render_loon(
 
     for raw_node in nodes {
         let mut node = raw_node.clone();
-        node.name = sanitize_conf_token(&node.name);
+        node.name = sanitize_conf_name(&node.name);
         node.host = sanitize_conf_token(&node.host);
         let password = node.resolved_password(&user.uuid);
         let line = match node.node_type.as_str() {
@@ -27,7 +28,9 @@ pub fn render_loon(
             "vmess" => build_vmess(&password, &node),
             "trojan" => build_trojan(&password, &node),
             "hysteria" => build_hysteria(&password, &node),
-            "vless" => build_vless(&password, &node)?,
+            // R8: one malformed node (e.g. bad PQ encryption string)
+            // is excluded; it must not fail the whole subscription.
+            "vless" => build_vless(&password, &node).unwrap_or_default(),
             "anytls" => build_anytls(&password, &node),
             _ => String::new(),
         };
@@ -60,8 +63,8 @@ fn build_shadowsocks(password: &str, node: &NodeConfig) -> String {
         format!("{}=Shadowsocks", node.name),
         node.host.clone(),
         node.port.to_string(),
-        cipher.to_string(),
-        password.to_string(),
+        sanitize_conf_token(cipher),
+        sanitize_conf_token(password),
         "fast-open=false".to_string(),
         "udp=true".to_string(),
     ];
@@ -595,7 +598,8 @@ fn append_loon_xhttp(parts: &mut Vec<String>, s: &Value, fallback_host: &str) {
 
     if let Some(Value::Object(headers)) = extra.get("headers") {
         for (k, v) in headers {
-            if k.eq_ignore_ascii_case("host") {
+            if k.trim().eq_ignore_ascii_case("host") {
+                // round16_xhttp_host_trim
                 continue;
             }
             if let Some(val) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -653,7 +657,8 @@ fn append_loon_xhttp(parts: &mut Vec<String>, s: &Value, fallback_host: &str) {
             .or_else(|| dl.get("headers"))
         {
             for (k, v) in headers {
-                if k.eq_ignore_ascii_case("host") {
+                if k.trim().eq_ignore_ascii_case("host") {
+                    // round16_xhttp_host_trim
                     continue;
                 }
                 if let Some(val) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -882,4 +887,41 @@ fn build_anytls(password: &str, node: &NodeConfig) -> String {
         parts.push("skip-cert-verify=true".to_string());
     }
     format!("{}\r\n", parts.join(","))
+}
+
+#[cfg(test)]
+mod round16_tests {
+    use super::*;
+
+    #[test]
+    fn round16_xhttp_host_trim_loon() {
+        // D16-P2-3: padded Host keys dropped in both the
+        // top-level and downloadSettings header loops.
+        let s = serde_json::json!({
+            "network_settings": {
+                "path": "/x",
+                "extra": {
+                    "headers": {" Host ": "evil.example.com", "X-A": "1"},
+                    "downloadSettings": {
+                        "server": "dl.example.com",
+                        "port": 443,
+                        "xhttpSettings": {
+                            "path": "/y",
+                            "headers": {" HOST ": "evil2.example.com", "X-B": "2"}
+                        }
+                    }
+                }
+            }
+        });
+        let mut parts = Vec::new();
+        append_loon_xhttp(&mut parts, &s, "fallback.example.com");
+        let joined = parts.join(",");
+        assert!(!joined.contains("evil.example.com"), "{joined}");
+        assert!(!joined.contains("evil2.example.com"), "{joined}");
+        assert!(joined.contains("xhttp-header=\"X-A: 1\""), "{joined}");
+        assert!(
+            joined.contains("xhttp-download-header=\"X-B: 2\""),
+            "{joined}"
+        );
+    }
 }

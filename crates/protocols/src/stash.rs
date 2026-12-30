@@ -3,10 +3,10 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    build_clash_xhttp_opts, extract_alpn, quic_alpn, extract_reality_support_x25519mlkem768,
+    build_clash_xhttp_opts, extract_alpn, extract_reality_support_x25519mlkem768,
     extract_vless_encryption, get_reality_fingerprint, get_tls_fingerprint, json_bool, json_i64,
-    json_str, normalize_vless_flow_standard, raw_urlencode, render_clash_family_yaml, string_vec,
-    subscription_userinfo_value,
+    json_str, normalize_vless_flow_standard, quic_alpn, raw_urlencode, render_clash_family_yaml,
+    string_vec, subscription_userinfo_value,
 };
 use crate::templates::DEFAULT_CLASH_YAML;
 use crate::{
@@ -408,6 +408,18 @@ fn build_trojan(password: &str, node: &NodeConfig) -> Value {
                     json!({ "grpc-service-name": service_name }),
                 );
             }
+        }
+        // Round-5 U4: gate allows h2; builder must render it.
+        Some("h2") => {
+            obj.insert("network".to_string(), json!("h2"));
+            let mut h2_opts = Map::new();
+            if let Some(path) = json_str(s, "/network_settings/path") {
+                h2_opts.insert("path".to_string(), json!(path));
+            }
+            if let Some(hosts) = string_vec(s, "/network_settings/host") {
+                h2_opts.insert("host".to_string(), json!(hosts));
+            }
+            obj.insert("h2-opts".to_string(), Value::Object(h2_opts));
         }
         _ => {}
     }

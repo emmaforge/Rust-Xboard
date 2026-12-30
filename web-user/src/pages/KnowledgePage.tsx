@@ -1,14 +1,14 @@
 import { useQuery } from '@tanstack/react-query';
 import { Search } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { Markdown } from '@/components/Markdown';
 import { ApiRequestError, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
 import { SegmentedControl } from '@/components/ui/controls';
 import { Input } from '@/components/ui/input';
 import { formatDate } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/providers/i18n';
+import { QueryError } from '@/components/ui/query-state';
 
 function isSingleArticle(
   val: Schemas['KnowledgeFetchResponse'],
@@ -25,8 +25,13 @@ function isSingleArticle(
 
 export function KnowledgePage() {
   const { locale, t } = useI18n();
-  const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
+  const [selectedCategory, setSelectedCategory] = useState<string>('__ALL__');
   const [keyword, setKeyword] = useState('');
+  const [debouncedKeyword, setDebouncedKeyword] = useState('');
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedKeyword(keyword.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [keyword]);
   const [activeId, setActiveId] = useState<number | null>(null);
 
   const categoriesQuery = useQuery({
@@ -35,14 +40,14 @@ export function KnowledgePage() {
   });
 
   const listQuery = useQuery({
-    queryKey: ['user', 'knowledge-list', locale, keyword.trim()],
+    queryKey: ['user', 'knowledge-list', locale, debouncedKeyword],
     queryFn: async () => {
       const data = unwrapEnvelope(
         await apiClient.GET('/api/v1/user/knowledge/fetch', {
           params: {
             query: {
               language: locale,
-              keyword: keyword.trim() || undefined,
+              keyword: debouncedKeyword || undefined,
             },
           },
         }),
@@ -58,7 +63,8 @@ export function KnowledgePage() {
     const grouped = listQuery.data ?? {};
     const items: Schemas['KnowledgeDto'][] = [];
     for (const [category, arr] of Object.entries(grouped)) {
-      if (selectedCategory !== 'ALL' && category !== selectedCategory) continue;
+      if (selectedCategory !== '__ALL__' && category !== selectedCategory) continue;
+      if (!Array.isArray(arr)) continue;
       for (const doc of arr) {
         items.push(doc);
       }
@@ -77,7 +83,7 @@ export function KnowledgePage() {
   }, [activeId, flatArticles]);
 
   const articleQuery = useQuery({
-    queryKey: ['user', 'knowledge-article', activeId],
+    queryKey: ['user', 'knowledge-article', locale, activeId],
     queryFn: async () => {
       if (activeId === null) {
         throw new ApiRequestError('Article does not exist');
@@ -102,7 +108,7 @@ export function KnowledgePage() {
         : Object.keys(listQuery.data ?? {});
     if (cats.length === 0) return [];
     return [
-      { value: 'ALL', label: t('common.all') },
+      { value: '__ALL__', label: t('common.all') },
       ...cats.map((cat) => ({ value: cat, label: cat })),
     ];
   }, [categoriesQuery.data, listQuery.data, t]);
@@ -121,6 +127,7 @@ export function KnowledgePage() {
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
             placeholder={t('common.search')}
+            aria-label={t('common.search')}
             className="ps-9.5"
           />
         </div>
@@ -134,7 +141,9 @@ export function KnowledgePage() {
         />
       )}
 
-      {listQuery.isLoading ? (
+      {listQuery.isError && !listQuery.data ? (
+        <QueryError onRetry={() => void listQuery.refetch()} />
+      ) : listQuery.isLoading ? (
         <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
         </div>
@@ -171,7 +180,9 @@ export function KnowledgePage() {
 
           {/* Markdown Article Reader */}
           <article className="xb-surface rounded-2xl p-6 sm:p-8 lg:col-span-8 min-h-96">
-            {articleQuery.isLoading ? (
+            {articleQuery.isError && !articleQuery.data ? (
+              <QueryError onRetry={() => void articleQuery.refetch()} />
+            ) : articleQuery.isLoading ? (
               <p className="text-sm text-secondary">{t('common.loading')}</p>
             ) : articleQuery.data ? (
               <div>
@@ -185,9 +196,12 @@ export function KnowledgePage() {
                 </div>
 
                 <div className="xb-markdown">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                    {articleQuery.data.body ?? ''}
-                  </ReactMarkdown>
+                  <Markdown>
+                    {(articleQuery.data.body ?? '').replaceAll(
+                      'You must have a valid subscription to view content in this area',
+                      t('knowledge.noAccess'),
+                    )}
+                  </Markdown>
                 </div>
               </div>
             ) : (

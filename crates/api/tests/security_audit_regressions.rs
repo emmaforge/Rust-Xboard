@@ -320,6 +320,8 @@ fn sample_user(id: i64, email: &str) -> User {
         commission_type: 0,
         commission_rate: None,
         commission_balance: 0,
+        commission_debt: 0,
+        balance_debt: 0,
         commission_auto_check: false,
         t: None,
         u: 0,
@@ -518,12 +520,20 @@ async fn h5_m13_atomic_one_time_quick_login_and_open_redirect_protection() {
     let state = AppState::from_services(auth, None, Some(passport));
     let app = build_router(state);
 
-    // Seed one-time 32-hex magic code in KV store
+    // Seed one-time 32-hex quick-login code in KV store (H01/L05:
+    // purpose-bound key, value `uid:password-fingerprint:session`;
+    // round-14 E14-P2-2/3: key holds sha256(code), session bound)
     let hex_code = "abcdef0123456789abcdef0123456789";
-    repo.kv
-        .lock()
-        .await
-        .insert(format!("TEMP_TOKEN_{hex_code}"), "9".to_string());
+    let fp = &xboard_core::crypto::sha256_hex(
+        "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$0123456789abcdef0123456789abcdef0123456789a",
+    )[..16];
+    repo.kv.lock().await.insert(
+        format!(
+            "TEMP_TOKEN_quick_{}",
+            xboard_core::crypto::sha256_hex(hex_code)
+        ),
+        format!("9:{fp}:500"),
+    );
 
     // 1. Forged `?token=arbitrary` (both non-hex and unseeded hex) without Redis backing must fail with 400
     let peer: SocketAddr = "203.0.113.10:40000".parse().unwrap();

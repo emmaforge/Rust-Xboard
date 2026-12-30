@@ -2,6 +2,7 @@ import { CheckCircle2, Info, TriangleAlert, X, XCircle } from 'lucide-react';
 import { t } from '@/i18n';
 import {
   createContext,
+  useEffect,
   type ReactNode,
   useCallback,
   useContext,
@@ -28,6 +29,14 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 
 let nextId = 1;
 
+// Round-6 V5 (C-M3): module-level emitter so the global
+// MutationCache onError (outside React) can toast.
+type ToastListener = (message: string, variant: ToastVariant) => void;
+const toastListeners = new Set<ToastListener>();
+export function pushToast(message: string, variant: ToastVariant = 'error'): void {
+  toastListeners.forEach((fn) => fn(message, variant));
+}
+
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
 
@@ -43,6 +52,14 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     },
     [dismiss],
   );
+
+  useEffect(() => {
+    const listener: ToastListener = (message, variant) => toast(message, variant);
+    toastListeners.add(listener);
+    return () => {
+      toastListeners.delete(listener);
+    };
+  }, [toast]);
 
   const success = useCallback((msg: string) => toast(msg, 'success'), [toast]);
   const error = useCallback((msg: string) => toast(msg, 'error'), [toast]);

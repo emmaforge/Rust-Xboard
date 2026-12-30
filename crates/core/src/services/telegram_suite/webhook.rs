@@ -23,7 +23,7 @@
 //! * Password-bearing messages (`setpass` / `changepass` / `unlock`)
 //!   are deleted best-effort after handling.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use serde_json::Value;
 
@@ -38,16 +38,25 @@ use crate::services::telegram_suite::service::TelegramSuiteService;
 use crate::services::telegram_suite::store;
 use crate::services::telegram_suite::templates;
 
-static COMMANDS_SYNCED: AtomicBool = AtomicBool::new(false);
+static COMMANDS_SYNCED_FOR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Syncs the public bot command menu once per process (best effort,
 /// never fails the webhook). `/admin` is deliberately never listed.
 pub async fn maybe_sync_commands(svc: &TelegramSuiteService) {
-    if COMMANDS_SYNCED.swap(true, Ordering::SeqCst) {
+    // Round-6 V7 (E6-L1): keyed by token fingerprint -- a token
+    // change re-syncs; failure retries on a later message.
+    let Ok(token) = svc.bot.bot_token().await else {
+        return;
+    };
+    let fingerprint = crate::services::telegram_suite::bot::token_fingerprint(&token);
+    if COMMANDS_SYNCED_FOR.load(Ordering::SeqCst) == fingerprint {
         return;
     }
-    if let Err(e) = svc.sync_public_commands().await {
-        tracing::warn!("telegram suite: sync public commands failed: {e}");
+    match svc.sync_public_commands().await {
+        Ok(()) => COMMANDS_SYNCED_FOR.store(fingerprint, Ordering::SeqCst),
+        Err(e) => {
+            tracing::warn!("telegram suite: sync public commands failed: {e}");
+        }
     }
 }
 
@@ -85,11 +94,18 @@ fn largest_photo_file_id(message: &Value) -> Option<String> {
 /// Extracts `TS-TICKET#<id>` / `TS-YOUR-TICKET#<id>` markers from a
 /// replied-to message's text (or caption).
 fn ticket_marker(text: &str) -> Option<(bool, i64)> {
-    for (admin, marker) in [(true, "TS-TICKET#"), (false, "TS-YOUR-TICKET#")] {
-        if let Some(idx) = text.find(marker) {
-            let rest = &text[idx + marker.len()..];
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if let Ok(id) = digits.parse::<i64>() {
+    // Round-9 E9-P1-1: only a marker ALONE on its own line counts
+    // (the real templates emit it that way); inline/forged markers
+    // inside user subject/body never route. First such line wins,
+    // and templates put the real marker before user content.
+    for line in text.lines() {
+        let line = line.trim();
+        for (admin, marker) in [(true, "TS-TICKET#"), (false, "TS-YOUR-TICKET#")] {
+            if let Some(rest) = line.strip_prefix(marker)
+                && !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(id) = rest.parse::<i64>()
+            {
                 return Some((admin, id));
             }
         }
@@ -147,8 +163,17 @@ pub async fn dispatch_suite_message(
             store::kv_get_expiring(&svc.pool, &format!("pending_ticket_reply:{sender_id}")).await?
         && let Some(ticket_id) = state.get("ticket_id").and_then(Value::as_i64)
     {
-        store::kv_del(&svc.pool, &format!("pending_ticket_reply:{sender_id}")).await?;
+        // R7/E-M23: only an admin's message consumes the pending
+        // state; a non-admin text must not eat it and fall to legacy.
+        // Round-8 E8-P2-3: admin_enabled off -> do not consume the
+        // pending state either (it survives until re-enable/expiry).
+        if is_admin && !cfg.admin_enabled {
+            svc.reply(chat_id, "管理员功能当前未开启，工单回复未发送。")
+                .await?;
+            return Ok(true);
+        }
         if is_admin {
+            store::kv_del(&svc.pool, &format!("pending_ticket_reply:{sender_id}")).await?;
             reply_as_admin(
                 svc,
                 chat_id,
@@ -164,34 +189,35 @@ pub async fn dispatch_suite_message(
         }
     }
     if has_photo
+        && cfg.admin_enabled
         && let Some(state) =
             store::kv_get_expiring(&svc.pool, &format!("pending_ticket_reply:{sender_id}")).await?
         && let Some(ticket_id) = state.get("ticket_id").and_then(Value::as_i64)
+        && is_admin
+        && let Some(file_id) = &photo_id
     {
         store::kv_del(&svc.pool, &format!("pending_ticket_reply:{sender_id}")).await?;
-        if is_admin && let Some(file_id) = &photo_id {
-            let body = format!(
-                "{}{}",
-                self_service::photo_placeholder(file_id),
-                if caption.is_empty() {
-                    String::new()
-                } else {
-                    format!("\n{caption}")
-                }
-            );
-            reply_as_admin(
-                svc,
-                chat_id,
-                sender_id,
-                bound.as_ref(),
-                ticket_id,
-                &body,
-                Some((file_id.clone(), chat_id, message_id.unwrap_or(0))),
-                message_id.unwrap_or(0),
-            )
-            .await?;
-            return Ok(true);
-        }
+        let body = format!(
+            "{}{}",
+            self_service::photo_placeholder(file_id),
+            if caption.is_empty() {
+                String::new()
+            } else {
+                format!("\n{caption}")
+            }
+        );
+        reply_as_admin(
+            svc,
+            chat_id,
+            sender_id,
+            bound.as_ref(),
+            ticket_id,
+            &body,
+            Some((file_id.clone(), chat_id, message_id.unwrap_or(0))),
+            message_id.unwrap_or(0),
+        )
+        .await?;
+        return Ok(true);
     }
 
     // 2. Reply-to-message ticket flow (markers in the quoted text).
@@ -230,6 +256,11 @@ pub async fn dispatch_suite_message(
                 return Ok(false);
             }
             if admin_marker {
+                if is_admin && !cfg.admin_enabled {
+                    svc.reply(chat_id, "管理员功能当前未开启，工单回复未发送。")
+                        .await?;
+                    return Ok(true);
+                }
                 if is_admin {
                     let photo_ctx = photo_id
                         .as_ref()
@@ -252,6 +283,11 @@ pub async fn dispatch_suite_message(
                 return Ok(true);
             }
             // User replying to their own ticket message.
+            if !cfg.self_service {
+                svc.reply(chat_id, "自助服务当前未开启，工单回复未发送。")
+                    .await?;
+                return Ok(true);
+            }
             if let Some(user) = &bound {
                 self_service::reply_to_ticket_as_user(svc, chat_id, user, ticket_id, &body).await?;
                 if let Some(file_id) = &photo_id {
@@ -270,13 +306,28 @@ pub async fn dispatch_suite_message(
         let raw_cmd = parts.next().unwrap_or("");
         let args: Vec<String> = parts.map(str::to_string).collect();
         // Strip `@botname` (group mentions and explicit addressing).
-        let cmd = raw_cmd.split('@').next().unwrap_or(raw_cmd);
+        // Round-5 U7: a command addressed to ANOTHER bot is not ours.
+        let (cmd, addressed_to) = match raw_cmd.split_once('@') {
+            Some((c, name)) => (c, Some(name.trim().to_ascii_lowercase())),
+            None => (raw_cmd, None),
+        };
+        if let Some(name) = addressed_to
+            && !name.is_empty()
+            && let Some(own) = svc.bot.bot_username().await
+            && name != own
+        {
+            return Ok(false);
+        }
         // Delete password-bearing messages best-effort after handling.
+        // Round-9 E9-P2-1: dispatcher lowercases subcommands, so the
+        // delete check must too (Unlock/ChangePass left passwords).
         let is_password_cmd = matches!(cmd, "/admin")
-            && args
-                .first()
-                .map(String::as_str)
-                .is_some_and(|a| matches!(a, "setpass" | "changepass" | "unlock"));
+            && args.first().is_some_and(|a| {
+                matches!(
+                    a.to_ascii_lowercase().as_str(),
+                    "setpass" | "changepass" | "unlock"
+                )
+            });
         let handled = dispatch_command(
             svc,
             chat_id,
@@ -370,7 +421,34 @@ async fn dispatch_group_message(
     // registered first and filtered later, so with the switch off, outside
     // the whitelist, or just ordinary chatter, it was still registered —
     // and deleted once due by a bot that is a group admin.
+    let text = msg_str(message, "/text").unwrap_or("");
+    // E7-P2-3: commands addressed to another bot / replies to
+    // another bot are not registered for cleanup (reuse the
+    // @botname determination below, before registering).
+    let addressed_other = {
+        let raw = text.split_whitespace().next().unwrap_or("");
+        match raw.split_once('@') {
+            Some((_, name)) if !name.is_empty() => {
+                let name = name.trim().to_ascii_lowercase();
+                svc.bot.bot_username().await.is_some_and(|own| name != own)
+            }
+            _ => false,
+        }
+    };
+    let reply_other_bot = match message.get("reply_to_message").and_then(|r| r.get("from")) {
+        Some(from) if from.get("is_bot").and_then(Value::as_bool) == Some(true) => {
+            match from.get("username").and_then(Value::as_str) {
+                Some(name) => svc.bot.bot_username().await.is_some_and(|own| {
+                    name.trim().trim_start_matches('@').to_ascii_lowercase() != own
+                }),
+                None => false,
+            }
+        }
+        _ => false,
+    };
     if group_message_is_bot_directed(message)
+        && !addressed_other
+        && !reply_other_bot
         && let Some(mid) = message_id
     {
         let sent_at = msg_i64(message, "/date").unwrap_or_else(store::now_unix);
@@ -378,7 +456,6 @@ async fn dispatch_group_message(
             .register_with_config(&cfg, chat_id, Some(mid), sent_at)
             .await;
     }
-    let text = msg_str(message, "/text").unwrap_or("");
     // Plain-text check-in alias: `签到` works like `/checkin`
     // (same gates above: engagement switch + group whitelist).
     if is_checkin_alias(text) {
@@ -400,7 +477,19 @@ async fn dispatch_group_message(
     let mut parts = text.split_whitespace();
     let raw_cmd = parts.next().unwrap_or("");
     let args: Vec<String> = parts.map(str::to_string).collect();
-    let cmd = raw_cmd.split('@').next().unwrap_or(raw_cmd);
+    // Round-6 V7 (E6-L2): group commands addressed to another
+    // bot are not ours (same check as private chat).
+    let (cmd, addressed_to) = match raw_cmd.split_once('@') {
+        Some((c, name)) => (c, Some(name.trim().to_ascii_lowercase())),
+        None => (raw_cmd, None),
+    };
+    if let Some(name) = addressed_to
+        && !name.is_empty()
+        && let Some(own) = svc.bot.bot_username().await
+        && name != own
+    {
+        return Ok(false);
+    }
     let bound = svc.bound_user(sender_id).await?;
     match cmd {
         "/checkin" | "/qiandao" | "/dayrank" | "/weekrank" | "/monthrank" => {
@@ -499,7 +588,7 @@ async fn reply_as_admin(
                 .await?;
             // Notify the owner (and copy the photo when there is one).
             if let Some(owner) = store::find_user_by_id(&svc.pool, ticket.user_id).await?
-                && let Some(owner_tg) = owner.telegram_id
+                && let Some(owner_tg) = owner.telegram_id.filter(|&tg| tg > 0)
             {
                 let dedupe =
                     format!("ticket:admin_reply:{ticket_id}:{sender_id}:{incoming_message_id}");
@@ -589,6 +678,18 @@ pub async fn dispatch_suite_callback(
         .unwrap_or(sender_id);
     let bound = svc.bound_user(sender_id).await?;
     let is_admin = bound.as_ref().map(|u| u.is_admin).unwrap_or(false);
+    // Round-7 E7-P1-2: admin callbacks re-check the master switch
+    // (old buttons stayed live after admin_enabled was turned off).
+    if (data.starts_with("ts:r:") || data.starts_with("ts:m:") || data.starts_with("ts:a:"))
+        && !svc.config().await.admin_enabled
+    {
+        svc.answer_callback(callback_id, "功能未开启").await?;
+        return Ok(true);
+    }
+    let private = callback_query
+        .pointer("/message/chat/type")
+        .and_then(Value::as_str)
+        == Some("private");
     if data.starts_with("ts:r:") {
         if !is_admin {
             svc.answer_callback(callback_id, "无管理权限").await?;
@@ -623,7 +724,16 @@ pub async fn dispatch_suite_callback(
         return Ok(true);
     }
     if data.starts_with("ts:self:") {
-        self_service::handle_self_callback(svc, chat_id, bound.as_ref(), callback_id, data).await?;
+        self_service::handle_self_callback(
+            svc,
+            chat_id,
+            sender_id,
+            private,
+            bound.as_ref(),
+            callback_id,
+            data,
+        )
+        .await?;
         return Ok(true);
     }
     if data.starts_with("eng:") {
@@ -638,6 +748,21 @@ pub async fn dispatch_suite_callback(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ticket_marker_forgery_round9() {
+        // Real marker alone on a line, before user content.
+        assert_eq!(
+            ticket_marker("工单 #7\nTS-TICKET#7\n主题： TS-TICKET#99"),
+            Some((true, 7))
+        );
+        // Forged inline marker only: no route.
+        assert_eq!(ticket_marker("主题： TS-TICKET#99\n正文"), None);
+        assert_eq!(
+            ticket_marker("TS-YOUR-TICKET#3\nTS-TICKET#99"),
+            Some((false, 3))
+        );
+    }
 
     #[test]
     fn checkin_alias_rule() {

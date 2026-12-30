@@ -4,7 +4,7 @@ use serde_json::Value;
 
 use crate::helpers::{
     bytes_to_gb_hundredths, format_datetime_ymdhms, format_hundredths, is_tcp_http_camo, json_bool,
-    json_i64, json_str, parse_plugin_opts, raw_urlencode, sanitize_conf_token,
+    json_i64, json_str, parse_plugin_opts, raw_urlencode, sanitize_conf_name, sanitize_conf_token,
     sanitize_subscribe_domain, subscription_userinfo_value,
 };
 use crate::templates::DEFAULT_SURGE_CONF;
@@ -36,7 +36,7 @@ pub fn render_surge(
 
     for raw_node in nodes {
         let mut node = raw_node.clone();
-        node.name = sanitize_conf_token(&node.name);
+        node.name = sanitize_conf_name(&node.name);
         node.host = sanitize_conf_token(&node.host);
         let password = node.resolved_password(&user.uuid);
         let line = match node.node_type.as_str() {
@@ -72,12 +72,16 @@ pub fn render_surge(
     let proxy_group = group_names.join(", ");
     let subscribe_info = build_panel_subscribe_info(user);
 
-    let body = template
-        .replace("$subs_link", &subs_link)
-        .replace("$subs_domain", &subs_domain)
-        .replace("$proxies", &proxies_buf)
-        .replace("$proxy_group", &proxy_group)
-        .replace("$subscribe_info", &subscribe_info);
+    let body = crate::helpers::replace_placeholders(
+        template,
+        &[
+            ("$subs_link", &subs_link),
+            ("$subs_domain", &subs_domain),
+            ("$proxies", &proxies_buf),
+            ("$proxy_group", &proxy_group),
+            ("$subscribe_info", &subscribe_info),
+        ],
+    );
 
     let mut headers = BTreeMap::new();
     headers.insert(
@@ -134,7 +138,7 @@ fn build_shadowsocks(password: &str, node: &NodeConfig) -> String {
         node.host.clone(),
         node.port.to_string(),
         format!("encrypt-method={cipher}"),
-        format!("password={password}"),
+        format!("password={}", sanitize_conf_token(password)),
         "tfo=true".to_string(),
         "udp-relay=true".to_string(),
     ];
@@ -208,7 +212,7 @@ fn build_trojan(password: &str, node: &NodeConfig) -> String {
         format!("{} = trojan", node.name),
         node.host.clone(),
         node.port.to_string(),
-        format!("password={password}"),
+        format!("password={}", sanitize_conf_token(password)),
     ];
     if let Some(sni) = json_str(s, "/tls_settings/server_name") {
         parts.push(format!("sni={}", sanitize_conf_token(sni)));
@@ -217,6 +221,16 @@ fn build_trojan(password: &str, node: &NodeConfig) -> String {
     parts.push("udp-relay=true".to_string());
     if json_bool(s, "/tls_settings/allow_insecure") {
         parts.push("skip-cert-verify=true".to_string());
+    }
+    // Round-5 U4: gate allows ws; render it (same syntax as VMess).
+    if json_str(s, "/network") == Some("ws") {
+        parts.push("ws=true".to_string());
+        if let Some(path) = json_str(s, "/network_settings/path") {
+            parts.push(format!("ws-path={}", sanitize_conf_token(path)));
+        }
+        if let Some(host) = json_str(s, "/network_settings/headers/Host") {
+            parts.push(format!("ws-headers=Host:{}", sanitize_conf_token(host)));
+        }
     }
     format!("{}\r\n", parts.join(","))
 }
@@ -227,7 +241,7 @@ fn build_anytls(password: &str, node: &NodeConfig) -> String {
         format!("{} = anytls", node.name),
         node.host.clone(),
         node.port.to_string(),
-        format!("password={password}"),
+        format!("password={}", sanitize_conf_token(password)),
     ];
     if let Some(sni) = json_str(s, "/tls/server_name") {
         parts.push(format!("sni={}", sanitize_conf_token(sni)));
@@ -247,7 +261,7 @@ fn build_hysteria(password: &str, node: &NodeConfig) -> String {
         format!("{} = hysteria2", node.name),
         node.host.clone(),
         node.port.to_string(),
-        format!("password={password}"),
+        format!("password={}", sanitize_conf_token(password)),
     ];
     if let Some(sni) = json_str(s, "/tls/server_name") {
         parts.push(format!("sni={}", sanitize_conf_token(sni)));

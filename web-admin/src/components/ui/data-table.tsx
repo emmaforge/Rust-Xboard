@@ -117,7 +117,7 @@ export function DataTable<TData extends RowData>({
             {table.getHeaderGroups().map((headerGroup) => (
               <tr
                 key={headerGroup.id}
-                className="border-b border-border bg-subtle/50 text-xs font-medium text-secondary"
+                className="border-b border-border bg-subtle/50 text-[13px] font-semibold text-secondary"
               >
                 {headerGroup.headers.map((header) => {
                   const canSort = header.column.getCanSort();
@@ -128,16 +128,16 @@ export function DataTable<TData extends RowData>({
                     <th
                       key={header.id}
                       className={cn(
-                        'px-4 py-3.5 whitespace-nowrap',
+                        'px-4 py-2 whitespace-nowrap',
                         pinnedRight &&
-                          'sticky right-0 z-20 w-[68px] min-w-[68px] border-l border-border bg-surface',
+                          'sticky right-0 z-20 w-[76px] min-w-[76px] border-l border-border bg-subtle',
                       )}
                     >
                       {header.isPlaceholder ? null : canSort ? (
                         <button
                           type="button"
                           onClick={header.column.getToggleSortingHandler()}
-                          className="inline-flex items-center gap-1 hover:text-foreground transition-colors duration-150 cursor-pointer"
+                          className="inline-flex min-h-11 items-center gap-1.5 hover:text-foreground transition-colors duration-150 cursor-pointer"
                         >
                           <span>
                             {flexRender(header.column.columnDef.header, header.getContext())}
@@ -182,7 +182,7 @@ export function DataTable<TData extends RowData>({
               table.getRowModel().rows.map((row) => (
                 <tr
                   key={row.id}
-                  onClick={onRowClick ? () => onRowClick(row.original) : undefined}
+                  onClick={onRowClick ? (e) => { if (!(e.target as HTMLElement).closest('button,input,a,select,textarea,label')) onRowClick(row.original); } : undefined}
                   className={cn(
                     'hover:bg-subtle/35 transition-colors duration-150',
                     row.getIsSelected() && 'bg-brand-soft/60',
@@ -195,7 +195,7 @@ export function DataTable<TData extends RowData>({
                       className={cn(
                         'px-4 py-3.5 align-middle',
                         columnMeta(cell.column.columnDef.meta)?.pinnedRight === true &&
-                          'sticky right-0 z-20 w-[68px] min-w-[68px] border-l border-border bg-surface',
+                          'sticky right-0 z-20 w-[76px] min-w-[76px] border-l border-border bg-surface',
                       )}
                     >
                       {flexRender(cell.column.columnDef.cell, cell.getContext())}
@@ -209,7 +209,7 @@ export function DataTable<TData extends RowData>({
       </div>
 
       {pagination && (
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/80 bg-subtle/25 px-4 py-3 text-xs text-secondary tabular-nums">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/80 bg-subtle/25 px-4 py-3 text-sm text-secondary tabular-nums">
           <span>
             {t('dataTable.k002')}{' '}
             <strong className="font-semibold text-foreground">{pagination.total}</strong>{' '}

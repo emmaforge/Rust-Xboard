@@ -69,6 +69,15 @@ pub fn merge_cert_config_for_save(existing: Option<&Value>, incoming: &Value) ->
     }
     if let Some(incoming_env) = out.get("dns_env").cloned()
         && let Some(existing_env) = existing_map.get("dns_env")
+        // Round-23 C23-P2-1 (`round23_nodeform_top_exact`):
+        // verbatim-equal dns_env stays verbatim (comments /
+        // non-string values / key order survive a rename);
+        // an object carrying non-string values and no mask
+        // placeholder is not rebuilt (rebuild stripped them).
+        && &incoming_env != existing_env
+        && !matches!(&incoming_env, Value::Object(m)
+            if m.values().any(|v| !v.is_string())
+                && !m.values().any(|v| v.as_str() == Some(CERT_SECRET_MASK)))
     {
         let stored = parse_dns_env(existing_env);
         let incoming_entries = parse_dns_env(&incoming_env);
@@ -213,6 +222,17 @@ mod tests {
             merged["dns_env"]["CLOUDFLARE_DNS_API_TOKEN"],
             json!("fresh-token")
         );
+    }
+
+    #[test]
+    fn round23_dns_env_verbatim_and_non_string_preserved() {
+        let existing = json!({"cert_mode":"dns","dns_env":"# note\nA=1\nBADLINE"});
+        let merged = merge_cert_config_for_save(Some(&existing), &existing);
+        assert_eq!(merged, existing);
+        let existing2 = json!({"cert_mode":"dns","dns_env":{"A":1,"B":"x"}});
+        let incoming2 = json!({"cert_mode":"dns","domain":"d","dns_env":{"A":1,"B":"x"}});
+        let merged2 = merge_cert_config_for_save(Some(&existing2), &incoming2);
+        assert_eq!(merged2["dns_env"], json!({"A":1,"B":"x"}));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Eye, Gift, Search, XCircle } from 'lucide-react';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { ApiRequestError, apiClient, type Schemas, unwrapEnvelope, unwrapRaw } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import {
@@ -11,32 +11,45 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
-import { formatBytes, formatCents, formatDateTime } from '@/lib/format';
+import { formatCents, formatDateTime } from '@/lib/format';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
+import { QueryError } from '@/components/ui/query-state';
 
 function formatRewardPairs(
   rewards: Schemas['GiftCardCheckResponse']['reward_preview'],
   currencySymbol: string,
+  t: (key: string) => string,
 ): { label: string; value: string }[] {
   const entries: { label: string; value: string }[] = [];
   if (typeof rewards !== 'object' || rewards === null || Array.isArray(rewards)) {
     return entries;
   }
+  // Never surface raw internal field names; only known reward kinds
+  // get a label, everything else is a generic reward (nested objects
+  // and booleans are not rendered as raw JSON/true).
   for (const [key, raw] of Object.entries(rewards)) {
     if (raw === null || raw === undefined || raw === false || raw === 0) continue;
+    if (typeof raw === 'number' && raw < 0) continue;
     if (key === 'balance' && typeof raw === 'number') {
-      entries.push({ label: key, value: formatCents(raw, currencySymbol) });
+      entries.push({ label: t('gift.reward.balance'), value: formatCents(raw, currencySymbol) });
     } else if (key === 'transfer_enable' && typeof raw === 'number') {
-      entries.push({
-        label: key,
-        value: raw >= 1_048_576 ? formatBytes(raw) : `${raw} GB`,
-      });
-    } else if (typeof raw === 'string' || typeof raw === 'number' || typeof raw === 'boolean') {
-      entries.push({ label: key, value: String(raw) });
+      // Round-5 U5: reward transfer_enable is GB, not bytes.
+      entries.push({ label: t('gift.reward.traffic'), value: `${raw} GB` });
+    } else if ((key === 'plan_id' || key === 'plan') && typeof raw === 'number') {
+      entries.push({ label: t('gift.reward.plan'), value: `#${raw}` });
+    } else if (typeof raw === 'string' && raw.trim()) {
+      entries.push({ label: t('gift.reward.generic'), value: raw });
+    } else if (typeof raw === 'number') {
+      entries.push({ label: t('gift.reward.generic'), value: String(raw) });
     }
   }
   return entries;
+}
+
+function maskCode(code: string): string {
+  if (code.length <= 8) return '••••';
+  return `${code.slice(0, 4)}••••${code.slice(-4)}`;
 }
 
 export function GiftCardsPage() {
@@ -80,17 +93,24 @@ export function GiftCardsPage() {
     enabled: detailId !== null,
   });
 
+  // Round-5 U5: preview/redeem bind to the initiating code; a
+  // result landing after the input changed is dropped, and redeem
+  // uses the previewed code so preview and redemption match.
+  const codeRef = useRef('');
+  codeRef.current = code.trim();
   const checkMutation = useMutation({
-    mutationFn: async () =>
+    mutationFn: async (vars: { code: string }) =>
       unwrapEnvelope(
         await apiClient.POST('/api/v1/user/gift-card/check', {
-          body: { code: code.trim() },
+          body: { code: vars.code },
         }),
       ),
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
+      if (codeRef.current !== vars.code) return;
       setPreview(res);
     },
-    onError: (err) => {
+    onError: (err, vars) => {
+      if (codeRef.current !== vars.code) return;
       setPreview(null);
       toast.error(
         err instanceof ApiRequestError ? t(err.message) : t('Gift card does not exist'),
@@ -99,15 +119,17 @@ export function GiftCardsPage() {
   });
 
   const redeemMutation = useMutation({
-    mutationFn: async () =>
+    mutationFn: async (vars: { code: string }) =>
       unwrapEnvelope(
         await apiClient.POST('/api/v1/user/gift-card/redeem', {
-          body: { code: code.trim() },
+          body: { code: vars.code },
         }),
       ),
-    onSuccess: (res) => {
-      setCode('');
-      setPreview(null);
+    onSuccess: (res, vars) => {
+      setCode((cur) => (cur.trim() === vars.code ? '' : cur));
+      // C15-P2-9 (`round15_snapshot_clear`): only drop the
+      // preview that belongs to the redeemed code.
+      setPreview((cur) => (cur?.code_info.code === vars.code ? null : cur));
       void queryClient.invalidateQueries({ queryKey: ['user', 'gift-card-history'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'info'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'subscribe'] });
@@ -150,7 +172,7 @@ export function GiftCardsPage() {
               type="button"
               variant="outline"
               disabled={!code.trim() || checkMutation.isPending}
-              onClick={() => checkMutation.mutate()}
+              onClick={() => checkMutation.mutate({ code: code.trim() })}
             >
               <Search className="h-4 w-4" />
               <span>{t('gift.previewBtn')}</span>
@@ -160,9 +182,24 @@ export function GiftCardsPage() {
               disabled={
                 !code.trim() ||
                 redeemMutation.isPending ||
+                checkMutation.isPending ||
                 (preview !== null && !preview.can_redeem)
               }
-              onClick={() => redeemMutation.mutate()}
+              onClick={() => {
+                const redeemCode = preview?.code_info.code ?? code.trim();
+                const summary = preview
+                  ? formatRewardPairs(preview.reward_preview, currencySymbol, t)
+                      .map((e) => `${e.label}: ${e.value}`)
+                      .join('\n')
+                  : '';
+                if (
+                  window.confirm(
+                    summary ? `${t('gift.redeemBtn')}\n${summary}` : t('gift.redeemBtn'),
+                  )
+                ) {
+                  redeemMutation.mutate({ code: redeemCode });
+                }
+              }}
             >
               <Gift className="h-4 w-4" />
               <span>{t('gift.redeemBtn')}</span>
@@ -227,7 +264,7 @@ export function GiftCardsPage() {
                   max: preview.code_info.max_usage,
                 })}
               </span>
-              {formatRewardPairs(preview.reward_preview, currencySymbol).map((pair) => (
+              {formatRewardPairs(preview.reward_preview, currencySymbol, t).map((pair) => (
                 <span
                   key={pair.label}
                   className="rounded bg-brand-soft px-2.5 py-1 text-xs font-medium text-brand tabular-nums"
@@ -244,7 +281,9 @@ export function GiftCardsPage() {
       <section className="xb-surface rounded-2xl p-6">
         <h2 className="mb-4 text-base font-bold text-foreground">{t('gift.historyTitle')}</h2>
 
-        {historyQuery.isLoading ? (
+        {historyQuery.isError && !historyQuery.data ? (
+          <QueryError onRetry={() => void historyQuery.refetch()} />
+        ) : historyQuery.isLoading ? (
           <p className="py-6 text-sm text-secondary">{t('common.loading')}</p>
         ) : records.length === 0 ? (
           <p className="py-8 text-center text-sm text-secondary">{t('common.empty')}</p>
@@ -270,7 +309,7 @@ export function GiftCardsPage() {
                           {rec.template_type_name}
                         </span>
                       </td>
-                      <td className="py-3 pe-4 font-mono text-xs text-secondary">{rec.code}</td>
+                      <td className="py-3 pe-4 font-mono text-xs text-secondary">{maskCode(rec.code)}</td>
                       <td className="py-3 pe-4 text-secondary">{String(rec.multiplier_applied)}x</td>
                       <td className="py-3 pe-4 text-xs text-secondary">
                         {formatDateTime(rec.created_at)}
@@ -337,11 +376,13 @@ export function GiftCardsPage() {
           <DialogHeader>
             <DialogTitle>{t('gift.detailTitle')}</DialogTitle>
             <DialogDescription className="font-mono">
-              {detailQuery.data?.code ?? ''}
+              {detailQuery.data?.code ? maskCode(detailQuery.data.code) : ''}
             </DialogDescription>
           </DialogHeader>
 
-          {detailQuery.isLoading || !detailQuery.data ? (
+          {detailQuery.isError && !detailQuery.data ? (
+            <QueryError onRetry={() => void detailQuery.refetch()} />
+          ) : detailQuery.isLoading || !detailQuery.data ? (
             <p className="py-4 text-sm text-secondary">{t('common.loading')}</p>
           ) : (
             <div className="space-y-4 text-sm">
@@ -361,7 +402,7 @@ export function GiftCardsPage() {
               </div>
 
               <div className="flex flex-wrap gap-2 border-t border-border pt-3">
-                {formatRewardPairs(detailQuery.data.rewards_given, currencySymbol).map((pair) => (
+                {formatRewardPairs(detailQuery.data.rewards_given, currencySymbol, t).map((pair) => (
                   <span
                     key={pair.label}
                     className="rounded-md bg-brand-soft px-2.5 py-1 text-xs font-medium text-brand tabular-nums"

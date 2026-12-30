@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use std::time::Duration;
 
-use lettre::message::{Mailbox, header::ContentType};
+use lettre::message::{Mailbox, MultiPart, SinglePart, header::ContentType};
 use lettre::transport::smtp::PoolConfig;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
@@ -127,7 +127,8 @@ impl MailStore for PgRedisMailStore {
                 }
                 None => {
                     self.local_cache.insert(name, None).await;
-                    self.redis.set_string(&cache_key, "none", 3600).await;
+                    // L38: short negative cache so a newly-created template appears fast.
+                    self.redis.set_string(&cache_key, "none", 60).await;
                     Ok(None)
                 }
             }
@@ -279,7 +280,7 @@ impl MailTransport for LettreMailTransport {
                 .map_err(|e| e.to_string())?;
             let trimmed_host = host.trim();
             if trimmed_host.is_empty() {
-                warn!(recipient = %to_email, "SMTP email_host is not configured; skipping network send");
+                warn!(recipient = %mask_email_for_log(to_email), "SMTP email_host is not configured; skipping network send");
                 return Err("SMTP email_host is not configured".to_string());
             }
 
@@ -306,7 +307,11 @@ impl MailTransport for LettreMailTransport {
                 .get_i64("email_port", 465)
                 .await
                 .map_err(|e| e.to_string())?;
-            let port_u16 = u16::try_from(port).unwrap_or(465);
+            // L38: invalid port is a config error, not a silent 465.
+            let port_u16 = u16::try_from(port)
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| format!("Invalid SMTP port: {port}"))?;
 
             // R-L7: a hostname resolving to a private IP must fail too —
             // resolve and check, same posture as getBotInfo's
@@ -357,12 +362,26 @@ impl MailTransport for LettreMailTransport {
                 .parse()
                 .map_err(|_| "Invalid recipient email address".to_string())?;
 
+            // L38: multipart/alternative with a plain-text part derived
+            // from the HTML (tag-stripped) for text-only clients/filters.
+            let text_body = html_to_plain_text(html_body);
             let message = Message::builder()
                 .from(from_mailbox)
                 .to(to_mailbox)
-                .subject(subject)
-                .header(ContentType::TEXT_HTML)
-                .body(html_body.to_string())
+                .subject(subject.replace(['\r', '\n'], " "))
+                .multipart(
+                    MultiPart::alternative()
+                        .singlepart(
+                            SinglePart::builder()
+                                .header(ContentType::TEXT_PLAIN)
+                                .body(text_body),
+                        )
+                        .singlepart(
+                            SinglePart::builder()
+                                .header(ContentType::TEXT_HTML)
+                                .body(html_body.to_string()),
+                        ),
+                )
                 .map_err(|_| "Failed to construct email message".to_string())?;
 
             let key = SmtpTransportKey {
@@ -374,6 +393,15 @@ impl MailTransport for LettreMailTransport {
                 allow_insecure: allow_insecure_smtp,
             };
             let mailer = self.get_or_build_transport(key).await?;
+            // M51: lettre re-resolves at connect and exposes no peer
+            // address, so true pinning is impossible here. Re-check
+            // resolution immediately before send to shrink the
+            // rebinding window (residual recorded in the batch report).
+            if !allow_insecure_smtp {
+                ensure_safe_outbound_host(trimmed_host, port_u16, true)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             mailer
                 .send(message)
                 .await
@@ -381,6 +409,24 @@ impl MailTransport for LettreMailTransport {
                 .map_err(|_| "SMTP delivery error".to_string())
         })
     }
+}
+
+/// Crude HTML -> plain text for the text/plain alternative part.
+pub fn html_to_plain_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Escapes HTML special characters (`e()` in Laravel Blade).
@@ -504,7 +550,9 @@ impl MailService {
         self.store.invalidate_template(template_name).await;
     }
 
-    /// Renders template variables safely, sends HTML mail, and logs result to `v2_mail_log`.
+    /// Renders template variables safely, sends HTML mail, and logs result
+    /// to `v2_mail_log`. Returns `Ok(Some(err))` on transport failure —
+    /// callers MUST check it (only `Ok(None)` means delivered).
     pub async fn send_email(&self, req: SendMailRequest) -> AppResult<Option<String>> {
         let mut safe_vars = HashMap::with_capacity(req.template_vars.len());
         for (k, v) in &req.template_vars {
@@ -522,7 +570,10 @@ impl MailService {
         let (final_subject, html_body, logged_tpl_name) =
             match self.store.get_custom_template(&req.template_name).await? {
                 Some(custom) => {
-                    let rendered_subj = render_placeholders(&custom.subject, &safe_vars);
+                    // L38: subject is a header, not HTML — render with RAW
+                    // vars (no &amp; entities) and strip CR/LF.
+                    let rendered_subj = render_placeholders(&custom.subject, &req.template_vars)
+                        .replace(['\r', '\n'], " ");
                     let subj = if rendered_subj.trim().is_empty() {
                         req.subject.clone()
                     } else {
@@ -548,7 +599,7 @@ impl MailService {
         {
             Ok(()) => None,
             Err(err_msg) => {
-                error!(recipient = %req.email, template = %logged_tpl_name, error = %err_msg, "Email delivery failed");
+                error!(recipient = %mask_email_for_log(&req.email), template = %logged_tpl_name, error = %err_msg, "Email delivery failed");
                 Some(err_msg)
             }
         };
@@ -567,5 +618,18 @@ impl MailService {
         }
 
         Ok(send_err)
+    }
+}
+
+/// M56: mask an email for logs (`a***@example.com`) -- full addresses
+/// do not belong in log files.
+pub fn mask_email_for_log(email: &str) -> String {
+    match email.split_once('@') {
+        Some((local, domain)) if !local.is_empty() => {
+            // chars(), not byte slicing: a multi-byte first char
+            // must not panic the mail path (cf. C01).
+            format!("{}***@{}", local.chars().next().unwrap_or('*'), domain)
+        }
+        _ => "***".to_string(),
     }
 }

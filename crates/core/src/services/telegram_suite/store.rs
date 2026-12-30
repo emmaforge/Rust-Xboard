@@ -6,7 +6,7 @@
 //! convention); panel tables use `timestamptz` and are converted at the
 //! query boundary.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 
 use crate::error::{AppError, AppResult};
@@ -45,6 +45,105 @@ pub async fn kv_set(pool: &PgPool, key: &str, value: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Round-8 E8-P1-1: the ONE place secondary-password attempts are
+/// counted. Per-telegram limit (5) and global limit (10) are
+/// separate budgets; `verify_password` no longer counts again
+/// (the double count locked everyone after ~3 mistakes).
+pub fn password_claim_allowed(
+    per_count: i64,
+    global_count: i64,
+    per_limit: i64,
+    global_limit: i64,
+) -> bool {
+    per_count.max(0) < per_limit && global_count.max(0) < global_limit
+}
+
+/// Sanitizes a stored attempt counter (E8-P2-8): negative counts
+/// clamp to 0, future/missing window starts restart the window.
+pub fn sanitize_attempt_window(
+    count: i64,
+    started_at: i64,
+    now: i64,
+    window_secs: i64,
+) -> (i64, i64) {
+    if started_at <= 0 || started_at > now || now - started_at >= window_secs {
+        (0, now)
+    } else {
+        (count.max(0), started_at)
+    }
+}
+
+/// Atomically claim one secondary-password attempt BEFORE
+/// verifying. Per-telegram and global counters are
+/// pre-incremented under row locks in one transaction; returns
+/// false when either budget is exhausted (caller must not
+/// verify). Success clears both via `clear_password_attempts`.
+pub async fn claim_password_attempt(
+    pool: &PgPool,
+    telegram_id: i64,
+    per_limit: i64,
+    global_limit: i64,
+    window_secs: i64,
+) -> AppResult<bool> {
+    let keys = [
+        format!("pass_attempts:{telegram_id}"),
+        "pass_attempts:global".to_string(),
+    ];
+    let mut tx = pool.begin().await?;
+    let now = now_unix();
+    let mut counts = Vec::new();
+    for key in &keys {
+        sqlx::query(
+            "INSERT INTO v2_plugin_telegram_suite_kv (key, value, updated_at) \
+             VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(key)
+        .bind(json!({"count": 0, "started_at": now}).to_string())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM v2_plugin_telegram_suite_kv WHERE key = $1 FOR UPDATE",
+        )
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await?;
+        let v: Value = raw
+            .as_deref()
+            .and_then(|r| serde_json::from_str(r).ok())
+            .unwrap_or(Value::Null);
+        let started = v.get("started_at").and_then(Value::as_i64).unwrap_or(0);
+        let raw_count = v.get("count").and_then(Value::as_i64).unwrap_or(0);
+        counts.push(sanitize_attempt_window(
+            raw_count,
+            started,
+            now,
+            window_secs,
+        ));
+    }
+    if !password_claim_allowed(counts[0].0, counts[1].0, per_limit, global_limit) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    for (key, (count, started)) in keys.iter().zip(counts.iter()) {
+        sqlx::query(
+            "UPDATE v2_plugin_telegram_suite_kv SET value = $2, updated_at = $3 WHERE key = $1",
+        )
+        .bind(key)
+        .bind(json!({"count": count + 1, "started_at": started}).to_string())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(true)
+}
+
+pub async fn clear_password_attempts(pool: &PgPool, telegram_id: i64) -> AppResult<()> {
+    kv_del(pool, &format!("pass_attempts:{telegram_id}")).await?;
+    kv_del(pool, "pass_attempts:global").await
+}
+
 pub async fn kv_del(pool: &PgPool, key: &str) -> AppResult<()> {
     sqlx::query("DELETE FROM v2_plugin_telegram_suite_kv WHERE key = $1")
         .bind(key)
@@ -59,11 +158,16 @@ pub async fn kv_get_expiring(pool: &PgPool, key: &str) -> AppResult<Option<Value
     let Some(raw) = kv_get(pool, key).await? else {
         return Ok(None);
     };
-    let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+    // E7-P2-7: dirty values fail closed (unparsable / non-object /
+    // missing expires_at = expired), never treated as live state.
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        let _ = kv_del(pool, key).await;
+        return Ok(None);
+    };
     let expired = value
         .get("expires_at")
         .and_then(Value::as_i64)
-        .is_some_and(|exp| exp <= now_unix());
+        .is_none_or(|exp| exp <= now_unix());
     if expired {
         let _ = kv_del(pool, key).await;
         return Ok(None);
@@ -184,51 +288,58 @@ pub async fn delivery_enqueue(
     } else {
         format!("sha256:{}", sha256_hex(dedupe_key))
     };
-    let _ = payload;
     let now = now_unix();
-    let inserted = sqlx::query(
+    // R7/E-H5: row + payload in ONE transaction. The old two-step
+    // (enqueue, then kv_set payload) let a drain consume an empty
+    // payload, and a kv failure left a queued row whose dedupe key
+    // blocked re-enqueue forever.
+    let mut tx = pool.begin().await?;
+    let inserted_id: Option<i64> = sqlx::query_scalar(
         "INSERT INTO v2_plugin_telegram_suite_delivery
          (dedupe_key, channel, recipient, kind, status, attempts, created_at, updated_at)
          VALUES ($1, $2, $3, $4, 'queued', 0, $5, $5)
-         ON CONFLICT (dedupe_key) DO NOTHING",
+         ON CONFLICT (dedupe_key) DO NOTHING
+         RETURNING id",
     )
     .bind(&key)
     .bind(channel)
     .bind(recipient)
     .bind(&kind[..kind.len().min(64)])
     .bind(now)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await?;
-    if inserted.rows_affected() == 1 {
-        let id: i64 = sqlx::query_scalar(
-            "SELECT id FROM v2_plugin_telegram_suite_delivery WHERE dedupe_key = $1",
+    let id = match inserted_id {
+        Some(id) => Some(id),
+        None => {
+            // Re-queue a row that failed before its first attempt.
+            sqlx::query_scalar(
+                "UPDATE v2_plugin_telegram_suite_delivery
+                 SET status = 'queued', reason = NULL, updated_at = $2
+                 WHERE dedupe_key = $1 AND status = 'failed' AND attempts = 0
+                   AND channel = $3 AND recipient = $4
+                 RETURNING id",
+            )
+            .bind(&key)
+            .bind(now)
+            .bind(channel)
+            .bind(recipient)
+            .fetch_optional(&mut *tx)
+            .await?
+        }
+    };
+    if let Some(id) = id {
+        sqlx::query(
+            "INSERT INTO v2_plugin_telegram_suite_kv (key, value, updated_at) VALUES ($1, $2, $3)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
         )
-        .bind(&key)
-        .fetch_one(pool)
+        .bind(format!("delivery:payload:{id}"))
+        .bind(payload.to_string())
+        .bind(now)
+        .execute(&mut *tx)
         .await?;
-        return Ok(Some(id));
     }
-    // Re-queue a row that failed before its first attempt.
-    let reclaimed = sqlx::query(
-        "UPDATE v2_plugin_telegram_suite_delivery SET status = 'queued', reason = NULL, updated_at = $2
-         WHERE dedupe_key = $1 AND status = 'failed' AND attempts = 0 AND channel = $3 AND recipient = $4",
-    )
-    .bind(&key)
-    .bind(now)
-    .bind(channel)
-    .bind(recipient)
-    .execute(pool)
-    .await?;
-    if reclaimed.rows_affected() == 1 {
-        let id: i64 = sqlx::query_scalar(
-            "SELECT id FROM v2_plugin_telegram_suite_delivery WHERE dedupe_key = $1",
-        )
-        .bind(&key)
-        .fetch_one(pool)
-        .await?;
-        return Ok(Some(id));
-    }
-    Ok(None)
+    tx.commit().await?;
+    Ok(id)
 }
 
 pub async fn delivery_record_skipped(
@@ -266,6 +377,22 @@ pub async fn delivery_record_skipped(
 /// (`FOR UPDATE SKIP LOCKED`, oldest first).
 pub async fn delivery_claim_batch(pool: &PgPool, limit: i64) -> AppResult<Vec<DeliveryRow>> {
     let mut tx = pool.begin().await?;
+    // R7/E-H5: reclaim rows stuck in 'sending' (crash after claim, or
+    // send succeeded but the mark failed). A send takes at most the
+    // 30s client timeout, so 5 minutes is safely stale. Exhausted
+    // rows are failed instead of looping forever.
+    let stale_before = now_unix() - 300;
+    sqlx::query(
+        "UPDATE v2_plugin_telegram_suite_delivery
+         SET status = CASE WHEN attempts >= 3 THEN 'failed' ELSE 'queued' END,
+             reason = COALESCE(reason, 'reclaimed stale sending row'),
+             updated_at = $2
+         WHERE status = 'sending' AND updated_at < $1",
+    )
+    .bind(stale_before)
+    .bind(now_unix())
+    .execute(&mut *tx)
+    .await?;
     let rows: Vec<DeliveryRow> = sqlx::query_as(
         "SELECT id, dedupe_key, channel, recipient, kind, status, reason, attempts, created_at, updated_at
          FROM v2_plugin_telegram_suite_delivery WHERE status = 'queued'
@@ -287,25 +414,39 @@ pub async fn delivery_claim_batch(pool: &PgPool, limit: i64) -> AppResult<Vec<De
         .await?;
     }
     tx.commit().await?;
+    // R7/E-H5: report the post-claim attempt count (the UPDATE above
+    // already incremented it); returning the pre-claim value let rows
+    // attempt a 4th send against a 3-attempt budget.
+    let mut rows = rows;
+    for row in &mut rows {
+        row.attempts += 1;
+        row.status = "sending".to_string();
+    }
     Ok(rows)
 }
 
+/// E7-P2-4: mark only the claim we own (status='sending' and the
+/// attempts value our claim produced). A stale-reclaimed row now
+/// owned by another worker is not overwritten. Returns rows hit.
 pub async fn delivery_mark(
     pool: &PgPool,
     id: i64,
     status: &str,
     reason: Option<&str>,
-) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE v2_plugin_telegram_suite_delivery SET status = $2, reason = $3, updated_at = $4 WHERE id = $1",
+    claim_attempts: i64,
+) -> AppResult<u64> {
+    let res = sqlx::query(
+        "UPDATE v2_plugin_telegram_suite_delivery SET status = $2, reason = $3, updated_at = $4 \
+         WHERE id = $1 AND status = 'sending' AND attempts = $5",
     )
     .bind(id)
     .bind(status)
     .bind(reason)
     .bind(now_unix())
+    .bind(claim_attempts)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(res.rows_affected())
 }
 
 pub async fn delivery_list(
@@ -426,6 +567,15 @@ pub async fn cleanup_claim_due(pool: &PgPool, now: i64, limit: i64) -> AppResult
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// E7-P2-27: switch off = forget registrations (messages are
+/// NOT deleted later on re-enable).
+pub async fn cleanup_clear_all(pool: &PgPool) -> AppResult<u64> {
+    let res = sqlx::query("DELETE FROM v2_plugin_telegram_suite_chat_cleanup")
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected())
 }
 
 pub async fn cleanup_delete_row(pool: &PgPool, id: i64) -> AppResult<()> {
@@ -597,8 +747,8 @@ pub async fn checkin_summary(
 ) -> AppResult<(i64, i64, i64)> {
     let row: (i64, i64, i64) = sqlx::query_as(
         "SELECT COUNT(*)::bigint,
-                COALESCE(SUM(CASE WHEN reward_type = 'balance' THEN reward_amount ELSE 0 END), 0)::bigint,
-                COALESCE(SUM(CASE WHEN reward_type = 'traffic' THEN reward_amount ELSE 0 END), 0)::bigint
+                LEAST(GREATEST(COALESCE(SUM((CASE WHEN reward_type = 'balance' THEN reward_amount ELSE 0 END)::numeric),0),-9223372036854775808),9223372036854775807)::bigint,
+                LEAST(GREATEST(COALESCE(SUM((CASE WHEN reward_type = 'traffic' THEN reward_amount ELSE 0 END)::numeric),0),-9223372036854775808),9223372036854775807)::bigint
          FROM v2_plugin_telegram_suite_checkin
          WHERE user_id = $1 AND checkin_date >= $2 AND checkin_date < $3",
     )
@@ -841,6 +991,32 @@ pub async fn broadcast_next_queued(pool: &PgPool) -> AppResult<Option<BroadcastR
     Ok(row)
 }
 
+/// R7/E-M27: atomically claim the oldest broadcast for one runner
+/// pass (lease via updated_at; a crashed runner's claim expires after
+/// 120s). Concurrent runners get different/no rows instead of racing
+/// the same cursor and double-counting.
+pub async fn broadcast_claim(pool: &PgPool) -> AppResult<Option<BroadcastRow>> {
+    let now = now_unix();
+    let row: Option<BroadcastRow> = sqlx::query_as(
+        "UPDATE v2_plugin_telegram_suite_broadcast
+         SET status = 'running', updated_at = $1
+         WHERE id = (
+             SELECT id FROM v2_plugin_telegram_suite_broadcast
+             WHERE status = 'queued'
+                OR (status = 'running' AND updated_at < $1 - 120)
+             ORDER BY id ASC LIMIT 1 FOR UPDATE SKIP LOCKED
+         )
+         RETURNING id, actor_telegram_id, content, status, cursor_user_id, total, queued, skipped, created_at, updated_at",
+    )
+    .bind(now)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+/// E7-P2-4: progress write guarded by the claim lease
+/// (`expected_updated_at` from claim/last progress). Returns the
+/// new lease timestamp, or None when another runner took over.
 pub async fn broadcast_update_progress(
     pool: &PgPool,
     id: i64,
@@ -848,21 +1024,28 @@ pub async fn broadcast_update_progress(
     queued_add: i64,
     skipped_add: i64,
     status: &str,
-) -> AppResult<()> {
-    sqlx::query(
+    expected_updated_at: i64,
+) -> AppResult<Option<i64>> {
+    let now = now_unix().max(expected_updated_at + 1);
+    let res = sqlx::query(
         "UPDATE v2_plugin_telegram_suite_broadcast
          SET cursor_user_id = $2, queued = queued + $3, skipped = skipped + $4, status = $5, updated_at = $6
-         WHERE id = $1",
+         WHERE id = $1 AND status = 'running' AND updated_at = $7",
     )
     .bind(id)
     .bind(cursor_user_id)
     .bind(queued_add)
     .bind(skipped_add)
     .bind(status)
-    .bind(now_unix())
+    .bind(now)
+    .bind(expected_updated_at)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(if res.rows_affected() > 0 {
+        Some(now)
+    } else {
+        None
+    })
 }
 
 pub async fn broadcast_list(
@@ -871,6 +1054,7 @@ pub async fn broadcast_list(
     offset: i64,
 ) -> AppResult<(Vec<BroadcastRow>, i64)> {
     let total: i64 =
+        // Round-8 E8-P2-13: total uses the same scope as rows.
         sqlx::query_scalar("SELECT COUNT(*)::bigint FROM v2_plugin_telegram_suite_broadcast")
             .fetch_one(pool)
             .await?;
@@ -1002,10 +1186,10 @@ fn cleanup_sql(
 ) -> (&'static str, &'static str, &'static str, &'static str) {
     match kind {
         TelegramSuiteLogKind::Delivery => (
-            "SELECT COUNT(*)::bigint FROM v2_plugin_telegram_suite_delivery WHERE created_at < $1",
-            "SELECT COUNT(*)::bigint FROM v2_plugin_telegram_suite_delivery",
-            "DELETE FROM v2_plugin_telegram_suite_delivery WHERE ctid IN (SELECT ctid FROM v2_plugin_telegram_suite_delivery WHERE created_at < $1 LIMIT 5000)",
-            "DELETE FROM v2_plugin_telegram_suite_delivery WHERE ctid IN (SELECT ctid FROM v2_plugin_telegram_suite_delivery LIMIT 5000)",
+            "SELECT COUNT(*)::bigint FROM v2_plugin_telegram_suite_delivery WHERE created_at < $1 AND status IN ('sent', 'failed', 'skipped')",
+            "SELECT COUNT(*)::bigint FROM v2_plugin_telegram_suite_delivery WHERE status IN ('sent', 'failed', 'skipped')",
+            "DELETE FROM v2_plugin_telegram_suite_delivery WHERE ctid IN (SELECT ctid FROM v2_plugin_telegram_suite_delivery WHERE created_at < $1 AND status IN ('sent', 'failed', 'skipped') LIMIT 5000)",
+            "DELETE FROM v2_plugin_telegram_suite_delivery WHERE ctid IN (SELECT ctid FROM v2_plugin_telegram_suite_delivery WHERE status IN ('sent', 'failed', 'skipped') LIMIT 5000)",
         ),
         TelegramSuiteLogKind::Audit => (
             "SELECT COUNT(*)::bigint FROM v2_plugin_telegram_suite_audit WHERE created_at < $1",
@@ -1026,10 +1210,10 @@ fn cleanup_sql(
             "DELETE FROM v2_plugin_telegram_suite_jackpot WHERE ctid IN (SELECT ctid FROM v2_plugin_telegram_suite_jackpot LIMIT 5000)",
         ),
         TelegramSuiteLogKind::Broadcast => (
-            "SELECT COUNT(*)::bigint FROM v2_plugin_telegram_suite_broadcast WHERE created_at < $1",
-            "SELECT COUNT(*)::bigint FROM v2_plugin_telegram_suite_broadcast",
-            "DELETE FROM v2_plugin_telegram_suite_broadcast WHERE ctid IN (SELECT ctid FROM v2_plugin_telegram_suite_broadcast WHERE created_at < $1 LIMIT 5000)",
-            "DELETE FROM v2_plugin_telegram_suite_broadcast WHERE ctid IN (SELECT ctid FROM v2_plugin_telegram_suite_broadcast LIMIT 5000)",
+            "SELECT COUNT(*)::bigint FROM v2_plugin_telegram_suite_broadcast WHERE created_at < $1 AND status NOT IN ('queued', 'running')",
+            "SELECT COUNT(*)::bigint FROM v2_plugin_telegram_suite_broadcast WHERE status NOT IN ('queued', 'running')",
+            "DELETE FROM v2_plugin_telegram_suite_broadcast WHERE ctid IN (SELECT ctid FROM v2_plugin_telegram_suite_broadcast WHERE created_at < $1 AND status NOT IN ('queued', 'running') LIMIT 5000)",
+            "DELETE FROM v2_plugin_telegram_suite_broadcast WHERE ctid IN (SELECT ctid FROM v2_plugin_telegram_suite_broadcast WHERE status NOT IN ('queued', 'running') LIMIT 5000)",
         ),
         TelegramSuiteLogKind::Report => (
             "SELECT COUNT(*)::bigint FROM v2_plugin_telegram_suite_report WHERE created_at < $1",
@@ -1088,6 +1272,19 @@ pub async fn delete_suite_logs_before(
             break;
         }
     }
+    // E7-P2-5: delivery payloads live in kv; deleting rows must
+    // not orphan them. Runs AFTER the row delete so this batch's
+    // payloads are collected in the same pass.
+    if kind == TelegramSuiteLogKind::Delivery {
+        let _ = sqlx::query(
+            "DELETE FROM v2_plugin_telegram_suite_kv kv \
+             WHERE kv.key LIKE 'delivery:payload:%' \
+               AND NOT EXISTS (SELECT 1 FROM v2_plugin_telegram_suite_delivery d \
+                               WHERE kv.key = 'delivery:payload:' || d.id::text)",
+        )
+        .execute(pool)
+        .await;
+    }
     Ok(total)
 }
 
@@ -1130,9 +1327,9 @@ pub async fn find_admin_by_telegram_id(pool: &PgPool, telegram_id: i64) -> AppRe
 
 pub async fn list_admin_telegram_ids(pool: &PgPool, include_staff: bool) -> AppResult<Vec<i64>> {
     let sql = if include_staff {
-        "SELECT telegram_id FROM v2_user WHERE telegram_id IS NOT NULL AND (is_admin = TRUE OR is_staff = TRUE) ORDER BY id"
+        "SELECT telegram_id FROM v2_user WHERE telegram_id > 0 AND (is_admin = TRUE OR is_staff = TRUE) ORDER BY id"
     } else {
-        "SELECT telegram_id FROM v2_user WHERE telegram_id IS NOT NULL AND is_admin = TRUE ORDER BY id"
+        "SELECT telegram_id FROM v2_user WHERE telegram_id > 0 AND is_admin = TRUE ORDER BY id"
     };
     let rows: Vec<Option<i64>> = sqlx::query_scalar(sql).fetch_all(pool).await?;
     Ok(rows.into_iter().flatten().collect())
@@ -1145,7 +1342,7 @@ pub async fn list_bound_user_ids(
 ) -> AppResult<Vec<(i64, i64)>> {
     let rows: Vec<(i64, i64)> = sqlx::query_as(
         "SELECT id, telegram_id FROM v2_user
-         WHERE id > $1 AND telegram_id IS NOT NULL AND banned = FALSE
+         WHERE id > $1 AND telegram_id > 0 AND banned = FALSE
          ORDER BY id ASC LIMIT $2",
     )
     .bind(after_id)
@@ -1157,7 +1354,7 @@ pub async fn list_bound_user_ids(
 
 pub async fn count_bound_users(pool: &PgPool) -> AppResult<i64> {
     let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM v2_user WHERE telegram_id IS NOT NULL AND banned = FALSE",
+        "SELECT COUNT(*)::bigint FROM v2_user WHERE telegram_id > 0 AND banned = FALSE",
     )
     .fetch_one(pool)
     .await?;
@@ -1211,6 +1408,7 @@ pub fn order_status_label(status: i16) -> &'static str {
         2 => "已取消",
         3 => "已完成",
         4 => "已折扣",
+        5 => "已退款",
         _ => "未知",
     }
 }
@@ -1403,8 +1601,8 @@ pub async fn list_unused_invite_codes(
 
 pub async fn pending_commission_cents(pool: &PgPool, user_id: i64) -> AppResult<i64> {
     let n: Option<i64> = sqlx::query_scalar(
-        "SELECT SUM(commission_balance)::bigint FROM v2_order
-         WHERE status = 3 AND commission_status = 0 AND invite_user_id = $1",
+        "SELECT LEAST(GREATEST(COALESCE(SUM(commission_balance::numeric),0),-9223372036854775808),9223372036854775807)::bigint FROM v2_order
+         WHERE status IN (3, 4) AND commission_status = 0 AND invite_user_id = $1",
     )
     .bind(user_id)
     .fetch_one(pool)
@@ -1414,7 +1612,7 @@ pub async fn pending_commission_cents(pool: &PgPool, user_id: i64) -> AppResult<
 
 pub async fn user_stat_sum(pool: &PgPool, user_id: i64, since_unix: i64) -> AppResult<i64> {
     let n: Option<i64> = sqlx::query_scalar(
-        "SELECT SUM(u + d)::bigint FROM v2_stat_user
+        "SELECT LEAST(GREATEST(COALESCE(SUM(u::numeric + d::numeric),0),-9223372036854775808),9223372036854775807)::bigint FROM v2_stat_user
          WHERE user_id = $1 AND record_type = 'd' AND record_at >= to_timestamp($2)",
     )
     .bind(user_id)
@@ -1432,7 +1630,7 @@ pub async fn traffic_top(
     end_unix: i64,
 ) -> AppResult<Vec<(i64, i64)>> {
     let rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT user_id, SUM(u + d)::bigint AS total FROM v2_stat_user
+        "SELECT user_id, LEAST(GREATEST(COALESCE(SUM(u::numeric + d::numeric),0),-9223372036854775808),9223372036854775807)::bigint AS total FROM v2_stat_user
          WHERE record_type = 'd' AND record_at >= to_timestamp($1) AND record_at < to_timestamp($2)
          GROUP BY user_id ORDER BY total DESC, user_id ASC LIMIT 5",
     )
@@ -1483,8 +1681,8 @@ pub async fn range_summary(
     .fetch_one(pool)
     .await?;
     let (paid, revenue): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*)::bigint, COALESCE(SUM(total_amount), 0)::bigint FROM v2_order
-         WHERE paid_at >= to_timestamp($1) AND paid_at < to_timestamp($2) AND status NOT IN (0, 2)",
+        "SELECT COUNT(*)::bigint, LEAST(GREATEST(COALESCE(SUM(total_amount::numeric),0),-9223372036854775808),9223372036854775807)::bigint FROM v2_order
+         WHERE paid_at >= to_timestamp($1) AND paid_at < to_timestamp($2) AND status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = v2_order.id)",
     )
     .bind(start_unix)
     .bind(end_unix)
@@ -1492,7 +1690,7 @@ pub async fn range_summary(
     .await?;
     let types: Vec<(i16, i64)> = sqlx::query_as(
         "SELECT type, COUNT(*)::bigint FROM v2_order
-         WHERE paid_at >= to_timestamp($1) AND paid_at < to_timestamp($2) AND status NOT IN (0, 2)
+         WHERE paid_at >= to_timestamp($1) AND paid_at < to_timestamp($2) AND status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = v2_order.id)
          GROUP BY type",
     )
     .bind(start_unix)
@@ -1690,9 +1888,9 @@ pub async fn traffic_spike_users(
     threshold_bytes: i64,
 ) -> AppResult<Vec<(i64, i64)>> {
     let rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT user_id, SUM(u + d)::bigint AS total FROM v2_stat_user
+        "SELECT user_id, LEAST(GREATEST(COALESCE(SUM(u::numeric + d::numeric),0),-9223372036854775808),9223372036854775807)::bigint AS total FROM v2_stat_user
          WHERE record_type = 'd' AND record_at >= to_timestamp($1) AND record_at < to_timestamp($2)
-         GROUP BY user_id HAVING SUM(u + d) >= $3 ORDER BY total DESC LIMIT 10",
+         GROUP BY user_id HAVING SUM(u::numeric + d::numeric) >= $3 ORDER BY total DESC LIMIT 10",
     )
     .bind(start_unix)
     .bind(end_unix)
@@ -1720,7 +1918,8 @@ pub async fn failed_jobs_recent(pool: &PgPool, since_unix: i64) -> AppResult<i64
     }
     let n: AppResult<i64> = async {
         let n: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::bigint FROM v2_job_run_log WHERE status = 'failed' AND started_at >= to_timestamp($1)",
+            // Staging F3: real column is success BOOLEAN.
+            "SELECT COUNT(*)::bigint FROM v2_job_run_log WHERE success = FALSE AND started_at >= to_timestamp($1)",
         )
         .bind(since_unix)
         .fetch_one(pool)
@@ -1783,35 +1982,82 @@ pub async fn delivery_failed_total(pool: &PgPool) -> AppResult<i64> {
     Ok(n)
 }
 
-/// Bound, non-banned users whose subscription expires in the window.
+/// Non-banned users whose subscription expires in the window.
+/// Round-7 E7-P1-1 / staging F8: no telegram filter -- email
+/// reminders must reach unbound users (TG send is gated per-user
+/// in the runner).
 pub async fn users_expiring_between(
     pool: &PgPool,
     from_unix: i64,
     to_unix: i64,
 ) -> AppResult<Vec<User>> {
+    users_expiring_between_page(pool, from_unix, to_unix, 0, i64::MAX).await
+}
+
+/// Round-8 E8-P2-2: keyset page (id > after_id) so the reminder
+/// runner never loads the whole table at once.
+pub async fn users_expiring_between_page(
+    pool: &PgPool,
+    from_unix: i64,
+    to_unix: i64,
+    after_id: i64,
+    limit: i64,
+) -> AppResult<Vec<User>> {
     let rows: Vec<User> = sqlx::query_as(
-        "SELECT * FROM v2_user WHERE telegram_id IS NOT NULL AND banned = FALSE
+        "SELECT * FROM v2_user WHERE banned = FALSE
          AND expired_at > to_timestamp($1) AND expired_at <= to_timestamp($2)
-         ORDER BY expired_at ASC",
+         AND id > $3 ORDER BY id ASC LIMIT $4",
     )
     .bind(from_unix)
     .bind(to_unix)
+    .bind(after_id)
+    .bind(limit)
     .fetch_all(pool)
     .await?;
     Ok(rows)
 }
 
-/// Bound, non-banned users whose cycle usage is at/above `pct` percent.
+/// Non-banned users whose cycle usage is at/above `pct` percent
+/// (E7-P1-1: unbound included for email).
 pub async fn users_over_traffic_threshold(pool: &PgPool, pct: f64) -> AppResult<Vec<User>> {
+    users_over_traffic_threshold_page(pool, pct, 0, i64::MAX).await
+}
+
+pub async fn users_over_traffic_threshold_page(
+    pool: &PgPool,
+    pct: f64,
+    after_id: i64,
+    limit: i64,
+) -> AppResult<Vec<User>> {
     let rows: Vec<User> = sqlx::query_as(
-        "SELECT * FROM v2_user WHERE telegram_id IS NOT NULL AND banned = FALSE
-         AND transfer_enable > 0 AND (u + d) * 100.0 / transfer_enable >= $1
-         ORDER BY (u + d) DESC",
+        "SELECT * FROM v2_user WHERE banned = FALSE
+         AND transfer_enable > 0 AND (u::float8 + d::float8) * 100.0 / transfer_enable::float8 >= $1
+         AND id > $2 ORDER BY id ASC LIMIT $3",
     )
     .bind(pct)
+    .bind(after_id)
+    .bind(limit)
     .fetch_all(pool)
     .await?;
     Ok(rows)
+}
+
+/// Batch prefs for a page of users (missing row = defaults on).
+pub async fn prefs_get_many(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> AppResult<std::collections::HashMap<i64, PrefsRow>> {
+    if user_ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let rows: Vec<PrefsRow> = sqlx::query_as(
+        "SELECT user_id, expire_enabled, traffic_enabled, digest_mode, updated_at
+         FROM v2_plugin_telegram_suite_prefs WHERE user_id = ANY($1)",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.user_id, r)).collect())
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -1830,7 +2076,27 @@ pub fn short_error(err: &AppError) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback_host;
+    use super::{is_loopback_host, password_claim_allowed, sanitize_attempt_window};
+
+    #[test]
+    fn password_claim_budgets_are_separate() {
+        // per=5 locks the person, global=10 locks everyone; the
+        // 4th/5th correct attempt still passes the claim gate.
+        assert!(password_claim_allowed(3, 3, 5, 10));
+        assert!(password_claim_allowed(4, 9, 5, 10));
+        assert!(!password_claim_allowed(5, 5, 5, 10));
+        assert!(!password_claim_allowed(0, 10, 5, 10));
+        assert!(password_claim_allowed(-3, -1, 5, 10));
+    }
+
+    #[test]
+    fn attempt_window_sanitizes_dirty_values() {
+        assert_eq!(sanitize_attempt_window(-2, 100, 200, 900), (0, 100));
+        assert_eq!(sanitize_attempt_window(3, 9999, 200, 900), (0, 200));
+        assert_eq!(sanitize_attempt_window(3, 0, 200, 900), (0, 200));
+        assert_eq!(sanitize_attempt_window(3, 100, 2000, 900), (0, 2000));
+        assert_eq!(sanitize_attempt_window(3, 100, 200, 900), (3, 100));
+    }
 
     #[test]
     fn loopback_host_detection() {

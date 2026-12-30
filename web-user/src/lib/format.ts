@@ -28,6 +28,7 @@ export function parseYuanToCents(raw: string): number | null {
     return null;
   }
   const total = whole * 100 + frac;
+  if (!Number.isSafeInteger(total)) return null;
   return total > 0 ? total : null;
 }
 
@@ -35,7 +36,7 @@ export function parseYuanToCents(raw: string): number | null {
  * Formats integer byte counters (`i64` Bytes) into human-readable B / KB / MB / GB / TB.
  */
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || bytes <= 0) {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) {
     return '0 B';
   }
   const units = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
@@ -53,10 +54,11 @@ export function formatBytes(bytes: number | null | undefined): string {
  * Formats a Unix second timestamp (`i64`) into `YYYY-MM-DD`.
  */
 export function formatDate(unixSeconds: number | null | undefined): string {
-  if (!unixSeconds || unixSeconds <= 0) {
+  if (!unixSeconds || !Number.isFinite(unixSeconds) || unixSeconds <= 0) {
     return '—';
   }
   const d = new Date(unixSeconds * 1000);
+  if (Number.isNaN(d.getTime())) return '—';
   const yyyy = d.getFullYear();
   const mm = String(d.getMonth() + 1).padStart(2, '0');
   const dd = String(d.getDate()).padStart(2, '0');
@@ -67,10 +69,11 @@ export function formatDate(unixSeconds: number | null | undefined): string {
  * Formats a Unix second timestamp (`i64`) into `YYYY-MM-DD HH:mm`.
  */
 export function formatDateTime(unixSeconds: number | null | undefined): string {
-  if (!unixSeconds || unixSeconds <= 0) {
+  if (!unixSeconds || !Number.isFinite(unixSeconds) || unixSeconds <= 0) {
     return '—';
   }
   const d = new Date(unixSeconds * 1000);
+  if (Number.isNaN(d.getTime())) return '—';
   const yyyy = d.getFullYear();
   const mm = String(d.getMonth() + 1).padStart(2, '0');
   const dd = String(d.getDate()).padStart(2, '0');
@@ -118,8 +121,11 @@ function encodeBase64UrlSafe(input: string): string {
 }
 
 function withFlagParam(subUrl: string, flag: string): string {
-  const sep = subUrl.includes('?') ? '&' : '?';
-  return `${subUrl}${sep}flag=${encodeURIComponent(flag)}`;
+  const hashIdx = subUrl.indexOf('#');
+  const base = hashIdx >= 0 ? subUrl.slice(0, hashIdx) : subUrl;
+  const fragment = hashIdx >= 0 ? subUrl.slice(hashIdx) : '';
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}flag=${encodeURIComponent(flag)}${fragment}`;
 }
 
 /**
@@ -154,7 +160,7 @@ export function buildClientSchemeUrl(
     }
     case 'quantumultx': {
       const remotePayload = JSON.stringify({
-        server_remote: [`${withFlagParam(subscribeUrl, 'quantumult-x')}, tag=${appName}`],
+        server_remote: [`${withFlagParam(subscribeUrl, 'quantumult-x')}, tag=${appName.replace(/[,\r\n]/g, ' ')}`],
       });
       return `quantumult-x:///update-configuration?remote-resource=${encodeURIComponent(remotePayload)}`;
     }

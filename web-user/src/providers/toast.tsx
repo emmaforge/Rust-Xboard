@@ -7,6 +7,7 @@ import {
   useMemo,
   useState,
 } from 'react';
+import { useI18n } from '@/providers/i18n';
 
 export type ToastVariant = 'success' | 'error' | 'info';
 
@@ -27,6 +28,7 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 let nextToastId = 1;
 
 export function ToastProvider({ children }: { children: ReactNode }) {
+  const { t } = useI18n();
   const [items, setItems] = useState<ToastItem[]>([]);
 
   const dismiss = useCallback((id: number) => {
@@ -36,10 +38,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const toast = useCallback(
     (message: string, variant: ToastVariant = 'info') => {
       const id = nextToastId++;
-      setItems((prev) => [...prev, { id, message, variant }]);
-      window.setTimeout(() => {
-        dismiss(id);
-      }, 3800);
+      setItems((prev) => [...prev.slice(-4), { id, message, variant }]);
+      window.setTimeout(
+        () => dismiss(id),
+        Math.min(9000, Math.max(3800, message.length * 90)),
+      );
     },
     [dismiss],
   );
@@ -62,6 +65,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         {items.map((item) => (
           <div
             key={item.id}
+            role={item.variant === 'error' ? 'alert' : 'status'}
             className="pointer-events-auto flex items-start gap-3 rounded-xl border border-border bg-surface/95 backdrop-blur-md px-4 py-3 text-sm text-foreground shadow-[var(--shadow-elevated)] transition-opacity duration-180"
           >
             {item.variant === 'success' && (
@@ -78,7 +82,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               type="button"
               onClick={() => dismiss(item.id)}
               className="rounded-md p-0.5 text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
-              aria-label="Close notification"
+              aria-label={t('common.close')}
             >
               <X className="h-4 w-4" />
             </button>

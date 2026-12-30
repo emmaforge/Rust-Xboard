@@ -7,17 +7,19 @@ import { SegmentedControl } from '@/components/ui/controls';
 import { Input } from '@/components/ui/input';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
+import { pollingInterval } from '@/lib/polling';
 import { useI18n } from '@/providers/i18n';
+import { QueryError } from '@/components/ui/query-state';
 
 export function NodesPage() {
   const { t } = useI18n();
-  const [protocolFilter, setProtocolFilter] = useState<string>('ALL');
+  const [protocolFilter, setProtocolFilter] = useState<string>('__ALL__');
   const [keyword, setKeyword] = useState('');
 
   const nodesQuery = useQuery({
     queryKey: ['user', 'nodes'],
     queryFn: async () => unwrapRaw(await apiClient.GET('/api/v1/user/server/fetch')),
-    refetchInterval: 30_000,
+    refetchInterval: pollingInterval(30_000),
   });
 
   const nodes = nodesQuery.data?.data ?? [];
@@ -30,7 +32,7 @@ export function NodesPage() {
     const sorted = Array.from(set).sort();
     if (sorted.length === 0) return [];
     return [
-      { value: 'ALL', label: t('common.all') },
+      { value: '__ALL__', label: t('common.all') },
       ...sorted.map((proto) => ({ value: proto, label: proto })),
     ];
   }, [nodes, t]);
@@ -38,16 +40,20 @@ export function NodesPage() {
   const filteredNodes = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
     return nodes.filter((node) => {
-      if (protocolFilter !== 'ALL' && node.type.toUpperCase() !== protocolFilter) {
+      if (
+        protocolFilter !== '__ALL__' &&
+        protocolOptions.some((o) => o.value === protocolFilter) &&
+        (node.type ?? '').toUpperCase() !== protocolFilter
+      ) {
         return false;
       }
       if (!kw) return true;
       return (
-        node.name.toLowerCase().includes(kw) ||
-        node.tags.some((tag) => tag.toLowerCase().includes(kw))
+        (node.name ?? '').toLowerCase().includes(kw) ||
+        (node.tags ?? []).some((tag) => (tag ?? '').toLowerCase().includes(kw))
       );
     });
-  }, [keyword, nodes, protocolFilter]);
+  }, [keyword, nodes, protocolFilter, protocolOptions]);
 
   const onlineCount = useMemo(
     () => nodes.filter((n) => n.is_online === 1).length,
@@ -97,12 +103,15 @@ export function NodesPage() {
             value={keyword}
             onChange={(e) => setKeyword(e.target.value)}
             placeholder={t('common.search')}
+            aria-label={t('common.search')}
             className="ps-9.5"
           />
         </div>
       </div>
 
-      {nodesQuery.isLoading ? (
+      {nodesQuery.isError && !nodesQuery.data ? (
+        <QueryError onRetry={() => void nodesQuery.refetch()} />
+      ) : nodesQuery.isLoading ? (
         <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
         </div>
@@ -129,7 +138,7 @@ export function NodesPage() {
                   const online = node.is_online === 1;
                   return (
                     <tr
-                      key={`${node.type}-${node.id}`}
+                      key={`${node.type ?? 'node'}-${node.id}`}
                       className="hover:bg-subtle/35 transition-colors duration-150"
                     >
                       <td className="px-5 py-3.5 whitespace-nowrap">
@@ -148,14 +157,14 @@ export function NodesPage() {
                       <td className="px-5 py-3.5 font-semibold text-foreground">{node.name}</td>
                       <td className="px-5 py-3.5">
                         <span className="inline-flex rounded-lg bg-brand-soft px-2.5 py-0.5 text-xs font-semibold text-brand">
-                          {node.type.toUpperCase()}
+                          {(node.type ?? '—').toUpperCase()}
                         </span>
                       </td>
                       <td className="px-5 py-3.5 font-medium text-foreground">
                         {String(node.rate)}x
                       </td>
                       <td className="px-5 py-3.5 text-xs text-secondary">
-                        {node.tags.length > 0 ? node.tags.join(' · ') : '—'}
+                        {(node.tags ?? []).length > 0 ? (node.tags ?? []).join(' · ') : '—'}
                       </td>
                       <td className="px-5 py-3.5 text-end text-xs text-secondary whitespace-nowrap">
                         {formatDateTime(node.last_check_at)}

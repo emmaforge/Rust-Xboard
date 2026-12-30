@@ -436,7 +436,7 @@ impl TrafficResetService {
         &self,
         filter: &TrafficResetLogFilter,
     ) -> AppResult<TrafficResetLogsResponse> {
-        let page = filter.page.unwrap_or(1).max(1);
+        let page = filter.page.unwrap_or(1).clamp(1, 100_000);
         let per_page = filter.per_page.unwrap_or(20).clamp(1, 200);
         let offset = page.saturating_sub(1).saturating_mul(per_page);
 

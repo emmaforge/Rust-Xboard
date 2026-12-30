@@ -1,8 +1,9 @@
 {
   "name": "xboard-web-admin",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.3.10",
   "type": "module",
+  "packageManager": "pnpm@12.10.0",
   "scripts": {
     "dev": "vite",
     "gen:api": "node scripts/gen-api.mjs",
@@ -48,5 +49,9 @@
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.4.0"
+  },
+  "engines": {
+    "node": ">=20",
+    "pnpm": ">=12"
   }
 }

@@ -56,7 +56,7 @@ export function DialogContent({
       >
         {children}
         <DialogPrimitive.Close
-          className="absolute top-4 right-4 rounded-lg p-1.5 text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
+          className="absolute top-3 right-3 flex h-11 w-11 items-center justify-center rounded-full text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
           aria-label={t('common.close')}
         >
           <X className="h-4 w-4" />
@@ -95,7 +95,7 @@ export function DrawerContent({
       >
         {children}
         <DialogPrimitive.Close
-          className="absolute top-4 right-4 rounded-lg p-1.5 text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
+          className="absolute top-3 right-3 flex h-11 w-11 items-center justify-center rounded-full text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
           aria-label={t('dialog.k001')}
         >
           <X className="h-4 w-4" />
@@ -130,7 +130,7 @@ export function DialogDescription({
 }: ComponentPropsWithoutRef<typeof DialogPrimitive.Description>) {
   return (
     <DialogPrimitive.Description
-      className={cn('text-xs text-secondary', className)}
+      className={cn('text-sm text-secondary', className)}
       {...props}
     />
   );

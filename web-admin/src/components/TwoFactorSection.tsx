@@ -26,6 +26,7 @@ export function TwoFactorSection() {
     secret: string;
   } | null>(null);
   const [confirmCode, setConfirmCode] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [copied, setCopied] = useState(false);
   const [disablePassword, setDisablePassword] = useState('');
@@ -99,11 +100,11 @@ export function TwoFactorSection() {
   });
 
   const confirmMutation = useMutation({
-    mutationFn: async (code: string) =>
+    mutationFn: async (input: { code: string; password: string }) =>
       unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/twoFactor/confirm', {
           params: { path: adminPathParams() },
-          body: { verification_token: code },
+          body: { verification_token: input.code, password: input.password },
         }),
       ),
     onSuccess: (data) => {
@@ -117,6 +118,7 @@ export function TwoFactorSection() {
         toast.success(t('settings.k130'));
       }
       setSetupData(null);
+      setConfirmPassword('');
       void queryClient.invalidateQueries({ queryKey: ['admin', 'twoFactor', 'status'] });
     },
     onError: (err) => toast.error(errorMessage(err)),
@@ -230,7 +232,7 @@ export function TwoFactorSection() {
     <div className="space-y-4 border-t border-border pt-4">
       <div className="flex items-center gap-2">
         {enabled ? (
-          <ShieldCheck className="h-4 w-4 text-emerald-500" />
+          <ShieldCheck className="h-4 w-4 text-success" />
         ) : (
           <ShieldOff className="h-4 w-4 text-muted" />
         )}
@@ -246,7 +248,15 @@ export function TwoFactorSection() {
         </span>
       </div>
 
-      {!globallyEnabled && !statusQuery.isLoading && (
+      {statusQuery.isError && !status ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-subtle p-4">
+          <p className="text-xs text-danger">{t('common.loadFailed')}</p>
+          <Button type="button" variant="outline" onClick={() => void statusQuery.refetch()}>
+            {t('common.refresh')}
+          </Button>
+        </div>
+      ) : null}
+      {!globallyEnabled && !statusQuery.isLoading && !statusQuery.isError && (
         <p className="text-xs text-muted">{t('settings.k113')}</p>
       )}
 
@@ -254,7 +264,7 @@ export function TwoFactorSection() {
         <div className="flex flex-wrap items-center gap-2">
           <Switch
             checked={globallyEnabled}
-            disabled={statusQuery.isLoading}
+            disabled={!statusQuery.isSuccess}
             onCheckedChange={(v) =>
               setGlobalSwitchTarget(v === globallyEnabled ? null : v)
             }
@@ -435,10 +445,23 @@ export function TwoFactorSection() {
                 onChange={(e) => setConfirmCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
               />
             </div>
+            <div className="space-y-1.5">
+              <Label>{t('settings.k128')}</Label>
+              <Input
+                type="password"
+                autoComplete="current-password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+              />
+            </div>
             <Button
               type="button"
-              disabled={confirmCode.length !== 6 || confirmMutation.isPending}
-              onClick={() => confirmMutation.mutate(confirmCode)}
+              disabled={
+                confirmCode.length !== 6 || !confirmPassword || confirmMutation.isPending
+              }
+              onClick={() =>
+                confirmMutation.mutate({ code: confirmCode, password: confirmPassword })
+              }
             >
               {t('settings.k121')}
             </Button>
@@ -447,8 +470,8 @@ export function TwoFactorSection() {
       )}
 
       {recoveryCodes && (
-        <div className="space-y-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4">
-          <p className="text-xs font-medium text-amber-700 dark:text-amber-300">
+        <div className="space-y-3 rounded-lg border border-warning/40 bg-warning/10 p-4">
+          <p className="text-xs font-medium text-warning dark:text-warning-bright">
             {t('settings.k122')}
           </p>
           <div className="grid grid-cols-2 gap-2 font-mono text-sm sm:grid-cols-5">
@@ -584,7 +607,7 @@ export function TwoFactorSection() {
           )}
           {showRebind && (
             <div className="space-y-3 rounded-lg border border-border p-4">
-              <p className="text-xs font-medium text-amber-700 dark:text-amber-300">
+              <p className="text-xs font-medium text-warning dark:text-warning-bright">
                 {t('settings.k140')}
               </p>
               <div className="space-y-1.5">
@@ -631,8 +654,8 @@ export function TwoFactorSection() {
       )}
 
       {showUnbind && hasBinding && !setupData && !recoveryCodes && (
-        <div className="space-y-3 rounded-lg border border-red-500/40 bg-red-500/10 p-4">
-          <p className="text-xs font-medium text-red-700 dark:text-red-300">
+        <div className="space-y-3 rounded-lg border border-danger/40 bg-danger/10 p-4">
+          <p className="text-xs font-medium text-danger dark:text-danger-bright">
             {t('settings.k172')}
           </p>
           <div className="flex flex-wrap items-end gap-2">

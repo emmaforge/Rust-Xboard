@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { SegmentedControl } from '@/components/ui/controls';
 import { formatCents, formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
+import { QueryError } from '@/components/ui/query-state';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
 
@@ -38,6 +39,8 @@ export function OrdersPage() {
       { value: '1', label: t('order.status.1') },
       { value: '3', label: t('order.status.3') },
       { value: '2', label: t('order.status.2') },
+      { value: '4', label: t('order.status.4') },
+      { value: '5', label: t('order.status.5') },
     ],
     [t],
   );
@@ -101,7 +104,9 @@ export function OrdersPage() {
         </div>
       </div>
 
-      {ordersQuery.isLoading ? (
+      {ordersQuery.isError && !ordersQuery.data ? (
+        <QueryError onRetry={() => void ordersQuery.refetch()} />
+      ) : ordersQuery.isLoading ? (
         <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
         </div>
@@ -139,9 +144,11 @@ export function OrdersPage() {
                           ? t('order.type.5')
                           : (order.plan?.name ?? `#${order.plan_id}`)}
                       </span>
-                      <span className="ms-2 text-xs text-secondary">
-                        · {t(`order.type.${order.type}`)}
-                      </span>
+                      {order.type !== 5 && (
+                        <span className="ms-2 text-xs text-secondary">
+                          · {t(`order.type.${order.type}`)}
+                        </span>
+                      )}
                     </td>
                     <td className="px-5 py-3.5 text-secondary">
                       {order.type === 5 ? '—' : t(`plan.period.${order.period}`)}
@@ -179,7 +186,11 @@ export function OrdersPage() {
                             variant="ghost"
                             size="sm"
                             disabled={cancelMutation.isPending}
-                            onClick={() => cancelMutation.mutate(order.trade_no)}
+                            onClick={() => {
+                              if (window.confirm(t('order.cancelOrder'))) {
+                                cancelMutation.mutate(order.trade_no);
+                              }
+                            }}
                           >
                             <XCircle className="h-3.5 w-3.5" />
                             <span>{t('order.cancelOrder')}</span>

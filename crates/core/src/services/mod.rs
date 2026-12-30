@@ -31,6 +31,60 @@ use rand::RngExt;
 
 use crate::models::normalize_email;
 
+/// Round-22 A22-P2-1 (`round22_money_graph_lock`): global
+/// lock-order scheme for the money graph. The declared row
+/// order is coupon -> plan -> group -> order rows (id order)
+/// -> recon/attempt -> user rows (id order), and the named
+/// paths pre-lock in that order where they can (create:
+/// coupon->plan->user; open: coupon->plan->group->orders->
+/// user; assign/update_user: plan->group->users). But
+/// order-first paths (clawback / cancel / checkout /
+/// callback / settle / manual recon) learn their coupon /
+/// snapshot-plan / user set only from the order row itself,
+/// so no per-path pre-lock ordering can make every edge
+/// acyclic -- rounds 19-21 proved that by regenerating a
+/// ring one edge over each time. The closing mechanism is
+/// therefore serialization: every transaction that locks
+/// rows from two or more of {coupon, plan, order, user,
+/// ticket} takes this ONE transaction advisory lock first, before
+/// any row lock. Participants then cannot deadlock with
+/// each other at all (single lock, taken first, released
+/// at commit/rollback); row locks inside still provide
+/// the correctness/isolation semantics. Money transactions
+/// are short and panel-scale, so serializing them is the
+/// accepted cost. Paths that lock only one class (traffic
+/// commit, check-in credit, device count sync) do not take
+/// it and cannot form a ring with a participant: they never
+/// wait on a second class while holding the first.
+/// Round-23 A23-P2-1 (`round23_money_graph_all_write_paths`):
+/// single-statement cascade writes count as multi-class --
+/// drop_coupon (RI SET NULL locks referencing orders),
+/// drop_plan, drop_server_group, drop_payment, sort_plans
+/// (input-order plan locks), passport registration (invite
+/// lock + FK key-share on inviter/group/plan), and ticket
+/// replies (ticket lock + message FK on user) all take the
+/// lock first too. Full write-path rescan in fix-round23.
+/// Round-25 A25-P2-1 (`round25_ticket_create_advisory`):
+/// ticket create / withdraw-ticket create (user FOR UPDATE,
+/// then existing-ticket FOR UPDATE) are the same two-class
+/// shape in the opposite order and take the lock first too
+/// (participants 39/40 of 75 production tx entries; the
+/// remaining non-participants were re-classified entry by
+/// entry in round25-auditorA.md -- single-class or
+/// user-first aligned).
+/// Nested-call rule: a participant must not start another
+/// participant transaction before committing/rolling back
+/// (open-after-callback and top-up dispatch already run
+/// after commit/rollback).
+pub(crate) async fn money_graph_lock_round22(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('xboard-money-graph-round22'))")
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 /// Default email whitelist suffixes (`App\Utils\Dict::EMAIL_WHITELIST_SUFFIX_DEFAULT`).
 pub const DEFAULT_EMAIL_WHITELIST_SUFFIXES: &[&str] = &[
     "gmail.com",
@@ -55,7 +109,33 @@ pub mod cache_keys {
     }
 
     pub fn temp_token(token: &str) -> String {
-        format!("TEMP_TOKEN_{token}")
+        // Round-14 E14-P2-3: one-time tokens are stored under
+        // their SHA-256, never plaintext (same口径 as sessions).
+        // Tokens issued before this change (TTL <= 300s) are
+        // explicitly invalidated and must be re-requested.
+        format!("TEMP_TOKEN_{}", crate::crypto::sha256_hex(token))
+    }
+
+    /// H01/L04: purpose-bound one-time login token (`magic` | `quick`).
+    /// A magic link and a quick-login token live in different
+    /// namespaces, so disabling magic-link login can void magic tokens
+    /// without touching quick-login (and vice versa).
+    pub fn temp_token_purpose(purpose: &str, token: &str) -> String {
+        format!("TEMP_TOKEN_{purpose}_{}", crate::crypto::sha256_hex(token))
+    }
+
+    /// L04: purpose-bound email verification code (`register` |
+    /// `reset` | `general` for legacy senders that name no purpose).
+    pub fn email_verify_code_purpose(purpose: &str, email: &str) -> String {
+        format!("EMAIL_VERIFY_CODE_{purpose}_{email}")
+    }
+
+    pub fn email_verify_attempts_purpose(purpose: &str, email: &str) -> String {
+        format!("EMAIL_VERIFY_ATTEMPTS_{purpose}_{email}")
+    }
+
+    pub fn last_send_email_verify_purpose(purpose: &str, email: &str) -> String {
+        format!("LAST_SEND_EMAIL_VERIFY_TIMESTAMP_{purpose}_{email}")
     }
 
     pub fn register_ip_rate_limit(ip: &str) -> String {
@@ -96,12 +176,20 @@ pub mod cache_keys {
 
     /// Pending 2FA challenge issued after password login (`user_id` value).
     pub fn two_factor_challenge(token: &str) -> String {
-        format!("TWO_FACTOR_CHALLENGE_{token}")
+        format!("TWO_FACTOR_CHALLENGE_{}", crate::crypto::sha256_hex(token))
     }
 
     /// Guess counter for one 2FA challenge (same TTL as the challenge).
     pub fn two_factor_challenge_attempts(token: &str) -> String {
-        format!("TWO_FACTOR_CHALLENGE_ATTEMPTS_{token}")
+        format!(
+            "TWO_FACTOR_CHALLENGE_ATTEMPTS_{}",
+            crate::crypto::sha256_hex(token)
+        )
+    }
+
+    /// Per-user 2FA guess budget across parallel challenges.
+    pub fn two_factor_user_attempts(user_id: i64) -> String {
+        format!("TWO_FACTOR_USER_ATTEMPTS_{user_id}")
     }
 
     pub fn schedule_last_check_at() -> &'static str {
@@ -272,3 +360,34 @@ pub fn parse_decimal_str_scaled(raw: &str, scale: u32) -> Option<i64> {
 
 /// Default withdraw methods (`App\Utils\Dict::WITHDRAW_METHOD_WHITELIST_DEFAULT`).
 pub const DEFAULT_WITHDRAW_METHODS: &[&str] = &["支付宝", "USDT", "Paypal"];
+
+#[cfg(test)]
+mod cache_key_tests_round14 {
+    use super::cache_keys;
+
+    #[test]
+    fn hashed_token_keys_round14() {
+        // E14-P2-3: no plaintext token in any KV key; distinct
+        // purposes stay distinct; attempts key differs from the
+        // challenge key for the same token.
+        let token = "0123456789abcdef0123456789abcdef";
+        for key in [
+            cache_keys::temp_token(token),
+            cache_keys::temp_token_purpose("magic", token),
+            cache_keys::temp_token_purpose("quick", token),
+            cache_keys::two_factor_challenge(token),
+            cache_keys::two_factor_challenge_attempts(token),
+        ] {
+            assert!(!key.contains(token), "{key}");
+            assert!(key.contains(&crate::crypto::sha256_hex(token)), "{key}");
+        }
+        assert_ne!(
+            cache_keys::temp_token_purpose("magic", token),
+            cache_keys::temp_token_purpose("quick", token)
+        );
+        assert_ne!(
+            cache_keys::two_factor_challenge(token),
+            cache_keys::two_factor_challenge_attempts(token)
+        );
+    }
+}

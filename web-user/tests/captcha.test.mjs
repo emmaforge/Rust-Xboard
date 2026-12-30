@@ -89,3 +89,18 @@ test('missing token or type maps to no fields (caller must block the request)', 
   assert.deepEqual(captchaRequestFields('turnstile', '   '), {});
   assert.deepEqual(captchaRequestFields(null, 'tok'), {});
 });
+
+test('admin audience uses is_admin_captcha, user audience is_captcha', () => {
+  const cfg = {
+    is_captcha: 0,
+    is_admin_captcha: 1,
+    captcha_type: 'turnstile',
+    turnstile_site_key: 'k',
+  };
+  assert.equal(resolveCaptchaConfig(cfg).enabled, false);
+  assert.deepEqual(resolveCaptchaConfig(cfg, 'admin'), {
+    enabled: true,
+    type: 'turnstile',
+    siteKey: 'k',
+  });
+});

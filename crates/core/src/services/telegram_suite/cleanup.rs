@@ -242,7 +242,14 @@ pub async fn run_cleanup_with(
 /// 0; otherwise one [`run_cleanup_with`] pass over the suite pool/bot.
 pub async fn run_chat_cleanup(svc: &TelegramSuiteService) -> AppResult<ChatCleanupSummary> {
     if svc.config().await.chat_cleanup_delay().is_none() {
-        return Ok(ChatCleanupSummary::default());
+        // R7/E-M28: switch off must not let rows accumulate forever
+        // and then batch-delete on re-enable. Prune rows already past
+        // the 48h window (no message deletion while off).
+        let pruned = store::cleanup_clear_all(&svc.pool).await.unwrap_or(0);
+        return Ok(ChatCleanupSummary {
+            dropped_stale: i64::try_from(pruned).unwrap_or(i64::MAX),
+            ..Default::default()
+        });
     }
     let summary = run_cleanup_with(&svc.pool, &*svc.bot, store::now_unix()).await?;
     if summary.deleted > 0 || summary.failed > 0 || summary.dropped_stale > 0 {

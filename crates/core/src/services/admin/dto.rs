@@ -23,6 +23,27 @@ pub struct IdsRequest {
     pub ids: Vec<i64>,
 }
 
+/// M22: destroying a user is irreversible (no soft delete, by
+/// decision) and now also refuses users with balances/financial
+/// history. The request must carry an explicit second confirmation
+/// (`confirm_destroy: true`, set by the admin UI's confirm dialog)
+/// so a stray/scripted POST cannot delete an account; the POST is
+/// recorded in `v2_admin_audit_log` by the audit middleware.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct DestroyUserRequest {
+    pub id: i64,
+    #[serde(default)]
+    pub confirm_destroy: bool,
+}
+
+/// Batch form of [`DestroyUserRequest`] (same confirmation bar).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct BatchDestroyUsersRequest {
+    pub ids: Vec<i64>,
+    #[serde(default)]
+    pub confirm_destroy: bool,
+}
+
 /// Request body for batch ban / unban by explicit id list.
 /// `banned = true` bans, `banned = false` unbans. `banned` is intentionally
 /// required (no serde default) so a missing flag can never silently flip
@@ -57,6 +78,28 @@ pub struct SortItem {
     pub order: i32,
 }
 
+/// T8: cap filter/sort arrays (PG param limit / CPU).
+pub fn capped_filter<'de, D>(d: D) -> Result<Vec<FilterItem>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = Vec::<FilterItem>::deserialize(d)?;
+    if v.len() > 50 {
+        return Err(serde::de::Error::custom("filter too many items (max 50)"));
+    }
+    Ok(v)
+}
+pub fn capped_sort<'de, D>(d: D) -> Result<Vec<SortClause>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let v = Vec::<SortClause>::deserialize(d)?;
+    if v.len() > 20 {
+        return Err(serde::de::Error::custom("sort too many items (max 20)"));
+    }
+    Ok(v)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
 pub struct FilterItem {
     pub id: String,
@@ -82,6 +125,7 @@ pub struct PaginatedData<T: Serialize> {
 }
 
 impl<T: Serialize> PaginatedData<T> {
+    // T8: total/current_page sanitised in `new` below.
     /// F-22: `per_page` is clamped to 1..=200 (all admin list call sites already
     /// clamp to 200; this is the defensive backstop for any caller that does not)
     /// and the `last_page` computation uses saturating arithmetic so a huge
@@ -95,7 +139,7 @@ impl<T: Serialize> PaginatedData<T> {
             .unwrap_or(1)
             .max(1);
         Self {
-            total,
+            total: total.max(0),
             current_page: current_page.max(1),
             per_page: safe_pp,
             last_page,
@@ -120,9 +164,25 @@ pub struct ConfigFetchQuery {
     pub key: Option<String>,
 }
 
+/// Step-up re-authentication fields for sensitive admin actions
+/// (R3 P1-19): password always, plus TOTP/recovery code when the
+/// admin has 2FA enabled. Verified by `TwoFactorService::verify_step_up`
+/// in the route layer, bound to the session admin.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct StepUpRequest {
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 pub struct SetTelegramWebhookRequest {
     pub telegram_bot_token: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -183,6 +243,10 @@ pub struct SystemStatusDto {
 pub struct NodeAuthRequireMachineTokenRequest {
     pub enabled: bool,
     pub password: String,
+    /// TOTP/recovery code when 2FA is enabled (R3 P1-19: this
+    /// endpoint previously checked the password only).
+    #[serde(default)]
+    pub code: Option<String>,
 }
 
 /// Request payload for `POST /api/v2/{secure_path}/system/redisCache`.
@@ -1022,6 +1086,17 @@ pub struct NormalizedServerSave {
     pub cert_config: Option<Value>,
     pub show: bool,
     pub enabled: bool,
+    /// Round-27 cross-face (`round27_node_route_carry_in_tx`):
+    /// out-of-range rate/transfer carried verbatim, the raw
+    /// cert_config submission for in-transaction masked
+    /// merge, and absent show/enabled preservation -- all
+    /// re-verified/resolved against the CURRENT row under
+    /// its lock, never from a service-side snapshot.
+    pub carry_rate_bps: Option<i64>,
+    pub carry_transfer_enable: Option<i64>,
+    pub cert_incoming: Option<Value>,
+    pub preserve_show: bool,
+    pub preserve_enabled: bool,
 }
 
 /// Deserializes an explicitly-present field as `Option<Option<T>>`.
@@ -1042,6 +1117,7 @@ where
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ServerQuickUpdateRequest {
     pub id: i64,
     pub show: Option<Value>,
@@ -1051,6 +1127,7 @@ pub struct ServerQuickUpdateRequest {
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ServerBatchUpdateRequest {
     pub ids: Vec<i64>,
     pub show: Option<Value>,
@@ -1162,6 +1239,13 @@ pub struct AdminPlanDto {
     /// Transfer quota in GB (integer) for legacy admin UI compatibility, alongside exact bytes.
     pub transfer_enable: i64,
     pub transfer_enable_bytes: i64,
+    /// Round-26 C26-P2-1 form2 (`round26_plan_small_bytes`):
+    /// stored `transfer_enable` verbatim. Values in
+    /// (0, 1MiB) are ambiguous (legacy GiB count vs exact
+    /// bytes); the DTO heuristic reads them as GiB, so the
+    /// admin UI must warn and require re-entering the quota
+    /// instead of silently exploding a 512KiB plan on rename.
+    pub transfer_enable_raw: i64,
     pub name: String,
     /// Period -> price in cents (`i64`).
     pub prices: BTreeMap<String, i64>,
@@ -1196,6 +1280,20 @@ pub struct PlanSaveRequest {
     pub reset_traffic_method: Option<i16>,
     /// Quota in GB (`>= 1`), multiplied by `1_073_741_824` into exact `BIGINT` bytes.
     pub transfer_enable: i64,
+    /// Round-25 (`round25_plan_exact_transfer`): exact
+    /// quota bytes; when present (> 0) it wins over the
+    /// GiB field so a non-whole-GiB stored quota (e.g.
+    /// 1.5 GiB from import) survives a rename instead of
+    /// being truncated by the GiB round-trip.
+    #[serde(default)]
+    pub transfer_enable_bytes: Option<i64>,
+    /// Round-25: unchanged stored price entries carried
+    /// verbatim in cents (unknown period keys, negative
+    /// stored cents). Every entry must match the existing
+    /// plan's stored key+value exactly; edited prices go
+    /// through `prices` (yuan) as before.
+    #[serde(default)]
+    pub prices_verbatim_cents: BTreeMap<String, i64>,
     /// Period -> price in yuan (a decimal string or JSON number, e.g.
     /// `"29.9"` or `29.9`; normalized to `i64` cents by
     /// `parse_yuan_value_to_cents`). The value is ALWAYS yuan — an
@@ -1226,6 +1324,21 @@ pub struct NormalizedPlanSave {
     pub capacity_limit: Option<i32>,
     pub tags: Vec<String>,
     pub force_update: bool,
+    /// Round-26 A26-P2-1 (`round26_carry_equal_in_tx`):
+    /// verbatim price entries carried from the stored plan.
+    /// The write transaction re-verifies each entry still
+    /// equals the CURRENT stored value under the money
+    /// advisory lock; a stale form whose dirty value was
+    /// already corrected by another admin is loud-rejected
+    /// instead of resurrecting it.
+    pub carry_prices_cents: BTreeMap<String, i64>,
+    /// Round-28 A28-P2-1 (`round28_plan_carry_transfer_in_tx`):
+    /// small-bytes (<1MiB) quota carried unchanged from the
+    /// stored plan. The write transaction re-verifies the
+    /// CURRENT stored transfer_enable still equals this
+    /// value; a stale form cannot resurrect a quota another
+    /// admin already corrected to >=1MiB.
+    pub carry_transfer_bytes: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -1247,9 +1360,9 @@ pub struct AdminOrderQuery {
     pub page_size: Option<i64>,
     #[serde(default)]
     pub is_commission: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_filter")]
     pub filter: Vec<FilterItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_sort")]
     pub sort: Vec<SortClause>,
 }
 
@@ -1309,20 +1422,31 @@ pub struct AdminOrderDetailDto {
 /// mismatch, late payment after cancel, duplicate payment, stuck PROCESSING
 /// open failure, admin-cancelled PROCESSING order). Statuses:
 /// `pending_refund` (awaiting admin action), `refunded` (money returned),
-/// `confirmed` (verified as a legitimate payment to keep).
+/// `confirmed` (verified as a legitimate payment to keep),
+/// `superseded` (round-14 A14-P2-3: dead-letter row closed because
+/// the order opened/cancelled; same money as another row, excluded
+/// from ledger count and sum alike).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, sqlx::FromRow)]
 pub struct PaymentReconciliationDto {
     pub id: i64,
     pub order_id: i64,
     pub trade_no: String,
     pub user_id: i64,
-    pub payment_id: i64,
+    pub payment_id: Option<i64>,
     pub callback_no: String,
     pub paid_amount: i64,
     pub order_status: i16,
     pub reason: String,
     pub status: String,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub handled_by: Option<i64>,
+    #[serde(default, with = "chrono::serde::ts_seconds_option")]
+    pub handled_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub gateway_refund_no: Option<String>,
+    #[serde(default)]
+    pub refund_amount: Option<i64>,
     #[serde(with = "chrono::serde::ts_seconds")]
     pub created_at: DateTime<Utc>,
     #[serde(with = "chrono::serde::ts_seconds")]
@@ -1341,6 +1465,67 @@ pub struct PaymentReconciliationQuery {
 pub struct PaymentReconciliationUpdateRequest {
     pub id: i64,
     pub status: String,
+    /// M03 registration metadata: the gateway refund number the
+    /// operator obtained OUTSIDE the panel. Marking `refunded` only
+    /// registers that fact locally; it never calls a gateway refund API.
+    #[serde(default)]
+    pub gateway_refund_no: Option<String>,
+    #[serde(default)]
+    pub refund_amount: Option<i64>,
+}
+
+/// M03 one-click clawback request (admin only). The operator must have
+/// already refunded / confirmed the chargeback at the gateway and pass
+/// its refund number plus an explicit confirmation.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OrderClawbackRequest {
+    pub reconciliation_id: Option<i64>,
+    pub trade_no: Option<String>,
+    pub gateway_refund_no: String,
+    pub refund_amount: Option<i64>,
+    pub confirm_refund_returned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct OrderClawbackResultDto {
+    pub clawback_id: i64,
+    pub order_id: i64,
+    pub trade_no: String,
+    pub user_id: i64,
+    /// True when this order was already clawed back earlier; nothing
+    /// was changed again (idempotent repeat click).
+    pub already_done: bool,
+    pub entitlement_action: String,
+    pub commission_clawed: i64,
+    pub commission_debt: i64,
+    pub balance_clawed: i64,
+    pub balance_debt: i64,
+    pub balance_restored: i64,
+}
+
+/// Pure clawback balance math: deduct `deduct` from balance (shortfall
+/// becomes debt, balance never goes negative), then restore `restore`
+/// (offsets debt first). Returns
+/// `(new_balance, new_debt, clawed_from_balance, debt_added, restored_net)`.
+pub fn clawback_balance_math(
+    balance: i64,
+    debt: i64,
+    deduct: i64,
+    restore: i64,
+) -> (i64, i64, i64, i64, i64) {
+    let balance = balance.max(0);
+    let mut debt = debt.max(0);
+    let deduct = deduct.max(0);
+    let clawed = balance.min(deduct);
+    let debt_added = deduct - clawed;
+    debt = debt.saturating_add(debt_added);
+    let mut new_balance = balance - clawed;
+    let restore = restore.max(0);
+    let offset = debt.min(restore);
+    debt -= offset;
+    let restored_net = restore - offset;
+    new_balance = new_balance.saturating_add(restored_net);
+    (new_balance, debt, clawed, debt_added, restored_net)
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -1363,9 +1548,9 @@ pub struct AdminUserQuery {
     pub current: Option<i64>,
     #[serde(alias = "pageSize")]
     pub page_size: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_filter")]
     pub filter: Vec<FilterItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_sort")]
     pub sort: Vec<SortClause>,
 }
 
@@ -1428,6 +1613,7 @@ pub struct AdminUserDto {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AdminUserUpdateRequest {
     pub id: i64,
     pub email: Option<String>,
@@ -1448,6 +1634,13 @@ pub struct AdminUserUpdateRequest {
     pub d: Option<i64>,
     /// Balance in yuan (parsed with integer math into exact `i64` cents).
     pub balance: Option<Value>,
+    /// R3 P1-14 field-level optimistic lock: when the admin edits
+    /// balance/commission, the opened cents value rides along and
+    /// the update 409s if a concurrent credit landed meanwhile,
+    /// instead of silently overwriting it. Whole-row updated_at
+    /// cannot serve here (traffic reports bump it constantly).
+    pub expected_balance_cents: Option<i64>,
+    pub expected_commission_balance_cents: Option<i64>,
     pub commission_type: Option<i16>,
     /// Commission balance in yuan (parsed with integer math into exact `i64` cents).
     pub commission_balance: Option<Value>,
@@ -1477,8 +1670,12 @@ pub struct NormalizedUserUpdate {
     pub u: Option<i64>,
     pub d: Option<i64>,
     pub balance_cents: Option<i64>,
+    /// Round-5 U2: CAS expectations carried into the UPDATE's WHERE
+    /// clause; the service-level pre-check alone was check-then-act.
+    pub expected_balance_cents: Option<i64>,
     pub commission_type: Option<i16>,
     pub commission_balance_cents: Option<i64>,
+    pub expected_commission_balance_cents: Option<i64>,
     pub invite_user_id: Option<Option<i64>>,
     pub remarks: Option<Option<String>>,
     pub speed_limit: Option<Option<i32>>,
@@ -1519,9 +1716,9 @@ pub struct AdminUserBulkScopeRequest {
     pub scope: Option<String>,
     #[serde(default)]
     pub user_ids: Vec<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_filter")]
     pub filter: Vec<FilterItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_sort")]
     pub sort: Vec<SortClause>,
 }
 
@@ -1532,9 +1729,9 @@ pub struct AdminUserSendMailRequest {
     pub scope: Option<String>,
     #[serde(default)]
     pub user_ids: Vec<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_filter")]
     pub filter: Vec<FilterItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_sort")]
     pub sort: Vec<SortClause>,
 }
 
@@ -1553,9 +1750,9 @@ pub struct AdminCouponQuery {
     pub current: Option<i64>,
     #[serde(alias = "pageSize")]
     pub page_size: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_filter")]
     pub filter: Vec<FilterItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_sort")]
     pub sort: Vec<SortClause>,
 }
 
@@ -1664,20 +1861,28 @@ pub struct GiftCardTemplateCreateRequest {
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GiftCardTemplateUpdateRequest {
     pub id: i64,
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
     pub description: Option<Option<String>>,
     #[serde(rename = "type")]
     pub card_type: Option<i16>,
     pub status: Option<bool>,
+    #[serde(default, deserialize_with = "double_option")]
     pub conditions: Option<Option<Value>>,
     pub rewards: Option<Value>,
+    #[serde(default, deserialize_with = "double_option")]
     pub limits: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "double_option")]
     pub special_config: Option<Option<Value>>,
+    #[serde(default, deserialize_with = "double_option")]
     pub icon: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
     pub background_image: Option<Option<String>>,
-    pub theme_color: Option<String>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub theme_color: Option<Option<String>>,
     pub sort: Option<i32>,
 }
 
@@ -1747,8 +1952,10 @@ pub struct GiftCardExportCodesQuery {
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GiftCardUpdateCodeRequest {
     pub id: i64,
+    #[serde(default, deserialize_with = "double_option")]
     pub expires_at: Option<Option<i64>>,
     pub max_usage: Option<i32>,
     pub status: Option<i16>,
@@ -1825,9 +2032,9 @@ pub struct AdminTicketQuery {
     pub current: Option<i64>,
     #[serde(alias = "pageSize")]
     pub page_size: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_filter")]
     pub filter: Vec<FilterItem>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "capped_sort")]
     pub sort: Vec<SortClause>,
 }
 
@@ -1852,6 +2059,14 @@ pub struct AdminTicketMessageDto {
     pub updated_at: DateTime<Utc>,
 }
 
+/// T8: ticket lists embed only id+email, never the full user
+/// DTO (which carries subscribe token/url).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AdminTicketUserBriefDto {
+    pub id: i64,
+    pub email: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AdminTicketItemDto {
     pub id: i64,
@@ -1861,7 +2076,7 @@ pub struct AdminTicketItemDto {
     pub status: i16,
     pub reply_status: i16,
     pub last_reply_user_id: Option<i64>,
-    pub user: Option<AdminUserDto>,
+    pub user: Option<AdminTicketUserBriefDto>,
     #[serde(with = "chrono::serde::ts_seconds")]
     pub created_at: DateTime<Utc>,
     #[serde(with = "chrono::serde::ts_seconds")]
@@ -1877,7 +2092,7 @@ pub struct AdminTicketDetailDto {
     pub status: i16,
     pub reply_status: i16,
     pub last_reply_user_id: Option<i64>,
-    pub user: Option<AdminUserDto>,
+    pub user: Option<AdminTicketUserBriefDto>,
     #[serde(with = "chrono::serde::ts_seconds")]
     pub created_at: DateTime<Utc>,
     #[serde(with = "chrono::serde::ts_seconds")]
@@ -1926,6 +2141,10 @@ pub struct AdminPaymentDto {
     pub notify_url: String,
     pub handling_fee_fixed: Option<i64>,
     pub handling_fee_percent: Option<f64>,
+    /// Round-25 (`round25_payment_fee_exact`): exact stored
+    /// bps (unclamped) so the admin form displays/carries
+    /// the true value instead of a clamped percent.
+    pub handling_fee_percent_bps: Option<i32>,
     pub enable: bool,
     pub sort: Option<i32>,
     #[serde(with = "chrono::serde::ts_seconds")]
@@ -1952,6 +2171,7 @@ pub struct PaymentFormFieldDto {
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PaymentSaveRequest {
     pub id: Option<i64>,
     pub name: String,
@@ -2023,6 +2243,27 @@ pub struct KnowledgeSaveRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clawback_balance_math_never_negative_and_offsets_debt() {
+        // Balance covers deduction; restore lands in balance.
+        assert_eq!(
+            clawback_balance_math(1000, 0, 400, 100),
+            (700, 0, 400, 0, 100)
+        );
+        // Shortfall becomes debt; balance floors at zero.
+        assert_eq!(
+            clawback_balance_math(300, 0, 1000, 0),
+            (0, 700, 300, 700, 0)
+        );
+        // Restore offsets existing debt first.
+        assert_eq!(clawback_balance_math(0, 500, 0, 800), (300, 0, 0, 0, 300));
+        // Deduct then restore in one clawback (top-up + balance part).
+        assert_eq!(
+            clawback_balance_math(200, 100, 500, 250),
+            (0, 150, 200, 300, 0)
+        );
+    }
 
     /// F-22: `per_page` is clamped to 1..=200 and huge totals cannot overflow
     /// the `last_page` computation.
@@ -2144,5 +2385,29 @@ mod tests {
         let req: AdminUserUpdateRequest = serde_json::from_str(r#"{"id": 1}"#).unwrap();
         assert_eq!(req.speed_limit, None);
         assert_eq!(req.device_limit, None);
+    }
+
+    #[test]
+    fn gift_template_null_clears_round4_t8() {
+        let req: GiftCardTemplateUpdateRequest = serde_json::from_str(
+            r#"{"id":1,"description":null,"conditions":null,"limits":null,"special_config":null,"icon":null,"background_image":null,"theme_color":null}"#,
+        ).unwrap();
+        assert_eq!(req.description, Some(None));
+        assert_eq!(req.conditions, Some(None));
+        assert_eq!(req.limits, Some(None));
+        assert_eq!(req.special_config, Some(None));
+        assert_eq!(req.icon, Some(None));
+        assert_eq!(req.theme_color, Some(None));
+        let req: GiftCardTemplateUpdateRequest = serde_json::from_str(r#"{"id":1}"#).unwrap();
+        assert_eq!(req.description, None);
+        assert_eq!(req.theme_color, None);
+        let req: GiftCardUpdateCodeRequest =
+            serde_json::from_str(r#"{"id":1,"expires_at":null}"#).unwrap();
+        assert_eq!(req.expires_at, Some(None));
+        // deny_unknown_fields on write DTOs
+        assert!(
+            serde_json::from_str::<GiftCardTemplateUpdateRequest>(r#"{"id":1,"conditons":null}"#)
+                .is_err()
+        );
     }
 }

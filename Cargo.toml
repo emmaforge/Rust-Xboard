@@ -11,6 +11,10 @@ members = [
 version = "0.3.10"
 edition = "2024"
 license = "Apache-2.0"
+# Round-4 T1: internal crates are never published to crates.io;
+# publish=false also lets cargo-deny's allow-wildcard-paths apply
+# to the workspace path dependencies.
+publish = false
 
 [workspace.dependencies]
 # Internal workspace crates
@@ -24,8 +28,8 @@ axum = { version = "0.8.9", features = ["macros", "ws", "multipart"] }
 tower = { version = "0.5.3", features = ["util", "limit"] }
 tower-http = { version = "0.7.1", features = ["trace", "timeout", "limit", "compression-gzip", "compression-zstd", "cors", "request-id", "catch-panic", "set-header"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "migrate", "chrono", "json", "uuid"] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 
@@ -42,8 +46,8 @@ subtle = "2.6.1"
 hex = "0.4.3"
 
 # Stage 2 (Passport & Guest): HTTP client (Captcha), SMTP mailer, URL/IDNA & CSPRNG
-reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "multipart", "rustls"] }
-lettre = { version = "0.11.24", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "pool", "builder"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "multipart", "rustls", "stream"] }
+lettre = { version = "0.11.26", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "pool", "builder"] }
 url = { version = "2.5.9", features = ["serde"] }
 rand = "0.10.4"
 
@@ -62,7 +66,7 @@ regex = "1.13.2"
 # only compression methods standard theme tooling produces) and semver compare
 # for the "re-upload only if strictly newer" rule. Deliberately no bzip2/zstd/
 # lzma support: a smaller decompressor surface for an admin-uploaded archive.
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 semver = "1"
 
 # Ticket image uploads: decode png/jpeg/gif/webp, resize + re-encode

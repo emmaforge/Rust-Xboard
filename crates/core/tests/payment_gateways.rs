@@ -823,6 +823,7 @@ async fn btcpay_coinbase_coinpayments_and_mgate_roundtrip() {
             "id": "evt_cb_99",
             "type": "charge:confirmed",
             "data": {
+                "id": "charge_cb_1", "code": "CBCODE1",
                 "pricing": {"local": {"amount": "42.00", "currency": "CNY"}},
                 "metadata": {"outTradeNo": "ORD-CB-01"}
             }
@@ -843,7 +844,7 @@ async fn btcpay_coinbase_coinpayments_and_mgate_roundtrip() {
         .unwrap();
     assert!(matches!(
         cb_verify,
-        NotifyOutcome::Verified(ref v) if v.trade_no == "ORD-CB-01" && v.callback_no == "evt_cb_99"
+        NotifyOutcome::Verified(ref v) if v.trade_no == "ORD-CB-01" && v.callback_no == "charge_cb_1"
     ));
 
     // 3. CoinPayments HMAC-SHA512 IPN
@@ -1595,6 +1596,33 @@ async fn ws1b_coinpayments_requires_received_amount() {
             .await
             .is_err(),
         "CoinPayments IPN without amount2 must fail closed"
+    );
+
+    // T4/P1-1: unsigned query must not supply missing received_amount.
+    let (params, cfg) = coinpayments_signed_ipn("100", "15.00", Some("0.00050000"), None);
+    let mut req = coinpayments_ipn_request(params);
+    req.query
+        .insert("received_amount".to_string(), "999".to_string());
+    assert!(
+        gw.verify_notify(&req, &cfg).await.is_err(),
+        "query-injected received_amount must not settle"
+    );
+    // Duplicate form field in signed body is rejected.
+    let (params, cfg) =
+        coinpayments_signed_ipn("100", "15.00", Some("0.00050000"), Some("0.00050000"));
+    let mut req = coinpayments_ipn_request(params);
+    let dup = format!(
+        "{}&status=100",
+        String::from_utf8(req.raw_body.clone()).unwrap()
+    );
+    req.headers.insert(
+        "hmac".to_string(),
+        hmac_sha512_hex(b"ipn_secret_512", dup.as_bytes()).unwrap(),
+    );
+    req.raw_body = dup.into_bytes();
+    assert!(
+        gw.verify_notify(&req, &cfg).await.is_err(),
+        "duplicate IPN field must be rejected"
     );
 
     // Pending status (0) is still Ignored, unchanged.

@@ -46,7 +46,7 @@ FIXTURE = HERE / "fixtures" / "good"
 # Minimal SQLite DDL: same table/column names as the Postgres schema, only
 # the columns the verifier reads.
 DDL = {
-    "v2_settings": "CREATE TABLE v2_settings (name TEXT PRIMARY KEY, value TEXT)",
+    "v2_settings": "CREATE TABLE v2_settings (name TEXT PRIMARY KEY, value TEXT, \"group\" TEXT, type TEXT)",
     "v2_server_group": (
         "CREATE TABLE v2_server_group (id INTEGER PRIMARY KEY, name TEXT, "
         "created_at INTEGER, updated_at INTEGER)"),
@@ -75,9 +75,13 @@ DDL = {
         "is_admin INTEGER, is_staff INTEGER, last_login_at INTEGER, "
         "last_login_ip TEXT, uuid TEXT, token TEXT, group_id INTEGER, "
         "plan_id INTEGER, speed_limit INTEGER, device_limit INTEGER, "
-        "online_count INTEGER, remind_expire INTEGER, remind_traffic INTEGER, "
+        "online_count INTEGER, last_online_at INTEGER, "
+        "remind_expire INTEGER, remind_traffic INTEGER, "
         "expired_at INTEGER, next_reset_at INTEGER, last_reset_at INTEGER, "
-        "reset_count INTEGER, remarks TEXT, created_at INTEGER, "
+        "reset_count INTEGER, remarks TEXT, balance_debt INTEGER, "
+        "commission_debt INTEGER, traffic_remainder_u INTEGER, "
+        "traffic_remainder_d INTEGER, online_count_version INTEGER, "
+        "created_at INTEGER, "
         "updated_at INTEGER)"),
     "v2_order": (
         "CREATE TABLE v2_order (id INTEGER PRIMARY KEY, invite_user_id INTEGER, "
@@ -87,6 +91,7 @@ DDL = {
         "surplus_amount INTEGER, surplus_credit INTEGER, balance_amount INTEGER, "
         "surplus_order_ids TEXT, status INTEGER, commission_status INTEGER, "
         "commission_balance INTEGER, actual_commission_balance INTEGER, "
+        "manual_paid INTEGER, coupon_limit_deducted INTEGER, "
         "paid_at INTEGER, created_at INTEGER, updated_at INTEGER)"),
     "v2_stat_user": (
         "CREATE TABLE v2_stat_user (id INTEGER PRIMARY KEY, user_id INTEGER, "
@@ -444,9 +449,9 @@ class VerifyTests(unittest.TestCase):
             self.assertIn(needle, out, out)
 
     def test_retention_derived_from_exported_at(self):
-        # No explicit cutoffs: derive the ONE canonical rule from
-        # exported_at (R-M10) — stat 2 calendar months, audit 3
-        # calendar months, load history 24h, minus the one-hour grace.
+        # Round-29 D29-P2-4: derive importer rule from
+        # exported_at — stat_users 7 DAYS, stat_servers 2
+        # calendar months, audit 3 months, load 24h, NO grace.
         # The fixture's stat_users rows (record_at == exported_at)
         # must pass; the seeded load-history row is recent too.
         manifest = json.loads((FIXTURE / "manifest.json").read_text(
@@ -458,17 +463,13 @@ class VerifyTests(unittest.TestCase):
         v = verify.Verifier(target=verify.SqliteTarget(str(self.db)))
         cutoffs = v._retention_cutoffs(manifest)
         self.assertEqual(cutoffs["stat_users"],
-                         verify.sub_months(1_799_000_000, 2)
-                         - verify.RETENTION_GRACE_SECONDS)
+                         1_799_000_000 - 7 * 86400)
         self.assertEqual(cutoffs["stat_servers"],
-                         verify.sub_months(1_799_000_000, 2)
-                         - verify.RETENTION_GRACE_SECONDS)
+                         verify.sub_months(1_799_000_000, 2))
         self.assertEqual(cutoffs["admin_audit_logs"],
-                         verify.sub_months(1_799_000_000, 3)
-                         - verify.RETENTION_GRACE_SECONDS)
+                         verify.sub_months(1_799_000_000, 3))
         self.assertEqual(cutoffs["machine_load_history"],
-                         1_799_000_000 - 86400
-                         - verify.RETENTION_GRACE_SECONDS)
+                         1_799_000_000 - 86400)
         v.check_retention(manifest)
         names = {c["name"]: c["status"] for c in v.checks}
         self.assertEqual(names.get("retention.stat_users"), "pass", v.checks)
@@ -510,24 +511,35 @@ class VerifyTests(unittest.TestCase):
         self.assertEqual(names.get("retention.stat_users"), "pass", v.checks)
 
     def test_psql_dsn_password_not_on_argv(self):
-        # R-M13: the password travels via PGPASSWORD, never argv.
-        # subprocess.run is stubbed — no real psql runs.
+        # R-M13/D-M46: connection parameters travel via PG* env vars,
+        # never argv; queries run in one persistent READ ONLY
+        # transaction session. subprocess.Popen is stubbed.
+        import io
         seen = {}
 
-        class FakeProc:
-            returncode = 0
-            stdout = "1\n"
-            stderr = ""
+        class FakeStdin(io.StringIO):
+            def write(self, text):
+                seen.setdefault("stdin", []).append(text)
+                return len(text)
 
-        def fake_run(argv, **kwargs):
+        class FakeProc:
+            def __init__(self):
+                self.stdin = FakeStdin()
+                marker = verify.PsqlTarget._MARKER
+                # BEGIN, SET LOCAL, then the COUNT query.
+                self.stdout = io.StringIO(
+                    f"{marker}\n{marker}\n1\n{marker}\n")
+            def poll(self):
+                return None
+
+        def fake_popen(argv, **kwargs):
             seen["argv"] = list(argv)
             seen["env"] = dict(kwargs.get("env") or {})
+            seen["stdin"] = []
             return FakeProc()
 
         from unittest import mock
-        orig_run = verify.subprocess.run
-        verify.subprocess.run = fake_run
-        try:
+        with mock.patch.object(verify.subprocess, "Popen", fake_popen):
             with mock.patch.dict(os.environ, {}, clear=True):
                 target = verify.PsqlTarget(
                     "postgresql://readonly:s3cret-pw@db.example.com:5432"
@@ -535,23 +547,24 @@ class VerifyTests(unittest.TestCase):
                 self.assertEqual(target.count("v2_user"), 1)
                 argv = seen["argv"]
                 self.assertNotIn("s3cret-pw", " ".join(argv))
+                self.assertNotIn("readonly", " ".join(argv))
                 self.assertEqual(seen["env"].get("PGPASSWORD"), "s3cret-pw")
-                self.assertIn("sslmode=require", argv[1])
-                self.assertIn("readonly@", argv[1])
+                self.assertEqual(seen["env"].get("PGUSER"), "readonly")
+                self.assertEqual(seen["env"].get("PGSSLMODE"), "require")
+                self.assertIn("BEGIN TRANSACTION READ ONLY",
+                              "".join(seen["stdin"]))
                 # Passwordless DSN: no PGPASSWORD is added.
                 target = verify.PsqlTarget(
                     "postgresql://readonly@db.example.com:5432/xboard")
                 self.assertEqual(target.count("v2_user"), 1)
                 self.assertNotIn("PGPASSWORD", seen["env"])
-                # Keyword=value DSN: password stripped the same way.
+                # Keyword=value DSN: password via env the same way.
                 target = verify.PsqlTarget(
                     "host=db.example.com dbname=xboard user=readonly "
                     "password=s3cret-kw")
                 self.assertEqual(target.count("v2_user"), 1)
                 self.assertNotIn("s3cret-kw", " ".join(seen["argv"]))
                 self.assertEqual(seen["env"].get("PGPASSWORD"), "s3cret-kw")
-        finally:
-            verify.subprocess.run = orig_run
 
     def test_v1_single_file_bundle(self):
         v1 = self.tmp / "bundle-v1.json"
@@ -883,6 +896,3442 @@ INSERT INTO `v2_stat_user` (`id`, `user_id`, `server_rate`, `u`, `d`, `record_ty
         code, out = run_verify(bundle, bundle_only=True)
         self.assertEqual(code, 1, out)
         self.assertIn("[FAIL] stat_users.aggregation", out)
+
+
+class TestRound2R4Verify(unittest.TestCase):
+    """Round-2 R4 verify contract: unambiguous canon, strict money,
+    manifest field-set floor."""
+
+    def test_canon_row_unambiguous(self):
+        fields = [("a", "a", "str"), ("b", "b", "str")]
+        self.assertNotEqual(
+            verify.canon_row({"a": "x|y", "b": "z"}, fields),
+            verify.canon_row({"a": "x", "b": "y|z"}, fields))
+        self.assertNotEqual(
+            verify.canon_row({"a": None, "b": "z"}, fields),
+            verify.canon_row({"a": r"\N", "b": "z"}, fields))
+        self.assertNotEqual(
+            verify.canon_row({"a": "x\ny", "b": "z"}, fields),
+            verify.canon_row({"a": "x", "b": "y\nz"}, fields))
+
+    def test_money_sum_strict(self):
+        with self.assertRaises(ValueError):
+            verify.bundle_money_sum("users", [{"balance": 10.5}], "balance")
+        with self.assertRaises(ValueError):
+            verify.bundle_money_sum("users", [{"balance": True}], "balance")
+        self.assertEqual(
+            verify.bundle_money_sum("users", [{"balance": 10}, {}],
+                                    "balance"), 10)
+
+    def test_round8_sixth_face_transforms(self):
+        # Chunked users scrub (telegram/discount/commission).
+        rows = verify._normalize_v2_rows("users", [
+            {"telegram_id": 0, "discount": 250, "commission_rate": -5},
+            {"telegram_id": -9, "discount": 10, "commission_rate": 20},
+        ])
+        self.assertIsNone(rows[0]["telegram_id"])
+        self.assertEqual(rows[0]["discount"], 100)
+        self.assertEqual(rows[0]["commission_rate"], 0)
+        self.assertIsNone(rows[1]["telegram_id"])
+        # Payments percent-only mirror.
+        rows = verify._normalize_v2_rows("payments", [
+            {"handling_fee_percent": 2.5},
+            {"handling_fee_percent_bps": 99999},
+        ])
+        self.assertEqual(rows[0]["handling_fee_percent_bps"], 250)
+        self.assertEqual(rows[1]["handling_fee_percent_bps"], 10000)
+        # Protected settings trim+lower.
+        self.assertTrue(verify._is_protected_setting(" Admin_Two_Factor_Enabled "))
+        self.assertTrue(verify._is_protected_setting("UPDATE.repo"))
+        self.assertFalse(verify._is_protected_setting("app_name"))
+
+    def test_round10_verify_mirrors(self):
+        # Payment: unknown driver trim+truncate+disable, enable
+        # missing -> False, Stripe JPY / missing keys force-disable.
+        rows = verify._normalize_v2_rows("payments", [
+            {"payment": "  WeirdDriverNameThatIsFarTooLong12345  ",
+             "enable": True, "config": {}},
+            {"payment": "Stripe", "config": {"currency": "JPY"}},
+            {"payment": "Stripe", "enable": True,
+             "config": {"currency": "USD"}},
+            {"payment": "EPay", "enable": True,
+             "config": {"url": "https://pay.example.com", "pid": 123,
+                        "key": "k"}},
+        ])
+        self.assertEqual(len(rows[0]["payment"]), 32)
+        self.assertFalse(rows[0]["enable"])
+        self.assertFalse(rows[1]["enable"])
+        self.assertFalse(rows[2]["enable"])
+        self.assertTrue(rows[3]["enable"])
+        # Coupon invalid -> hidden, percent clamped.
+        rows = verify._normalize_v2_rows("coupons", [
+            {"type": 2, "value": 150, "show": True},
+            {"type": 1, "value": -5, "show": True},
+            {"type": 2, "value": 50, "show": True,
+             "started_at": 200, "ended_at": 100},
+        ])
+        self.assertEqual(rows[0]["value"], 100)
+        self.assertFalse(rows[0]["show"])
+        self.assertFalse(rows[1]["show"])
+        self.assertFalse(rows[2]["show"])
+        # Gift integer normalization + settings float encoding.
+        out = verify._mirror_gift_integers(
+            {"rewards": {"balance": "100", "plan_ids": ["1", 2.0]}})
+        self.assertEqual(out["rewards"]["balance"], 100)
+        self.assertEqual(out["rewards"]["plan_ids"], [1, 2])
+        with self.assertRaises(verify.BundleError):
+            verify._mirror_gift_integers({"balance": 1.5})
+        self.assertEqual(verify.encode_setting_value(1.0), "1.0")
+        self.assertEqual(verify.encode_setting_value(1.5), "1.5")
+        self.assertEqual(verify.encode_setting_value(2), "2")
+
+
+    def test_round11_mirrors(self):
+        # D11-P2-1: gift invalid -> disabled; status de_bool forms.
+        rows = verify._normalize_v2_rows("gift_card_templates", [
+            {"type": 1, "status": "false",
+             "rewards": {"balance": 100}},
+            {"type": 1, "rewards": {"balance": -5}},
+            {"type": 2, "status": 1, "rewards": {"plan_id": 3}},
+            {"type": 1, "status": "yes",
+             "rewards": {"balance": 100},
+             "conditions": {"require_active_plan": "yes"}},
+        ])
+        self.assertFalse(rows[0]["status"])   # de_bool "false"
+        self.assertFalse(rows[1]["status"])   # invalid rewards
+        self.assertFalse(rows[2]["status"])   # plan w/o validity
+        self.assertFalse(rows[3]["status"])   # dirty bool condition
+        rows = verify._normalize_v2_rows("gift_card_templates", [
+            {"type": 1, "rewards": {"balance": 100}}])
+        self.assertTrue(rows[0]["status"])    # absent -> enabled
+        # D11-P2-2: coupon null window end imports as NOW().
+        rows = verify._normalize_v2_rows("coupons", [
+            {"type": 1, "value": 100, "show": True,
+             "started_at": None, "ended_at": 100},
+            {"type": 1, "value": 100, "show": True,
+             "started_at": 9999999999, "ended_at": None},
+            {"type": 1, "value": 100, "show": True,
+             "started_at": None, "ended_at": 9999999999},
+        ])
+        self.assertFalse(rows[0]["show"])
+        self.assertFalse(rows[1]["show"])
+        self.assertTrue(rows[2]["show"])
+        # D11-P2-3: user negative limits scrub (chunked path).
+        rows = verify._normalize_v2_rows("users", [
+            {"speed_limit": -1, "device_limit": 0}])
+        self.assertIsNone(rows[0]["speed_limit"])
+        self.assertEqual(rows[0]["device_limit"], 0)
+        # D observation: ryu float layout + strict gift integers.
+        self.assertEqual(verify.encode_setting_value(1e-7), "1e-7")
+        self.assertEqual(verify.encode_setting_value(1e16), "1e16")
+        self.assertEqual(verify.encode_setting_value(-0.0), "-0.0")
+        self.assertEqual(verify.encode_setting_value(0.00001), "0.00001")
+        for bad in ("1_000", "99999999999999999999"):
+            with self.assertRaises(verify.BundleError):
+                verify._mirror_gift_integers({"balance": bad})
+        # D observation: coupon_limit_deducted derivation.
+        kinds = {"coupons": [{"id": 1, "limit_use": 5},
+                             {"id": 2, "limit_use": None}],
+                 "orders": [{"coupon_id": 1, "status": 0},
+                            {"coupon_id": 2, "status": 0},
+                            {"coupon_id": 1, "status": 3}]}
+        verify._mirror_order_coupon_deducted(kinds)
+        # Round-16 D16-P2-1: status 3 (completed) also deducts.
+        self.assertEqual(
+            [o["coupon_limit_deducted"] for o in kinds["orders"]],
+            [True, False, True])
+
+    def test_round13_hysteria2_alias_and_ws_mirror(self):
+        # D13-P2-1: alias keeps tls object; NBSP trims like Rust.
+        out = verify._sanitize_shapes(
+            {"type": " hysteria2 ",
+             "protocol_settings": {"tls": {
+                 "server_name": "\xa0sni.example.com\u3000",
+                 "alpn": ["\xa0h3\xa0"]}}})
+        self.assertEqual(out["protocol_settings"]["tls"]["server_name"],
+                         "sni.example.com")
+        self.assertEqual(out["protocol_settings"]["tls"]["alpn"], ["h3"])
+        # D13-P2-2: Python-only \x1c is not Rust whitespace, and
+        # Kelvin sign does not ascii-lower to k: both stripped.
+        out = verify._sanitize_shapes(
+            {"type": "vless",
+             "protocol_settings": {"network": "\x1cws\x1c",
+                                   "cipher": "\u212aes-128-gcm"}})
+        self.assertNotIn("network", out["protocol_settings"])
+        self.assertNotIn("cipher", out["protocol_settings"])
+
+    def test_round14_network_h2_kept(self):
+        # D14-P2-1: h2 is whitelisted but contains a digit; the
+        # 00006 scrub regex '^[A-Za-z]+$' stripped it anyway.
+        # Mirror keeps h2 (trim+lower); whitelist stays final gate.
+        out = verify._sanitize_shapes(
+            {"type": "vless",
+             "protocol_settings": {"network": " H2 "}})
+        self.assertEqual(out["protocol_settings"]["network"], "h2")
+        for bad in ("h3", "ws2"):
+            out = verify._sanitize_shapes(
+                {"type": "vless",
+                 "protocol_settings": {"network": bad}})
+            self.assertNotIn("network", out["protocol_settings"])
+        # Static guard: every whitelisted network in 00006 must
+        # match the scrub regex in the same statement.
+        import re
+        sql = (Path(__file__).resolve().parents[2] / "migrations"
+               / "20261229000006_round11_scrub_checks.sql").read_text()
+        m = re.search(r"'network'.*? !~ '([^']+)'.*?NOT IN\s*\(([^)]+)\)",
+                      sql, re.S)
+        self.assertIsNotNone(m)
+        for name in re.findall(r"'([a-z0-9]+)'", m.group(2)):
+            self.assertRegex(name, m.group(1))
+
+    def test_round14_verify_mirror_residue(self):
+        # D14-P2-3 five shapes + D14-P2-2 alias canonicalization.
+        rows = verify._normalize_v2_rows("servers", [
+            {"type": " Hysteria2 ", "code": "   ",
+             "protocol_settings": {}},
+            {"type": "VLESS", "code": "c1", "protocol_settings": {}},
+            {"type": "v2ray", "code": "c2",
+             "protocol_settings": {"multiplex": {"enabled": True}}},
+        ])
+        self.assertEqual(rows[0]["type"], "hysteria")
+        self.assertIsNone(rows[0]["code"])
+        self.assertEqual(rows[1]["type"], "vless")
+        self.assertEqual(rows[2]["type"], "vmess")
+        self.assertTrue(
+            rows[2]["protocol_settings"]["multiplex"]["enabled"])
+        # \x1c-wrapped mux type: importer disables (not Rust ws).
+        settings = {"multiplex": {"enabled": True}}
+        verify._sanitize_mux("\x1cvmess\x1c", settings)
+        self.assertFalse(settings["multiplex"]["enabled"])
+        # \x1c listen_ip and IPv6 scope: stripped like importer.
+        for bad in ("\x1c1.2.3.4\x1c", "fe80::1%1"):
+            out = verify._sanitize_shapes(
+                {"type": "vless",
+                 "protocol_settings": {"listen_ip": bad}})
+            self.assertNotIn("listen_ip", out["protocol_settings"], bad)
+        out = verify._sanitize_shapes(
+            {"type": "vless",
+             "protocol_settings": {"listen_ip": " 1.2.3.4 "}})
+        self.assertIn("listen_ip", out["protocol_settings"])
+
+    def test_round15_verify_mirror_and_xhttp_trim(self):
+        # D15-P2-2: whitespace xhttp + Host stripped in mirror.
+        for net in (" xhttp ", "\txhttp", "\u00a0xhttp\u00a0"):
+            out = verify._sanitize_shapes(
+                {"type": "vless",
+                 "protocol_settings": {
+                     "network": net,
+                     "network_settings": {"extra": {
+                         "headers": {" Host ": "evil.example"}}}}})
+            self.assertNotIn(
+                "extra", out["protocol_settings"]["network_settings"], net)
+            self.assertEqual(out["protocol_settings"]["network"], "xhttp")
+        # D15-P2-3: \x1c / Kelvin forms mirror Rust, not Python.
+        self.assertFalse(verify._is_protected_setting(
+            "\x1cnode_auth_require_machine_token\x1c"))
+        self.assertFalse(verify._is_protected_setting(
+            "node_auth_require_machine_to\u212aen"))
+        self.assertTrue(verify._is_protected_setting(
+            " NODE_AUTH_REQUIRE_MACHINE_TOKEN "))
+        rows = verify._settings_rows(
+            {"settings": {"\x1cfoo\x1c": 1, " Bar ": 2}})
+        names = [r["name"] for r in rows]
+        self.assertIn("\x1cfoo\x1c", names)
+        self.assertIn("bar", names)
+        out = {"payment": "\x1cStripe\x1c", "enable": True}
+        verify._mirror_payment_row(out, {})
+        self.assertEqual(out["payment"], "\x1cStripe\x1c")
+        self.assertFalse(out["enable"])
+        self.assertFalse(verify._de_bool_mirror("\x1ctrue\x1c", True))
+        self.assertTrue(verify._de_bool_mirror(" TRUE ", True))
+        # rate clamp + rounding + \x1c garbage.
+        self.assertEqual(verify.parse_rate_to_bps(None, -5), 0)
+        self.assertEqual(verify.parse_rate_to_bps(None, 2_000_000), 1_000_000)
+        self.assertEqual(verify.parse_rate_to_bps("1.23456", None), 12346)
+        self.assertEqual(verify.parse_rate_to_bps("1.23454", None), 12345)
+        self.assertEqual(verify.parse_rate_to_bps("\x1c1.5\x1c", None), 0)
+        self.assertEqual(verify.parse_rate_to_bps(" 1.5 ", None), 15000)
+
+
+    def test_round16_verify_mirrors(self):
+        # D16-P2-1: coupon marker statuses 0/1/3/4 (completed +
+        # discounted included), finite-limit only.
+        kinds = {"coupons": [{"id": 1, "limit_use": 5},
+                             {"id": 2, "limit_use": None}],
+                 "orders": [{"coupon_id": 1, "status": st}
+                            for st in (0, 1, 2, 3, 4, 5)]
+                 + [{"coupon_id": 2, "status": 3},
+                    {"coupon_id": None, "status": 3}]}
+        verify._mirror_order_coupon_deducted(kinds)
+        self.assertEqual(
+            [o["coupon_limit_deducted"] for o in kinds["orders"]],
+            [True, True, False, True, True, False, False, False])
+        # D16-P2-2: \x1c is not Rust whitespace anywhere in the
+        # payment/gift mirrors; webhook underscores/unicode
+        # digits rejected; Stripe currency ascii-upper mirror.
+        base = {"stripe_sk_live": "sk", "stripe_webhook_key": "wh"}
+        # \x1c is NOT Rust whitespace: required value stays
+        # non-empty after rust trim (mirror must not strip it).
+        self.assertFalse(verify._payment_config_invalid(
+            "Stripe", {**base, "stripe_sk_live": "\x1c"}))
+        self.assertTrue(verify._payment_config_invalid(
+            "Stripe", {**base, "stripe_sk_live": "   "}))
+        self.assertFalse(verify._payment_config_invalid(
+            "Stripe", {**base, "currency": " usd "}))
+        self.assertTrue(verify._payment_config_invalid(
+            "Stripe", {**base, "webhook_tolerance_secs": "1_0"}))
+        self.assertTrue(verify._payment_config_invalid(
+            "Stripe", {**base, "webhook_tolerance_secs": "\u0661\u0662"}))
+        self.assertFalse(verify._payment_config_invalid(
+            "Stripe", {**base, "webhook_tolerance_secs": " 300 "}))
+        self.assertTrue(verify._payment_config_invalid(
+            "EPay", {"url": "https://pay.example.com/ x",
+                     "pid": 1, "key": "k"}))
+        self.assertFalse(verify._payment_config_invalid(
+            "EPay", {"url": "https://pay.example.com/\x1cx",
+                     "pid": 1, "key": "k"}))
+        with self.assertRaises(verify.BundleError):
+            verify._mirror_gift_integers({"balance": "\x1c100\x1c"})
+        self.assertEqual(
+            verify._mirror_gift_integers({"balance": " 100 "}),
+            {"balance": 100})
+        # D16-P2-4: chunked servers rows get the full shared
+        # mirror (type canonical, blank code, port str, defaults).
+        rows = verify._normalize_v2_rows("servers", [
+            {"type": " Hysteria2 ", "code": "  ", "port": 443,
+             "rate": "1.5", "show": None, "enabled": None,
+             "protocol_settings": {}},
+            {"type": "v2ray", "code": "c1", "port": "8443",
+             "rate_bps": 20000, "show": False, "enabled": True,
+             "protocol_settings": {}},
+        ])
+        self.assertEqual(rows[0]["type"], "hysteria")
+        self.assertIsNone(rows[0]["code"])
+        self.assertEqual(rows[0]["port"], "443")
+        self.assertEqual(rows[0]["rate_bps"], 15000)
+        self.assertTrue(rows[0]["show"])
+        self.assertTrue(rows[0]["enabled"])
+        self.assertEqual(rows[1]["type"], "vmess")
+        self.assertEqual(rows[1]["code"], "c1")
+        self.assertFalse(rows[1]["show"])
+
+    def test_round17_verify_mirrors(self):
+        # D17-P2-1: gift cond_num Rust f64 grammar.
+        self.assertIsNone(verify._gift_cond_num({"x": "\x1c1.5"}, "x"))
+        self.assertIsNone(verify._gift_cond_num({"x": "1_0"}, "x"))
+        self.assertIsNone(verify._gift_cond_num({"x": "\u0661.5"}, "x"))
+        self.assertEqual(verify._gift_cond_num({"x": " 1.5 "}, "x"), 1.5)
+        self.assertEqual(verify._gift_cond_num({"x": "-2e3"}, "x"), -2000.0)
+        # D17-P2-2: server mirror defaults/vectors, both paths.
+        row = {"type": "vless", "port": True, "group_ids": None,
+               "route_ids": ["3", "x", 4, 1.5, None],
+               "tags": ["a", 7, None, True],
+               "protocol_settings": None, "rate_time_enable": None,
+               "u": None, "d": None, "show": None, "enabled": None}
+        out = verify._normalize_v2_rows("servers", [dict(row)])[0]
+        self.assertEqual(out["port"], "443")
+        self.assertEqual(out["group_ids"], [])
+        self.assertEqual(out["route_ids"], [3, 4])
+        self.assertEqual(out["tags"], ["a", "7"])
+        self.assertEqual(out["protocol_settings"], {})
+        self.assertFalse(out["rate_time_enable"])
+        self.assertEqual((out["u"], out["d"]), (0, 0))
+        out2 = verify.transform_v1_row("servers", dict(row))
+        for field in ("port", "group_ids", "route_ids", "tags",
+                      "protocol_settings", "rate_time_enable", "u", "d"):
+            self.assertEqual(out2[field], out[field], field)
+        # String-encoded vectors + numeric port.
+        out3 = verify._normalize_v2_rows("servers", [
+            {"type": "vless", "port": 8443, "group_ids": "[1, 2]",
+             "route_ids": "[5]", "tags": '["x"]',
+             "protocol_settings": {}}])[0]
+        self.assertEqual(out3["port"], "8443")
+        self.assertEqual(out3["group_ids"], [1, 2])
+        self.assertEqual(out3["route_ids"], [5])
+        self.assertEqual(out3["tags"], ["x"])
+        # Idempotent double mirror.
+        out4 = verify._normalize_v2_rows("servers", [dict(out)])[0]
+        self.assertEqual(out4, out)
+        # D17-P2-3: orders null defaults.
+        orow = verify._normalize_v2_rows("orders", [
+            {"status": None, "commission_status": None,
+             "total_amount": None, "commission_balance": None,
+             "callback_no": None}])[0]
+        self.assertEqual(
+            (orow["status"], orow["commission_status"],
+             orow["total_amount"], orow["commission_balance"]),
+            (0, 0, 0, 0))
+        # D17-P2-3: target finite coupon not in bundle.
+        import sqlite3, tempfile, os
+        fd, db_path = tempfile.mkstemp(suffix=".db")
+        os.close(fd)
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE v2_coupon (id INTEGER, limit_use INTEGER)")
+        conn.execute("INSERT INTO v2_coupon VALUES (9, 5)")
+        conn.commit()
+        conn.close()
+        v = verify.Verifier(target=verify.SqliteTarget(db_path))
+        bundle = [{"id": 1, "coupon_id": 9, "status": 3,
+                   "callback_no": None,
+                   "coupon_limit_deducted": False,
+                   "created_at": 1, "updated_at": 1}]
+        target = [{"id": 1, "coupon_id": 9, "status": 3,
+                   "callback_no": None,
+                   "coupon_limit_deducted": True,
+                   "created_at": 1, "updated_at": 1}]
+        adjusted = v._adjust_target_rows("orders", bundle, target)
+        self.assertFalse(adjusted[0]["coupon_limit_deducted"])
+        # Non-qualifying status must NOT mask a real mismatch.
+        bundle[0]["status"] = 2
+        target[0]["status"] = 2
+        adjusted = v._adjust_target_rows("orders", bundle, target)
+        self.assertTrue(adjusted[0]["coupon_limit_deducted"])
+
+
+    def test_round18_verify_numeric_width(self):
+        # D18-P2-1: NaN/Infinity constants and 1e999 in
+        # string-encoded vectors mirror serde rejection ([]),
+        # never crash; out-of-i64 values drop like as_i64.
+        self.assertEqual(verify._normalize_json_i64_vec("[NaN]"), [])
+        self.assertEqual(verify._normalize_json_i64_vec("[1e999]"), [])
+        self.assertEqual(verify._normalize_json_i64_vec("[Infinity]"), [])
+        self.assertEqual(verify._normalize_json_array_values("[NaN]"), [])
+        self.assertEqual(verify._normalize_json_string_vec("[NaN]"), [])
+        big = 99999999999999999999
+        self.assertEqual(
+            verify._normalize_json_i64_vec([str(big), big, 7, -big]),
+            [7])
+        self.assertEqual(
+            verify._normalize_json_i64_vec(
+                [2 ** 63 - 1, -(2 ** 63), 2 ** 63]),
+            [2 ** 63 - 1, -(2 ** 63)])
+        # Non-finite list elements / port do not crash.
+        self.assertEqual(
+            verify._normalize_json_i64_vec([float("nan"), float("inf"), 3]),
+            [3])
+        row = verify._normalize_v2_rows("servers", [
+            {"type": "vless", "port": float("inf"),
+             "group_ids": "[NaN]", "route_ids": "[1e999]",
+             "tags": [float("inf")], "protocol_settings": {}}])[0]
+        self.assertEqual(row["group_ids"], [])
+        self.assertEqual(row["route_ids"], [])
+        self.assertEqual(row["tags"], ["inf"])
+        self.assertEqual(row["port"], "inf")
+
+    def test_round19_verify_numeric_width_residual(self):
+        # D19-P2-1: top-level/JSONL/manifest bare loads,
+        # int/ts OverflowError, group_ids/JSON-column width,
+        # tags/port exponent form.
+        import math
+        import tempfile
+        from pathlib import Path as _P
+        # 1. Top-level bundle with Infinity in an int field:
+        # clean BundleError, not a crash / nan hash.
+        with tempfile.TemporaryDirectory() as td:
+            bundle = _P(td) / "bundle.json"
+            bundle.write_text(
+                '{"users": [{"id": Infinity}]}', encoding="utf-8")
+            with self.assertRaises(verify.BundleError):
+                verify.load_bundle(bundle)
+            bundle.write_text(
+                '{"users": [{"id": 1e999}]}', encoding="utf-8")
+            with self.assertRaises(verify.BundleError):
+                verify.load_bundle(bundle)
+        # int/ts conversions never crash on non-finite.
+        self.assertIsNone(verify._int_or_none(float("inf")))
+        self.assertIsNone(verify._int_or_none(float("nan")))
+        self.assertIsNone(verify.ts_or_none(float("inf")))
+        self.assertIsNone(verify.plan_transfer_to_bytes(float("inf")))
+        self.assertIsNone(verify.ip_int_to_dotted(float("nan")))
+        row = verify.transform_v1_row("users", {"id": float("inf")})
+        self.assertIsNone(row["id"])
+        # 2. group_ids over-u64 normalizes to the serde f64
+        # integer, list and string forms alike; nan -> [].
+        big = 99999999999999999999
+        self.assertEqual(
+            verify._normalize_json_array_values([big]),
+            [100000000000000000000])
+        self.assertEqual(
+            verify._normalize_json_array_values(f"[{big}]"),
+            [100000000000000000000])
+        self.assertEqual(
+            verify._normalize_json_array_values([float("nan")]), [])
+        # 3. JSON column string forms: serde failure keeps
+        # the verbatim string like the importer.
+        self.assertEqual(verify._json_or_none("[NaN]"), "[NaN]")
+        self.assertEqual(verify._json_or_none("1e999"), "1e999")
+        self.assertEqual(
+            verify._json_or_none(f"[{big}]"), [100000000000000000000])
+        # 4. tags/port exponent forms match serde/ryu.
+        self.assertEqual(verify._rust_number_str(1e16), "1e16")
+        self.assertEqual(verify._rust_number_str(1e-7), "1e-7")
+        self.assertEqual(verify._rust_number_str(1e-5), "0.00001")
+        self.assertEqual(
+            verify._normalize_json_string_vec([1e16]), ["1e16"])
+        self.assertTrue(math.isfinite(1e16))
+
+    def test_round20_verify_numeric_width_second_layer(self):
+        # D20-P2-1 four forms: parse_int crash, integer
+        # over-range false-red, chunked JSON/tags not
+        # normalized, transform dirty types uncaught.
+        import tempfile
+        from pathlib import Path as _P
+        big = 99999999999999999999  # > u64::MAX, f64 in serde
+        huge = "1" + "0" * 400  # beyond f64: serde rejects
+        # Form 1: parse_int mirrors serde width one place.
+        self.assertEqual(verify._loads_serde_round18(f"[{big}]"), [1e20])
+        self.assertEqual(
+            verify._loads_serde_round18(f"[{-big}]"), [-1e20])
+        with self.assertRaises(ValueError):
+            verify._loads_serde_round18(f"[{huge}]")
+        with tempfile.TemporaryDirectory() as td:
+            bundle = _P(td) / "bundle.json"
+            bundle.write_text(
+                '{"users": [{"id": ' + huge + "}]}", encoding="utf-8")
+            with self.assertRaises(verify.BundleError):
+                verify.load_bundle(bundle)
+        # Deep nesting: serde 128 limit, clean ValueError at
+        # both auditor depths, never RecursionError.
+        for depth in (200, 2000, 20000):
+            with self.assertRaises(ValueError):
+                verify._loads_serde_round18("[" * depth + "]" * depth)
+        # Normalizer overflow is ValueError, callers cope.
+        self.assertEqual(verify._normalize_json_array_values([10 ** 400]), [])
+        self.assertEqual(
+            verify._json_or_none(f"[{huge}]"), f"[{huge}]")
+        self.assertIsNone(verify._gift_cond_num({"x": 10 ** 400}, "x"))
+        # Form 2: integer over-range ryu form.
+        self.assertEqual(verify._rust_number_str(big), "1e20")
+        self.assertEqual(verify._rust_number_str(-big), "-1e20")
+        self.assertEqual(
+            verify._normalize_json_string_vec([big]), ["1e20"])
+        self.assertEqual(verify.encode_setting_value(big), "1e20")
+        self.assertEqual(
+            verify.encode_setting_value([1e16, big, 1.0]),
+            "[1e16,1e20,1.0]")
+        self.assertEqual(
+            verify.encode_setting_value({"a": 1e16}), '{"a":1e16}')
+        # Form 3: chunked JSON fields + plans/notices tags.
+        rows = verify._normalize_v2_rows(
+            "orders", [{"surplus_order_ids": [big, 1e16]}])
+        self.assertEqual(
+            rows[0]["surplus_order_ids"],
+            [100000000000000000000, 10000000000000000])
+        rows = verify._normalize_v2_rows(
+            "coupons", [{"limit_plan_ids": [big]}])
+        # Round-21 correction: limit_plan_ids is i64-vec
+        # mirrored, so an over-i64 element drops (the round-20
+        # generic normalization kept it and false-redded).
+        self.assertEqual(rows[0]["limit_plan_ids"], [])
+        rows = verify._normalize_v2_rows(
+            "access_tokens", [{"abilities": [big]}])
+        self.assertEqual(
+            rows[0]["abilities"], [100000000000000000000])
+        self.assertEqual(
+            verify.transform_v1_row("plans", {"tags": [1e16, big]})["tags"],
+            ["1e16", "1e20"])
+        self.assertEqual(
+            verify.transform_v1_row("notices", {"tags": [1, "a"]})["tags"],
+            ["1", "a"])
+        # Form 4: dirty types never crash transform/normalize.
+        pay = verify.transform_v1_row("payments", {
+            "handling_fee_percent": 1e308,
+            "handling_fee_fixed": "x"})
+        self.assertEqual(pay["handling_fee_percent_bps"], 10000)
+        self.assertEqual(pay["handling_fee_fixed"], "x")
+        pay = verify.transform_v1_row(
+            "payments", {"handling_fee_fixed": [1]})
+        self.assertEqual(pay["handling_fee_fixed"], [1])
+        self.assertEqual(
+            verify.transform_v1_row(
+                "servers", {"rate_bps": "x"})["rate_bps"], "x")
+        user = verify.transform_v1_row(
+            "users", {"telegram_id": "x", "discount": "x"})
+        self.assertEqual(user["telegram_id"], "x")
+        self.assertEqual(user["discount"], "x")
+        # Normal forms unchanged (no false red introduced).
+        self.assertEqual(verify._loads_serde_round18("[1, 1.5]"), [1, 1.5])
+        self.assertEqual(verify.encode_setting_value([1, "a"]), '[1,"a"]')
+        self.assertEqual(
+            verify.transform_v1_row("plans", {"tags": ["a"]})["tags"], ["a"])
+
+    def test_round21_verify_dirty_shapes_third_layer(self):
+        # D21-P2-1 three forms: row shape / mixed-id crash,
+        # over-long digit string int() crash, special-semantics
+        # JSON fields false-red. Plus multi-row / cross-kind
+        # fuzz extension (single-field matrix cannot see these).
+        import itertools
+        import tempfile
+        from pathlib import Path as _P
+        big = "1" * 5000
+        # Form 1a: non-dict rows, v1 + chunked, clean BundleError.
+        for bad in (1, [], "x", None, True, 1.5):
+            with self.assertRaises(verify.BundleError):
+                verify.transform_v1_row("users", bad)
+            with self.assertRaises(verify.BundleError):
+                verify._normalize_v2_rows("users", [bad])
+            with self.assertRaises(verify.BundleError):
+                verify._normalize_v2_rows("orders", [{"id": 1}, bad])
+        with tempfile.TemporaryDirectory() as td:
+            bundle = _P(td) / "bundle.json"
+            bundle.write_text('{"users": [1]}', encoding="utf-8")
+            with self.assertRaises(verify.BundleError):
+                verify.load_bundle(bundle)
+        # Form 1b: mixed-type ids across rows / kinds, no crash.
+        rows = [{"id": [1]}, {"id": 2}, {"id": "x"}, {"id": 1.5},
+                {"id": 1}, {"id": None}, {"id": {"a": 1}}]
+        ordered = verify.bundle_rows_sorted("users", list(rows))
+        self.assertEqual([r["id"] for r in ordered[:2]], [1, 2])
+        kinds = {"coupons": [{"id": [1], "limit_use": 3},
+                             {"id": 2, "limit_use": None}],
+                 "orders": [{"coupon_id": [1], "status": 3},
+                            {"coupon_id": {"a": 1}, "status": 3},
+                            {"coupon_id": 2, "status": 3}]}
+        verify._mirror_order_coupon_deducted(kinds)
+        self.assertEqual(
+            [r["coupon_limit_deducted"] for r in kinds["orders"]],
+            [True, False, False])
+        comm = verify._normalize_v2_rows("commission_logs", [
+            {"id": [1], "trade_no": "a", "invite_user_id": 1},
+            {"id": 2, "trade_no": "a", "invite_user_id": 1}])
+        self.assertEqual(
+            [r["is_legacy_duplicate"] for r in comm], [True, False])
+        # Form 2: 5000-digit strings at the four entries.
+        self.assertEqual(
+            verify._normalize_json_i64_vec([big, "3"]), [3])
+        self.assertEqual(
+            verify._normalize_v2_rows(
+                "servers", [{"route_ids": [big]}])[0]["route_ids"], [])
+        with self.assertRaises(verify.BundleError):
+            verify._mirror_gift_integer(big, "balance")
+        self.assertTrue(verify._payment_config_invalid(
+            "Stripe", {"webhook_tolerance_secs": big}))
+        self.assertEqual(verify.parse_rate_to_bps(big, None), 1000000)
+        self.assertEqual(verify.parse_rate_to_bps("-" + big, None), 0)
+        self.assertEqual(
+            verify.parse_rate_to_bps("0" * 5000 + "1.5", None), 15000)
+        # Leading zeros do not make a small value unparseable.
+        self.assertEqual(verify._parse_i64_str_round21("0" * 5000 + "7"), 7)
+        self.assertIsNone(verify._parse_i64_str_round21(big))
+        # Form 3: four special-semantics fields vs importer.
+        coupon = verify.transform_v1_row("coupons", {
+            "limit_plan_ids": [99999999999999999999, "3", 1.0, 2],
+            "limit_period": ["month_price", 1, "monthly", "weird"]})
+        self.assertEqual(coupon["limit_plan_ids"], [3, 2])
+        self.assertEqual(
+            coupon["limit_period"], ["monthly", "monthly", "weird"])
+        self.assertIsNone(verify.transform_v1_row(
+            "coupons", {"limit_plan_ids": None})["limit_plan_ids"])
+        self.assertIsNone(verify.transform_v1_row(
+            "coupons", {"limit_period": None})["limit_period"])
+        chunked = verify._normalize_v2_rows("coupons", [{
+            "limit_plan_ids": "[3, \"4\"]",
+            "limit_period": '["month_price", "monthly"]'}])
+        self.assertEqual(chunked[0]["limit_plan_ids"], [3, 4])
+        self.assertEqual(
+            chunked[0]["limit_period"], ["monthly", "monthly"])
+        tokens = verify._normalize_v2_rows("access_tokens", [
+            {"abilities": None}, {"abilities": {"a": 1}}, {},
+            {"abilities": '["read"]'}, {"abilities": "junk"}])
+        self.assertEqual(
+            [r["abilities"] for r in tokens],
+            [["*"], [], ["*"], ["read"], []])
+        self.assertEqual(verify.transform_v1_row(
+            "access_tokens", {"abilities": None})["abilities"], ["*"])
+        self.assertEqual(verify.transform_v1_row(
+            "server_routes", {"match": None})["match"], [])
+        self.assertEqual(
+            verify._normalize_v2_rows(
+                "server_routes", [{}])[0]["match"], [])
+        # Fuzz extension: multi-row + cross-kind dirty combos
+        # through transform/normalize/sort/mirror never crash
+        # (BundleError is a clean rejection).
+        dirty = [None, True, 0, 1.5, "x", big, [], [1], {}, {"a": [1]}]
+        crashes = 0
+        for kind in ("users", "orders", "coupons", "servers",
+                     "access_tokens", "server_routes",
+                     "commission_logs", "payments"):
+            for a, b in itertools.product(dirty, repeat=2):
+                try:
+                    out = [verify.transform_v1_row(
+                        kind, {"id": a, "coupon_id": b,
+                               "limit_plan_ids": [a, b],
+                               "limit_period": [a, b],
+                               "abilities": a, "match": b,
+                               "route_ids": [a], "rate": b}),
+                        verify.transform_v1_row(kind, {"id": b})]
+                    verify._normalize_v2_rows(kind, [dict(r) for r in out])
+                    verify.bundle_rows_sorted(kind, out)
+                    verify._mirror_order_coupon_deducted(
+                        {"coupons": out, "orders": out})
+                except verify.BundleError:
+                    pass
+                except Exception:
+                    crashes += 1
+        self.assertEqual(crashes, 0)
+
+    def test_round22_verify_manifest_shapes_fourth_layer(self):
+        # D22-P2-1: manifest container/field shapes, check-stage
+        # row shapes, negative tally false-green, limit_period
+        # trim false-red. Fuzz: every field path of a legal
+        # manifest x 13 dirty values through load_bundle + the
+        # bundle-only check sequence; crashes must be 0
+        # (BundleError / recorded fail are conclusions).
+        import copy
+        import hashlib
+        import tempfile
+        from pathlib import Path as _P
+
+        # Form 4: \x1c period mirror keeps verbatim (Rust trim).
+        self.assertEqual(
+            verify._mirror_limit_period_round21(["\x1cmonthly\x1c"]),
+            ["\x1cmonthly\x1c"])
+        self.assertEqual(
+            verify._mirror_limit_period_round21([" monthly "]),
+            ["monthly"])
+        # Form 2: negative tally must record fail, not reconcile.
+        tally = {f: 0 for f in verify.TALLY_FIELDS}
+        tally.update(source=0, exported=5, quarantined=-5)
+        v = verify.Verifier(target=None)
+        v.check_tallies({"kinds": {"users": {"tallies": tally}}})
+        self.assertEqual(
+            [(c["name"], c["status"]) for c in v.checks],
+            [("users.tallies", "fail")])
+        # Negative quarantine count: recorded fail, not skipped.
+        with tempfile.TemporaryDirectory() as td:
+            v = verify.Verifier(target=None)
+            v.check_manifest_integrity(
+                _P(td),
+                {"shape": "step4-schema", "kinds": {},
+                 "quarantine": {"count": -3, "files": []}},
+                {})
+            self.assertIn(
+                ("manifest.quarantine.count", "fail"),
+                [(c["name"], c["status"]) for c in v.checks])
+        # Form 3: mixed-type ids in check_kind conclude.
+        v = verify.Verifier(target=None)
+        v.check_kind("users", [{"id": 1}, {"id": "x"}, {"id": [1]}],
+                     {"count": 3})
+        self.assertIn(
+            ("users.ids", "fail"),
+            [(c["name"], c["status"]) for c in v.checks])
+        # Aggregation / admin-override dirty rows conclude.
+        v = verify.Verifier(target=None)
+        v.check_stat_users_aggregation(
+            {"kinds": {"stat_users": {"aggregation": {
+                "output_rows": 1, "input_u": 0, "output_u": 0,
+                "input_d": 0, "output_d": 0}}}},
+            {"stat_users": [{"u": "5", "user_id": [1]}]})
+        self.assertEqual(v.checks[-1]["status"], "fail")
+        v = verify.Verifier(target=None)
+        v.check_admin_override(
+            {"admin_override": {"user_id": 1, "new_email": 5}},
+            {"users": [{"id": 1, "email": [1], "is_admin": True}]})
+        self.assertEqual(v.checks[-1]["status"], "fail")
+        # Target-face dirty shapes with a fake target.
+        class _FakeTarget:
+            kind = "sqlite"
+            def plan_row(self, pid): return None
+            def order_plan(self, oid): return None
+            def row_exists(self, t, i): return False
+            def orders_with_plan(self, sid): return 0
+            def plugin_codes(self): return []
+            def count(self, t): return 0
+            def min_ts(self, t, c): return None
+            def count_before(self, t, c, cut): return 0
+        for manifest in (
+                {"sentinel_plan": "x", "orphans": {"orders_missing_plan": 5}},
+                {"sentinel_plan": {"id": 0}, "orphans": {"orders_missing_plan": [{"order_id": [1]}]}},
+                {"hidden_plans": [1, {"id": [1]}, {"id": "x"}]},
+                {"hidden_plans": 5},
+                {"dropped": "x"},
+                {"dropped": [1, {"kind": 5}]},
+                {"skipped_tables": [1], "dropped_tables": "x"},
+                {"retention_cutoffs": [1]},
+                {"retention_cutoffs": "x", "exported_at": 10 ** 30},
+                {"exported_at": 1e308}):
+            v = verify.Verifier(target=_FakeTarget())
+            v.check_sentinel(manifest)
+            v.check_hidden_plans(manifest, {"plans": [{"id": [1], "show": False}]})
+            v.check_dropped(manifest)
+            v.check_retention(manifest)
+            self.assertTrue(v.checks, manifest)
+
+        def base_manifest(bundle_dir):
+            users = '{"id": 1, "email": "a@example.com", "password": "x", "password_algo": null, "password_salt": null, "uuid": null, "token": null, "group_id": null, "plan_id": null, "expired_at": null, "created_at": 1799000000, "balance": 100, "is_admin": true}' + chr(10)
+            (bundle_dir / "users.jsonl").write_text(users)
+            (bundle_dir / "bundle.json").write_text("{}")
+            usha = hashlib.sha256(users.encode()).hexdigest()
+            bsha = hashlib.sha256(b"{}").hexdigest()
+            tally = {f: 0 for f in verify.TALLY_FIELDS}
+            tally.update(source=1, exported=1)
+            return {
+                "bundle_format_version": 2, "exported_at": 1799000000,
+                "bundle_json_sha256": bsha, "resumed_from": None,
+                "files": [{"kind": "users", "path": "users.jsonl",
+                           "sha256": usha, "min_id": 1, "max_id": 1,
+                           "rows": 1}],
+                "kinds": {
+                    "users": {"exported": 1, "files": ["users.jsonl"],
+                              "sha256": usha, "min_id": 1, "max_id": 1,
+                              "hash_fields": [["id", "int"]],
+                              "money_columns": [], "chunk_size": 5000,
+                              "chunk_hashes": [{"first_id": 1,
+                                                "last_id": 1, "rows": 1,
+                                                "sha256": "x" * 64}],
+                              "rows_in_bundle_json": None,
+                              "source_money": {},
+                              "source_money_unparseable": 0,
+                              "aggregation": None, **tally,
+                              "latest_run": dict(tally)},
+                    "stat_users": {"exported": 0, "files": [],
+                                   "aggregation": {
+                                       "output_rows": 0, "input_u": 0,
+                                       "output_u": 0, "input_d": 0,
+                                       "output_d": 0}}},
+                "quarantine": {"count": 0, "files": [], "file": None,
+                               "sha256": None, "reasons": {}},
+                "orphans": {"orders_missing_plan": [],
+                            "orders_missing_user_quarantined": []},
+                "sentinel_plan": {"id": 0, "name": "x"},
+                "hidden_plans": [], "dropped": [],
+                "skipped_tables": {}, "dropped_tables": {},
+                "retention_cutoffs": {},
+                "admin_override": {"user_id": 1,
+                                   "new_email": "a@example.com",
+                                   "password_changed": False},
+            }
+
+        def field_paths(obj, prefix=()):
+            out = []
+            if isinstance(obj, dict):
+                for k, val in obj.items():
+                    out.append(prefix + (k,))
+                    out += field_paths(val, prefix + (k,))
+            elif isinstance(obj, list):
+                for i, val in enumerate(obj):
+                    out.append(prefix + (i,))
+                    out += field_paths(val, prefix + (i,))
+            return out
+
+        dirty = [None, True, 5, 1.5, "x", "1" * 5000, [], [1], {},
+                 {"a": 1}, -5, [[]], [[1]]]
+        crashes = []
+        combos = 0
+        with tempfile.TemporaryDirectory() as td:
+            bundle_dir = _P(td)
+            base = base_manifest(bundle_dir)
+            for path in field_paths(base):
+                for dv in dirty:
+                    combos += 1
+                    manifest = copy.deepcopy(base)
+                    cur = manifest
+                    for key in path[:-1]:
+                        cur = cur[key]
+                    cur[path[-1]] = copy.deepcopy(dv)
+                    (bundle_dir / "manifest.json").write_text(
+                        json.dumps(manifest))
+                    try:
+                        _ver, loaded, kinds, _info = verify.load_bundle(
+                            bundle_dir)
+                        v = verify.Verifier(target=None)
+                        v.check_manifest_integrity(bundle_dir, loaded, kinds)
+                        v.check_tallies(loaded)
+                        v.check_stat_users_aggregation(loaded, kinds)
+                        manifest_files = loaded.get("files") or []
+                        for kind in sorted(kinds):
+                            v.check_kind(
+                                kind, kinds[kind],
+                                (loaded.get("kinds") or {}).get(kind),
+                                manifest_files)
+                        v.check_sentinel(loaded)
+                        v.check_admin_override(loaded, kinds)
+                    except verify.BundleError:
+                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        crashes.append((path, type(exc).__name__, str(exc)))
+        self.assertGreaterEqual(combos, 663)
+        self.assertEqual(crashes, [])
+
+    def test_round23_verify_coverage_fifth_layer(self):
+        # D23-P2-1 (`round23_verify_coverage`): coverage
+        # false-greens, lone surrogate / bad UTF-8, exported_at
+        # string extremes, SqliteTarget wrapping. Fuzz:
+        # manifest field paths x 32 dirty values >= 1604
+        # combos, crashes must be 0.
+        import copy
+        import hashlib
+        import tempfile
+        from pathlib import Path as _P
+        # Lone surrogates rejected; valid pair accepted.
+        for bad in ('"\\ud800"', '"\\udc00"', '"\\ud800x"',
+                    '{"a":"\\udfff"}'):
+            with self.assertRaises(ValueError):
+                verify._loads_serde_round18(bad)
+        self.assertEqual(
+            verify._loads_serde_round18('"\\ud83d\\ude00"'),
+            "\U0001F600")
+        # Round-28 D28-P2-7: chrono-range extremes derive
+        # epochs (same parser as load); only out-of-grammar
+        # forms are None.
+        for val, epoch in (
+                ("9999-12-31T23:59:59Z", 253402300799),
+                ("0000-01-01T00:00:00Z", -62167219200),
+                ("2100-01-02T00:00:00Z", 4102531200)):
+            self.assertEqual(
+                verify.Verifier._exported_at_epoch(
+                    {"exported_at": val}), epoch, val)
+        self.assertIsNotNone(verify.Verifier._exported_at_epoch(
+            {"exported_at": "2026-01-01T00:00:00Z"}))
+        # Resumed without latest_run -> fail.
+        tally = {f: 0 for f in verify.TALLY_FIELDS}
+        v = verify.Verifier(target=None)
+        v.check_tallies({"resumed_from": "x", "kinds": {
+            "users": {"tallies": tally, "latest_run": None}}})
+        self.assertEqual(v.checks[-1]["status"], "fail")
+        # Chunk coverage: narrowed range + wrong rows -> fail.
+        v = verify.Verifier(target=None)
+        v.check_kind("users", [{"id": 1}, {"id": 2}, {"id": 3}],
+                     {"count": 3, "chunk_hashes": [
+                         {"first_id": 1, "last_id": 2, "rows": 99,
+                          "sha256": None}]})
+        self.assertIn(
+            ("users.hash.chunk_coverage", "fail"),
+            [(c["name"], c["status"]) for c in v.checks])
+        # SqliteTarget wrapping + i64 bind guard.
+        with tempfile.TemporaryDirectory() as td:
+            tgt = verify.SqliteTarget(str(_P(td) / "t.db"))
+            with self.assertRaises(verify.TargetError):
+                tgt.fk_violations("nope", "x", "alsono")
+            with self.assertRaises(verify.TargetError):
+                tgt.row_exists("v2_user", 2 ** 70)
+            with self.assertRaises(verify.TargetError):
+                tgt.count_before("v2_user", "created_at", 2 ** 70)
+        # files[] undeclared kind + rows mismatch -> fail;
+        # bundle.json undeclared small kind -> BundleError;
+        # invalid UTF-8 JSONL -> BundleError.
+        with tempfile.TemporaryDirectory() as td:
+            d = _P(td)
+            users = '{"id": 1}\n'
+            (d / "users.jsonl").write_text(users)
+            (d / "orders.jsonl").write_text(users)
+            (d / "bundle.json").write_text('{"plans": [{"id": 1}]}')
+            usha = hashlib.sha256(users.encode()).hexdigest()
+            manifest = {
+                "bundle_format_version": 2,
+                "bundle_json_sha256": hashlib.sha256(
+                    b'{"plans": [{"id": 1}]}').hexdigest(),
+                "files": [{"kind": "users", "path": "users.jsonl",
+                           "sha256": usha, "min_id": 1, "max_id": 1,
+                           "rows": 5},
+                          {"kind": "orders", "path": "orders.jsonl",
+                           "sha256": usha, "rows": 1}],
+                "kinds": {"users": {"exported": 1,
+                                    "files": ["users.jsonl"]}},
+                "quarantine": {"count": 0, "files": []}}
+            (d / "manifest.json").write_text(json.dumps(manifest))
+            with self.assertRaises(verify.BundleError):
+                verify.load_bundle(d)
+            (d / "bundle.json").write_text("{}")
+            manifest["bundle_json_sha256"] = hashlib.sha256(
+                b"{}").hexdigest()
+            (d / "manifest.json").write_text(json.dumps(manifest))
+            # Round-24: files[] kind absent from kinds now
+            # rejects at load (cross-file set equality), still
+            # a hard fail, never a PASS.
+            with self.assertRaises(verify.BundleError):
+                verify.load_bundle(d)
+            (d / "users.jsonl").write_bytes(b'{"id": 1}\n\xff\xfe\n')
+            with self.assertRaises(verify.BundleError):
+                verify.load_bundle(d)
+
+        def base_manifest(bundle_dir):
+            users = '{"id": 1, "email": "a@example.com", "password": "x", "password_algo": null, "password_salt": null, "uuid": null, "token": null, "group_id": null, "plan_id": null, "expired_at": null, "created_at": 1799000000, "balance": 100, "is_admin": true}' + chr(10)
+            (bundle_dir / "users.jsonl").write_text(users)
+            (bundle_dir / "bundle.json").write_text("{}")
+            usha = hashlib.sha256(users.encode()).hexdigest()
+            bsha = hashlib.sha256(b"{}").hexdigest()
+            tally = {f: 0 for f in verify.TALLY_FIELDS}
+            tally.update(source=1, exported=1)
+            return {
+                "bundle_format_version": 2, "exported_at": 1799000000,
+                "bundle_json_sha256": bsha, "resumed_from": None,
+                "files": [{"kind": "users", "path": "users.jsonl",
+                           "sha256": usha, "min_id": 1, "max_id": 1,
+                           "rows": 1}],
+                "kinds": {
+                    "users": {"exported": 1, "files": ["users.jsonl"],
+                              "sha256": usha, "min_id": 1, "max_id": 1,
+                              "hash_fields": [["id", "int"]],
+                              "money_columns": [], "chunk_size": 5000,
+                              "chunk_hashes": [{"first_id": 1,
+                                                "last_id": 1, "rows": 1,
+                                                "sha256": "x" * 64}],
+                              "rows_in_bundle_json": None,
+                              "source_money": {},
+                              "source_money_unparseable": 0,
+                              "aggregation": None, **tally,
+                              "latest_run": dict(tally)},
+                    "stat_users": {"exported": 0, "files": [],
+                                   "aggregation": {
+                                       "output_rows": 0, "input_u": 0,
+                                       "output_u": 0, "input_d": 0,
+                                       "output_d": 0}}},
+                "quarantine": {"count": 0, "files": [], "file": None,
+                               "sha256": None, "reasons": {}},
+                "orphans": {"orders_missing_plan": [],
+                            "orders_missing_user_quarantined": []},
+                "sentinel_plan": {"id": 0, "name": "x"},
+                "hidden_plans": [], "dropped": [],
+                "skipped_tables": {}, "dropped_tables": {},
+                "retention_cutoffs": {},
+                "admin_override": {"user_id": 1,
+                                   "new_email": "a@example.com",
+                                   "password_changed": False},
+            }
+
+        def field_paths(obj, prefix=()):
+            out = []
+            if isinstance(obj, dict):
+                for k, val in obj.items():
+                    out.append(prefix + (k,))
+                    out += field_paths(val, prefix + (k,))
+            elif isinstance(obj, list):
+                for i, val in enumerate(obj):
+                    out.append(prefix + (i,))
+                    out += field_paths(val, prefix + (i,))
+            return out
+
+        dirty = [None, True, False, 0, 5, -5, 1.5, "x", "", "1" * 5000,
+                 [], [1], [[]], {}, {"a": 1}, [[1]], 2 ** 70, -(2 ** 70),
+                 1e308, "9999-12-31T23:59:59Z", "0001-01-01T00:00:00Z",
+                 "\\ud800", {"kind": "orders"}, ["users.jsonl"],
+                 "users.jsonl", 4102444801, -1, [None], {"rows": 99},
+                 "bundle.json", [["id", "int"]], [1, 2, 3]]
+        crashes = []
+        combos = 0
+        with tempfile.TemporaryDirectory() as td:
+            bundle_dir = _P(td)
+            base = base_manifest(bundle_dir)
+            paths = field_paths(base)
+            for path in paths:
+                for dv in dirty:
+                    combos += 1
+                    manifest = copy.deepcopy(base)
+                    cur = manifest
+                    for key in path[:-1]:
+                        cur = cur[key]
+                    cur[path[-1]] = copy.deepcopy(dv)
+                    (bundle_dir / "manifest.json").write_text(
+                        json.dumps(manifest))
+                    try:
+                        _ver, loaded, kinds, _info = verify.load_bundle(
+                            bundle_dir)
+                        v = verify.Verifier(target=None)
+                        v.check_manifest_integrity(bundle_dir, loaded, kinds)
+                        v.check_tallies(loaded)
+                        v.check_stat_users_aggregation(loaded, kinds)
+                        manifest_files = loaded.get("files") or []
+                        for kind in sorted(kinds):
+                            v.check_kind(
+                                kind, kinds[kind],
+                                (loaded.get("kinds") or {}).get(kind),
+                                manifest_files)
+                        v.check_sentinel(loaded)
+                        v.check_admin_override(loaded, kinds)
+                        v.check_retention(loaded)
+                        v.check_dropped(loaded)
+                        v.check_hidden_plans(loaded, kinds)
+                    except verify.BundleError:
+                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        crashes.append((path, repr(dv)[:40],
+                                        type(exc).__name__, str(exc)))
+            # Omission combos: delete each field path.
+            for path in paths:
+                combos += 1
+                manifest = copy.deepcopy(base)
+                cur = manifest
+                for key in path[:-1]:
+                    cur = cur[key]
+                try:
+                    del cur[path[-1]]
+                except (KeyError, IndexError, TypeError):
+                    continue
+                (bundle_dir / "manifest.json").write_text(
+                    json.dumps(manifest))
+                try:
+                    _ver, loaded, kinds, _info = verify.load_bundle(
+                        bundle_dir)
+                    v = verify.Verifier(target=None)
+                    v.check_manifest_integrity(bundle_dir, loaded, kinds)
+                    v.check_tallies(loaded)
+                    for kind in sorted(kinds):
+                        v.check_kind(kind, kinds[kind],
+                                     (loaded.get("kinds") or {}).get(kind),
+                                     loaded.get("files") or [])
+                except verify.BundleError:
+                    pass
+                except Exception as exc:  # noqa: BLE001
+                    crashes.append((path, "DELETE",
+                                    type(exc).__name__, str(exc)))
+        self.assertGreaterEqual(combos, 1604)
+        self.maxDiff = None
+        self.assertEqual(crashes, [])
+
+    def test_round24_verify_cross_file_sixth_layer(self):
+        # D24-P2-1 (`round24_verify_cross_file`): cross-file
+        # list divergence false-green, dirty declarations,
+        # kind-set alignment, duplicate ids, target crashes.
+        # Extended fuzz at the end: cross-file/dirty/target
+        # combos, crashes=0 and every false-green shape fails.
+        import copy
+        import hashlib
+        import tempfile
+        from pathlib import Path as _P
+
+        def bundle(d, manifest, files):
+            for name, content in files.items():
+                if isinstance(content, bytes):
+                    (d / name).write_bytes(content)
+                else:
+                    (d / name).write_text(content)
+            (d / "manifest.json").write_text(json.dumps(manifest))
+
+        def sha(text):
+            return hashlib.sha256(text.encode()).hexdigest()
+
+        def base(users_text='{"id": 1, "email": "a@example.com", "password": "x", "password_algo": null, "password_salt": null, "uuid": null, "token": null, "group_id": null, "plan_id": null, "expired_at": null, "created_at": 1799000000, "balance": 100}' + chr(10)):
+            return {
+                "bundle_format_version": 2,
+                "bundle_json_sha256": sha("{}"),
+                "files": [{"kind": "users", "path": "users.jsonl",
+                           "sha256": sha(users_text), "rows": 1,
+                           "min_id": 1, "max_id": 1}],
+                "kinds": {"users": {"exported": 1,
+                                    "files": ["users.jsonl"]}},
+                "quarantine": {"count": 0, "files": []},
+                "retention_cutoffs": {},
+                "exported_at": 1799000000,
+            }, {"users.jsonl": users_text, "bundle.json": "{}"}
+
+        crashes = []
+        combos = 0
+
+        def expect_reject(label, manifest, files):
+            nonlocal combos
+            combos += 1
+            with tempfile.TemporaryDirectory() as td:
+                d = _P(td)
+                bundle(d, manifest, files)
+                try:
+                    _v, loaded, kinds, _i = verify.load_bundle(d)
+                    v = verify.Verifier(target=None)
+                    v.check_manifest_integrity(d, loaded, kinds)
+                    for kind in sorted(kinds):
+                        v.check_kind(kind, kinds[kind],
+                                     (loaded.get("kinds") or {})
+                                     .get(kind),
+                                     loaded.get("files") or [])
+                    if not any(c["status"] == "fail"
+                               for c in v.checks):
+                        crashes.append((label, "FALSE-GREEN"))
+                except verify.BundleError:
+                    pass
+                except Exception as exc:  # noqa: BLE001
+                    crashes.append((label, type(exc).__name__,
+                                    str(exc)))
+
+        # 1. Path substitution: kinds reads a, files[]/importer b.
+        m, f = base()
+        f["a.jsonl"] = '{"id": 1, "email": "a@example.com", "password": "x", "password_algo": null, "password_salt": null, "uuid": null, "token": null, "group_id": null, "plan_id": null, "expired_at": null, "created_at": 1799000000, "balance": 100}' + chr(10)
+        f["b.jsonl"] = '{"id": 1, "email": "a@example.com", "password": "x", "password_algo": null, "password_salt": null, "uuid": null, "token": null, "group_id": null, "plan_id": null, "expired_at": null, "created_at": 1799000000, "balance": 999999}' + chr(10)
+        del f["users.jsonl"]
+        m["kinds"]["users"]["files"] = ["a.jsonl"]
+        m["files"] = [{"kind": "users", "path": "b.jsonl",
+                       "sha256": sha(f["b.jsonl"]), "rows": 1,
+                       "min_id": 1, "max_id": 1}]
+        expect_reject("path-substitution", m, f)
+        # 2. Same file claimed by two kinds.
+        m, f = base()
+        m["kinds"]["orders"] = {"exported": 1,
+                                "files": ["users.jsonl"]}
+        expect_reject("dual-claim", m, f)
+        # 3. Extra chunk, declarations omitted.
+        m, f = base()
+        f["extra.jsonl"] = '{"id": 2}\n{"id": 3}\n'
+        m["files"].append({"kind": "users", "path": "extra.jsonl",
+                            "sha256": sha(f["extra.jsonl"])})
+        expect_reject("extra-chunk-omitted-decl", m, f)
+        # 4. Small kind mixing bundle.json + jsonl.
+        m, f = base()
+        f["plans.jsonl"] = '{"id": 1}\n'
+        m["kinds"]["plans"] = {"exported": 1,
+                               "files": ["bundle.json",
+                                         "plans.jsonl"]}
+        m["files"].append({"kind": "plans", "path": "plans.jsonl",
+                            "sha256": sha(f["plans.jsonl"]),
+                            "rows": 0})
+        expect_reject("small-kind-mixed", m, f)
+        # 5. Quarantine only in files[], garbage content.
+        m, f = base()
+        f["q.jsonl"] = b"\xff\xfe not json\n"
+        m["files"].append({"kind": "quarantine", "path": "q.jsonl",
+                            "sha256": hashlib.sha256(
+                                f["q.jsonl"]).hexdigest(),
+                            "rows": 1})
+        expect_reject("quarantine-files-only-garbage", m, f)
+        # 5b. Quarantine declared both sides, garbage content.
+        m, f = base()
+        f["q.jsonl"] = "not json\n"
+        m["quarantine"] = {"count": 1, "files": ["q.jsonl"]}
+        m["files"].append({"kind": "quarantine", "path": "q.jsonl",
+                            "sha256": sha(f["q.jsonl"]), "rows": 1})
+        expect_reject("quarantine-garbage-content", m, f)
+        # 6. Dirty rows/min/max types.
+        for field, val in (("rows", "99"), ("rows", -5),
+                           ("rows", 99.0), ("rows", True),
+                           ("min_id", "99"), ("min_id", 99.0),
+                           ("max_id", "1"), ("kind", 5),
+                           ("path", 5)):
+            m, f = base()
+            m["files"][0][field] = val
+            expect_reject(f"dirty-{field}={val!r}", m, f)
+        # 7. bundle.json alien shapes.
+        for label, bj in (
+                ("plans-dict", '{"plans": {"id": 1}}'),
+                ("plans-str", '{"plans": "x"}'),
+                ("users-dict", '{"users": {"id": 1}}'),
+                ("settings-list", '{"settings": []}'),
+                ("settings-str", '{"settings": "x"}'),
+                ("plugins-dict", '{"plugins": {"id": 1}}')):
+            m, f = base()
+            f["bundle.json"] = bj
+            m["bundle_json_sha256"] = sha(bj)
+            expect_reject(label, m, f)
+        # 8. Kind-set alignment: subscribe chunk rejects,
+        # plugins declaration accepts (importer drops).
+        m, f = base()
+        f["sub.jsonl"] = '{"id": 1}\n'
+        m["kinds"]["subscribe_logs"] = {"exported": 1,
+                                        "files": ["sub.jsonl"]}
+        m["files"].append({"kind": "subscribe_logs",
+                            "path": "sub.jsonl",
+                            "sha256": sha(f["sub.jsonl"]),
+                            "rows": 1})
+        expect_reject("subscribe-chunk", m, f)
+        m, f = base()
+        m["kinds"]["plugins"] = {"exported": 0, "files": []}
+        m["kinds"]["subscribe_logs"] = {"exported": 0, "files": []}
+        with tempfile.TemporaryDirectory() as td:
+            d = _P(td)
+            bundle(d, m, f)
+            _v, _l, kinds, _i = verify.load_bundle(d)
+            self.assertEqual(kinds["subscribe_logs"], [])
+        # 9. retention_cutoffs dirty values.
+        # Round-26: float retention is importer-truncated
+        # (accepted), no longer a reject shape.
+        for val in ("x", True, [], {}):
+            m, f = base()
+            m["retention_cutoffs"] = {"stat_users": val}
+            expect_reject(f"retention-{val!r}", m, f)
+        # 10. Duplicate int id rows.
+        m, f = base('{"id": 1, "email": "a@example.com", "password": "x", "password_algo": null, "password_salt": null, "uuid": null, "token": null, "group_id": null, "plan_id": null, "expired_at": null, "created_at": 1799000000, "balance": 100}' + chr(10)
+                    + '{"id": 1, "email": "a@example.com", "password": "x", "password_algo": null, "password_salt": null, "uuid": null, "token": null, "group_id": null, "plan_id": null, "expired_at": null, "created_at": 1799000000, "balance": 999999}' + chr(10))
+        m["files"][0]["rows"] = 2
+        m["kinds"]["users"]["exported"] = 2
+        expect_reject("duplicate-id", m, f)
+        # 11. Target face: missing tables -> fail records,
+        # NULL plan_id -> None, bad sqlite path/DSN/out clean.
+        with tempfile.TemporaryDirectory() as td:
+            d = _P(td)
+            tgt = verify.SqliteTarget(str(d / "empty.db"))
+            v = verify.Verifier(target=tgt)
+            v.check_sentinel({"orphans": {
+                "orders_missing_plan": [
+                    {"order_id": 1, "missing_plan_id": 9}]}})
+            v.check_hidden_plans({}, {"plans": [
+                {"id": 1, "show": False}]})
+            self.assertTrue(any(c["status"] == "fail"
+                                for c in v.checks), v.checks)
+            tgt.conn.execute(
+                'CREATE TABLE v2_order (id INTEGER, plan_id INTEGER)')
+            tgt.conn.execute(
+                "INSERT INTO v2_order VALUES (1, NULL)")
+            self.assertIsNone(tgt.order_plan(1))
+            with self.assertRaises(verify.TargetError):
+                verify.SqliteTarget(str(d))  # directory
+            with self.assertRaises(verify.TargetError):
+                verify.SqliteTarget(str(d / "nope" / "x.db"))
+            psql = verify.PsqlTarget(
+                "postgresql://u@127.0.0.1:99999/db")
+            with self.assertRaises(verify.TargetError):
+                psql._session()
+            # --out to a directory: clean rc=2, no traceback.
+            m, f = base()
+            bd = d / "bundle"
+            bd.mkdir()
+            bundle(bd, m, f)
+            code = verify.main(["--bundle", str(bd),
+                                "--bundle-only",
+                                "--out", str(d)])
+            self.assertEqual(code, 2)
+        # Extended fuzz: cross-field dirty combos on the base
+        # manifest (two fields at once), crashes=0.
+        dirty = [None, True, 0, -5, 1.5, "x", [], {}, ["users.jsonl"],
+                 "b.jsonl", 2 ** 70]
+        paths = [("files", 0, "rows"), ("files", 0, "min_id"),
+                 ("files", 0, "kind"), ("files", 0, "path"),
+                 ("kinds", "users", "files"),
+                 ("kinds", "users", "exported"),
+                 ("quarantine", "count"), ("quarantine", "files"),
+                 ("retention_cutoffs",)]
+        with tempfile.TemporaryDirectory() as td:
+            d = _P(td)
+            m0, f0 = base()
+            bundle(d, m0, f0)
+            for p1 in paths:
+                for p2 in paths:
+                    for dv in dirty:
+                        combos += 1
+                        m = copy.deepcopy(m0)
+                        for path in (p1, p2):
+                            cur = m
+                            try:
+                                for key in path[:-1]:
+                                    cur = cur[key]
+                                cur[path[-1]] = copy.deepcopy(dv)
+                            except (KeyError, IndexError, TypeError):
+                                pass
+                        (d / "manifest.json").write_text(
+                            json.dumps(m))
+                        try:
+                            _v, loaded, kinds, _i = \
+                                verify.load_bundle(d)
+                            v = verify.Verifier(target=None)
+                            v.check_manifest_integrity(
+                                d, loaded, kinds)
+                            v.check_tallies(loaded)
+                            for kind in sorted(kinds):
+                                v.check_kind(
+                                    kind, kinds[kind],
+                                    (loaded.get("kinds") or {})
+                                    .get(kind),
+                                    loaded.get("files") or [])
+                            v.check_sentinel(loaded)
+                            v.check_hidden_plans(loaded, kinds)
+                        except verify.BundleError:
+                            pass
+                        except Exception as exc:  # noqa: BLE001
+                            crashes.append(
+                                ((p1, p2, repr(dv)[:30]),
+                                 type(exc).__name__, str(exc)))
+        self.assertGreaterEqual(combos, 900)
+        self.maxDiff = None
+        self.assertEqual(crashes, [])
+
+    def test_round25_verify_importer_parity(self):
+        # D25-P2-1 (`round25_verify_importer_parity`):
+        # seventh false-green layer, four shape classes.
+        # Every shape below verified PASS before and either
+        # aborted the importer or silently dropped rows;
+        # all must now fail at load. Accept shapes (empty
+        # subscribe declaration, plugins in bundle.json,
+        # Step 4 manifest without files[]) must stay green.
+        import copy
+        import hashlib
+        import tempfile
+        from pathlib import Path as _P
+
+        def bundle(d, manifest, files):
+            for name, content in files.items():
+                if isinstance(content, bytes):
+                    (d / name).write_bytes(content)
+                else:
+                    (d / name).write_text(content)
+            if isinstance(manifest, (bytes, str)):
+                (d / "manifest.json").write_bytes(
+                    manifest if isinstance(manifest, bytes)
+                    else manifest.encode())
+            else:
+                (d / "manifest.json").write_text(
+                    json.dumps(manifest))
+
+        def sha(text):
+            if isinstance(text, str):
+                text = text.encode()
+            return hashlib.sha256(text).hexdigest()
+
+        user = {"id": 1, "email": "a@example.com",
+                "password": "x", "password_algo": None,
+                "password_salt": None, "uuid": None,
+                "token": None, "group_id": None,
+                "plan_id": None, "expired_at": None,
+                "created_at": 1799000000, "balance": 100}
+        users_text = json.dumps(user) + chr(10)
+        plan = {"id": 1, "group_id": 1,
+                "transfer_enable": 100, "name": "P",
+                "speed_limit": None, "device_limit": None,
+                "content": None, "month_price": 100,
+                "quarter_price": None,
+                "half_year_price": None, "year_price": None,
+                "two_year_price": None,
+                "three_year_price": None,
+                "onetime_price": None, "reset_price": None}
+
+        def base():
+            return {
+                "bundle_format_version": 2,
+                "bundle_json_sha256": sha("{}"),
+                "files": [{"kind": "users",
+                           "path": "users.jsonl",
+                           "sha256": sha(users_text),
+                           "rows": 1, "min_id": 1,
+                           "max_id": 1}],
+                "kinds": {"users": {"exported": 1,
+                                    "files": ["users.jsonl"]}},
+                "quarantine": {"count": 0, "files": []},
+                "retention_cutoffs": {},
+                "exported_at": 1799000000,
+            }, {"users.jsonl": users_text, "bundle.json": "{}"}
+
+        crashes = []
+        combos = 0
+
+        def expect_reject(label, manifest, files):
+            nonlocal combos
+            combos += 1
+            with tempfile.TemporaryDirectory() as td:
+                d = _P(td)
+                bundle(d, manifest, files)
+                try:
+                    verify.load_bundle(d)
+                    crashes.append((label, "FALSE-GREEN"))
+                except verify.BundleError:
+                    pass
+                except Exception as exc:  # noqa: BLE001
+                    crashes.append((label,
+                                    type(exc).__name__,
+                                    str(exc)))
+
+        def expect_accept(label, manifest, files):
+            nonlocal combos
+            combos += 1
+            with tempfile.TemporaryDirectory() as td:
+                d = _P(td)
+                bundle(d, manifest, files)
+                try:
+                    verify.load_bundle(d)
+                except Exception as exc:  # noqa: BLE001
+                    crashes.append((label, "FALSE-RED",
+                                    type(exc).__name__,
+                                    str(exc)))
+
+        # Accept: exporter empty subscribe + plugins.
+        m, f = base()
+        m["kinds"]["subscribe_logs"] = {
+            "exported": 0, "files": [], "min_id": None,
+            "max_id": None, "dropped_other": 5}
+        m["kinds"]["subscribe_abuse"] = {
+            "exported": 0, "files": []}
+        m["kinds"]["plugins"] = {"exported": 0, "files": []}
+        expect_accept("empty-subscribe-plugins", m, f)
+        # Accept: Step 4 shape (no files[] key at all).
+        m, f = base()
+        del m["files"]
+        m["kinds"]["users"] = {"count": 1,
+                               "file": "users.jsonl",
+                               "sha256": sha(users_text)}
+        expect_accept("step4-no-files", m, f)
+
+        # Class 1: small kind empty declaration + rows.
+        for decl in ({"files": []}, {},
+                     {"rows_in_bundle_json": 0},
+                     {"exported": 0, "files": []}):
+            m, f = base()
+            bj = json.dumps({"plans": [plan]})
+            f["bundle.json"] = bj
+            m["bundle_json_sha256"] = sha(bj)
+            m["kinds"]["plans"] = decl
+            expect_reject(f"small-empty-{decl}", m, f)
+        m, f = base()
+        bj = json.dumps({"settings": {"site_name": "x"}})
+        f["bundle.json"] = bj
+        m["bundle_json_sha256"] = sha(bj)
+        m["kinds"]["settings"] = {"files": []}
+        expect_reject("settings-empty-decl", m, f)
+
+        # Class 2: files[] empty beside kind chunk decl.
+        m, f = base()
+        m["files"] = []
+        expect_reject("files-empty-kind-chunks", m, f)
+        m, f = base()
+        m["files"] = []
+        m["quarantine"] = {"count": 1, "files": ["q.jsonl"]}
+        f["q.jsonl"] = '{"kind": "users", "reason": "x"}' \
+            + chr(10)
+        expect_reject("files-empty-quarantine", m, f)
+
+        # Class 3: manifest serde fields.
+        for label, mutate in (
+                ("version-missing",
+                 lambda m: m.pop("bundle_format_version")),
+                ("version-1",
+                 lambda m: m.update(bundle_format_version=1)),
+                ("version-3",
+                 lambda m: m.update(bundle_format_version=3)),
+                ("version-str",
+                 lambda m: m.update(
+                     bundle_format_version="2")),
+                ("tool-int", lambda m: m.update(tool=123)),
+                ("reasons-str",
+                 lambda m: m["quarantine"].update(
+                     reasons={"x": "1"})),
+                ("reasons-neg",
+                 lambda m: m["quarantine"].update(
+                     reasons={"x": -1})),
+                ("kind-exported-str",
+                 lambda m: m["kinds"]["users"].update(
+                     exported="1")),
+                ("kind-sha-int",
+                 lambda m: m["kinds"]["users"].update(
+                     sha256=5)),
+                ("subscribe-exported",
+                 lambda m: m["kinds"].update(
+                     subscribe_logs={"exported": 3,
+                                     "files": []})),
+                ("subscribe-file",
+                 lambda m: m["kinds"].update(
+                     subscribe_logs={"exported": 0,
+                                     "file": "s.jsonl"})),
+                ("subscribe-sha",
+                 lambda m: m["kinds"].update(
+                     subscribe_abuse={"exported": 0,
+                                      "files": [],
+                                      "sha256": "x" * 64})),
+                ("plugins-file",
+                 lambda m: m["kinds"].update(
+                     plugins={"exported": 0,
+                              "file": "p.jsonl"})),
+        ):
+            m, f = base()
+            mutate(m)
+            expect_reject(label, m, f)
+        # Duplicate keys in manifest / bundle.json.
+        m, f = base()
+        expect_reject(
+            "manifest-dup-key",
+            '{"bundle_format_version": 2,'
+            ' "bundle_format_version": 2, "kinds": {}}', f)
+        m, f = base()
+        bj = '{"plans": [], "plans": [' \
+            + json.dumps(plan) + "]}"
+        f["bundle.json"] = bj
+        m["bundle_json_sha256"] = sha(bj)
+        m["kinds"]["plans"] = {"exported": 1,
+                               "files": ["bundle.json"]}
+        expect_reject("bundle-dup-key", m, f)
+
+        # Class 3: quarantine row shapes.
+        for label, qline in (
+                ("q-kind-int", '{"kind": 123, "reason": "x"}'),
+                ("q-empty-obj", "{}"),
+                ("q-list", "[]"),
+                ("q-str", '"x"'),
+                ("q-no-reason", '{"kind": "users"}'),
+                ("q-empty-kind",
+                 '{"kind": "", "reason": "x"}')):
+            m, f = base()
+            f["q.jsonl"] = qline + chr(10)
+            m["quarantine"] = {"count": 1,
+                               "files": ["q.jsonl"]}
+            m["files"].append(
+                {"kind": "quarantine", "path": "q.jsonl",
+                 "sha256": sha(f["q.jsonl"]), "rows": 1})
+            expect_reject(label, m, f)
+
+        # Class 3: row schema (required + typed fields).
+        def with_user(row):
+            m, f = base()
+            text = json.dumps(row) + chr(10)
+            f["users.jsonl"] = text
+            m["files"][0]["sha256"] = sha(text)
+            return m, f
+
+        for label, row in (
+                ("user-no-email",
+                 {k: v for k, v in user.items()
+                  if k != "email"}),
+                ("user-no-password",
+                 {k: v for k, v in user.items()
+                  if k != "password"}),
+                ("user-email-int", dict(user, email=5)),
+                ("user-balance-str", dict(user, balance="x")),
+                ("user-balance-float",
+                 dict(user, balance=1.5)),
+                ("user-admin-str", dict(user, is_admin="yes")),
+                ("user-expired-str",
+                 dict(user, expired_at="soon"))):
+            m, f = with_user(row)
+            expect_reject(label, m, f)
+        for label, prow in (
+                ("plan-no-name",
+                 {k: v for k, v in plan.items()
+                  if k != "name"}),
+                ("plan-prices-str",
+                 dict(plan, prices="monthly=100")),
+                ("plan-prices-float",
+                 dict(plan, prices={"monthly": 1.5})),
+                ("plan-legacy-price-float",
+                 dict(plan, month_price=10.5)),
+                ("plan-show-str", dict(plan, show="yes"))):
+            m, f = base()
+            bj = json.dumps({"plans": [prow]})
+            f["bundle.json"] = bj
+            m["bundle_json_sha256"] = sha(bj)
+            m["kinds"]["plans"] = {"exported": 1,
+                                   "files": ["bundle.json"]}
+            expect_reject(label, m, f)
+        m, f = base()
+        bj = json.dumps({
+            "settings": {"site_name": "x"},
+            "settings_meta": {"site_name": {"group": 123}}})
+        f["bundle.json"] = bj
+        m["bundle_json_sha256"] = sha(bj)
+        m["kinds"]["settings"] = {"exported": 1,
+                                  "files": ["bundle.json"]}
+        expect_reject("settings-meta-group-int", m, f)
+
+        # Class 4: encoding layer.
+        row2 = dict(user, id=2, email="b@example.com")
+        cr_text = json.dumps(user) + chr(13) \
+            + json.dumps(row2) + chr(13)
+        m, f = base()
+        f["users.jsonl"] = cr_text
+        m["files"][0].update(sha256=sha(cr_text), rows=2,
+                             max_id=2)
+        m["kinds"]["users"]["exported"] = 2
+        expect_reject("cr-only-lines", m, f)
+        for label, prefix in (("nbsp-blank", "\u00a0"),
+                              ("fs-prefix", "\x1c"),
+                              ("vt-blank", "\x0b")):
+            m, f = base()
+            text = prefix + chr(10) + users_text
+            f["users.jsonl"] = text
+            m["files"][0]["sha256"] = sha(text)
+            expect_reject(label, m, f)
+        # CRLF and ASCII blank lines stay accepted.
+        m, f = base()
+        text = chr(10) + "  " + chr(13) + chr(10) \
+            + json.dumps(user) + chr(13) + chr(10)
+        f["users.jsonl"] = text
+        m["files"][0]["sha256"] = sha(text)
+        expect_accept("crlf-ascii-blank", m, f)
+
+        # Fuzz: dirty manifest field combos, crashes=0 and
+        # no false-green on the class shapes above.
+        dirty = [None, True, 0, -5, 1.5, "x", [], {},
+                 ["users.jsonl"], 2 ** 70]
+        paths = [("bundle_format_version",), ("tool",),
+                 ("quarantine", "reasons"),
+                 ("quarantine", "count"),
+                 ("kinds", "users", "exported"),
+                 ("kinds", "users", "sha256"),
+                 ("files",)]
+        with tempfile.TemporaryDirectory() as td:
+            d = _P(td)
+            m0, f0 = base()
+            bundle(d, m0, f0)
+            for p1 in paths:
+                for dv in dirty:
+                    combos += 1
+                    m = copy.deepcopy(m0)
+                    cur = m
+                    for key in p1[:-1]:
+                        cur = cur[key]
+                    cur[p1[-1]] = copy.deepcopy(dv)
+                    (d / "manifest.json").write_text(
+                        json.dumps(m))
+                    try:
+                        verify.load_bundle(d)
+                    except verify.BundleError:
+                        pass
+                    except Exception as exc:  # noqa: BLE001
+                        crashes.append(
+                            ((p1, repr(dv)[:30]),
+                             type(exc).__name__, str(exc)))
+        self.assertGreaterEqual(combos, 100)
+        self.maxDiff = None
+        self.assertEqual(crashes, [])
+
+    def test_round26_verify_importer_parity8(self):
+        # D26-P2-1..7 (`round26_verify_importer_parity8`):
+        # eighth layer. False-green shapes must reject at
+        # load; false-red shapes must accept / pass the
+        # integrity checks. 60+ variants, crashes=0.
+        import hashlib
+        import tempfile
+        from pathlib import Path as _P
+
+        def sha(text):
+            if isinstance(text, str):
+                text = text.encode()
+            return hashlib.sha256(text).hexdigest()
+
+        user = {"id": 1, "email": "a@example.com",
+                "password": "x", "password_algo": None,
+                "password_salt": None, "uuid": None,
+                "token": None, "group_id": None,
+                "plan_id": None, "expired_at": None,
+                "created_at": 1799000000, "balance": 100}
+        users_text = json.dumps(user) + chr(10)
+        plan = {"id": 1, "group_id": 1,
+                "transfer_enable": 100, "name": "P",
+                "speed_limit": None, "device_limit": None,
+                "content": None, "month_price": 100,
+                "quarter_price": None,
+                "half_year_price": None, "year_price": None,
+                "two_year_price": None,
+                "three_year_price": None,
+                "onetime_price": None, "reset_price": None}
+
+        def base():
+            return {
+                "bundle_format_version": 2,
+                "bundle_json_sha256": sha("{}"),
+                "files": [{"kind": "users",
+                           "path": "users.jsonl",
+                           "sha256": sha(users_text),
+                           "rows": 1, "min_id": 1,
+                           "max_id": 1}],
+                "kinds": {"users": {"exported": 1,
+                                    "files": ["users.jsonl"]}},
+                "quarantine": {"count": 0, "files": []},
+                "retention_cutoffs": {},
+                "exported_at": 1799000000,
+            }, {"users.jsonl": users_text, "bundle.json": "{}"}
+
+        crashes = []
+        combos = 0
+
+        def run(manifest, files):
+            with tempfile.TemporaryDirectory() as td:
+                d = _P(td)
+                for name, content in files.items():
+                    (d / name).write_text(content)
+                (d / "manifest.json").write_text(
+                    json.dumps(manifest))
+                return verify.load_bundle(d), d
+
+        def expect_reject(label, manifest, files):
+            nonlocal combos
+            combos += 1
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    d = _P(td)
+                    for name, content in files.items():
+                        (d / name).write_text(content)
+                    (d / "manifest.json").write_text(
+                        json.dumps(manifest))
+                    verify.load_bundle(d)
+                crashes.append((label, "FALSE-GREEN"))
+            except verify.BundleError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                crashes.append((label, type(exc).__name__,
+                                str(exc)))
+
+        def expect_accept(label, manifest, files):
+            nonlocal combos
+            combos += 1
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    d = _P(td)
+                    for name, content in files.items():
+                        (d / name).write_text(content)
+                    (d / "manifest.json").write_text(
+                        json.dumps(manifest))
+                    return verify.load_bundle(d)
+            except Exception as exc:  # noqa: BLE001
+                crashes.append((label, "FALSE-RED",
+                                type(exc).__name__, str(exc)))
+                return None
+
+        def with_users(rows):
+            m, f = base()
+            text = "".join(json.dumps(r) + chr(10)
+                           for r in rows)
+            f["users.jsonl"] = text
+            m["files"][0].update(sha256=sha(text),
+                                 rows=len(rows),
+                                 min_id=min(
+                                     (r.get("id") or 0)
+                                     for r in rows),
+                                 max_id=max(
+                                     (r.get("id") or 0)
+                                     for r in rows))
+            m["kinds"]["users"]["exported"] = len(rows)
+            return m, f
+
+        def with_small(kind, bj_obj, decl):
+            m, f = base()
+            bj = json.dumps(bj_obj)
+            f["bundle.json"] = bj
+            m["bundle_json_sha256"] = sha(bj)
+            m["kinds"][kind] = decl
+            return m, f
+
+        # P2-1 declaration priority / unknown fields.
+        m, f = base()
+        m["kinds"]["subscribe_logs"] = {
+            "exported": 0, "count": 5, "files": []}
+        expect_reject("subscribe-count-coexist", m, f)
+        m, f = base()
+        m["kinds"]["users"]["count"] = 999
+        expect_reject("users-count-conflict", m, f)
+        m, f = base()
+        m["kinds"]["users"]["count"] = 1
+        expect_accept("users-count-agree", m, f)
+        for label, extra in (("kind-rows", {"rows": 5}),
+                             ("kind-data", {"data": [{}]}),
+                             ("kind-mystery", {"mystery": 1})):
+            m, f = base()
+            m["kinds"]["subscribe_logs"] = dict(
+                {"exported": 0, "files": []}, **extra)
+            expect_reject(label, m, f)
+        for key in ("subscribe_logs", "users2", "mystery"):
+            m, f = with_small(
+                "plans", {key: [{"id": 9}]},
+                {"exported": 0, "files": ["bundle.json"]})
+            expect_reject(f"bundle-unknown-{key}", m, f)
+        m, f = with_small(
+            "settings",
+            {"settings": {"site_name": "x"},
+             "settings_meta": {}, "plugins": []},
+            {"exported": 1, "files": ["bundle.json"],
+             "rows_in_bundle_json": 1})
+        expect_accept("bundle-known-extras", m, f)
+
+        # P2-2 uniqueness precheck mirror.
+        m, f = with_small(
+            "plans", {"plans": [dict(plan, id=0)]},
+            {"exported": 1, "files": ["bundle.json"]})
+        expect_reject("plan-id-0", m, f)
+        m, f = with_small(
+            "plans", {"plans": [dict(plan, id=-5)]},
+            {"exported": 1, "files": ["bundle.json"]})
+        expect_reject("plan-id-neg", m, f)
+        u2 = dict(user, id=2, email="A@example.com")
+        m, f = with_users([user, u2])
+        expect_reject("email-case-dup", m, f)
+        u2 = dict(user, id=2, email="b@example.com",
+                  uuid="{550E8400-E29B-41D4-A716-446655440000}")
+        m, f = with_users(
+            [dict(user, uuid="550e8400-e29b-41d4-a716-"
+                             "446655440000"), u2])
+        expect_reject("uuid-brace-dup", m, f)
+        m, f = with_users([dict(user, id=None),
+                           dict(user, id=None)])
+        expect_reject("noid-email-dup", m, f)
+        m, f = with_users(
+            [user, dict(user, id=2, email="b@example.com",
+                        telegram_id=7),
+             dict(user, id=3, email="c@example.com",
+                  telegram_id=7)])
+        expect_reject("telegram-dup", m, f)
+        m, f = with_users(
+            [dict(user, telegram_id=0),
+             dict(user, id=2, email="b@example.com",
+                  telegram_id=0)])
+        expect_accept("telegram-zero-ok", m, f)
+        m, f = with_users(
+            [dict(user, token="a" * 32),
+             dict(user, id=2, email="b@example.com",
+                  token="a" * 32)])
+        expect_reject("token-dup", m, f)
+        m, f = with_users([dict(user, email="x" * 60
+                                + "@example.com")])
+        expect_reject("email-too-long", m, f)
+        # trade_no truncation / template name / server key /
+        # access token duplicates via chunked/small kinds.
+        def with_chunk(kind, rows):
+            m, f = base()
+            text = "".join(json.dumps(r) + chr(10)
+                           for r in rows)
+            f[kind + ".jsonl"] = text
+            m["files"].append(
+                {"kind": kind, "path": kind + ".jsonl",
+                 "sha256": sha(text), "rows": len(rows)})
+            m["kinds"][kind] = {"exported": len(rows),
+                                "files": [kind + ".jsonl"]}
+            return m, f
+        order = {"id": 1, "user_id": 1, "plan_id": 1,
+                 "trade_no": "T" * 40, "total_amount": 1,
+                 "status": 0, "created_at": 1799000000}
+        m, f = with_chunk(
+            "orders", [order, dict(order, id=2,
+                                   trade_no="T" * 36 + "ZZ")])
+        expect_reject("trade-no-trunc-dup", m, f)
+        m, f = with_small(
+            "mail_templates",
+            {"mail_templates": [
+                {"id": 1, "name": "N" * 70},
+                {"id": 2, "name": "N" * 64 + "ZZ"}]},
+            {"exported": 2, "files": ["bundle.json"]})
+        expect_reject("template-name-trunc-dup", m, f)
+        m, f = with_small(
+            "servers",
+            {"servers": [
+                {"id": 1, "type": "hysteria2", "code": "c1",
+                 "name": "a", "host": "h", "port": "443",
+                 "parent_id": None, "rate": None, "rate_bps": None, "sort": None,
+                 "server_port": 443,
+                 "created_at": 1799000000},
+                {"id": 2, "type": "hysteria", "code": "c1",
+                 "name": "b", "host": "h", "port": "443",
+                 "parent_id": None, "rate": None, "rate_bps": None, "sort": None,
+                 "server_port": 443,
+                 "created_at": 1799000000}]},
+            {"exported": 2, "files": ["bundle.json"]})
+        expect_reject("server-type-code-dup", m, f)
+        m, f = with_chunk(
+            "access_tokens",
+            [{"id": 1, "token": "tok", "name": "a"},
+             {"id": 2, "token": "tok", "name": "b"}])
+        expect_reject("access-token-dup", m, f)
+
+        # P2-3 numeric width.
+        for label, mutate in (
+                ("version-float",
+                 lambda m: m.update(
+                     bundle_format_version=2.0)),
+                ("min-id-overflow",
+                 lambda m: m["kinds"]["users"].update(
+                     min_id=2 ** 63)),
+                ("max-id-underflow",
+                 lambda m: m["kinds"]["users"].update(
+                     max_id=-(2 ** 63) - 1)),
+                ("files-min-overflow",
+                 lambda m: m["files"][0].update(
+                     min_id=2 ** 63)),
+                ("retention-overflow",
+                 lambda m: m.update(retention_cutoffs={
+                     "stat_users": 2 ** 63})),
+                ("retention-str",
+                 lambda m: m.update(retention_cutoffs={
+                     "stat_users": "123"}))):
+            m, f = base()
+            mutate(m)
+            expect_reject(label, m, f)
+        m, f = base()
+        m["retention_cutoffs"] = {"stat_users": 1700000000.9}
+        expect_accept("retention-float-trunc", m, f)
+
+        # P2-6 exported_at accepted set.
+        for label, value in (
+                ("ea-naive", "2026-01-01T00:00:00"),
+                ("ea-date", "2026-01-01"),
+                ("ea-float", 1700000000.5),
+                # Round-28 D28-P2-7: negative epoch inside
+                # chrono range is the same instant as its
+                # RFC3339 spelling; only out-of-range rejects.
+                ("ea-below-range", -62167219201 - 86340),
+                ("ea-str", "soon")):
+            m, f = base()
+            m["exported_at"] = value
+            expect_reject(label, m, f)
+        for label, value in (
+                ("ea-rfc3339", "2026-01-01T00:00:00+08:00"),
+                ("ea-z", "2026-01-01T00:00:00Z"),
+                ("ea-space", "2026-01-01 00:00:00+00:00"),
+                ("ea-negative", -5),
+                ("ea-int", 1700000000)):
+            m, f = base()
+            m["exported_at"] = value
+            expect_accept(label, m, f)
+
+        # P2-4 sha shapes (integrity stage).
+        def integrity_fails(manifest, files):
+            with tempfile.TemporaryDirectory() as td:
+                d = _P(td)
+                for name, content in files.items():
+                    (d / name).write_text(content)
+                (d / "manifest.json").write_text(
+                    json.dumps(manifest))
+                _v, man, kinds, _i = verify.load_bundle(d)
+                v = verify.Verifier(target=None)
+                v.check_manifest_integrity(d, man, kinds)
+                return [c for c in v.checks
+                        if c["status"] == "fail"]
+        combos += 1
+        m, f = with_small(
+            "plans", {"plans": [plan]},
+            {"exported": 1, "files": ["bundle.json"],
+             "sha256": "0" * 64})
+        if not integrity_fails(m, f):
+            crashes.append(("small-wrong-sha", "FALSE-GREEN"))
+        combos += 1
+        m, f = base()
+        m["files"][0]["sha256"] = sha(users_text).upper()
+        if integrity_fails(m, f):
+            crashes.append(("sha-uppercase", "FALSE-RED"))
+        combos += 1
+        m, f = base()
+        m["files"].append({"kind": "plans",
+                           "path": "bundle.json",
+                           "sha256": "0" * 64, "rows": 0})
+        if integrity_fails(m, f):
+            crashes.append(("files-bundle-entry",
+                            "FALSE-RED"))
+        m, f = with_small(
+            "plans", {"plans": [plan]},
+            {"exported": 1, "files": [],
+             "file": "bundle.json",
+             "rows_in_bundle_json": 1})
+        expect_accept("small-file-singular", m, f)
+        # plugins declaration: load + main-stage exemption
+        # is covered by expect_accept here and the main()
+        # skip; quarantine single-file sha inheritance is
+        # importer-side (ops_cli), verify accepts the shape.
+        m, f = base()
+        m["kinds"]["plugins"] = {"exported": 0, "files": []}
+        expect_accept("plugins-decl", m, f)
+        m, f = base()
+        qtext = '{"kind": "users", "reason": "x"}' + chr(10)
+        f["q.jsonl"] = qtext
+        del m["files"]
+        m["kinds"]["users"] = {"count": 1,
+                               "file": "users.jsonl",
+                               "sha256": sha(users_text)}
+        m["quarantine"] = {"count": 1,
+                           "files": ["q.jsonl"],
+                           "sha256": sha(qtext)}
+        expect_accept("quarantine-files-single-sha", m, f)
+
+        # P2-5 settings raw count semantics.
+        settings3 = {"Site_Name": "a", "site_name": "b",
+                     " SITE_NAME ": "c"}
+        m, f = with_small(
+            "settings", {"settings": settings3},
+            {"exported": 1, "files": ["bundle.json"],
+             "rows_in_bundle_json": 3})
+        combos += 1
+        if integrity_fails(m, f):
+            crashes.append(("settings-raw-3", "FALSE-RED"))
+        m, f = with_small(
+            "settings", {"settings": settings3},
+            {"exported": 1, "files": ["bundle.json"],
+             "rows_in_bundle_json": 1})
+        combos += 1
+        if not integrity_fails(m, f):
+            crashes.append(("settings-raw-1",
+                            "FALSE-GREEN"))
+
+        # P2-7 chunked derived mirrors.
+        m, f = with_chunk(
+            "gift_card_usages",
+            [{"id": 1, "code_id": 1, "template_id": 1,
+              "user_id": 1, "multiplier_applied": 1.5,
+              "created_at": 1799000000}])
+        out = expect_accept("gift-multiplier", m, f)
+        combos += 1
+        if not out or out[2]["gift_card_usages"][0].get(
+                "multiplier_bps") != 15000:
+            crashes.append(("gift-multiplier-bps", out))
+        m, f = with_chunk(
+            "machine_load_history",
+            [{"id": 1, "machine_id": 1, "cpu": 150.0,
+              "recorded_at": 1799000000,
+              "created_at": 1799000000}])
+        out = expect_accept("load-cpu", m, f)
+        combos += 1
+        if not out or out[2]["machine_load_history"][0].get(
+                "cpu_bps") != 10000:
+            crashes.append(("load-cpu-bps", out))
+        m, f = with_chunk(
+            "stat_users",
+            [{"id": 1, "user_id": 1, "server_rate": 1.5,
+              "u": 1, "d": 2, "record_type": "d",
+              "record_at": 1799000000,
+              "created_at": 1799000000}])
+        out = expect_accept("stat-rate", m, f)
+        combos += 1
+        if not out or out[2]["stat_users"][0].get(
+                "server_rate_bps") != 15000:
+            crashes.append(("stat-rate-bps", out))
+        m, f = with_users([dict(user, last_login_ip=2130706433)])
+        out = expect_accept("user-chunked-defaults", m, f)
+        combos += 1
+        row = out[2]["users"][0] if out else {}
+        if row.get("last_login_ip") != "127.0.0.1" \
+                or row.get("banned") is not False \
+                or row.get("commission_auto_check") is not True:
+            crashes.append(("user-chunked-mirror", row))
+
+        # Extra variants to clear the 60-shape floor.
+        m, f = base()
+        m["kinds"]["subscribe_abuse"] = {
+            "exported": 0, "rows_in_bundle_json": 3,
+            "files": []}
+        expect_reject("subscribe-rows-bj", m, f)
+        m, f = with_users(
+            [dict(user, uuid="NOT-A-UUID"),
+             dict(user, id=2, email="b@example.com",
+                  uuid="not-a-uuid")])
+        expect_reject("uuid-invalid-case-dup", m, f)
+        m, f = with_small(
+            "servers",
+            {"servers": [
+                {"id": 1, "type": "vless", "code": " ",
+                 "name": "a", "host": "h", "port": "443",
+                 "parent_id": None, "rate": None, "rate_bps": None, "sort": None,
+                 "server_port": 443,
+                 "created_at": 1799000000},
+                {"id": 2, "type": "vless", "code": " ",
+                 "name": "b", "host": "h", "port": "443",
+                 "parent_id": None, "rate": None, "rate_bps": None, "sort": None,
+                 "server_port": 443,
+                 "created_at": 1799000000}]},
+            {"exported": 2, "files": ["bundle.json"]})
+        expect_accept("server-blank-code-ok", m, f)
+        m, f = with_chunk(
+            "gift_card_usages",
+            [{"id": 1, "code_id": 1, "template_id": 1,
+              "user_id": 1, "created_at": 1799000000}])
+        out = expect_accept("gift-no-multiplier", m, f)
+        combos += 1
+        if not out or out[2]["gift_card_usages"][0].get(
+                "multiplier_bps") != 10000:
+            crashes.append(("gift-default-bps", out))
+        m, f = with_chunk(
+            "machine_load_history",
+            [{"id": 1, "machine_id": 1, "cpu": -5.0,
+              "recorded_at": 1799000000,
+              "created_at": 1799000000}])
+        out = expect_accept("load-cpu-negative", m, f)
+        combos += 1
+        if not out or out[2]["machine_load_history"][0].get(
+                "cpu_bps") != 0:
+            crashes.append(("load-cpu-neg-bps", out))
+        m, f = with_small(
+            "plans", {"plans": [plan, dict(plan)]},
+            {"exported": 2, "files": ["bundle.json"]})
+        expect_reject("plan-dup-id", m, f)
+        m, f = base()
+        m["exported_at"] = "2026-01-01T00:00:00.123456+00:00"
+        expect_accept("ea-fractional", m, f)
+        m, f = base()
+        m["retention_cutoffs"] = {"stat_users": None}
+        expect_accept("retention-null", m, f)
+
+        self.assertGreaterEqual(combos, 60)
+        self.maxDiff = None
+        self.assertEqual(crashes, [])
+
+    def test_round27_verify_importer_parity9(self):
+        # D27-P2-1..7 (`round27_verify_importer_parity9`):
+        # ninth layer, 50+ variants, crashes=0.
+        import hashlib
+        import tempfile
+        from pathlib import Path as _P
+
+        def sha(text):
+            if isinstance(text, str):
+                text = text.encode()
+            return hashlib.sha256(text).hexdigest()
+
+        user = {"id": 1, "email": "a@example.com",
+                "password": "x", "password_algo": None,
+                "password_salt": None, "uuid": None,
+                "token": None, "group_id": None,
+                "plan_id": None, "expired_at": None,
+                "created_at": 1799000000, "balance": 100}
+        users_text = json.dumps(user) + chr(10)
+        plan = {"id": 1, "group_id": 1,
+                "transfer_enable": 100, "name": "P",
+                "speed_limit": None, "device_limit": None,
+                "content": None, "month_price": 100,
+                "quarter_price": None,
+                "half_year_price": None, "year_price": None,
+                "two_year_price": None,
+                "three_year_price": None,
+                "onetime_price": None, "reset_price": None}
+
+        def base():
+            return {
+                "bundle_format_version": 2,
+                "bundle_json_sha256": sha("{}"),
+                "files": [{"kind": "users",
+                           "path": "users.jsonl",
+                           "sha256": sha(users_text),
+                           "rows": 1, "min_id": 1,
+                           "max_id": 1}],
+                "kinds": {"users": {"exported": 1,
+                                    "files": ["users.jsonl"]}},
+                "quarantine": {"count": 0, "files": []},
+                "retention_cutoffs": {},
+                "exported_at": 1799000000,
+            }, {"users.jsonl": users_text, "bundle.json": "{}"}
+
+        crashes = []
+        combos = 0
+
+        def expect_reject(label, manifest, files):
+            nonlocal combos
+            combos += 1
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    d = _P(td)
+                    for name, content in files.items():
+                        (d / name).write_text(content)
+                    (d / "manifest.json").write_text(
+                        json.dumps(manifest))
+                    verify.load_bundle(d)
+                crashes.append((label, "FALSE-GREEN"))
+            except verify.BundleError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                crashes.append((label, type(exc).__name__,
+                                str(exc)))
+
+        def expect_accept(label, manifest, files):
+            nonlocal combos
+            combos += 1
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    d = _P(td)
+                    for name, content in files.items():
+                        (d / name).write_text(content)
+                    (d / "manifest.json").write_text(
+                        json.dumps(manifest))
+                    return verify.load_bundle(d)
+            except Exception as exc:  # noqa: BLE001
+                crashes.append((label, "FALSE-RED",
+                                type(exc).__name__, str(exc)))
+                return None
+
+        def check(label, cond, detail=None):
+            nonlocal combos
+            combos += 1
+            if not cond:
+                crashes.append((label, detail))
+
+        def with_users(rows):
+            m, f = base()
+            text = "".join(json.dumps(r) + chr(10)
+                           for r in rows)
+            f["users.jsonl"] = text
+            m["files"][0].update(sha256=sha(text),
+                                 rows=len(rows),
+                                 min_id=min(
+                                     (r.get("id") or 0)
+                                     for r in rows),
+                                 max_id=max(
+                                     (r.get("id") or 0)
+                                     for r in rows))
+            m["kinds"]["users"]["exported"] = len(rows)
+            return m, f
+
+        def with_small(kind, bj_obj, decl):
+            m, f = base()
+            bj = json.dumps(bj_obj)
+            f["bundle.json"] = bj
+            m["bundle_json_sha256"] = sha(bj)
+            m["kinds"][kind] = decl
+            return m, f
+
+        def with_chunk(kind, rows):
+            m, f = base()
+            text = "".join(json.dumps(r) + chr(10)
+                           for r in rows)
+            f[kind + ".jsonl"] = text
+            m["files"].append(
+                {"kind": kind, "path": kind + ".jsonl",
+                 "sha256": sha(text), "rows": len(rows)})
+            m["kinds"][kind] = {"exported": len(rows),
+                                "files": [kind + ".jsonl"]}
+            return m, f
+
+        def small_decl(n):
+            return {"exported": n, "files": ["bundle.json"]}
+
+        # P2-1 double-write / unknown keys / declared counts.
+        m, f = base()
+        m["mystery_top"] = [{"id": 1}]
+        expect_reject("top-unknown", m, f)
+        m, f = base()
+        m["files"][0]["mystery"] = 1
+        expect_reject("files-entry-unknown", m, f)
+        m, f = base()
+        m["quarantine"]["mystery"] = 1
+        expect_reject("quarantine-unknown", m, f)
+        m, f = base()
+        m["orphans"] = {"mystery": []}
+        expect_reject("orphans-unknown", m, f)
+        m, f = base()
+        qtext = '{"kind": "users", "reason": "x"}' + chr(10)
+        f["q.jsonl"] = qtext
+        m["files"].append({"kind": "quarantine",
+                           "path": "q.jsonl",
+                           "sha256": sha(qtext), "rows": 1})
+        m["quarantine"] = {"count": 1, "files": ["q.jsonl"],
+                           "file": "q.jsonl"}
+        expect_reject("quarantine-double-write", m, f)
+        m, f = with_small(
+            "plans", {"plans": [plan]},
+            {"exported": 1, "files": ["bundle.json"],
+             "file": "x.jsonl"})
+        expect_reject("small-file-divergent", m, f)
+        m, f = base()
+        m["kinds"]["users"]["file"] = "other.jsonl"
+        expect_reject("kind-file-divergent", m, f)
+        m, f = base()
+        m["kinds"]["users"]["file"] = "users.jsonl"
+        expect_accept("kind-file-identical", m, f)
+        m, f = base()
+        m["kinds"]["plugins"] = {"exported": 5, "files": []}
+        expect_reject("plugins-declared-5", m, f)
+        m, f = with_small(
+            "plugins", {"plugins": [{"id": 1}]},
+            {"exported": 1, "files": []})
+        expect_accept("plugins-declared-match", m, f)
+        m, f = base()
+        m["kinds"]["subscribe_logs"] = {
+            "source": 5, "exported": 0, "files": []}
+        expect_reject("subscribe-source-unaccounted", m, f)
+        m, f = base()
+        m["kinds"]["subscribe_logs"] = {
+            "source": 5, "exported": 0, "dropped_other": 5,
+            "files": []}
+        expect_accept("subscribe-source-accounted", m, f)
+
+        # P2-2 exported_at chrono grammar.
+        for label, value in (
+                ("ea-leading-space",
+                 " 2026-01-01T00:00:00+00:00"),
+                ("ea-trailing-space",
+                 "2026-01-01T00:00:00+00:00 "),
+                ("ea-no-seconds", "2026-01-01T00:00+00:00"),
+                ("ea-offset-nocolon",
+                 "2026-01-01T00:00:00+0000"),
+                ("ea-offset-seconds",
+                 "2026-01-01T00:00:00+00:00:00"),
+                ("ea-comma-frac",
+                 "2026-01-01T00:00:00,5+00:00"),
+                ("ea-bad-date", "2026-02-30T00:00:00Z"),
+                ("ea-bad-offset", "2026-01-01T00:00:00+24:00")):
+            m, f = base()
+            m["exported_at"] = value
+            expect_reject(label, m, f)
+        for label, value in (
+                ("ea-lower-tz", "2026-01-01t00:00:00z"),
+                ("ea-space-sep", "2026-01-01 00:00:00+00:00"),
+                ("ea-frac", "2026-01-01T00:00:00.123+08:00")):
+            m, f = base()
+            m["exported_at"] = value
+            expect_accept(label, m, f)
+
+        # P2-3 owner-map duplicates + probe rewrite mirror.
+        m, f = with_small(
+            "invite_codes",
+            {"invite_codes": [
+                {"id": 1, "user_id": 1, "code": "C" * 32},
+                {"id": 2, "user_id": 1,
+                 "code": "C" * 32 + "ZZ"}]},
+            small_decl(2))
+        expect_reject("invite-code-trunc-dup", m, f)
+        m, f = with_chunk(
+            "gift_card_codes",
+            [{"id": 1, "template_id": 1, "code": "G" * 32},
+             {"id": 2, "template_id": 1,
+              "code": "G" * 32 + "ZZ"}])
+        expect_reject("gift-code-trunc-dup", m, f)
+        m, f = with_small(
+            "payments",
+            {"payments": [
+                {"id": 1, "uuid": " u-1 ", "payment": "epay",
+                 "name": "a"},
+                {"id": 2, "uuid": "u-1", "payment": "epay",
+                 "name": "b"}]},
+            small_decl(2))
+        expect_reject("payment-uuid-trim-dup", m, f)
+        m, f = with_small(
+            "server_machines",
+            {"server_machines": [
+                {"id": 1, "name": "a", "token": " t "},
+                {"id": 2, "name": "b", "token": "t"}]},
+            small_decl(2))
+        expect_reject("machine-token-trim-dup", m, f)
+        coupon = {"id": 1, "code": "SAVE", "name": "n",
+                  "type": 1, "value": 100}
+        m, f = with_small(
+            "coupons",
+            {"coupons": [coupon, dict(coupon, id=2)]},
+            small_decl(2))
+        out = expect_accept("coupon-dup-probe", m, f)
+        codes = {r["id"]: r["code"]
+                 for r in out[2]["coupons"]} if out else {}
+        check("coupon-probe-newest-keeps",
+              codes.get(2) == "SAVE"
+              and codes.get(1) == "SAVE-dup-1", codes)
+        order = {"id": 1, "user_id": 1, "plan_id": 1,
+                 "payment_id": 7, "type": 1,
+                 "period": "monthly", "trade_no": "T1",
+                 "callback_no": "cb-1", "status": 0,
+                 "created_at": 1799000000}
+        m, f = with_chunk(
+            "orders",
+            [order, dict(order, id=2, trade_no="T2")])
+        out = expect_accept("callback-dup-probe", m, f)
+        cbs = {r["id"]: r["callback_no"]
+               for r in out[2]["orders"]} if out else {}
+        check("callback-probe-ascending",
+              cbs.get(1) == "cb-1"
+              and cbs.get(2) == "cb-1-dup-2", cbs)
+
+        # P2-4 email IDNA / credential stored form.
+        m, f = with_users(
+            [dict(user, email="a@münchen.de"),
+             dict(user, id=2,
+                  email="a@xn--mnchen-3ya.de")])
+        expect_reject("email-idna-dup", m, f)
+        m, f = with_users(
+            [dict(user, email="a@example.com"),
+             dict(user, id=2, email="a@ example.com")])
+        expect_reject("email-domain-space-dup", m, f)
+        m, f = with_users([dict(user, email="İ@EXAMPLE.COM")])
+        out = expect_accept("email-unicode-local", m, f)
+        check("email-stored-form",
+              bool(out) and out[2]["users"][0]["email"]
+              == "i̇@example.com",
+              out[2]["users"][0].get("email") if out else None)
+        m, f = with_users(
+            [dict(user, email="a" * 47 + "@münchen.de")])
+        expect_reject("email-idna-too-long", m, f)
+        m, f = with_users([dict(
+            user,
+            uuid=" {550E8400-E29B-41D4-A716-446655440000} ",
+            token=" " + "AB" * 16 + " ")])
+        out = expect_accept("credential-stored-form", m, f)
+        row = out[2]["users"][0] if out else {}
+        check("uuid-token-trimmed",
+              row.get("uuid")
+              == "550e8400-e29b-41d4-a716-446655440000"
+              and row.get("token") == "AB" * 16, row)
+
+        # P2-5 enums + bundle-internal FK.
+        m, f = with_small(
+            "coupons", {"coupons": [dict(coupon, type=3)]},
+            small_decl(1))
+        expect_reject("coupon-type-enum", m, f)
+        m, f = with_chunk(
+            "orders", [dict(order, period="bogus",
+                            callback_no=None)])
+        expect_reject("order-period-enum", m, f)
+        m, f = with_chunk(
+            "orders", [dict(order, type=9, callback_no=None)])
+        expect_reject("order-type-enum", m, f)
+        m, f = with_chunk(
+            "orders", [dict(order, status=9,
+                            callback_no=None)])
+        expect_reject("order-status-enum", m, f)
+        m, f = with_chunk(
+            "orders", [dict(order, commission_status=9,
+                            callback_no=None)])
+        expect_reject("order-commission-enum", m, f)
+        m, f = with_small(
+            "gift_card_templates",
+            {"gift_card_templates": [
+                {"id": 1, "name": "g", "type": 11,
+                 "admin_id": 1,
+                 "rewards": {"balance": 1}}]},
+            small_decl(1))
+        expect_reject("gift-template-type-enum", m, f)
+        m, f = with_chunk(
+            "gift_card_codes",
+            [{"id": 1, "template_id": 1, "code": "x",
+              "status": 9}])
+        expect_reject("gift-code-status-enum", m, f)
+        m, f = with_chunk(
+            "tickets",
+            [{"id": 1, "user_id": 1, "subject": "s",
+              "status": 9}])
+        expect_reject("ticket-status-enum", m, f)
+        m, f = with_chunk(
+            "tickets",
+            [{"id": 1, "user_id": 1, "subject": "s",
+              "reply_status": 9}])
+        expect_reject("ticket-reply-enum", m, f)
+        m, f = with_small(
+            "invite_codes",
+            {"invite_codes": [
+                {"id": 1, "user_id": 99, "code": "x"}]},
+            small_decl(1))
+        expect_reject("invite-fk-dangling", m, f)
+        m, f = with_chunk(
+            "orders", [dict(order, user_id=99,
+                            callback_no=None)])
+        expect_reject("order-user-fk-dangling", m, f)
+        m, f = with_small(
+            "plans",
+            {"plans": [plan],
+             "server_groups": [
+                 {"id": 2, "name": "g",
+                  "created_at": 1799000000,
+                  "updated_at": 1799000000}]},
+            small_decl(1))
+        m["kinds"]["server_groups"] = small_decl(1)
+        expect_reject("plan-group-fk-dangling", m, f)
+        m, f = with_chunk(
+            "ticket_messages",
+            [{"id": 1, "user_id": 1, "ticket_id": 99,
+              "message": "hi"}])
+        # tickets kind absent: target may hold it, accept.
+        expect_accept("ticket-fk-parent-absent", m, f)
+
+        # P2-6 truncation / clamp / defaults mirror.
+        m, f = with_chunk(
+            "orders",
+            [dict(order, trade_no="T" * 40,
+                  callback_no="C" * 300)])
+        out = expect_accept("order-trunc", m, f)
+        row = out[2]["orders"][0] if out else {}
+        check("order-trunc-form",
+              len(row.get("trade_no") or "") == 36
+              and len(row.get("callback_no") or "") == 255,
+              row)
+        m, f = with_chunk(
+            "tickets",
+            [{"id": 1, "user_id": 1,
+              "subject": "S" * 300, "level": -3}])
+        out = expect_accept("ticket-trunc-clamp", m, f)
+        row = out[2]["tickets"][0] if out else {}
+        check("ticket-form",
+              len(row.get("subject") or "") == 255
+              and row.get("level") == 0
+              and row.get("status") == 0, row)
+        m, f = with_chunk(
+            "mail_logs",
+            [{"id": 1, "email": "e" * 70,
+              "subject": "s" * 300,
+              "template_name": "t" * 70}])
+        out = expect_accept("mail-log-trunc", m, f)
+        row = out[2]["mail_logs"][0] if out else {}
+        check("mail-log-form",
+              len(row.get("email") or "") == 64
+              and len(row.get("subject") or "") == 255
+              and len(row.get("template_name") or "") == 64,
+              row)
+        m, f = with_small(
+            "coupons",
+            {"coupons": [dict(coupon, code="C" * 70,
+                              name="N" * 300, type=2,
+                              value=150)]},
+            small_decl(1))
+        out = expect_accept("coupon-trunc-clamp", m, f)
+        row = out[2]["coupons"][0] if out else {}
+        check("coupon-form",
+              len(row.get("code") or "") == 64
+              and len(row.get("name") or "") == 255
+              and row.get("value") == 100, row)
+        m, f = with_chunk(
+            "stats",
+            [{"id": 1, "order_count": -1,
+              "order_total": -5, "record_type": "d",
+              "record_at": 1799000000}])
+        out = expect_accept("stats-clamp", m, f)
+        row = out[2]["stats"][0] if out else {}
+        check("stats-form",
+              row.get("order_count") == 0
+              and row.get("order_total") == 0, row)
+        m, f = with_chunk(
+            "stat_users",
+            [{"id": 1, "user_id": 1, "u": -1, "d": -2,
+              "record_type": "d",
+              "record_at": 1799000000}])
+        out = expect_accept("stat-users-clamp", m, f)
+        row = out[2]["stat_users"][0] if out else {}
+        check("stat-users-form",
+              row.get("u") == 0 and row.get("d") == 0, row)
+        m, f = with_chunk(
+            "machine_load_history",
+            [{"id": 1, "machine_id": 1, "mem_total": -1,
+              "net_in_speed": -2.5, "net_out_speed": 2.5,
+              "recorded_at": 1799000000}])
+        out = expect_accept("load-clamp", m, f)
+        row = out[2]["machine_load_history"][0] if out else {}
+        check("load-form",
+              row.get("mem_total") == 0
+              and row.get("net_in_speed") == 0
+              and row.get("net_out_speed") == 3, row)
+        m, f = with_chunk(
+            "gift_card_usages",
+            [{"id": 1, "code_id": 1, "template_id": 1,
+              "user_id": 1, "multiplier_applied": 300000.0,
+              "ip_address": "i" * 200}])
+        out = expect_accept("gift-usage-wrap", m, f)
+        row = out[2]["gift_card_usages"][0] if out else {}
+        check("gift-usage-form",
+              row.get("multiplier_bps") == 3000000000 - 2 ** 32
+              and len(row.get("ip_address") or "") == 128,
+              row)
+        m, f = with_chunk(
+            "commission_logs",
+            [{"id": 1, "invite_user_id": 1, "user_id": 1,
+              "trade_no": "T" * 40}])
+        out = expect_accept("commission-trunc", m, f)
+        row = out[2]["commission_logs"][0] if out else {}
+        check("commission-form",
+              len(row.get("trade_no") or "") == 36, row)
+        m, f = with_small(
+            "notices",
+            {"notices": [{"id": 1, "title": "t" * 300,
+                          "content": "c",
+                          "img_url": "u" * 600}]},
+            small_decl(1))
+        out = expect_accept("notice-trunc", m, f)
+        row = out[2]["notices"][0] if out else {}
+        check("notice-form",
+              len(row.get("title") or "") == 255
+              and len(row.get("img_url") or "") == 512, row)
+        m, f = with_small(
+            "knowledge",
+            {"knowledge": [{"id": 1,
+                            "language": "l" * 20,
+                            "category": "c" * 300,
+                            "title": "t" * 300,
+                            "body": "b"}]},
+            small_decl(1))
+        out = expect_accept("knowledge-trunc", m, f)
+        row = out[2]["knowledge"][0] if out else {}
+        check("knowledge-form",
+              len(row.get("language") or "") == 16
+              and len(row.get("category") or "") == 255,
+              row)
+        m, f = with_chunk(
+            "gift_card_codes",
+            [{"id": 1, "template_id": 1,
+              "code": "c" * 40, "batch_id": "b" * 40,
+              "usage_count": -1, "max_usage": -1}])
+        out = expect_accept("gift-code-trunc-clamp", m, f)
+        row = out[2]["gift_card_codes"][0] if out else {}
+        check("gift-code-form",
+              len(row.get("code") or "") == 32
+              and len(row.get("batch_id") or "") == 32
+              and row.get("usage_count") == 0
+              and row.get("max_usage") == 0
+              and row.get("status") == 0, row)
+
+        # P2-7 timestamp range mirror.
+        for label, value in (("ts-negative", -5),
+                             ("ts-zero", 0),
+                             ("ts-year-10000", 253402300800),
+                             ("ts-i64max", 2 ** 63 - 1)):
+            m, f = with_users([dict(user, created_at=value)])
+            out = expect_accept(label, m, f)
+            check(label + "-none",
+                  bool(out) and out[2]["users"][0].get(
+                      "created_at") is None,
+                  out[2]["users"][0] if out else None)
+        m, f = with_users(
+            [dict(user, created_at=253402300799)])
+        out = expect_accept("ts-max-ok", m, f)
+        check("ts-max-kept",
+              bool(out) and out[2]["users"][0].get(
+                  "created_at") == 253402300799, out)
+
+        self.assertGreaterEqual(combos, 50)
+        self.maxDiff = None
+        self.assertEqual(crashes, [])
+
+    def test_round28_verify_importer_parity10(self):
+        # D28-P2-1..8 (`round28_verify_importer_parity10`):
+        # IDNA UTS-46, varchar/NUL, CHECK, skip/merge,
+        # empty unique keys, manifest sub-objects,
+        # exported_at chrono, scrub + dup-key narrowing.
+        import hashlib
+        import tempfile
+        from pathlib import Path as _P
+
+        def sha(text):
+            if isinstance(text, str):
+                text = text.encode()
+            return hashlib.sha256(text).hexdigest()
+
+        user = {"id": 1, "email": "a@example.com",
+                "password": "x", "password_algo": None,
+                "password_salt": None, "uuid": None,
+                "token": None, "group_id": None,
+                "plan_id": None, "expired_at": None,
+                "created_at": 1799000000, "balance": 100}
+        users_text = json.dumps(user) + chr(10)
+        plan = {"id": 1, "group_id": 1,
+                "transfer_enable": 100, "name": "P",
+                "speed_limit": None, "device_limit": None,
+                "content": None, "month_price": 100,
+                "quarter_price": None,
+                "half_year_price": None, "year_price": None,
+                "two_year_price": None,
+                "three_year_price": None,
+                "onetime_price": None, "reset_price": None}
+
+        def base():
+            return {
+                "bundle_format_version": 2,
+                "bundle_json_sha256": sha("{}"),
+                "files": [{"kind": "users",
+                           "path": "users.jsonl",
+                           "sha256": sha(users_text),
+                           "rows": 1, "min_id": 1,
+                           "max_id": 1}],
+                "kinds": {"users": {"exported": 1,
+                                    "files": ["users.jsonl"]}},
+                "quarantine": {"count": 0, "files": [],
+                               "reasons": {}},
+                "retention_cutoffs": {},
+                "exported_at": 1799000000,
+            }, {"users.jsonl": users_text, "bundle.json": "{}"}
+
+        crashes = []
+        combos = 0
+
+        def run(manifest, files, raw_manifest=None):
+            with tempfile.TemporaryDirectory() as td:
+                d = _P(td)
+                for name, content in files.items():
+                    (d / name).write_text(content)
+                (d / "manifest.json").write_text(
+                    raw_manifest if raw_manifest is not None
+                    else json.dumps(manifest))
+                return verify.load_bundle(d)
+
+        def expect_reject(label, manifest, files,
+                          raw_manifest=None):
+            nonlocal combos
+            combos += 1
+            try:
+                run(manifest, files, raw_manifest)
+                crashes.append((label, "FALSE-GREEN"))
+            except verify.BundleError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                crashes.append((label, type(exc).__name__,
+                                str(exc)))
+
+        def expect_accept(label, manifest, files,
+                          raw_manifest=None):
+            nonlocal combos
+            combos += 1
+            try:
+                return run(manifest, files, raw_manifest)
+            except Exception as exc:  # noqa: BLE001
+                crashes.append((label, "FALSE-RED",
+                                type(exc).__name__, str(exc)))
+                return None
+
+        def check(label, cond, detail=None):
+            nonlocal combos
+            combos += 1
+            if not cond:
+                crashes.append((label, detail))
+
+        def with_users(rows):
+            m, f = base()
+            text = "".join(json.dumps(r) + chr(10)
+                           for r in rows)
+            f["users.jsonl"] = text
+            m["files"][0].update(
+                sha256=sha(text), rows=len(rows),
+                min_id=min(r["id"] for r in rows),
+                max_id=max(r["id"] for r in rows))
+            m["kinds"]["users"]["exported"] = len(rows)
+            return m, f
+
+        def with_small(kind, bj_obj, decl):
+            m, f = base()
+            bj = bj_obj if isinstance(bj_obj, str) \
+                else json.dumps(bj_obj)
+            f["bundle.json"] = bj
+            m["bundle_json_sha256"] = sha(bj)
+            m["kinds"][kind] = decl
+            return m, f
+
+        def with_chunk(kind, rows):
+            m, f = base()
+            text = "".join(json.dumps(r) + chr(10)
+                           for r in rows)
+            f[kind + ".jsonl"] = text
+            ids = [r["id"] for r in rows]
+            m["files"].append(
+                {"kind": kind, "path": kind + ".jsonl",
+                 "sha256": sha(text), "rows": len(rows),
+                 "min_id": min(ids), "max_id": max(ids)})
+            m["kinds"][kind] = {
+                "exported": len(rows),
+                "files": [kind + ".jsonl"],
+                "min_id": min(ids), "max_id": max(ids)}
+            return m, f
+
+        def small_decl(n):
+            return {"exported": n, "files": ["bundle.json"]}
+
+        # P2-1 IDNA non-transitional.
+        m, f = with_users(
+            [dict(user, email="a@faß.de"),
+             dict(user, id=2, email="a@xn--fa-hia.de")])
+        expect_reject("idna-fass-puny-dup", m, f)
+        m, f = with_users(
+            [dict(user, email="a@faß.de"),
+             dict(user, id=2, email="a@fass.de")])
+        expect_reject("idna-fass-fass-distinct", m, f)  # round29 both-reject
+        m, f = with_users(
+            [dict(user, email="a@ς.de"),
+             dict(user, id=2, email="a@xn--3xa.de")])
+        expect_reject("idna-sigma-puny-dup", m, f)
+        m, f = with_users(
+            [dict(user, email="a@a\u200db.de"),
+             dict(user, id=2, email="a@ab.de")])
+        expect_reject("idna-zwj-fallback-distinct", m, f)  # round29 both-reject
+        m, f = with_users([dict(user, email="a@ẞ.de")])
+        expect_reject("idna-capital-sharp", m, f)  # round29
+
+        # P2-2 varchar / NUL, P2-3 CHECK.
+        m, f = with_small(
+            "plans", {"plans": [dict(plan, name="x" * 256)]},
+            small_decl(1))
+        expect_reject("varchar-plan-name", m, f)
+        m, f = with_users([dict(user, remarks="a\x00b")])
+        expect_reject("nul-remarks", m, f)
+        m, f = with_users([dict(user, balance=-1)])
+        expect_reject("check-user-balance", m, f)
+        order = {"id": 1, "user_id": 1, "plan_id": 1,
+                 "type": 1, "period": "monthly",
+                 "trade_no": "T1", "total_amount": -1,
+                 "created_at": 1799000000}
+        m, f = with_chunk("orders", [order])
+        expect_reject("check-order-total", m, f)
+
+        # P2-4 skip / merge mirror.
+        m, f = with_users([dict(user, email="  ")])
+        expect_reject("skip-empty-email", m, f)
+        m, f = with_chunk("stats", [
+            {"id": 2, "record_at": 1799000000,
+             "record_type": "D", "order_count": 3,
+             "transfer_used_total": "10"},
+            {"id": 1, "record_at": 1799000000,
+             "record_type": "d", "order_count": 4,
+             "transfer_used_total": 5}])
+        out = expect_accept("aggregate-stats", m, f)
+        rows = out[2]["stats"] if out else []
+        check("aggregate-stats-form",
+              len(rows) == 1 and rows[0]["id"] == 1
+              and rows[0]["order_count"] == 7
+              and rows[0]["transfer_used_total"] == 15
+              and rows[0]["record_type"] == "d", rows)
+        m, f = with_chunk("stat_users", [
+            {"id": 5, "user_id": 1, "u": 3, "d": 4,
+             "record_type": "d", "record_at": 1799000000},
+            {"id": 6, "user_id": 1, "u": 10, "d": 20,
+             "record_type": "D", "record_at": 1799000000}])
+        out = expect_accept("aggregate-stat-users", m, f)
+        rows = out[2]["stat_users"] if out else []
+        check("aggregate-stat-users-form",
+              len(rows) == 1 and rows[0]["u"] == 13
+              and rows[0]["server_rate_bps"] == 10000, rows)
+        m, f = with_chunk("stats", [
+            {"id": 1, "record_at": 1799000000,
+             "record_type": "x"}])
+        expect_reject("skip-record-type", m, f)
+        m, f = with_chunk("stats", [
+            {"id": 1, "record_type": "d"}])
+        expect_reject("skip-missing-record-at", m, f)
+        m, f = with_chunk("stat_users", [
+            {"id": 1, "user_id": 99, "u": 1, "d": 1,
+             "record_type": "d", "record_at": 1799000000}])
+        expect_reject("skip-ownerless-stat-user", m, f)
+        m, f = with_chunk("access_tokens", [
+            {"id": 1, "tokenable_type": "App\\Models\\Admin",
+             "tokenable_id": 1, "name": "n", "token": "t"}])
+        expect_reject("skip-non-user-token", m, f)
+        m, f = with_chunk("stat_users", [
+            {"id": 1, "user_id": 1, "u": 1, "d": 1,
+             "record_type": "d", "record_at": 1700000000}])
+        m["retention_cutoffs"] = {"stat_users": 1800000000}
+        expect_reject("skip-retention-explicit", m, f)
+
+        # P2-5 empty unique keys.
+        m, f = with_small(
+            "invite_codes",
+            {"invite_codes": [
+                {"id": 1, "user_id": 1, "code": ""},
+                {"id": 2, "user_id": 1, "code": ""}]},
+            small_decl(2))
+        expect_reject("empty-invite-dup", m, f)
+        m, f = with_small(
+            "invite_codes",
+            {"invite_codes": [
+                {"id": 1, "user_id": 1, "code": ""}]},
+            small_decl(1))
+        expect_accept("empty-invite-single", m, f)
+        m, f = with_chunk("access_tokens", [
+            {"id": 1, "tokenable_type": "App\\Models\\User",
+             "tokenable_id": 1, "name": "n", "token": "  "}])
+        expect_reject("empty-access-token", m, f)
+
+        # P2-6 manifest sub-objects.
+        for label, mutate in (
+                ("latest-run-garbage",
+                 lambda m: m["kinds"]["users"].update(
+                     latest_run={"source": 1, "bogus": 1})),
+                ("aggregation-unknown",
+                 lambda m: m["kinds"]["users"].update(
+                     aggregation={"bogus": 1})),
+                ("source-money-bad",
+                 lambda m: m["kinds"]["users"].update(
+                     source_money={"monthly": 1})),
+                ("warnings-garbage",
+                 lambda m: m.update(warnings={"a": "x"})),
+                ("rewrites-unknown",
+                 lambda m: m.update(
+                     rewrites={"bogus": []})),
+                ("retention-unknown-kind",
+                 lambda m: m.update(
+                     retention_cutoffs={"bogus": 1})),
+                ("orphan-entry-garbage",
+                 lambda m: m.update(orphans={
+                     "orders_missing_plan": [{"bogus": 1}]})),
+                ("orphan-double-spelling",
+                 lambda m: m.update(
+                     orphans={"orders_missing_plan": [
+                         {"order_id": 1,
+                          "missing_plan_id": 9}]},
+                     orphan_plan_orders=[
+                         {"order_id": 1, "old_plan_id": 9}])),
+                ("kinds-min-max-mismatch",
+                 lambda m: m["kinds"]["users"].update(
+                     min_id=99)),
+                ("quarantine-reasons-sum",
+                 lambda m: m.update(quarantine={
+                     "count": 2, "files": [],
+                     "reasons": {"x": 1}}))):
+            m, f = base()
+            mutate(m)
+            expect_reject(label, m, f)
+        # Quarantine histogram vs actual rows.
+        m, f = base()
+        qtext = json.dumps(
+            {"kind": "users", "reason": "x"}) + chr(10)
+        f["q.jsonl"] = qtext
+        m["files"].append(
+            {"kind": "quarantine", "path": "q.jsonl",
+             "sha256": sha(qtext), "rows": 1})
+        m["quarantine"] = {"count": 1, "files": ["q.jsonl"],
+                           "reasons": {"y": 1}}
+        expect_reject("quarantine-histogram", m, f)
+        m, f = with_small(
+            "settings",
+            {"settings": {"site_name": "x"},
+             "settings_meta": {
+                 "Site_Name": {"group": "a"},
+                 "site_name": {"group": "b"}}},
+            small_decl(1))
+        expect_reject("settings-meta-collision", m, f)
+        m, f = with_small(
+            "settings",
+            {"settings": {"site_name": "x"},
+             "settings_meta": {
+                 "site_name": {"group": "a", "bogus": 1}}},
+            small_decl(1))
+        expect_reject("settings-meta-unknown", m, f)
+
+        # P2-7 exported_at chrono second layer.
+        for label, value in (
+                ("ea-leap-second", "2026-12-31T23:59:60Z"),
+                ("ea-year-zero", "0000-01-01T00:00:00Z"),
+                ("ea-lower-tz", "2026-01-01t00:00:00z"),
+                ("ea-2101", "2101-01-01T00:00:00Z")):
+            m, f = base()
+            m["exported_at"] = value
+            expect_accept(label, m, f)
+        check("ea-leap-epoch",
+              verify._parse_exported_at_round28(
+                  "2026-12-31T23:59:60Z") == 1798761599)  # round29 chrono
+        check("ea-year-zero-epoch",
+              verify._parse_exported_at_round28(
+                  "0000-01-01T00:00:00Z") == -62167219200)
+
+        # P2-8 audit scrub mirror.
+        m, f = with_chunk("admin_audit_logs", [
+            {"id": 1, "admin_id": 1, "action": "a",
+             "method": "GET",
+             "uri": "/api/v1/secretpath/users?token=abc",
+             "request_data": {
+                 "password": "x", "ok": 1,
+                 "nested": {"api_key": "y", "keep": 2}},
+             "created_at": 1799000000}])
+        out = expect_accept("audit-scrub", m, f)
+        row = out[2]["admin_audit_logs"][0] if out else {}
+        check("audit-scrub-form",
+              row.get("uri")
+              == "/api/v1/{secure_path}/users"
+              and row.get("request_data")
+              == {"ok": 1, "nested": {"keep": 2}}, row)
+
+        # P2-8 duplicate-key narrowing.
+        m, f = with_small(
+            "settings",
+            '{"settings": {"app_name": "a", '
+            '"app_name": "b"}}',
+            small_decl(1))
+        expect_accept("dup-settings-map", m, f)
+        plan_raw = json.dumps(plan)
+        plan_raw = plan_raw[:-1] + \
+            ', "mystery": 1, "mystery": 2}'
+        m, f = with_small(
+            "plans", '{"plans": [' + plan_raw + ']}',
+            small_decl(1))
+        expect_accept("dup-row-unknown", m, f)
+        m, f = base()
+        raw = json.dumps(m).replace(
+            '"quarantine"',
+            '"warnings": {"a": 1, "a": 2}, "quarantine"', 1)
+        expect_accept("dup-warnings-inner", m, f,
+                      raw_manifest=raw)
+        m, f = base()
+        raw = json.dumps(m).replace(
+            '"bundle_format_version": 2',
+            '"bundle_format_version": 2, '
+            '"bundle_format_version": 2', 1)
+        expect_reject("dup-manifest-top-known", m, f,
+                      raw_manifest=raw)
+        m, f = with_small(
+            "settings",
+            '{"settings": {"app_name": "x"}, '
+            '"settings_meta": {"app_name": '
+            '{"group": "a", "group": "b"}}}',
+            small_decl(1))
+        expect_reject("dup-settings-meta-entry", m, f)
+
+        self.assertGreaterEqual(combos, 40)
+        self.maxDiff = None
+        self.assertEqual(crashes, [])
+
+
+    def test_round29_verify_importer_parity11(self):
+        """Round-29 D29-P2-1..7 regression shapes."""
+        import hashlib
+        from pathlib import Path as _P
+
+        def sha(text):
+            return hashlib.sha256(text.encode()).hexdigest()
+
+        user = {"id": 1, "email": "a@example.com",
+                "password": "x", "password_algo": None,
+                "password_salt": None, "uuid": None,
+                "token": None, "group_id": None,
+                "plan_id": None, "expired_at": None,
+                "created_at": 1799000000, "balance": 100}
+        users_text = json.dumps(user) + chr(10)
+        plan = {"id": 1, "group_id": 1,
+                "transfer_enable": 100, "name": "P",
+                "speed_limit": None, "device_limit": None,
+                "content": None, "month_price": 100,
+                "quarter_price": None,
+                "half_year_price": None, "year_price": None,
+                "two_year_price": None,
+                "three_year_price": None,
+                "onetime_price": None, "reset_price": None}
+        crashes = []
+        combos = 0
+
+        def base():
+            return {
+                "bundle_format_version": 2,
+                "bundle_json_sha256": sha("{}"),
+                "files": [{"kind": "users",
+                           "path": "users.jsonl",
+                           "sha256": sha(users_text),
+                           "rows": 1, "min_id": 1,
+                           "max_id": 1}],
+                "kinds": {"users": {"exported": 1,
+                                    "files": ["users.jsonl"]}},
+                "quarantine": {"count": 0, "files": [],
+                               "reasons": {}},
+                "retention_cutoffs": {},
+                "exported_at": 1799000000,
+            }, {"users.jsonl": users_text, "bundle.json": "{}"}
+
+        def run(manifest, files):
+            with tempfile.TemporaryDirectory() as td:
+                d = _P(td)
+                for name, content in files.items():
+                    (d / name).write_text(content)
+                (d / "manifest.json").write_text(
+                    json.dumps(manifest))
+                return verify.load_bundle(d)
+
+        def expect_reject(label, manifest, files):
+            nonlocal combos
+            combos += 1
+            try:
+                run(manifest, files)
+                crashes.append((label, "FALSE-GREEN"))
+            except verify.BundleError:
+                pass
+            except Exception as exc:  # noqa: BLE001
+                crashes.append((label, type(exc).__name__,
+                                str(exc)))
+
+        def expect_accept(label, manifest, files):
+            nonlocal combos
+            combos += 1
+            try:
+                return run(manifest, files)
+            except Exception as exc:  # noqa: BLE001
+                crashes.append((label, "FALSE-RED",
+                                type(exc).__name__, str(exc)))
+                return None
+
+        def check(label, cond, detail=None):
+            nonlocal combos
+            combos += 1
+            if not cond:
+                crashes.append((label, detail))
+
+        def with_users(rows):
+            m, f = base()
+            text = "".join(json.dumps(r) + chr(10)
+                           for r in rows)
+            f["users.jsonl"] = text
+            m["files"][0].update(
+                sha256=sha(text), rows=len(rows),
+                min_id=min(r["id"] for r in rows),
+                max_id=max(r["id"] for r in rows))
+            m["kinds"]["users"]["exported"] = len(rows)
+            return m, f
+
+        def with_small(kind, bj_obj, decl):
+            m, f = base()
+            bj = json.dumps(bj_obj)
+            f["bundle.json"] = bj
+            m["bundle_json_sha256"] = sha(bj)
+            m["kinds"][kind] = decl
+            return m, f
+
+        def with_chunk(kind, rows):
+            m, f = base()
+            text = "".join(json.dumps(r) + chr(10)
+                           for r in rows)
+            f[kind + ".jsonl"] = text
+            ids = [r["id"] for r in rows]
+            m["files"].append(
+                {"kind": kind, "path": kind + ".jsonl",
+                 "sha256": sha(text), "rows": len(rows),
+                 "min_id": min(ids), "max_id": max(ids)})
+            m["kinds"][kind] = {
+                "exported": len(rows),
+                "files": [kind + ".jsonl"],
+                "min_id": min(ids), "max_id": max(ids)}
+            return m, f
+
+        def small_decl(n):
+            return {"exported": n, "files": ["bundle.json"]}
+
+        # P2-1 both-reject non-ASCII-LDH domains.
+        for label, email in (
+                ("bidi", "a@\u05d0\u05d1.com"),
+                ("zwnj", "a@\u0645\u06cc\u200c\u062e.com"),
+                ("percent", "a@%65xample.com"),
+                ("emoji", "a@\U0001f600.com"),
+                ("symbol", "a@\u2603.com"),
+                ("ignored", "a@exa\u00admple.com"),
+                ("combining", "a@\u0301.com"),
+                ("cherokee", "a@\u13b8\u13d7.com"),
+                ("underscore", "a@ex_ample.com"),
+                ("hyphen-edge", "a@-example.com"),
+                ("empty-label", "a@example..com")):
+            m, f = with_users([dict(user, email=email)])
+            expect_reject("email-domain-" + label, m, f)
+        m, f = with_users(
+            [dict(user, email="A@XN--MNCHEN-3YA.DE")])
+        out = expect_accept("email-punycode-upper", m, f)
+        check("email-punycode-form",
+              bool(out) and out[2]["users"][0]["email"]
+              == "a@xn--mnchen-3ya.de", out)
+
+        # P2-2 deep NUL iterative.
+        for depth in (41, 120):
+            nested = "x\x00y"
+            for _ in range(depth):
+                nested = [nested]
+            m, f = with_small(
+                "plans",
+                {"plans": [dict(plan, content=nested)]},
+                small_decl(1))
+            expect_reject(f"nul-depth-{depth}", m, f)
+
+        # P2-3 derived overwrite.
+        m, f = with_users([dict(
+            user, balance_debt=5, commission_debt=-3,
+            traffic_remainder_u=9, traffic_remainder_d=9,
+            online_count_version=7)])
+        out = expect_accept("derived-user-zero", m, f)
+        row = out[2]["users"][0] if out else {}
+        check("derived-user-zero-form", all(
+            row.get(k) == 0 for k in (
+                "balance_debt", "commission_debt",
+                "traffic_remainder_u", "traffic_remainder_d",
+                "online_count_version")), row)
+        order = {"id": 1, "user_id": 1, "plan_id": 1,
+                 "type": 1, "period": "monthly",
+                 "trade_no": "T1",
+                 "callback_no": "manual_operation",
+                 "manual_paid": False,
+                 "created_at": 1799000000}
+        m, f = with_chunk("orders", [
+            order,
+            dict(order, id=2, trade_no="T2",
+                 callback_no="gw-1", manual_paid=True)])
+        out = expect_accept("derived-manual-paid", m, f)
+        rows = {r["id"]: r for r in out[2]["orders"]} \
+            if out else {}
+        check("derived-manual-paid-form",
+              rows.get(1, {}).get("manual_paid") is True
+              and rows.get(2, {}).get("manual_paid") is False,
+              rows)
+        clog = {"id": 1, "invite_user_id": 1, "user_id": 1,
+                "trade_no": "T1", "order_amount": 100,
+                "get_amount": 10,
+                "is_legacy_duplicate": True,
+                "created_at": 1799000000}
+        m, f = with_chunk("commission_logs", [
+            clog, dict(clog, id=2,
+                       is_legacy_duplicate=False)])
+        out = expect_accept("derived-legacy-dup", m, f)
+        rows = {r["id"]: r
+                for r in out[2]["commission_logs"]} \
+            if out else {}
+        check("derived-legacy-dup-form",
+              rows.get(1, {}).get("is_legacy_duplicate")
+              is False
+              and rows.get(2, {}).get("is_legacy_duplicate")
+              is True, rows)
+
+        # P2-4 retention derivation.
+        stat = {"id": 1, "user_id": 1,
+                "server_rate_bps": 10000, "u": 1, "d": 1,
+                "record_type": "d",
+                "record_at": 1799000000 - 8 * 86400,
+                "created_at": 1799000000}
+        m, f = with_chunk("stat_users", [stat])
+        del m["retention_cutoffs"]
+        expect_reject("retention-derived-absent-key", m, f)
+        m, f = with_chunk("stat_users", [stat])
+        expect_reject("retention-derived-empty-dict", m, f)
+        m, f = with_chunk("stat_users", [stat])
+        m["retention_cutoffs"] = {"stat_users": None}
+        expect_accept("retention-keep-all-null", m, f)
+        m, f = with_chunk("stat_users", [stat])
+        del m["exported_at"]
+        expect_reject("retention-anchor-missing", m, f)
+        audit = {"id": 1, "admin_id": 1, "action": "a",
+                 "method": "GET", "uri": "/x",
+                 "created_at": 1799000000 - 200 * 86400}
+        m, f = with_chunk("admin_audit_logs", [audit])
+        m["retention_cutoffs"] = {
+            "stat_users": 1799000000}
+        expect_reject("retention-partial-derived", m, f)
+
+        # P2-5 declaration value layer.
+        for label, mutate in (
+                ("rewrites-old-int", {"rewrites": {
+                    "trade_nos": [{"id": "x", "old": 1,
+                                   "new": None}]}}),
+                ("warning-obj", {"warning_examples": {
+                    "a": [1, {"x": 1}]}}),
+                ("dropped-other-id-obj",
+                 {"dropped_other_rows": {"users": [
+                     {"id": {}, "reason": "r",
+                      "name": 3}]}}),
+                ("hidden-name-int", {"hidden_plans": [
+                    {"id": 1, "name": 2, "reason": 3}]}),
+                ("retention-neg", {"retention": {
+                    "stat_users_days": -5}}),
+                ("retention-huge", {"retention": {
+                    "audit_log_months": 999999}}),
+                ("resumed-exported-obj", {"resumed_from": {
+                    "exported_at": {"x": 1}}}),
+                ("source-sha-short", {"source": {
+                    "dump_sha256": "zz"}})):
+            m, f = base()
+            m.update(mutate)
+            expect_reject("decl-" + label, m, f)
+        m, f = base()
+        m.update({
+            "rewrites": {"trade_nos": [
+                {"id": 1, "old": "a", "new": "b"}]},
+            "warning_examples": {"a": [1, "x"]},
+            "source": {"dump_sha256": "a" * 64},
+            "retention": {"stat_users_days": 7,
+                          "audit_log_months": 3}})
+        expect_accept("decl-valid", m, f)
+
+        # P2-6 leap second epoch.
+        check("leap-epoch",
+              verify._parse_exported_at_round28(
+                  "2026-12-31T23:59:60Z") == 1798761599)
+        check("leap-max-epoch",
+              verify._parse_exported_at_round28(
+                  "9999-12-31T23:59:60Z") == 253402300799)
+
+        # P2-7 scrub first api segment only.
+        for label, uri, want in (
+                ("later-api", "/api/x/api/v1/secret/users",
+                 "/api/x/api/v1/secret/users"),
+                ("v3-first", "/api/v3/api/v2/secret/users",
+                 "/api/v3/api/v2/secret/users"),
+                ("normal", "/api/v1/secret/users",
+                 "/api/v1/{secure_path}/users")):
+            m, f = with_chunk("admin_audit_logs", [
+                {"id": 1, "admin_id": 1, "action": "a",
+                 "method": "GET", "uri": uri,
+                 "created_at": 1799000000}])
+            out = expect_accept("scrub-" + label, m, f)
+            row = out[2]["admin_audit_logs"][0] if out else {}
+            check("scrub-form-" + label,
+                  row.get("uri") == want, row)
+
+        self.assertGreaterEqual(combos, 40)
+        self.maxDiff = None
+        self.assertEqual(crashes, [])
+
+
+    def test_round30_d_shapes(self):
+        """Round-30 D30-P2-1..4 regression shapes."""
+        import hashlib
+        from pathlib import Path as _P
+        import export_mysql
+
+        def sha(text):
+            return hashlib.sha256(text.encode()).hexdigest()
+
+        user = {"id": 1, "email": "a@example.com",
+                "password": "x", "password_algo": None,
+                "password_salt": None, "uuid": None,
+                "token": None, "group_id": None,
+                "plan_id": None, "expired_at": None,
+                "created_at": 1799000000, "balance": 100}
+        users_text = json.dumps(user) + chr(10)
+
+        def base():
+            return {
+                "bundle_format_version": 2,
+                "bundle_json_sha256": sha("{}"),
+                "files": [{"kind": "users",
+                           "path": "users.jsonl",
+                           "sha256": sha(users_text),
+                           "rows": 1, "min_id": 1,
+                           "max_id": 1}],
+                "kinds": {"users": {"exported": 1,
+                                    "files": ["users.jsonl"]}},
+                "quarantine": {"count": 0, "files": [],
+                               "reasons": {}},
+                "retention_cutoffs": {},
+                "exported_at": 1799000000,
+            }, {"users.jsonl": users_text, "bundle.json": "{}"}
+
+        def run(manifest, files):
+            with tempfile.TemporaryDirectory() as td:
+                d = _P(td)
+                for name, content in files.items():
+                    (d / name).write_text(content)
+                (d / "manifest.json").write_text(
+                    json.dumps(manifest))
+                return verify.load_bundle(d)
+
+        # D30-P2-2 commission truncation-collision key.
+        m, f = base()
+        _cl = {"invite_user_id": 1, "user_id": 1,
+               "order_amount": 100, "get_amount": 10,
+               "created_at": 1799000000,
+               "updated_at": 1799000000}
+        rows = [
+            dict(_cl, id=1, trade_no="T" * 36 + "A"),
+            dict(_cl, id=2, trade_no="T" * 36 + "B")]
+        text = "".join(json.dumps(r) + chr(10) for r in rows)
+        f["commission_logs.jsonl"] = text
+        m["files"].append(
+            {"kind": "commission_logs",
+             "path": "commission_logs.jsonl",
+             "sha256": sha(text), "rows": 2,
+             "min_id": 1, "max_id": 2})
+        m["kinds"]["commission_logs"] = {
+            "exported": 2,
+            "files": ["commission_logs.jsonl"],
+            "min_id": 1, "max_id": 2}
+        out = run(m, f)
+        flags = [r["is_legacy_duplicate"]
+                 for r in out[2]["commission_logs"]]
+        self.assertEqual(flags, [False, True])
+
+        # D30-P2-3 tolerant values reject (verify side).
+        for label, mutate in (
+                ("cutoff-string", {"retention_cutoffs": {
+                    "stat_users": "1799000000"}}),
+                ("cutoff-bool", {"retention_cutoffs": {
+                    "stat_users": True}}),
+                ("cutoff-huge", {"retention_cutoffs": {
+                    "stat_users": 10 ** 30}}),
+                ("exported-float", {"exported_at": 1799000000.5}),
+                ("anchor-range", {"exported_at": 253402300800})):
+            m, f = base()
+            m.update(mutate)
+            with self.assertRaises(verify.BundleError, msg=label):
+                run(m, f)
+
+        # D30-P2-4 declaration layer 2.
+        for label, mutate in (
+                ("rewrites-dual-id", {"rewrites": {
+                    "trade_nos": [{"id": 1, "user_id": "x",
+                                   "old": "a", "new": "b"}]}}),
+                ("override-idn-new", {"admin_override": {
+                    "new_email": "a@fa\u00df.de"}}),
+                ("override-idn-other", {"admin_override": {
+                    "other_admin_emails": ["a@ex_ample.com"]}}),
+                ("decl-nul", {"warning_examples": {
+                    "a": ["x\x00y"]}})):
+            m, f = base()
+            m.update(mutate)
+            with self.assertRaises(verify.BundleError, msg=label):
+                run(m, f)
+        # old_email IDN declaration is exempt (replaced original).
+        m, f = base()
+        m["admin_override"] = {
+            "old_email": "a@fa\u00df.de",
+            "new_email": "a@example.com",
+            "other_admin_emails": ["b@xn--mnchen-3ya.de"]}
+        run(m, f)
+
+        # D30-P2-1 exporter isolates non-LDH rows.
+        self.assertFalse(
+            export_mysql._email_domain_ascii_ldh_round30(
+                "a@fa\u00df.de"))
+        self.assertFalse(
+            export_mysql._email_domain_ascii_ldh_round30(
+                "a@ex_ample.com"))
+        self.assertFalse(
+            export_mysql._email_domain_ascii_ldh_round30(
+                "a@example.com."))
+        self.assertTrue(
+            export_mysql._email_domain_ascii_ldh_round30(
+                "a@xn--mnchen-3ya.de"))
+
+    def test_manifest_hash_fields_floor(self):
+        v = verify.Verifier(target=None)
+        v.check_kind("users", [], {"count": 0, "hash_fields": [["id", "int"]]})
+        names = {c["name"]: c["status"] for c in v.checks}
+        self.assertEqual(names.get("users.hash_fields"), "fail")
 
 
 if __name__ == "__main__":

@@ -197,19 +197,23 @@ pub fn is_node_path(path: &str) -> bool {
 }
 
 /// Whether a finished node-path response is a wrong-key failure:
-/// node/machine auth answers 401 (wrong/missing token) or 403
-/// (disabled machine). Validation 400s (missing machine_id etc.),
-/// 404s (unknown endpoint) and 429s never count — they are not key
-/// guessing.
+/// node/machine auth answers 401 (wrong/missing token), 403
+/// (disabled machine), or 422 — the legacy validation shape for a
+/// wrong global `server_token` / missing token / bad node_id on node
+/// paths (H02: counted without changing the 422 wire semantics).
+/// 400s (missing machine_id etc.), 404s (unknown endpoint) and 429s
+/// never count — they are not key guessing.
 pub fn is_node_key_failure(path: &str, status: u16) -> bool {
-    is_node_path(path) && (status == 401 || status == 403)
+    is_node_path(path) && (status == 401 || status == 403 || status == 422)
 }
 
 /// Whether a finished node-path response proves a correct key and
-/// clears the wrong-key counter (2xx, 304 config-not-modified, 101
-/// WS upgrade).
+/// clears the wrong-key counter (2xx, 304 config-not-modified).
+/// H02: 101 is NOT success — WS auth happens before upgrade now, and
+/// a bare upgrade must never clear the counter (it used to, so WS
+/// key guessing reset its own count on every attempt).
 pub fn is_node_key_success(path: &str, status: u16) -> bool {
-    is_node_path(path) && ((200..300).contains(&status) || status == 304 || status == 101)
+    is_node_path(path) && ((200..300).contains(&status) || status == 304)
 }
 
 /// IPs that must never be banned or counted: unparseable, loopback,
@@ -381,6 +385,12 @@ pub fn is_probe(
         if segment.is_empty() || LEGIT_V2_NAMESPACES.contains(&segment) {
             return false;
         }
+        // M40: unresolved secure path (settings read failure) must
+        // not turn the real entry into a probe — fail closed on
+        // counting, not on the admin.
+        if secure_path.is_empty() {
+            return false;
+        }
         return !crate::crypto::constant_time_eq_str(segment, secure_path);
     }
     if path == "/api" || path.starts_with("/api/") {
@@ -392,14 +402,31 @@ pub fn is_probe(
         return false;
     }
     let segment = path.trim_start_matches('/').split('/').next().unwrap_or("");
-    if segment.is_empty()
-        || segment.contains('.')
-        || LEGIT_TOP_SEGMENTS.contains(&segment)
-        || extra_exempt_segments.contains(&segment)
-    {
+    if segment.is_empty() || segment.contains('.') || LEGIT_TOP_SEGMENTS.contains(&segment) {
         return false;
     }
-    secure_path.is_empty() || !crate::crypto::constant_time_eq_str(segment, secure_path)
+    // M40: exempt entries may be multi-segment paths (custom
+    // subscribe path `a/b`, app_url entry `x/y`): match the whole
+    // path prefix, not just the first segment — otherwise every
+    // legitimate pull under a multi-segment subscribe path counted
+    // as probing and banned the puller.
+    let trimmed_path = path.trim_matches('/');
+    for exempt in extra_exempt_segments {
+        let exempt = exempt.trim_matches('/');
+        if !exempt.is_empty()
+            && (trimmed_path == exempt
+                || trimmed_path
+                    .strip_prefix(exempt)
+                    .is_some_and(|rest| rest.starts_with('/')))
+        {
+            return false;
+        }
+    }
+    // M40: unresolved secure path => do not count (see v2 branch).
+    if secure_path.is_empty() {
+        return false;
+    }
+    !crate::crypto::constant_time_eq_str(segment, secure_path)
 }
 
 /// Ban trigger reasons stored in the ban record.
@@ -662,6 +689,27 @@ mod tests {
     }
 
     #[test]
+    fn probe_unresolved_secure_path_never_counts_and_multi_segment_exempt() {
+        // M40: settings failure => secure_path "" => real entry must
+        // not count as probe (admin self-ban).
+        assert!(!is_probe("/api/v2/realentry/config/fetch", 404, "", &[]));
+        assert!(!is_probe("/realentry", 200, "", &[]));
+        // Scanner signatures still count.
+        assert!(is_probe("/.env", 200, "", &[]));
+        // M40: multi-segment subscribe path exempt as a whole prefix.
+        assert!(!is_probe(
+            "/sub/path/0123456789abcdef0123456789abcdef",
+            200,
+            "s3cr3t",
+            &["sub/path"]
+        ));
+        assert!(!is_probe("/sub/path", 404, "s3cr3t", &["sub/path"]));
+        // A merely similar prefix is still a guess.
+        assert!(is_probe("/sub/pathx", 200, "s3cr3t", &["sub/path"]));
+        assert!(is_probe("/sub", 200, "s3cr3t", &["sub/path"]));
+    }
+
+    #[test]
     fn exempt_ips_cover_private_loopback_and_whitelist() {
         let wl = parse_whitelist("203.0.113.7, 198.51.100.0/24\n2001:db8::1");
         assert!(is_exempt_ip("127.0.0.1", &wl));
@@ -712,6 +760,9 @@ mod tests {
         // Non-auth statuses never count: missing-param validation,
         // unknown endpoint, rate limit, server error.
         assert!(!is_node_key_failure("/api/v2/server/machine/nodes", 400));
+        // H02: wrong global token answers 422 on node paths and counts.
+        assert!(is_node_key_failure("/api/v2/server/config", 422));
+        assert!(is_node_key_failure("/ws", 422));
         assert!(!is_node_key_failure("/api/v2/server/nope", 404));
         assert!(!is_node_key_failure("/api/v2/server/config", 429));
         assert!(!is_node_key_failure("/api/v2/server/config", 500));
@@ -721,7 +772,10 @@ mod tests {
         // Success shapes clear the counter; failures do not.
         assert!(is_node_key_success("/api/v2/server/report", 200));
         assert!(is_node_key_success("/api/v2/server/config", 304));
-        assert!(is_node_key_success("/ws", 101));
+        assert!(
+            !is_node_key_success("/ws", 101),
+            "H02: 101 must not clear the counter"
+        );
         assert!(!is_node_key_success("/api/v2/server/config", 403));
         assert!(!is_node_key_success("/api/v1/user/info", 200));
         // Ban/count keys are distinct from the panel ban and each other.

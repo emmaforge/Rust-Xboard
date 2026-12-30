@@ -134,8 +134,8 @@ fn fallback_duplicate_alert_text(
     let expected_yuan =
         xboard_core::services::telegram::cents_to_yuan_string(alert.expected_amount_cents);
     format!(
-        "⚠️疑似重复收款待核对（已登记 #{}）\n———————————————\n原因：possible_duplicate_after_fallback\n实付：{amount_yuan}元 / 应付：{expected_yuan}元\n支付接口：{method}\n本站订单：`{}`（订单 ID：{}）\n回调单号：`{}`\n处理：请到支付网关核对；若确认是第二笔独立付款，请退款；若只是同一笔付款的 payment_intent 事件，在后台对账队列确认即可。",
-        alert.reconciliation_id, alert.trade_no, alert.order_id, alert.callback_no
+        "⚠️疑似重复收款待核对（已登记 #{}）\n———————————————\n原因：{}\n实付：{amount_yuan}元 / 应付：{expected_yuan}元\n支付接口：{method}\n本站订单：`{}`（订单 ID：{}）\n回调单号：`{}`\n处理：请到支付网关核对；若确认是第二笔独立付款，请退款；若只是同一笔付款的 payment_intent 事件，在后台对账队列确认即可。",
+        alert.reconciliation_id, alert.reason, alert.trade_no, alert.order_id, alert.callback_no
     )
 }
 
@@ -180,10 +180,78 @@ async fn handle_payment_notify(
 
     match outcome {
         PaymentNotifyOutcome::Ignored { custom_result } => Ok(custom_result.into_response()),
+        // M03: dispute/refund — record reconciliation + alert admins,
+        // ack the gateway. Never settles/un-opens by itself.
+        PaymentNotifyOutcome::Reconciliation {
+            payment_id,
+            reason,
+            trade_no,
+            callback_no,
+            amount_cents,
+            currency: _currency,
+            custom_result,
+        } => {
+            let method = if method.trim().is_empty() {
+                format!("渠道ID {payment_id}")
+            } else {
+                method.clone()
+            };
+            let recorded = state
+                .order_service()?
+                .record_gateway_reconciliation(
+                    trade_no.clone(),
+                    payment_id,
+                    callback_no.clone(),
+                    amount_cents,
+                    reason.clone(),
+                )
+                .await?;
+            tracing::error!(
+                payment_id,
+                reason = %reason,
+                trade_no = ?trade_no,
+                callback_no = %callback_no,
+                amount_cents,
+                recorded = ?recorded,
+                "gateway dispute/refund event recorded for reconciliation"
+            );
+            let alert_worthy = match &recorded {
+                Some((_, _, inserted)) => *inserted,
+                None => true,
+            };
+            if alert_worthy && let Some(ref dispatcher) = state.job_dispatcher {
+                let amount_yuan =
+                    xboard_core::services::telegram::cents_to_yuan_string(amount_cents);
+                let recon_text = match &recorded {
+                    Some((recon_id, tno, _)) => {
+                        format!("已登记对账 #{recon_id}，本站订单：`{tno}`")
+                    }
+                    None => "未能匹配本站订单，请到支付网关核对".to_string(),
+                };
+                // M15: await the real enqueue on the callback path.
+                if let Err(err) = dispatcher
+                    .dispatch(xboard_jobs::queue::AsyncJob::SendTelegramAdmin {
+                        text: format!(
+                            "⚠️支付网关拒付/退款事件待处理\n———————————————\n原因：{reason}\n金额：{amount_yuan}元\n支付接口：{method}\n{recon_text}\n回调单号：`{callback_no}`\n处理：先在支付网关确认钱是否已退/被拒付，再到后台对账页一键收回套餐权益和佣金（登记本身不会向网关退款）。"
+                        ),
+                        include_staff: true,
+                    })
+                    .await
+                {
+                    tracing::warn!(error = %err, "failed to enqueue dispute/refund Telegram alert (non-fatal)");
+                }
+            }
+            Ok(custom_result.into_response())
+        }
         PaymentNotifyOutcome::Verified {
             payment_id,
             notify: verified,
         } => {
+            let method = if method.trim().is_empty() {
+                format!("渠道ID {payment_id}")
+            } else {
+                method.clone()
+            };
             let paid_outcome = state
                 .order_service()?
                 .mark_paid_and_open_verified(
@@ -196,17 +264,41 @@ async fn handle_payment_notify(
                 )
                 .await?;
             match paid_outcome {
-                xboard_core::services::order::PaidOutcome::Opened { .. } => {
+                xboard_core::services::order::PaidOutcome::Opened {
+                    duplicate_alert, ..
+                } => {
+                    // Round-7 A7-P2-2: alert BEFORE the fallible OrderHandle
+                    // enqueue below -- its failure returns Err and would
+                    // otherwise swallow this alert forever (retry sees
+                    // inserted=false). Round-6 V3 (A6-M1): distinct second payment
+                    // recorded while PROCESSING -- alert admins,
+                    // inserted-only so retries do not re-alert.
+                    if let Some(alert) = duplicate_alert.as_deref()
+                        && let Some(ref dispatcher) = state.job_dispatcher
+                        && let Err(err) = dispatcher
+                            .dispatch(xboard_jobs::queue::AsyncJob::SendTelegramAdmin {
+                                text: fallback_duplicate_alert_text(alert, &method),
+                                include_staff: true,
+                            })
+                            .await
+                    {
+                        tracing::warn!(error = %err, "failed to enqueue PROCESSING duplicate alert (non-fatal)");
+                    }
                     if let Some(ref dispatcher) = state.job_dispatcher {
                         // F-23: `OrderHandle` completes the paid order's opening. If the
                         // queue is down and this dispatch is swallowed, the order stays
                         // PROCESSING and a paid user never gets their plan. Fail the
                         // callback (no gateway "success" ack) so the gateway retries the
                         // callback, which re-runs this branch idempotently.
-                        if let Err(err) =
-                            dispatcher.try_dispatch(xboard_jobs::queue::AsyncJob::OrderHandle {
+                        // M15: await the REAL enqueue before acking —
+                        // try_dispatch spawned and returned Ok even if
+                        // the insert later failed, defeating the
+                        // no-ack-on-enqueue-failure protection.
+                        if let Err(err) = dispatcher
+                            .dispatch(xboard_jobs::queue::AsyncJob::OrderHandle {
                                 trade_no: verified.trade_no.clone(),
                             })
+                            .await
                         {
                             tracing::error!(
                                 trade_no = %verified.trade_no,
@@ -237,7 +329,7 @@ async fn handle_payment_notify(
                             let amount_yuan = xboard_core::services::telegram::cents_to_yuan_string(
                                 verified.paid_amount_cents,
                             );
-                            if let Err(err) = dispatcher.try_dispatch(
+                            if let Err(err) = dispatcher.dispatch(
                                 xboard_jobs::queue::AsyncJob::SendTelegramAdmin {
                                     text: format!(
                                         "💰成功收款{amount_yuan}元\n———————————————\n支付接口：{method}\n本站订单：`{}`",
@@ -245,7 +337,9 @@ async fn handle_payment_notify(
                                     ),
                                     include_staff: true,
                                 },
-                            ) {
+                            )
+                            .await
+                            {
                                 // Best-effort admin notification only — never fail a paid
                                 // callback over it.
                                 tracing::warn!(
@@ -264,7 +358,8 @@ async fn handle_payment_notify(
                 xboard_core::services::order::PaidOutcome::AlreadyProcessed {
                     status:
                         xboard_core::models::Order::STATUS_COMPLETED
-                        | xboard_core::models::Order::STATUS_DISCOUNTED,
+                        | xboard_core::models::Order::STATUS_DISCOUNTED
+                        | xboard_core::services::order::ORDER_STATUS_CLAWED_BACK,
                     fallback_duplicate_alert,
                 } => {
                     // BH-L1: the settlement transaction has committed by
@@ -287,12 +382,12 @@ async fn handle_payment_notify(
                             "AU-L2 fallback reconciliation row created; acking gateway and alerting admins"
                         );
                         if let Some(ref dispatcher) = state.job_dispatcher
-                            && let Err(err) = dispatcher.try_dispatch(
-                                xboard_jobs::queue::AsyncJob::SendTelegramAdmin {
+                            && let Err(err) = dispatcher
+                                .dispatch(xboard_jobs::queue::AsyncJob::SendTelegramAdmin {
                                     text: fallback_duplicate_alert_text(alert, &method),
                                     include_staff: true,
-                                },
-                            )
+                                })
+                                .await
                         {
                             tracing::warn!(
                                 trade_no = %alert.trade_no,
@@ -313,6 +408,7 @@ async fn handle_payment_notify(
                     reconciliation_id,
                     paid_amount_cents,
                     reason,
+                    inserted,
                 } => {
                     tracing::error!(
                         order_id,
@@ -324,11 +420,11 @@ async fn handle_payment_notify(
                         reason = %reason,
                         "Verified payment callback arrived for non-payable order; recorded reconciliation/refund entry and withheld gateway success ack"
                     );
-                    if let Some(ref dispatcher) = state.job_dispatcher {
+                    if inserted && let Some(ref dispatcher) = state.job_dispatcher {
                         let amount_yuan = xboard_core::services::telegram::cents_to_yuan_string(
                             paid_amount_cents,
                         );
-                        let _ = dispatcher.try_dispatch(
+                        let _ = dispatcher.dispatch(
                             xboard_jobs::queue::AsyncJob::SendTelegramAdmin {
                                 text: format!(
                                     "⚠️异常收款待对账/退款（已登记 #{reconciliation_id}）\n———————————————\n原因：{reason}\n金额：{amount_yuan}元\n支付接口：{method}\n本站订单：`{trade_no}`\n回调单号：`{}`",
@@ -336,7 +432,8 @@ async fn handle_payment_notify(
                                 ),
                                 include_staff: true,
                             },
-                        );
+                        )
+                        .await;
                     }
                     Err(xboard_core::error::AppError::business(
                         409,
@@ -354,6 +451,7 @@ async fn handle_payment_notify(
                     paid_amount_cents,
                     expected_amount_cents,
                     reason,
+                    inserted,
                 } => {
                     // Audit pass 2 H-1: the gateway took money that cannot
                     // settle this order. Ack success so the gateway stops
@@ -370,14 +468,14 @@ async fn handle_payment_notify(
                         reason = %reason,
                         "Verified payment callback amount/currency mismatched the checkout snapshot; recorded reconciliation/refund entry and acked the gateway"
                     );
-                    if let Some(ref dispatcher) = state.job_dispatcher {
+                    if inserted && let Some(ref dispatcher) = state.job_dispatcher {
                         let amount_yuan = xboard_core::services::telegram::cents_to_yuan_string(
                             paid_amount_cents,
                         );
                         let expected_yuan = xboard_core::services::telegram::cents_to_yuan_string(
                             expected_amount_cents,
                         );
-                        let _ = dispatcher.try_dispatch(
+                        let _ = dispatcher.dispatch(
                             xboard_jobs::queue::AsyncJob::SendTelegramAdmin {
                                 text: format!(
                                     "⚠️异常收款待对账/退款（已登记 #{reconciliation_id}）\n———————————————\n原因：{reason}\n实付：{amount_yuan}元 / 应付：{expected_yuan}元\n支付接口：{method}\n本站订单：`{trade_no}`\n回调单号：`{}`",
@@ -385,7 +483,8 @@ async fn handle_payment_notify(
                                 ),
                                 include_staff: true,
                             },
-                        );
+                        )
+                        .await;
                     }
                     let reply = verified
                         .custom_result
@@ -483,8 +582,22 @@ pub async fn guest_telegram_webhook(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<TelegramWebhookQuery>,
-    Json(update): Json<TelegramWebhookUpdate>,
+    body: Bytes,
 ) -> ApiResult<Json<ApiEnvelope<bool>>> {
+    // E7-P2-13: 1 MiB cap before JSON parse (Telegram updates are
+    // far smaller); secret verification still gates dispatch.
+    if body.len() > 1024 * 1024 {
+        return Err(ApiError(xboard_core::error::AppError::business(
+            413,
+            413,
+            "Payload too large",
+        )));
+    }
+    let update: TelegramWebhookUpdate = serde_json::from_slice(&body).map_err(|_| {
+        ApiError(xboard_core::error::AppError::validation(
+            "Invalid webhook payload",
+        ))
+    })?;
     let secret_header = headers
         .get("x-telegram-bot-api-secret-token")
         .and_then(|v| v.to_str().ok());
@@ -493,6 +606,27 @@ pub async fn guest_telegram_webhook(
         .handle_webhook_verified(query.access_token.as_deref(), secret_header, &update)
         .await?;
     Ok(ApiEnvelope::success(true))
+}
+
+/// M01 uuid-only notify handlers (no driver name in the URL). Legacy
+/// `notify/{method}/{uuid}` above remains for in-flight checkouts.
+pub async fn guest_payment_notify_uuid_get(
+    State(state): State<AppState>,
+    Path(uuid): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> ApiResult<Response> {
+    handle_payment_notify(state, String::new(), uuid, headers, query, Bytes::new()).await
+}
+
+pub async fn guest_payment_notify_uuid_post(
+    State(state): State<AppState>,
+    Path(uuid): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+    raw_body: Bytes,
+) -> ApiResult<Response> {
+    handle_payment_notify(state, String::new(), uuid, headers, query, raw_body).await
 }
 
 pub fn guest_openapi_router() -> OpenApiRouter<AppState> {
@@ -504,6 +638,10 @@ pub fn guest_openapi_router() -> OpenApiRouter<AppState> {
         .routes(routes!(guest_telegram_webhook))
         // Raw-CSS endpoint (not a JSON API): plain route, intentionally
         // absent from the OpenAPI document.
+        .route(
+            "/api/v1/guest/payment/notify/{uuid}",
+            get(guest_payment_notify_uuid_get).post(guest_payment_notify_uuid_post),
+        )
         .route(
             "/api/v1/guest/login-background.css",
             get(guest_login_background_css),
@@ -517,6 +655,7 @@ mod tests {
     #[test]
     fn fallback_duplicate_alert_text_is_detailed() {
         let alert = PossibleDuplicateAfterFallbackAlert {
+            reason: "possible_duplicate_after_fallback".to_string(),
             order_id: 20,
             trade_no: "ORD-AXAZ4-20".to_string(),
             reconciliation_id: 7,

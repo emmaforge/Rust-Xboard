@@ -1,0 +1,63 @@
+# xboard-rust — one-shot database migration unit (M60).
+#
+# The API process must NOT hold migrator credentials: MIGRATION_DATABASE_URL
+# lives only in /opt/xboard-rust/migration.env (0600, xboard) and is read
+# by this oneshot (and by the detached self-update CLI when it backs up /
+# restores / migrates). xboard-api.service Requires/After this unit and
+# runs with RUN_MIGRATIONS=false.
+#
+# install.sh installs this next to xboard-api.service (rewriting
+# /opt/xboard-rust for non-default --dir).
+
+[Unit]
+Description=xboard-rust database migrations (one-shot)
+After=network-online.target postgresql.service
+Wants=network-online.target
+Before=xboard-api.service
+
+[Service]
+Type=oneshot
+# Round-5 U1: deliberately NO RemainAfterExit. With it, the unit stays
+# active(exited) after boot and a later `systemctl restart xboard-api`
+# (install.sh upgrade) sees Requires already satisfied, so migrations
+# never re-run and the new binary serves against the old schema while
+# health stays green. Without it, every API start re-runs this
+# idempotent oneshot first; a migration failure keeps the API down.
+TimeoutStartSec=1800
+User=xboard
+Group=xboard
+WorkingDirectory=/opt/xboard-rust
+EnvironmentFile=/opt/xboard-rust/.env
+EnvironmentFile=/opt/xboard-rust/migration.env
+# Round-6 V1 (F6-01/F6-05): single acceptance marker for rollback.
+# Written ONLY by a rollback that left newer applied migrations in
+# the DB (self-update or install.sh), removed only after verifying
+# every applied migration is embedded (forward apply success,
+# install.sh healthy + clear-unknown-marker, DB restore). Loaded last so it wins
+# over .env. Absent file = fail-closed unknown-applied check.
+EnvironmentFile=-/opt/xboard-rust/data/migrate-allow-unknown.env
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+ExecStart=/opt/xboard-rust/bin/xboard-cli __run-migrations
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/xboard-rust/data
+PrivateTmp=true
+ProtectHome=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ProtectHostname=true
+ProtectClock=true
+ProtectKernelLogs=true
+LockPersonality=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

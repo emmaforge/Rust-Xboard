@@ -494,7 +494,8 @@ fn test_02_clash_meta_mihomo_yaml_and_all_subfields() {
             .unwrap_or_else(|| panic!("missing proxy {name}"))
     };
 
-    // VLESS Reality + Vision + uTLS + smux brutal
+    // VLESS Reality + Vision + uTLS; stored mux+brutal is dirty
+    // (Vision+mux, Brutal rejected) and must not render (V4).
     let vless_reality = by_name("HK-VLESS-Reality");
     assert_eq!(vless_reality["type"], "vless");
     assert_eq!(vless_reality["flow"], "xtls-rprx-vision");
@@ -505,8 +506,7 @@ fn test_02_clash_meta_mihomo_yaml_and_all_subfields() {
     );
     assert_eq!(vless_reality["reality-opts"]["short-id"], "a1b2c3d4");
     assert_eq!(vless_reality["client-fingerprint"], "chrome");
-    assert_eq!(vless_reality["smux"]["enabled"], true);
-    assert_eq!(vless_reality["smux"]["brutal-opts"]["up"], 100);
+    assert!(vless_reality.get("smux").is_none());
 
     // VLESS WS + TLS + ALPN + ECH (PEM stripped)
     let vless_ws = by_name("SG-VLESS-WS");
@@ -624,7 +624,7 @@ fn test_03_sing_box_json_and_version_adaptation() {
         "REALITY_PUB_KEY_12345"
     );
     assert_eq!(vless_reality["tls"]["utls"]["fingerprint"], "chrome");
-    assert_eq!(vless_reality["multiplex"]["brutal"]["down_mbps"], 300);
+    assert!(vless_reality.get("multiplex").is_none());
 
     // Hysteria2 (`server_ports` uses colon `20000:30000` & `hop_interval` `"30s"`)
     let hy2 = by_tag("JP-Hysteria2");
@@ -920,16 +920,23 @@ fn test_10_shadowsocks_sip008_json() {
     assert_eq!(parsed["bytes_remaining"], 80 * GIB);
 
     let servers = parsed["servers"].as_array().expect("servers array");
-    // 3 virtual info nodes (cloned from classic SS `HK-SS-Obfs`) + 1 real `HK-SS-Obfs`
-    // + 1 real `SG-SS2022` = 5 servers (C-L6: SS2022 ciphers are no longer dropped)
-    assert_eq!(servers.len(), 5);
+    // 3 virtual info nodes + 1 reject-count node (R8: compatibility
+    // exclusions count as rejected) + 2 real = 6 servers.
+    assert_eq!(servers.len(), 6);
     assert_eq!(servers[0]["remarks"], "剩余流量：80 GB");
-    assert_eq!(servers[3]["remarks"], "HK-SS-Obfs");
-    assert_eq!(servers[3]["method"], "aes-256-gcm");
-    assert_eq!(servers[3]["server_port"], 8388);
-    assert_eq!(servers[4]["remarks"], "SG-SS2022");
-    assert_eq!(servers[4]["method"], "2022-blake3-aes-256-gcm");
-    assert_eq!(servers[4]["server_port"], 9388);
+    assert!(
+        servers[3]["remarks"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("过滤掉")),
+        "reject node: {}",
+        servers[3]["remarks"]
+    );
+    assert_eq!(servers[4]["remarks"], "HK-SS-Obfs");
+    assert_eq!(servers[4]["method"], "aes-256-gcm");
+    assert_eq!(servers[4]["server_port"], 8388);
+    assert_eq!(servers[5]["remarks"], "SG-SS2022");
+    assert_eq!(servers[5]["method"], "2022-blake3-aes-256-gcm");
+    assert_eq!(servers[5]["server_port"], 9388);
 }
 
 #[test]
@@ -1973,10 +1980,15 @@ fn test_16_pq_vless_nodes_excluded_from_singbox_and_qx_kept_by_loon() {
                 "tls_settings": { "server_name": "bad-pq.xboard.test", "allow_insecure": false }
             }),
         };
-        let err = render_subscription_structured(&user, vec![bad_node], ClientProtocolFlag::Loon);
+        // R8: one malformed node is excluded; the subscription
+        // itself must not fail.
+        let rendered =
+            render_subscription_structured(&user, vec![bad_node], ClientProtocolFlag::Loon)
+                .expect("malformed PQ node must not fail the whole Loon render");
         assert!(
-            err.is_err(),
-            "malformed PQ string `{bad}` must fail the Loon render"
+            !rendered.body.contains("Bad-PQ-VLESS"),
+            "malformed PQ node `{bad}` must be excluded: {}",
+            rendered.body
         );
     }
 }
@@ -4140,9 +4152,82 @@ fn test_24_surge_surfboard_exclude_tcp_http_vmess_trojan() {
                     || l.contains("=trojan")
             })
             .count();
+        // R8: structured path adds a reject-count virtual node
+        // (compatibility exclusions counted); direct render does not.
+        let expected = if label.contains("structured") { 5 } else { 4 };
         assert_eq!(
-            proxy_lines, 4,
-            "{label}: exactly the 4 kept nodes must render as proxy lines"
+            proxy_lines, expected,
+            "{label}: kept nodes (+reject node on structured path)"
+        );
+    }
+}
+
+#[test]
+fn anytls_multiplex_subscription_on_and_off() {
+    // Round-4 T2 (E4-M1): the panel `multiplex` switch on AnyTLS is
+    // server-side only (RsNode stream cap). Subscriptions must NEVER
+    // carry mihomo `smux` (sing-mux wrapper = wire-protocol change,
+    // node breaks) or sing-box `multiplex` (no such field on a real
+    // AnyTLS outbound) -- on, off, or absent alike.
+    let user = sample_user();
+    let node = |settings: Value| NodeConfig {
+        id: 99,
+        name: "AnyTLS-Mux".to_string(),
+        node_type: "anytls".to_string(),
+        host: "anytls.xboard.test".to_string(),
+        port: 443,
+        ports: None,
+        password: None,
+        created_at: 1_700_000_000,
+        tags: vec![],
+        protocol_settings: settings,
+    };
+    let on = json!({
+        "tls": {"server_name": "anytls-sni.xboard.test", "allow_insecure": false},
+        "multiplex": {
+            "enabled": true,
+            "protocol": "yamux",
+            "max_connections": 2,
+            "min_streams": 4,
+            "max_streams": 16,
+            "padding": true,
+            "brutal": {"enabled": false, "up_mbps": 0, "down_mbps": 0}
+        }
+    });
+    let off = json!({
+        "tls": {"server_name": "anytls-sni.xboard.test", "allow_insecure": false},
+        "multiplex": {"enabled": false, "protocol": "yamux", "max_streams": 16}
+    });
+    let absent = json!({
+        "tls": {"server_name": "anytls-sni.xboard.test", "allow_insecure": false}
+    });
+
+    // Mihomo (Clash.Meta): node renders, never with smux.
+    for settings in [on.clone(), off.clone(), absent.clone()] {
+        let (_, _, body) =
+            render_subscription(&user, vec![node(settings)], "Clash.Meta/v1.19.10").unwrap();
+        let parsed: Value = serde_saphyr::from_str(&body).unwrap();
+        assert_eq!(parsed["proxies"][0]["type"], "anytls");
+        assert!(
+            parsed["proxies"][0].get("smux").is_none(),
+            "mihomo anytls must never carry smux (round-4 T2)"
+        );
+    }
+
+    // sing-box: node renders, never with multiplex.
+    for settings in [on, off, absent] {
+        let (_, _, body) =
+            render_subscription(&user, vec![node(settings)], "SFA/1.2 sing-box 1.13.0").unwrap();
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        let outbound = parsed["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["type"] == "anytls")
+            .expect("anytls outbound");
+        assert!(
+            outbound.get("multiplex").is_none(),
+            "sing-box anytls must never carry multiplex (round-4 T2)"
         );
     }
 }

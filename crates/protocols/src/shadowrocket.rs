@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 
 use crate::helpers::{
     b64_std, b64_url_nopad, build_query_rfc1738, build_query_rfc3986, bytes_to_gb_hundredths,
-    ech_config_list_param, extract_alpn, quic_alpn, extract_finalmask_json, extract_reality_mldsa65_verify,
+    ech_config_list_param, extract_alpn, extract_finalmask_json, extract_reality_mldsa65_verify,
     extract_xhttp_extra, extract_xhttp_host, first_str, format_date_ymd, format_hundredths,
-    get_tls_fingerprint, json_bool, json_i64, json_str, raw_urlencode, subscription_userinfo_value,
-    wrap_ipv6,
+    get_tls_fingerprint, json_bool, json_i64, json_str, quic_alpn, raw_urlencode,
+    sanitize_xhttp_extra, subscription_userinfo_value, wrap_ipv6,
 };
 use crate::{
     ClientProtocolFlag, NodeConfig, ProtocolError, RenderedSubscription, UserSubscriptionInfo,
@@ -77,7 +77,11 @@ fn build_shadowsocks(password: &str, node: &NodeConfig) -> String {
         } else {
             raw_plugin
         };
-        uri.push_str(&format!("/?plugin={plugin};{}", raw_urlencode(plugin_opts)));
+        uri.push_str(&format!(
+            "/?plugin={};{}",
+            raw_urlencode(plugin),
+            raw_urlencode(plugin_opts)
+        ));
     }
     format!("{uri}#{name}\r\n")
 }
@@ -350,7 +354,7 @@ fn build_vless(uuid: &str, node: &NodeConfig) -> String {
             let mode = json_str(s, "/network_settings/mode").unwrap_or("auto");
             q.push(("mode", mode.to_string()));
             if let Some(extra) = extract_xhttp_extra(s)
-                && let Ok(extra_str) = serde_json::to_string(extra)
+                && let Ok(extra_str) = serde_json::to_string(&sanitize_xhttp_extra(extra))
             {
                 q.push(("extra", extra_str));
             }
@@ -471,7 +475,7 @@ fn build_trojan(password: &str, node: &NodeConfig) -> String {
             let mode = json_str(s, "/network_settings/mode").unwrap_or("auto");
             q.push(("mode", mode.to_string()));
             if let Some(extra) = extract_xhttp_extra(s)
-                && let Ok(extra_str) = serde_json::to_string(extra)
+                && let Ok(extra_str) = serde_json::to_string(&sanitize_xhttp_extra(extra))
             {
                 q.push(("extra", extra_str));
             }

@@ -25,7 +25,7 @@ pub fn render_shadowsocks_sip008(
     nodes: &[NodeConfig],
 ) -> Result<RenderedSubscription, ProtocolError> {
     let bytes_used = user.upload_bytes.saturating_add(user.download_bytes);
-    let bytes_remaining = user.total_bytes.saturating_sub(bytes_used);
+    let bytes_remaining = user.total_bytes.saturating_sub(bytes_used).max(0);
 
     let mut servers: Vec<Value> = Vec::new();
     for node in nodes {
@@ -37,14 +37,26 @@ pub fn render_shadowsocks_sip008(
             continue;
         }
         let password = node.resolved_password(&user.uuid);
-        servers.push(json!({
-            "id": node.id,
+        let mut entry = json!({
+            "id": node.id.to_string(),
             "remarks": node.name,
             "server": node.host,
             "server_port": node.port,
             "password": password,
             "method": cipher,
-        }));
+        });
+        // Round-5 U7: SIP008 plugin/plugin_opts were dropped.
+        if let Some(plugin) = json_str(&node.protocol_settings, "/plugin")
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            && let Some(map) = entry.as_object_mut()
+        {
+            map.insert("plugin".to_string(), json!(plugin));
+            if let Some(opts) = json_str(&node.protocol_settings, "/plugin_opts") {
+                map.insert("plugin_opts".to_string(), json!(opts));
+            }
+        }
+        servers.push(entry);
     }
 
     let payload = json!({

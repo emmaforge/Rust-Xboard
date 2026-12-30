@@ -23,7 +23,7 @@ const queryClient = new QueryClient({
         }
         return failureCount < 1;
       },
-      refetchOnWindowFocus: false,
+      refetchOnWindowFocus: true, // R3 C-L6: catch up after hidden tab
     },
   },
 });

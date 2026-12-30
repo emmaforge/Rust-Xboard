@@ -31,68 +31,88 @@ interface BrandPalette {
   brandHover: string;
   brandSoft: string;
   brandFg: string;
+  /** Accent on paper-coloured surfaces (sidebar active pill). */
+  brandDeep: string;
+  /** Accent on ink surfaces (hero rails, dark panels). */
+  brandBright: string;
 }
 
 const BRAND_PALETTES: Record<
   string,
   { light: BrandPalette; dark: BrandPalette }
 > = {
-  // Original Xboard default green (primaryColor #316C72 in the
-  // original theme bundle; config label 默认(绿色)).
+  // EZ cobalt: admin default, matched to the EZ user frontend.
+  // Key stays 'green' for stored theme_color compatibility.
   green: {
     light: {
-      brand: '#0f766e',
-      brandHover: '#0b5a54',
-      brandSoft: 'rgba(15, 118, 110, 0.15)',
+      brand: '#2459c9',
+      brandHover: '#1d4db0',
+      brandSoft: 'rgba(36, 89, 201, 0.10)',
       brandFg: '#ffffff',
+      brandDeep: '#18408f',
+      brandBright: '#7aa5e8',
     },
     dark: {
-      brand: '#5fb3ba',
-      brandHover: '#7cc4cb',
-      brandSoft: 'rgba(95, 179, 186, 0.16)',
-      brandFg: '#06272b',
+      brand: '#356bd6',
+      brandHover: '#4a7ede',
+      brandSoft: 'rgba(111, 157, 240, 0.16)',
+      brandFg: '#ffffff',
+      brandDeep: '#2459c9',
+      brandBright: '#9ec2ff',
     },
   },
   blue: {
     light: {
-      brand: '#0066ff',
-      brandHover: '#004fc4',
-      brandSoft: 'rgba(0, 102, 255, 0.14)',
+      brand: '#2f5d8a',
+      brandHover: '#264a6e',
+      brandSoft: 'rgba(47, 93, 138, 0.10)',
       brandFg: '#ffffff',
+      brandDeep: '#2f5d8a',
+      brandBright: '#93b8d8',
     },
     dark: {
-      brand: '#60a5fa',
-      brandHover: '#93c5fd',
-      brandSoft: 'rgba(96, 165, 250, 0.14)',
-      brandFg: '#0b1526',
+      brand: '#7aa8cf',
+      brandHover: '#93b8d8',
+      brandSoft: 'rgba(122, 168, 207, 0.16)',
+      brandFg: '#10222f',
+      brandDeep: '#264a6e',
+      brandBright: '#93b8d8',
     },
   },
   black: {
     light: {
-      brand: '#0f172a',
-      brandHover: '#1e293b',
-      brandSoft: 'rgba(15, 23, 42, 0.08)',
+      brand: '#2b2b29',
+      brandHover: '#1a1a18',
+      brandSoft: 'rgba(43, 43, 41, 0.08)',
       brandFg: '#ffffff',
+      brandDeep: '#2b2b29',
+      brandBright: '#c9c7bf',
     },
     dark: {
-      brand: '#e2e8f0',
-      brandHover: '#f1f5f9',
-      brandSoft: 'rgba(226, 232, 240, 0.12)',
-      brandFg: '#0f172a',
+      brand: '#e8e6e0',
+      brandHover: '#f2f1ec',
+      brandSoft: 'rgba(232, 230, 224, 0.14)',
+      brandFg: '#1a1a18',
+      brandDeep: '#2b2b29',
+      brandBright: '#c9c7bf',
     },
   },
   darkblue: {
     light: {
-      brand: '#1e40af',
-      brandHover: '#1e3a8a',
-      brandSoft: 'rgba(30, 64, 175, 0.1)',
+      brand: '#3a4a7a',
+      brandHover: '#2e3a61',
+      brandSoft: 'rgba(58, 74, 122, 0.10)',
       brandFg: '#ffffff',
+      brandDeep: '#3a4a7a',
+      brandBright: '#a3b0d8',
     },
     dark: {
-      brand: '#818cf8',
-      brandHover: '#a5b4fc',
-      brandSoft: 'rgba(129, 140, 248, 0.14)',
-      brandFg: '#101736',
+      brand: '#93a3cf',
+      brandHover: '#a3b0d8',
+      brandSoft: 'rgba(147, 163, 207, 0.16)',
+      brandFg: '#141b2e',
+      brandDeep: '#2e3a61',
+      brandBright: '#a3b0d8',
     },
   },
 };
@@ -102,12 +122,14 @@ const BRAND_VARS: [string, keyof BrandPalette][] = [
   ['--brand-hover', 'brandHover'],
   ['--brand-soft', 'brandSoft'],
   ['--brand-fg', 'brandFg'],
+  ['--brand-deep', 'brandDeep'],
+  ['--brand-bright', 'brandBright'],
 ];
 
 
 function applyBrandColor(mode: ThemeMode, color: string): void {
   const root = document.documentElement;
-  const palette = BRAND_PALETTES[color];
+  const palette = Object.hasOwn(BRAND_PALETTES, color) ? BRAND_PALETTES[color] : undefined;
   if (palette) {
     const vars = palette[mode];
     for (const [cssVar, key] of BRAND_VARS) {

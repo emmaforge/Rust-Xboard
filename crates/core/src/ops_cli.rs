@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::future::Future;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -13,12 +13,16 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::crypto::password::hash_password_argon2;
+use crate::crypto::password::{hash_password_argon2, validate_new_password};
 use crate::db::{create_migration_pg_pool, run_migrations};
 use crate::error::{AppError, AppResult};
 use crate::models::{Server, User, normalize_email};
 use crate::redis_pool::RuntimeRedisCache;
-use crate::services::gift_card::normalize_gift_card_integer_floats;
+use crate::services::admin::{sanitize_audit_payload, sanitize_audit_uri};
+use crate::services::gift_card::{
+    normalize_gift_card_integer_floats, validate_gift_card_conditions, validate_gift_card_limits,
+    validate_gift_card_rewards, validate_gift_card_special_config,
+};
 use crate::services::guest::plan_transfer_to_bytes;
 use crate::services::telegram::TelegramService;
 use crate::services::telegram_suite::service::CST;
@@ -39,16 +43,58 @@ pub struct InstallOptions {
     pub password: Option<String>,
     pub secure_path: Option<String>,
     pub server_token: Option<String>,
+    /// F-H7: re-running install preserves the existing admin
+    /// password / secure_path / server_token by default. Only with
+    /// this flag are provided (or generated) values applied over
+    /// existing ones.
+    pub rotate_credentials: bool,
+    /// F-H7: promoting an existing non-admin account to admin
+    /// requires this explicit opt-in.
+    pub promote_existing: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallSummary {
     pub admin_user_id: i64,
     pub admin_email: String,
-    pub admin_password: String,
+    /// The password that took effect; `None` when an existing
+    /// password was preserved (F-H7).
+    pub admin_password: Option<String>,
     pub secure_path: String,
     pub server_token: String,
     pub created_new_admin: bool,
+    pub password_preserved: bool,
+    pub secure_path_preserved: bool,
+    pub server_token_preserved: bool,
+    pub promoted_existing: bool,
+}
+
+/// One atomic install transaction (F-H7): admin upsert + secure_path /
+/// server_token settings + session revocation on password change all
+/// commit or all roll back. The store re-checks existing state inside
+/// the transaction, so the preserve/promote rules hold under races.
+#[derive(Debug, Clone)]
+pub struct InstallAdminRequest {
+    pub email: String,
+    pub password_hash: String,
+    pub uuid: Uuid,
+    pub token: String,
+    pub secure_path: String,
+    pub server_token: String,
+    pub rotate_credentials: bool,
+    pub promote_existing: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InstallAdminOutcome {
+    pub user_id: i64,
+    pub created_new_admin: bool,
+    pub password_changed: bool,
+    pub promoted_existing: bool,
+    pub secure_path: String,
+    pub server_token: String,
+    pub secure_path_preserved: bool,
+    pub server_token_preserved: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1075,6 +1121,50 @@ pub struct LegacyAccessTokenRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MigrateSummary {
     pub settings_imported: usize,
+    /// Round-4 T6: bundle settings skipped inside the import
+    /// transaction because the target already had them and
+    /// --overwrite-settings was not given (decision made under the
+    /// table lock, not before the transaction).
+    #[serde(default)]
+    pub settings_skipped_existing: usize,
+    /// Round-4 T6: sensitive settings (secure_path / server_token)
+    /// replaced under --overwrite-settings. Counted separately so
+    /// an entry-path / node-token swap is never silent.
+    #[serde(default)]
+    pub settings_sensitive_overwritten: usize,
+    /// M23: pre-existing user rows this import overwrote (id/email
+    /// overlap with the bundle). Non-zero only under `--force`.
+    #[serde(default)]
+    pub existing_users_overwritten: usize,
+    /// M23: pre-existing order rows this import overwrote.
+    #[serde(default)]
+    pub existing_orders_overwritten: usize,
+    /// M25: live API connections detected at import start (the
+    /// service was apparently not stopped). Non-zero only under
+    /// `--force`; without it the import refuses.
+    #[serde(default)]
+    pub api_connections_detected: usize,
+    /// D-M18/D-M19: pre-existing rows in bundle-covered tables that
+    /// are NOT in the bundle. A `--force` re-import is a
+    /// bundle-authoritative MERGE, not a restore: these rows are
+    /// retained, and the count makes that visible instead of silent.
+    #[serde(default)]
+    pub existing_rows_retained: usize,
+    /// D-M23: bundle users whose group/plan reference dangled and
+    /// was imported as NULL (exporter semantics) instead of
+    /// aborting the whole import on FK.
+    #[serde(default)]
+    pub users_dangling_ref_nulled: usize,
+    /// D-M23: pre-existing users whose admin/staff/banned status
+    /// this bundle changed (an old bundle can demote a promoted
+    /// admin under `--force`; now counted, not silent).
+    #[serde(default)]
+    pub users_admin_status_changed: usize,
+    /// D-M20: newer financial state rows (snapshot/clawback/
+    /// attempt/reconciliation) cleared for bundle-covered orders
+    /// so a force re-import cannot double-apply debt/clawback.
+    #[serde(default)]
+    pub order_financial_state_cleared: usize,
     /// `settings_meta` rows applied (group/type).
     #[serde(default)]
     pub settings_meta_applied: usize,
@@ -1085,6 +1175,17 @@ pub struct MigrateSummary {
     /// (yet) exist in the target; imported with `machine_id = NULL`.
     #[serde(default)]
     pub servers_machine_ref_skipped: usize,
+    /// Round-5 U4: imported servers whose multiplex config violated
+    /// the save-time contract (Brutal / Vision+mux / AnyTLS extras /
+    /// bad counts) and was sanitized instead of imported verbatim
+    /// for the node to reject.
+    #[serde(default)]
+    pub servers_mux_sanitized: usize,
+    /// Round-5 U6: stale stat rows deleted only on a true
+    /// id/unique-key cross collision (counted, previously silent
+    /// and unconditional on key mismatch).
+    #[serde(default)]
+    pub stat_stale_rows_deleted: usize,
     pub users_imported: usize,
     /// Users imported under their legacy MySQL id (the healthy case).
     #[serde(default)]
@@ -1203,6 +1304,48 @@ pub struct MigrateSummary {
     /// Audit rows older than the original's 3-month retention, skipped.
     #[serde(default)]
     pub audit_logs_skipped_retention: usize,
+    /// Round-4 T3: imported audit rows whose request_data and/or uri
+    /// had secret material stripped by sanitize_audit_payload /
+    /// sanitize_audit_uri (old bundles carry pre-scrub payloads).
+    #[serde(default)]
+    pub audit_logs_sanitized: usize,
+    /// R3 P1-9: stat rows folded into a same-unique-key row during
+    /// import (stats/stat_users/stat_servers summed, not aborted).
+    #[serde(default)]
+    pub stat_rows_merged: usize,
+    /// R3 D3-M6: history rows skipped because their event
+    /// timestamp was missing (previously imported as "now").
+    #[serde(default)]
+    pub rows_skipped_missing_timestamp: usize,
+    /// R3 P1-12: sessions whose abilities value was present but not
+    /// an array; imported with `[]` (no access), never `["*"]`.
+    #[serde(default)]
+    pub sessions_abilities_invalid: usize,
+    /// Round-4 T6: sessions whose abilities were absent/null and
+    /// received Sanctum's ["*"] default (kept, but counted).
+    #[serde(default)]
+    pub sessions_abilities_defaulted: usize,
+    /// Round-4 T6: stat rows skipped for an illegal record_type
+    /// (previously aborted the whole import).
+    #[serde(default)]
+    pub stat_rows_skipped_invalid_record_type: usize,
+    /// Round-4 T6: negative / out-of-range numeric cells clamped
+    /// to the valid range instead of aborting or importing raw.
+    #[serde(default)]
+    pub numeric_values_clamped: usize,
+    /// Round-6 V4: non-mux shape fields stripped on server import.
+    #[serde(default)]
+    pub servers_shape_fields_stripped: usize,
+    /// Round-6 V4 (D6-M3): users whose uuid/token had to be
+    /// regenerated (subscription identity rotated).
+    #[serde(default)]
+    pub users_identity_regenerated: usize,
+    /// Round-6 V7 (D6-L5): protected settings skipped on import.
+    #[serde(default)]
+    pub settings_protected_skipped: usize,
+    /// R3 P1-12: sessions skipped for a non-User tokenable_type.
+    #[serde(default)]
+    pub sessions_skipped_invalid: usize,
     #[serde(default)]
     pub sessions_imported: usize,
     #[serde(default)]
@@ -1250,31 +1393,571 @@ fn default_true() -> bool {
 fn empty_json_obj() -> Value {
     json!({})
 }
+/// Round-5 U4: imported multiplex must satisfy the same contract
+/// as panel save. Old bundles may carry Brutal / Vision+mux /
+/// AnyTLS extras the node rejects wholesale; sanitize (disable the
+/// offending part) and count, rather than aborting the migration
+/// or importing a node-down config verbatim. Returns true if the
+/// settings were changed.
+pub fn sanitize_imported_multiplex(server_type: &str, settings: &mut Value) -> bool {
+    // Round-6 V4 (D6-M1): mux-only cleaning. The old version ran
+    // whole-shape validation first, so a bad listen_ip/finalmask
+    // also rewrote/deleted a healthy mux and inflated the count,
+    // while the illegal field itself imported verbatim. Shape
+    // fields are stripped separately (sanitize_imported_server_shapes).
+    let ty = server_type.trim().to_ascii_lowercase();
+    let before = settings.clone();
+    let Some(obj) = settings.as_object_mut() else {
+        return false;
+    };
+    let vision = obj.get("flow").and_then(Value::as_str).is_some_and(|f| {
+        f.trim()
+            .to_ascii_lowercase()
+            .starts_with("xtls-rprx-vision")
+    });
+    // Round-14 D14-P2-2: v2ray is vmess; its mux must survive.
+    let supports = matches!(
+        ty.as_str(),
+        "vmess" | "v2ray" | "vless" | "trojan" | "anytls"
+    );
+    if let Some(mux) = obj.get_mut("multiplex") {
+        match mux {
+            Value::Bool(enabled) => {
+                if *enabled && (vision || !supports) {
+                    *enabled = false;
+                }
+            }
+            Value::Object(m) => {
+                // Brutal rejected on every protocol: strip it.
+                m.remove("brutal");
+                if ty == "anytls" {
+                    for field in ["protocol", "padding", "max_connections", "min_streams"] {
+                        m.remove(field);
+                    }
+                }
+                if let Some(proto) = m.get("protocol").cloned() {
+                    match proto.as_str().map(|s| s.trim().to_ascii_lowercase()) {
+                        Some(n) if matches!(n.as_str(), "smux" | "yamux" | "h2mux") => {
+                            m.insert("protocol".to_string(), Value::String(n));
+                        }
+                        _ => {
+                            m.remove("protocol");
+                        }
+                    }
+                }
+                for (field, cap) in [
+                    ("max_connections", 1024),
+                    ("min_streams", 65535),
+                    ("max_streams", if ty == "anytls" { 1024 } else { 65535 }),
+                ] {
+                    match m.get(field).and_then(Value::as_i64) {
+                        Some(n) => {
+                            m.insert(field.to_string(), json!(n.clamp(0, cap)));
+                        }
+                        None => {
+                            if m.get(field).is_some_and(|v| !v.is_null()) {
+                                m.remove(field);
+                            }
+                        }
+                    }
+                }
+                for field in ["enabled", "padding"] {
+                    if m.get(field)
+                        .is_some_and(|v| !v.is_boolean() && !v.is_null())
+                    {
+                        m.remove(field);
+                    }
+                }
+                let count = |m: &serde_json::Map<String, Value>, name: &str| {
+                    m.get(name).and_then(Value::as_i64).unwrap_or(0)
+                };
+                if count(m, "max_connections") > 0
+                    && (count(m, "min_streams") > 0 || count(m, "max_streams") > 0)
+                {
+                    m.remove("min_streams");
+                    m.remove("max_streams");
+                }
+                if count(m, "max_streams") > 0 && count(m, "min_streams") > count(m, "max_streams")
+                {
+                    let max = count(m, "max_streams");
+                    m.insert("min_streams".to_string(), json!(max));
+                }
+                let enabled = m.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+                if enabled && ((vision && ty == "vless") || !supports) {
+                    m.insert("enabled".to_string(), Value::Bool(false));
+                    m.insert("padding".to_string(), Value::Bool(false));
+                }
+                if !m.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+                    && m.get("padding").and_then(Value::as_bool).unwrap_or(false)
+                {
+                    m.insert("padding".to_string(), Value::Bool(false));
+                }
+                m.retain(|k, _| {
+                    matches!(
+                        k.as_str(),
+                        "enabled"
+                            | "protocol"
+                            | "max_connections"
+                            | "min_streams"
+                            | "max_streams"
+                            | "padding"
+                    )
+                });
+            }
+            Value::Null => {}
+            _ => {
+                obj.remove("multiplex");
+            }
+        }
+    }
+    *settings != before
+}
+
+/// Round-11 D11-P1-1 + Round-13 D13-P2-1: hysteria (incl. the
+/// legacy `hysteria2` alias save/render accept)/tuic/anytls carry
+/// `tls` as an
+/// OBJECT ({server_name, allow_insecure, alpn, ech}), not the
+/// vmess/vless 0/1/2 number. The round-9/10 tls normalization
+/// only knew the numeric shape, so importer stripped the object,
+/// migration 00003 stripped stored rows, save-time rejected
+/// re-entry, and verify mirrored the strip -- three faces, one
+/// wrong premise. All three faces now branch on server_type.
+/// NOTE: rows already stripped by 00003 lost the data; only an
+/// operator re-entry (now possible) restores SNI/alpn/ech.
+pub fn is_tls_object_server_type(server_type: &str) -> bool {
+    matches!(
+        server_type.trim().to_ascii_lowercase().as_str(),
+        "hysteria" | "hysteria2" | "tuic" | "anytls"
+    )
+}
+
+fn tls_boolish(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        Value::Number(n) => match n.as_i64() {
+            Some(1) => Some(true),
+            Some(0) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Import-side cleaning of a tls object: known fields normalized
+/// or stripped (counted), unknown preserved keys kept (forward
+/// compat with sing-box style extras). Returns fields stripped.
+pub fn sanitize_tls_object(tls: &mut serde_json::Map<String, Value>) -> usize {
+    let mut stripped = 0;
+    if let Some(sn) = tls.get("server_name").cloned().filter(|v| !v.is_null()) {
+        match sn.as_str().map(str::trim).filter(|s| s.len() <= 1024) {
+            Some(s) => {
+                tls.insert("server_name".to_string(), Value::String(s.to_string()));
+            }
+            None => {
+                tls.remove("server_name");
+                stripped += 1;
+            }
+        }
+    }
+    if let Some(ai) = tls.get("allow_insecure").cloned().filter(|v| !v.is_null()) {
+        match tls_boolish(&ai) {
+            Some(b) => {
+                tls.insert("allow_insecure".to_string(), Value::Bool(b));
+            }
+            None => {
+                tls.remove("allow_insecure");
+                stripped += 1;
+            }
+        }
+    }
+    if let Some(alpn) = tls.get("alpn").cloned().filter(|v| !v.is_null()) {
+        let items: Option<Vec<String>> = match &alpn {
+            Value::Array(arr) => Some(
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 64)
+                    .take(16)
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            Value::String(s) => Some(
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|x| !x.is_empty() && x.len() <= 64)
+                    .take(16)
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            _ => None,
+        };
+        match items {
+            Some(items) => {
+                if alpn != json!(items) {
+                    stripped += 1;
+                }
+                tls.insert("alpn".to_string(), json!(items));
+            }
+            None => {
+                tls.remove("alpn");
+                stripped += 1;
+            }
+        }
+    }
+    if let Some(ech) = tls.get_mut("ech").filter(|v| !v.is_null()) {
+        match ech.as_object_mut() {
+            Some(map) => {
+                if let Some(en) = map.get("enabled").cloned().filter(|v| !v.is_null()) {
+                    match tls_boolish(&en) {
+                        Some(b) => {
+                            map.insert("enabled".to_string(), Value::Bool(b));
+                        }
+                        None => {
+                            map.remove("enabled");
+                            stripped += 1;
+                        }
+                    }
+                }
+                for key in ["config", "key"] {
+                    if map
+                        .get(key)
+                        .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.len() > 16384))
+                    {
+                        map.remove(key);
+                        stripped += 1;
+                    }
+                }
+            }
+            None => {
+                tls.remove("ech");
+                stripped += 1;
+            }
+        }
+    }
+    stripped
+}
+
+/// Save-side validation of a tls object (panel writes canonical
+/// types; unknown preserved keys pass, known fields must be
+/// well-typed so a dirty object cannot save and mis-render).
+pub fn validate_tls_object(tls: &Value) -> Result<(), String> {
+    let Some(map) = tls.as_object() else {
+        return Err("tls 必须是对象（server_name/allow_insecure/alpn/ech）".to_string());
+    };
+    if serde_json::to_string(tls).is_ok_and(|s| s.len() > 32768) {
+        return Err("tls 对象过大".to_string());
+    }
+    if let Some(sn) = map.get("server_name").filter(|v| !v.is_null())
+        && sn.as_str().is_none_or(|s| s.len() > 1024)
+    {
+        return Err("tls.server_name 必须是字符串".to_string());
+    }
+    if let Some(ai) = map.get("allow_insecure").filter(|v| !v.is_null())
+        && !ai.is_boolean()
+    {
+        return Err("tls.allow_insecure 必须是布尔值".to_string());
+    }
+    if let Some(alpn) = map.get("alpn").filter(|v| !v.is_null()) {
+        let ok = alpn.as_array().is_some_and(|arr| {
+            arr.len() <= 16
+                && arr.iter().all(|v| {
+                    v.as_str()
+                        .is_some_and(|s| !s.trim().is_empty() && s.len() <= 64)
+                })
+        });
+        if !ok {
+            return Err("tls.alpn 必须是字符串数组".to_string());
+        }
+    }
+    if let Some(ech) = map.get("ech").filter(|v| !v.is_null()) {
+        let Some(em) = ech.as_object() else {
+            return Err("tls.ech 必须是对象".to_string());
+        };
+        if let Some(en) = em.get("enabled").filter(|v| !v.is_null())
+            && !en.is_boolean()
+        {
+            return Err("tls.ech.enabled 必须是布尔值".to_string());
+        }
+        for key in ["config", "key"] {
+            if em
+                .get(key)
+                .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| s.len() > 16384))
+            {
+                return Err(format!("tls.ech.{key} 必须是字符串"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Round-12 D12-P2-2: save-side trim write-back for a tls object,
+/// matching importer/verify/migration. Without it a direct-API
+/// save stored " a.com " / [" h3 "] verbatim and the node got a
+/// space-padded SNI/alpn at handshake time.
+pub fn normalize_tls_object_trim(tls: &mut Value) {
+    let Some(map) = tls.as_object_mut() else {
+        return;
+    };
+    if let Some(sn) = map
+        .get("server_name")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        map.insert(
+            "server_name".to_string(),
+            Value::String(sn.trim().to_string()),
+        );
+    }
+    if let Some(arr) = map.get_mut("alpn").and_then(Value::as_array_mut) {
+        for item in arr.iter_mut() {
+            if let Some(v) = item.as_str().map(str::to_string) {
+                *item = Value::String(v.trim().to_string());
+            }
+        }
+    }
+}
+
+/// Round-6 V4 (D6-M1): strip illegal non-mux shape fields on
+/// import instead of importing them verbatim (or aborting).
+/// Returns how many fields were stripped.
+pub fn sanitize_imported_server_shapes(
+    server_type: &str,
+    settings: &mut Value,
+    custom_outbounds: &mut Value,
+    custom_routes: &mut Value,
+) -> usize {
+    let mut stripped = 0;
+    // D7-P2-7: non-object protocol_settings -> {} (imported
+    // verbatim before, broke every consumer expecting a map).
+    if !settings.is_null() && !settings.is_object() {
+        *settings = json!({});
+        stripped += 1;
+    }
+    if let Some(obj) = settings.as_object_mut() {
+        for field in ["tls_settings", "network_settings"] {
+            if obj
+                .get(field)
+                .is_some_and(|v| !v.is_null() && !v.is_object())
+            {
+                obj.remove(field);
+                stripped += 1;
+            }
+        }
+        if obj
+            .get("flow")
+            .is_some_and(|v| !v.is_null() && !v.is_string())
+        {
+            obj.remove("flow");
+            stripped += 1;
+        }
+        if obj
+            .get("finalmask")
+            .is_some_and(|v| !v.is_null() && !v.is_object())
+        {
+            obj.remove("finalmask");
+            stripped += 1;
+        }
+        let extra_bad = obj
+            .get("network_settings")
+            .and_then(|ns| ns.get("extra"))
+            .is_some_and(|v| !v.is_null() && !v.is_object());
+        // D15-P2-2 (`round15_xhttp_trim_gate`): judge on the
+        // trimmed form -- network is normalized trim+lower
+        // below, so " xhttp "/tab/NBSP forms must not slip the
+        // Host shape gate. Header keys trimmed too.
+        let host_header = obj
+            .get("network")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case("xhttp"))
+            && obj
+                .get("network_settings")
+                .and_then(|ns| ns.get("extra"))
+                .and_then(|e| e.get("headers"))
+                .and_then(Value::as_object)
+                .is_some_and(|h| h.keys().any(|k| k.trim().eq_ignore_ascii_case("host")));
+        if (extra_bad || host_header)
+            && let Some(ns) = obj
+                .get_mut("network_settings")
+                .and_then(Value::as_object_mut)
+        {
+            ns.remove("extra");
+            stripped += 1;
+        }
+        // Round-9 D9-P2-3: tls/network/cipher normalized or
+        // stripped at import (save-time parity; verbatim dirty
+        // values used to reach renderers).
+        if let Some(tls) = obj.get("tls").cloned().filter(|v| !v.is_null()) {
+            if is_tls_object_server_type(server_type) {
+                // D11-P1-1: object shape is canonical here; clean
+                // known fields, keep the object (and unknown keys).
+                match obj.get_mut("tls").and_then(Value::as_object_mut) {
+                    Some(map) => {
+                        stripped += sanitize_tls_object(map);
+                        if serde_json::to_string(&obj["tls"]).is_ok_and(|t| t.len() > 32768) {
+                            obj.remove("tls");
+                            stripped += 1;
+                        }
+                    }
+                    None => {
+                        obj.remove("tls");
+                        stripped += 1;
+                    }
+                }
+            } else {
+                let normalized = match &tls {
+                    Value::Bool(true) => Some(1),
+                    Value::Bool(false) => Some(0),
+                    Value::String(s) => match s.trim() {
+                        "true" => Some(1),
+                        "false" => Some(0),
+                        "0" => Some(0),
+                        "1" => Some(1),
+                        "2" => Some(2),
+                        _ => None,
+                    },
+                    Value::Number(n) => n.as_i64().filter(|v| (0..=2).contains(v)),
+                    _ => None,
+                };
+                match normalized {
+                    Some(n) => {
+                        obj.insert("tls".to_string(), json!(n));
+                    }
+                    None => {
+                        obj.remove("tls");
+                        stripped += 1;
+                    }
+                }
+            }
+        }
+        if let Some(network) = obj.get("network").cloned().filter(|v| !v.is_null()) {
+            let norm = network
+                .as_str()
+                .map(|n| n.trim().to_ascii_lowercase())
+                .filter(|n| {
+                    matches!(
+                        n.as_str(),
+                        "tcp"
+                            | "ws"
+                            | "grpc"
+                            | "http"
+                            | "h2"
+                            | "xhttp"
+                            | "httpupgrade"
+                            | "kcp"
+                            | "quic"
+                    )
+                });
+            match norm {
+                Some(n) => {
+                    obj.insert("network".to_string(), Value::String(n));
+                }
+                None => {
+                    obj.remove("network");
+                    stripped += 1;
+                }
+            }
+        }
+        if let Some(cipher) = obj.get("cipher").cloned().filter(|v| !v.is_null()) {
+            let norm = cipher
+                .as_str()
+                .map(|c| c.trim().to_ascii_lowercase())
+                .filter(|c| {
+                    !c.is_empty()
+                        && c.len() <= 64
+                        && c.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                });
+            match norm {
+                Some(c) => {
+                    obj.insert("cipher".to_string(), Value::String(c));
+                }
+                None => {
+                    obj.remove("cipher");
+                    stripped += 1;
+                }
+            }
+        }
+        if let Some(listen_ip) = obj.get("listen_ip").filter(|v| !v.is_null()) {
+            let valid = listen_ip
+                .as_str()
+                .map(str::trim)
+                .is_some_and(|v| v.is_empty() || v.parse::<std::net::IpAddr>().is_ok());
+            if !valid {
+                obj.remove("listen_ip");
+                stripped += 1;
+            }
+        }
+    }
+    for v in [custom_outbounds, custom_routes] {
+        if !v.is_null() && !v.is_array() {
+            *v = Value::Null;
+            stripped += 1;
+        }
+    }
+    stripped
+}
+
+/// Round-6 V4 (E6-M3): delivery-time defense for stored dirty
+/// multiplex (pre-validation rows): clean a clone, never forward
+/// Brutal/Vision+mux/over-cap counts to RsNode verbatim.
+pub fn clean_multiplex_for_delivery(server_type: &str, settings: &Value) -> Value {
+    let mut cleaned = settings.clone();
+    sanitize_imported_multiplex(server_type, &mut cleaned);
+    cleaned.get("multiplex").cloned().unwrap_or(Value::Null)
+}
 
 /// Parses a decimal multiplier string (`"1.5"` -> `15000`, `"0.25"` -> `2500`) using pure integer math.
 pub fn parse_rate_to_bps(raw: &str) -> i64 {
+    // D-L2: exact decimal parsing. Empty means "unset" (1.0x, the
+    // historical default); anything non-numeric is 0, NOT silently
+    // 1.0x -- a garbage rate must not become a full-traffic rate.
+    // ".5" is 0.5, "-1.5" is -15000 (callers that need a
+    // non-negative rate clamp/validate), and digits past the 4th
+    // fractional place ROUND instead of truncating.
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return 10_000;
     }
-    let (whole_str, frac_str) = match trimmed.split_once('.') {
-        Some((w, f)) => (w, f),
-        None => (trimmed, ""),
+    let (sign, body) = match trimmed.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, trimmed.strip_prefix('+').unwrap_or(trimmed)),
     };
-    let whole = whole_str.parse::<i64>().unwrap_or(1).max(0);
-    let mut frac_padded = String::with_capacity(4);
-    for ch in frac_str.chars().take(4) {
-        if ch.is_ascii_digit() {
-            frac_padded.push(ch);
-        } else {
-            break;
+    let (whole_str, frac_str) = match body.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (body, ""),
+    };
+    if (whole_str.is_empty() && frac_str.is_empty())
+        || !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return 0;
+    }
+    let whole: i64 = if whole_str.is_empty() {
+        0
+    } else {
+        match whole_str.parse() {
+            Ok(v) => v,
+            Err(_) => return sign.saturating_mul(i64::MAX / 10_000),
         }
+    };
+    let mut frac_digits: Vec<u8> = frac_str.bytes().map(|b| b - b'0').collect();
+    let round_up = frac_digits.get(4).is_some_and(|&d| d >= 5);
+    frac_digits.truncate(4);
+    while frac_digits.len() < 4 {
+        frac_digits.push(0);
     }
-    while frac_padded.len() < 4 {
-        frac_padded.push('0');
+    let mut frac: i64 = frac_digits
+        .iter()
+        .fold(0i64, |acc, &d| acc * 10 + i64::from(d));
+    if round_up {
+        frac += 1;
     }
-    let frac = frac_padded.parse::<i64>().unwrap_or(0);
-    whole.saturating_mul(10_000).saturating_add(frac)
+    sign.saturating_mul(whole.saturating_mul(10_000).saturating_add(frac))
 }
 
 fn ts_or_now(ts: Option<i64>) -> DateTime<Utc> {
@@ -1460,7 +2143,11 @@ fn percent_to_bps(percent: f64) -> i32 {
 /// Decimal multiplier (e.g. `1.5`) → basis points (×10000). Used for the
 /// stat `server_rate` and the gift-card `multiplier_applied`.
 fn decimal_to_bps(value: f64) -> i64 {
-    (value * 10_000.0).round() as i64
+    // D-L2: NaN/inf must not saturate into a plausible rate.
+    if !value.is_finite() {
+        return 0;
+    }
+    (value * 10_000.0).round().clamp(-9.0e18, 9.0e18) as i64
 }
 
 /// Truncates a string to `max_chars` CHARACTERS (PG `VARCHAR(n)` counts
@@ -1555,7 +2242,11 @@ fn stat_retention_cutoffs(
     now: DateTime<Utc>,
 ) -> (Option<DateTime<Utc>>, Option<DateTime<Utc>>) {
     (
-        retention_cutoff(bundle, "stat_users", 2, now),
+        // Round-4 T6 (D4-L4): the fallback for stat_users is the
+        // documented 7-day window, not 2 months. An explicit
+        // manifest cutoff (incl. keep-all null) still wins inside
+        // retention_cutoff_hours.
+        retention_cutoff_hours(bundle, "stat_users", 24 * 7, now),
         retention_cutoff(bundle, "stat_servers", 2, now),
     )
 }
@@ -1654,6 +2345,159 @@ fn validate_record_type(kind: &str, id: i64, raw: &Option<String>) -> AppResult<
     }
 }
 
+/// R3 P1-9 (D3-M1): fold stat rows sharing the target unique key
+/// into one row, summing the counters. The old importer upserted
+/// per id only, so a normal legacy dataset with e.g. 'D' and 'd'
+/// rows for the same day (case-folded to the same key) aborted
+/// the WHOLE import transaction on the unique constraint. The
+/// exporter already aggregates stat_users; this covers
+/// stats/stat_servers and hand-made bundles for all three.
+/// Rows with a missing record_at are never merged (they are
+/// skipped+counted by the caller, R3 D3-M6). Returns
+/// (rows, merged_count, unparseable_transfer_count).
+fn aggregate_stats(rows: &[LegacyStatRecord]) -> (Vec<LegacyStatRecord>, usize, usize) {
+    use std::collections::HashMap;
+    let mut order: Vec<(String, i64)> = Vec::new();
+    let mut map: HashMap<(String, i64), LegacyStatRecord> = HashMap::new();
+    let mut passthrough: Vec<LegacyStatRecord> = Vec::new();
+    let (mut merged, mut unparseable) = (0usize, 0usize);
+    for row in rows {
+        let Some(record_at) = row.record_at.filter(|v| *v > 0) else {
+            passthrough.push(row.clone());
+            continue;
+        };
+        let rtype = row
+            .record_type
+            .as_deref()
+            .unwrap_or("d")
+            .trim()
+            .to_ascii_lowercase();
+        let key = (rtype.clone(), record_at);
+        let (transfer, bad) = parse_transfer_used_total(&row.transfer_used_total);
+        if bad {
+            unparseable += 1;
+        }
+        match map.get_mut(&key) {
+            None => {
+                let mut rec = row.clone();
+                rec.record_type = Some(rtype);
+                rec.transfer_used_total = json!(transfer);
+                order.push(key.clone());
+                map.insert(key, rec);
+            }
+            Some(acc) => {
+                merged += 1;
+                acc.id = acc.id.min(row.id);
+                macro_rules! sum {
+                    ($f:ident) => {
+                        acc.$f = Some(acc.$f.unwrap_or(0).saturating_add(row.$f.unwrap_or(0)))
+                    };
+                }
+                sum!(order_count);
+                sum!(order_total);
+                sum!(commission_count);
+                sum!(commission_total);
+                sum!(paid_count);
+                sum!(paid_total);
+                sum!(register_count);
+                sum!(invite_count);
+                let prev = parse_transfer_used_total(&acc.transfer_used_total).0;
+                acc.transfer_used_total = json!(prev.saturating_add(transfer));
+            }
+        }
+    }
+    let mut out: Vec<LegacyStatRecord> = order.iter().filter_map(|k| map.remove(k)).collect();
+    out.extend(passthrough);
+    (out, merged, unparseable)
+}
+
+fn aggregate_stat_users(rows: &[LegacyStatUserRecord]) -> (Vec<LegacyStatUserRecord>, usize) {
+    use std::collections::HashMap;
+    type Key = (i64, i64, String, i64);
+    let mut order: Vec<Key> = Vec::new();
+    let mut map: HashMap<Key, LegacyStatUserRecord> = HashMap::new();
+    let mut passthrough: Vec<LegacyStatUserRecord> = Vec::new();
+    let mut merged = 0usize;
+    for row in rows {
+        let Some(record_at) = row.record_at.filter(|v| *v > 0) else {
+            passthrough.push(row.clone());
+            continue;
+        };
+        let rtype = row
+            .record_type
+            .as_deref()
+            .unwrap_or("d")
+            .trim()
+            .to_ascii_lowercase();
+        let rate_bps = row
+            .server_rate_bps
+            .or_else(|| row.server_rate.map(decimal_to_bps))
+            .unwrap_or(10_000);
+        let key = (row.user_id, rate_bps, rtype.clone(), record_at);
+        match map.get_mut(&key) {
+            None => {
+                let mut rec = row.clone();
+                rec.record_type = Some(rtype);
+                rec.server_rate_bps = Some(rate_bps);
+                order.push(key.clone());
+                map.insert(key, rec);
+            }
+            Some(acc) => {
+                merged += 1;
+                acc.id = acc.id.min(row.id);
+                acc.u = Some(acc.u.unwrap_or(0).saturating_add(row.u.unwrap_or(0)));
+                acc.d = Some(acc.d.unwrap_or(0).saturating_add(row.d.unwrap_or(0)));
+            }
+        }
+    }
+    let mut out: Vec<LegacyStatUserRecord> = order.iter().filter_map(|k| map.remove(k)).collect();
+    out.extend(passthrough);
+    (out, merged)
+}
+
+fn aggregate_stat_servers(rows: &[LegacyStatServerRecord]) -> (Vec<LegacyStatServerRecord>, usize) {
+    use std::collections::HashMap;
+    type Key = (i64, String, String, i64);
+    let mut order: Vec<Key> = Vec::new();
+    let mut map: HashMap<Key, LegacyStatServerRecord> = HashMap::new();
+    let mut passthrough: Vec<LegacyStatServerRecord> = Vec::new();
+    let mut merged = 0usize;
+    for row in rows {
+        let Some(record_at) = row.record_at.filter(|v| *v > 0) else {
+            passthrough.push(row.clone());
+            continue;
+        };
+        let rtype = row
+            .record_type
+            .as_deref()
+            .unwrap_or("d")
+            .trim()
+            .to_ascii_lowercase();
+        // server_type is truncated to VARCHAR(32) at insert; key on
+        // the stored form so truncation collisions merge too.
+        let server_type = truncate_varchar(&row.server_type, 32).0;
+        let key = (row.server_id, server_type.clone(), rtype.clone(), record_at);
+        match map.get_mut(&key) {
+            None => {
+                let mut rec = row.clone();
+                rec.record_type = Some(rtype);
+                rec.server_type = server_type;
+                order.push(key.clone());
+                map.insert(key, rec);
+            }
+            Some(acc) => {
+                merged += 1;
+                acc.id = acc.id.min(row.id);
+                acc.u = Some(acc.u.unwrap_or(0).saturating_add(row.u.unwrap_or(0)));
+                acc.d = Some(acc.d.unwrap_or(0).saturating_add(row.d.unwrap_or(0)));
+            }
+        }
+    }
+    let mut out: Vec<LegacyStatServerRecord> = order.iter().filter_map(|k| map.remove(k)).collect();
+    out.extend(passthrough);
+    (out, merged)
+}
+
 /// Probes `-dup-<id>` / `-dup-<id>-<seq>` suffixes (the m2 dedup rule)
 /// until the candidate is free in `taken`. `base` is truncated so the
 /// candidate fits `max_len` characters. `key` maps a candidate string to
@@ -1701,13 +2545,10 @@ fn invalid_enum(kind: &str, id: i64, field: &str, value: &str) -> AppError {
 pub trait OpsCliStore: Send + Sync {
     fn run_db_migrations(&self) -> BoxFuture<'_, AppResult<()>>;
 
-    fn upsert_admin_user<'a>(
+    fn install_admin<'a>(
         &'a self,
-        email: &'a str,
-        password_hash: &'a str,
-        uuid: Uuid,
-        token: &'a str,
-    ) -> BoxFuture<'a, AppResult<(i64, bool)>>;
+        req: InstallAdminRequest,
+    ) -> BoxFuture<'a, AppResult<InstallAdminOutcome>>;
 
     fn find_user_by_email<'a>(&'a self, email: &'a str) -> BoxFuture<'a, AppResult<Option<User>>>;
 
@@ -1729,7 +2570,8 @@ pub trait OpsCliStore: Send + Sync {
     fn import_legacy_bundle(
         &self,
         bundle: LegacyMigrationBundle,
-        settings_to_save: Vec<(String, Option<String>)>,
+        settings_to_save: Vec<(String, Option<String>, bool)>,
+        force: bool,
     ) -> BoxFuture<'_, AppResult<MigrateSummary>>;
 }
 
@@ -1755,6 +2597,281 @@ impl PgRedisOpsCliStore {
     }
 }
 
+/// D-M23 bundle-internal uniqueness preflight. The exporter
+/// quarantines duplicates, so a bundle that still contains them is
+/// hand-made or corrupt; failing here (before any write, with
+/// counts) beats aborting mid-import on a bare unique violation.
+/// Only keys the importer cannot rewrite are checked; rewritable
+/// keys (coupon code, callback_no) keep their existing dedup.
+/// Round-29 D29-P2-1 (`round29_email_domain_ascii`):
+/// chosen side = BOTH sides reject non-ASCII-LDH email
+/// domains in migration bundles (verify.py has no WHATWG
+/// domainToASCII; IDN must arrive as punycode xn--...).
+/// No-'@'/empty keep prior semantics.
+fn email_domain_ascii_ldh_round29(raw: &str) -> bool {
+    let text = raw.trim();
+    let Some((_, domain)) = text.rsplit_once('@') else {
+        return true;
+    };
+    let domain = domain.trim();
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    domain.split('.').all(|label| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn validate_bundle_uniqueness(bundle: &LegacyMigrationBundle) -> AppResult<()> {
+    use std::collections::HashSet;
+    let mut problems: Vec<String> = Vec::new();
+    macro_rules! check_ids {
+        ($kind:expr, $rows:expr) => {{
+            let mut seen: HashSet<i64> = HashSet::new();
+            let mut dup = 0usize;
+            let mut non_positive = 0usize;
+            for row in $rows {
+                if row.id <= 0 {
+                    non_positive += 1;
+                }
+                if !seen.insert(row.id) {
+                    dup += 1;
+                }
+            }
+            if dup > 0 {
+                problems.push(format!("{} 重复 id {} 个", $kind, dup));
+            }
+            if non_positive > 0 {
+                problems.push(format!("{} 非正 id {} 个", $kind, non_positive));
+            }
+        }};
+    }
+    // R3 P1-11 (D3-M3): EVERY kind with preserved ids is checked.
+    // The old list covered 9 kinds; the other 18 silently
+    // last-won on duplicate ids while the summary double-counted.
+    check_ids!("server_groups", &bundle.server_groups);
+    check_ids!("server_routes", &bundle.server_routes);
+    check_ids!("server_machines", &bundle.server_machines);
+    check_ids!("plans", &bundle.plans);
+    check_ids!("servers", &bundle.servers);
+    check_ids!("payments", &bundle.payments);
+    check_ids!("coupons", &bundle.coupons);
+    check_ids!("invite_codes", &bundle.invite_codes);
+    check_ids!("orders", &bundle.orders);
+    check_ids!("tickets", &bundle.tickets);
+    check_ids!("ticket_messages", &bundle.ticket_messages);
+    check_ids!("commission_logs", &bundle.commission_logs);
+    check_ids!("gift_card_templates", &bundle.gift_card_templates);
+    check_ids!("gift_card_codes", &bundle.gift_card_codes);
+    check_ids!("gift_card_usages", &bundle.gift_card_usages);
+    check_ids!("notices", &bundle.notices);
+    check_ids!("knowledge", &bundle.knowledge);
+    check_ids!("mail_templates", &bundle.mail_templates);
+    check_ids!("subscribe_templates", &bundle.subscribe_templates);
+    check_ids!("mail_logs", &bundle.mail_logs);
+    check_ids!("stats", &bundle.stats);
+    check_ids!("stat_users", &bundle.stat_users);
+    check_ids!("stat_servers", &bundle.stat_servers);
+    check_ids!("traffic_reset_logs", &bundle.traffic_reset_logs);
+    check_ids!("admin_audit_logs", &bundle.admin_audit_logs);
+    check_ids!("access_tokens", &bundle.access_tokens);
+    check_ids!("machine_load_history", &bundle.machine_load_history);
+    // Unique-key prechecks the importer cannot rewrite. Stat
+    // unique keys are NOT rejected here: the importer aggregates
+    // same-key rows by summing (R3 P1-9). Template names are
+    // checked AFTER the 64-char truncation the importer applies
+    // (R3 P1-10), so two long names sharing a 64-char prefix are
+    // caught here with counts instead of aborting mid-import.
+    macro_rules! check_keys {
+        ($label:expr, $keys:expr) => {{
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut dup = 0usize;
+            for key in $keys {
+                if !key.is_empty() && !seen.insert(key) {
+                    dup += 1;
+                }
+            }
+            if dup > 0 {
+                problems.push(format!("{} {} 个", $label, dup));
+            }
+        }};
+    }
+    check_keys!(
+        "mail_templates 重复 name(截断后)",
+        bundle
+            .mail_templates
+            .iter()
+            .map(|t| truncate_varchar(&t.name, 64).0)
+    );
+    check_keys!(
+        "subscribe_templates 重复 name(截断后)",
+        bundle
+            .subscribe_templates
+            .iter()
+            .map(|t| truncate_varchar(&t.name, 64).0)
+    );
+    // Round-4 T6 (D4-M4): precheck keys use the exact stored form.
+    // trade_no is truncated to VARCHAR(36) and bound untrimmed;
+    // access tokens are bound verbatim; server type is stored
+    // trim+lowercase while code is bound verbatim (only an
+    // all-whitespace code becomes NULL). Trimming here produced
+    // false positives; missing the lowercase produced aborts.
+    check_keys!(
+        "orders 重复 trade_no(截断后)",
+        bundle
+            .orders
+            .iter()
+            .map(|o| truncate_varchar(&o.trade_no, 36).0)
+    );
+    check_keys!(
+        "access_tokens 重复 token",
+        bundle.access_tokens.iter().map(|t| t.token.clone())
+    );
+    check_keys!(
+        "servers 重复 (type,code)",
+        bundle.servers.iter().filter_map(|srv| {
+            srv.code
+                .as_deref()
+                .filter(|c| !c.trim().is_empty())
+                .map(|c| {
+                    format!(
+                        "{}\u{1}{c}",
+                        crate::models::ServerType::canonical_storage_type_round14(&srv.server_type)
+                    )
+                })
+        })
+    );
+    // Users: id / normalized email / uuid / token / telegram.
+    let mut ids: HashSet<i64> = HashSet::new();
+    let mut emails: HashSet<String> = HashSet::new();
+    let mut uuids: HashSet<String> = HashSet::new();
+    let mut tokens: HashSet<String> = HashSet::new();
+    let mut telegrams: HashSet<i64> = HashSet::new();
+    let (mut d_id, mut d_email, mut d_uuid, mut d_token, mut d_tg) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut email_too_long = 0usize;
+    let mut email_domain_bad = 0usize;
+    for u in &bundle.users {
+        if let Some(id) = u.id.filter(|i| *i > 0)
+            && !ids.insert(id)
+        {
+            d_id += 1;
+        }
+        let email = normalize_email(&u.email);
+        // Round-4 T6: v2_user.email is VARCHAR(64); a longer
+        // normalized email used to abort mid-import on the PG
+        // length error instead of failing this precheck.
+        if email.chars().count() > 64 {
+            email_too_long += 1;
+        }
+        if !email_domain_ascii_ldh_round29(&u.email) {
+            email_domain_bad += 1;
+        }
+        if !email.is_empty() && !emails.insert(email) {
+            d_email += 1;
+        }
+        // Round-5 U7: normalize via Uuid parse so {braced} and
+        // plain forms of the same uuid collide in precheck.
+        if let Some(uuid) = u
+            .uuid
+            .as_deref()
+            .map(|v| {
+                let trimmed = v.trim();
+                Uuid::parse_str(trimmed)
+                    .map(|parsed| parsed.to_string())
+                    .unwrap_or_else(|_| trimmed.to_ascii_lowercase())
+            })
+            .filter(|v| !v.is_empty())
+            && !uuids.insert(uuid)
+        {
+            d_uuid += 1;
+        }
+        if let Some(token) = u
+            .token
+            .as_deref()
+            // Token is stored case-preserved; precheck exact.
+            .map(|v| v.trim().to_string())
+            .filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            && !tokens.insert(token)
+        {
+            d_token += 1;
+        }
+        // Round-7 D7-P1-1: telegram_id <= 0 is unbound (importer
+        // nulls it); precheck must not flag duplicates of 0.
+        if let Some(tg) = u.telegram_id.filter(|&tg| tg > 0)
+            && !telegrams.insert(tg)
+        {
+            d_tg += 1;
+        }
+    }
+    for (label, count) in [
+        ("users email 超过 64 字符", email_too_long),
+        (
+            "users email 域名非 ASCII LDH（IDN 请用 punycode xn-- 形式）",
+            email_domain_bad,
+        ),
+        ("users 重复 id", d_id),
+        ("users 重复 email", d_email),
+        ("users 重复 uuid", d_uuid),
+        ("users 重复 token", d_token),
+        ("users 重复 telegram_id", d_tg),
+    ] {
+        if count > 0 {
+            problems.push(format!("{label} {count} 个"));
+        }
+    }
+    // Round-29 D29-P2-4 (`round29_retention_derived`):
+    // retention rows whose kind has no explicit cutoff and
+    // no exported_at anchor would be pruned against import
+    // time -- unverifiable and silently lossy. Both sides
+    // reject; declare retention_cutoffs (null = keep all)
+    // or exported_at. Explicit unrepresentable epochs fall
+    // through to derivation, so they need the anchor too.
+    // Round-30 D30-P2-3 (`round30_anchor_range`): an
+    // unrepresentable anchor (v1 exported_at_epoch beyond
+    // chrono) must not silently re-anchor at import time.
+    if let Some(epoch) = bundle.exported_at_epoch
+        && !(-62_167_219_200..=253_402_300_799).contains(&epoch)
+    {
+        problems.push("exported_at 锚点超出可表示范围".to_string());
+    }
+    if bundle.exported_at_epoch.is_none() {
+        for (kind, count) in [
+            ("stat_users", bundle.stat_users.len()),
+            ("stat_servers", bundle.stat_servers.len()),
+            ("admin_audit_logs", bundle.admin_audit_logs.len()),
+            ("machine_load_history", bundle.machine_load_history.len()),
+        ] {
+            if count == 0 {
+                continue;
+            }
+            let explicit_ok = match bundle.retention_cutoffs.get(kind) {
+                Some(None) => true,
+                Some(Some(epoch)) => (-62_167_219_200..=253_402_300_799).contains(epoch),
+                None => false,
+            };
+            if !explicit_ok {
+                problems.push(format!(
+                    "{kind} 有行但无 retention_cutoffs 条目且无 exported_at 锚点"
+                ));
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::validation(format!(
+            "bundle 内部存在重复唯一键，导入已中止（请重新导出或修正 bundle）：{}",
+            problems.join("；")
+        )))
+    }
+}
+
 impl OpsCliStore for PgRedisOpsCliStore {
     fn run_db_migrations(&self) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
@@ -1769,58 +2886,164 @@ impl OpsCliStore for PgRedisOpsCliStore {
         })
     }
 
-    fn upsert_admin_user<'a>(
+    fn install_admin<'a>(
         &'a self,
-        email: &'a str,
-        password_hash: &'a str,
-        uuid: Uuid,
-        token: &'a str,
-    ) -> BoxFuture<'a, AppResult<(i64, bool)>> {
+        req: InstallAdminRequest,
+    ) -> BoxFuture<'a, AppResult<InstallAdminOutcome>> {
         Box::pin(async move {
-            let existing: Option<(i64,)> =
-                sqlx::query_as("SELECT id FROM v2_user WHERE email = $1")
-                    .bind(email)
-                    .fetch_optional(&self.db)
-                    .await?;
+            let mut tx = self.db.begin().await?;
+            // Lock the existing user row (if any) so the
+            // preserve/promote decision cannot race a concurrent
+            // install or admin change.
+            let existing: Option<(i64, bool, bool)> = sqlx::query_as(
+                "SELECT id, is_admin, banned FROM v2_user WHERE email = $1 FOR UPDATE",
+            )
+            .bind(&req.email)
+            .fetch_optional(&mut *tx)
+            .await?;
 
-            if let Some((uid,)) = existing {
-                sqlx::query(
-                    r#"
-                    UPDATE v2_user
-                    SET password = $1,
-                        password_algo = NULL,
-                        password_salt = NULL,
-                        is_admin = TRUE,
-                        banned = FALSE,
-                        updated_at = NOW()
-                    WHERE id = $2
-                    "#,
-                )
-                .bind(password_hash)
-                .bind(uid)
-                .execute(&self.db)
-                .await?;
-                Ok((uid, false))
-            } else {
-                let (uid,): (i64,) = sqlx::query_as(
-                    r#"
-                    INSERT INTO v2_user (
-                        email, password, password_algo, password_salt,
-                        uuid, token, is_admin, is_staff, banned,
-                        created_at, updated_at
+            // Effective settings: existing values win unless rotating.
+            let current: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT LOWER(name), value FROM v2_settings \
+                 WHERE LOWER(name) IN ('secure_path', 'server_token') FOR UPDATE",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            let current_of = |key: &str| -> Option<String> {
+                current
+                    .iter()
+                    .find(|(n, _)| n == key)
+                    .and_then(|(_, v)| v.clone())
+                    .map(|v| v.trim().trim_matches('/').to_string())
+                    .filter(|v| !v.is_empty())
+            };
+            let (secure_path, secure_path_preserved) =
+                match (req.rotate_credentials, current_of("secure_path")) {
+                    (false, Some(existing)) => (existing, true),
+                    _ => (req.secure_path.clone(), false),
+                };
+            let (server_token, server_token_preserved) =
+                match (req.rotate_credentials, current_of("server_token")) {
+                    (false, Some(existing)) => (existing, true),
+                    _ => (req.server_token.clone(), false),
+                };
+
+            let (user_id, created_new_admin, password_changed, promoted_existing) = match existing {
+                Some((uid, is_admin, was_banned)) => {
+                    if !is_admin && !req.promote_existing {
+                        return Err(AppError::validation(format!(
+                            "邮箱 {} 已是普通用户，拒绝静默提升为管理员；如确认提升请加 --promote-existing",
+                            req.email
+                        )));
+                    }
+                    let promoted = !is_admin;
+                    // Password changes only on explicit rotation
+                    // or promotion; a plain re-run preserves it.
+                    let change_password = req.rotate_credentials || promoted;
+                    if change_password {
+                        sqlx::query(
+                            r#"
+                                UPDATE v2_user
+                                SET password = $1,
+                                    password_algo = NULL,
+                                    password_salt = NULL,
+                                    is_admin = TRUE,
+                                    banned = FALSE,
+                                    updated_at = NOW()
+                                WHERE id = $2
+                                "#,
+                        )
+                        .bind(&req.password_hash)
+                        .bind(uid)
+                        .execute(&mut *tx)
+                        .await?;
+                        // Revoke sessions whenever the password
+                        // changes (reset_password does the same;
+                        // install previously did not).
+                        sqlx::query("DELETE FROM personal_access_tokens WHERE tokenable_id = $1")
+                            .bind(uid)
+                            .execute(&mut *tx)
+                            .await?;
+                        // Round-4 T6: a password reset / promotion
+                        // through install also clears admin 2FA —
+                        // the old TOTP secret belongs to the old
+                        // credential set and would lock the
+                        // recovered admin out (or stay valid for a
+                        // promoted account that never set it up).
+                        sqlx::query(
+                            "DELETE FROM v2_admin_two_factor_recovery_codes WHERE user_id = $1",
+                        )
+                        .bind(uid)
+                        .execute(&mut *tx)
+                        .await?;
+                        sqlx::query("DELETE FROM v2_admin_two_factor WHERE user_id = $1")
+                            .bind(uid)
+                            .execute(&mut *tx)
+                            .await?;
+                    } else if was_banned {
+                        // Round-4 T6: install is the recovery path;
+                        // a banned admin re-running it must end up
+                        // usable, not silently still banned.
+                        sqlx::query(
+                            "UPDATE v2_user SET is_admin = TRUE, banned = FALSE, updated_at = NOW() WHERE id = $1",
+                        )
+                        .bind(uid)
+                        .execute(&mut *tx)
+                        .await?;
+                        tracing::warn!(user_id = uid, "install_admin unbanned existing admin");
+                    }
+                    (uid, false, change_password, promoted)
+                }
+                None => {
+                    let (uid,): (i64,) = sqlx::query_as(
+                        r#"
+                            INSERT INTO v2_user (
+                                email, password, password_algo, password_salt,
+                                uuid, token, is_admin, is_staff, banned,
+                                created_at, updated_at
+                            )
+                            VALUES ($1, $2, NULL, NULL, $3, $4, TRUE, FALSE, FALSE, NOW(), NOW())
+                            RETURNING id
+                            "#,
                     )
-                    VALUES ($1, $2, NULL, NULL, $3, $4, TRUE, FALSE, FALSE, NOW(), NOW())
-                    RETURNING id
-                    "#,
-                )
-                .bind(email)
-                .bind(password_hash)
-                .bind(uuid)
-                .bind(token)
-                .fetch_one(&self.db)
-                .await?;
-                Ok((uid, true))
-            }
+                    .bind(&req.email)
+                    .bind(&req.password_hash)
+                    .bind(req.uuid)
+                    .bind(&req.token)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    (uid, true, true, false)
+                }
+            };
+
+            // Settings in the SAME transaction (F-H7 non-atomicity:
+            // previously the password changed first and a settings
+            // failure left the admin locked out with no summary).
+            sqlx::query(
+                r#"
+                INSERT INTO v2_settings (name, value, created_at, updated_at)
+                SELECT u.name, u.value, NOW(), NOW()
+                FROM UNNEST($1::text[], $2::text[]) AS u(name, value)
+                ON CONFLICT (LOWER(name))
+                DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                "#,
+            )
+            .bind(vec!["secure_path".to_string(), "server_token".to_string()])
+            .bind(vec![secure_path.clone(), server_token.clone()])
+            .execute(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+            Ok(InstallAdminOutcome {
+                user_id,
+                created_new_admin,
+                password_changed,
+                promoted_existing,
+                secure_path,
+                server_token,
+                secure_path_preserved,
+                server_token_preserved,
+            })
         })
     }
 
@@ -1871,14 +3094,21 @@ impl OpsCliStore for PgRedisOpsCliStore {
             const CHUNK_SIZE: i64 = 500;
             let mut last_id: i64 = 0;
             let mut emails = Vec::new();
+            // Round-4 T6: snapshot the id ceiling so users who
+            // register mid-rotation are not half-included
+            // depending on chunk timing.
+            let max_id: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM v2_user")
+                .fetch_one(&self.db)
+                .await?;
 
             loop {
                 let mut tx = self.db.begin().await?;
                 let users: Vec<(i64, String)> = sqlx::query_as(
-                    "SELECT id, email FROM v2_user WHERE id > $1 ORDER BY id ASC LIMIT $2 FOR UPDATE",
+                    "SELECT id, email FROM v2_user WHERE id > $1 AND id <= $3 ORDER BY id ASC LIMIT $2 FOR UPDATE",
                 )
                 .bind(last_id)
                 .bind(CHUNK_SIZE)
+                .bind(max_id)
                 .fetch_all(&mut *tx)
                 .await?;
 
@@ -1913,6 +3143,14 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .await?;
 
                 tx.commit().await?;
+                // D-M28: chunks commit independently; log progress
+                // so a mid-rotation failure shows exactly how many
+                // users were already rotated (re-running is safe:
+                // it simply rotates everyone again).
+                tracing::info!(
+                    rotated_so_far = emails.len(),
+                    "credential rotation chunk committed"
+                );
             }
 
             Ok(emails)
@@ -1923,30 +3161,53 @@ impl OpsCliStore for PgRedisOpsCliStore {
         Box::pin(async move {
             // Protect staff/admins, accounts with non-zero balances, and accounts that have any
             // business/financial history (orders, commissions, tickets, gift card usages, or invitees).
-            let res = sqlx::query(
-                r#"
-                DELETE FROM v2_user u
-                WHERE u.plan_id IS NULL
-                  AND u.transfer_enable = 0
-                  AND (u.expired_at IS NULL OR u.expired_at = TO_TIMESTAMP(0))
-                  AND u.last_login_at IS NULL
-                  AND u.is_admin = FALSE
-                  AND u.is_staff = FALSE
-                  AND u.balance = 0
-                  AND u.commission_balance = 0
-                  AND NOT EXISTS (SELECT 1 FROM v2_order o WHERE o.user_id = u.id)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM v2_commission_log c
-                      WHERE c.user_id = u.id OR c.invite_user_id = u.id
-                  )
-                  AND NOT EXISTS (SELECT 1 FROM v2_ticket t WHERE t.user_id = u.id)
-                  AND NOT EXISTS (SELECT 1 FROM v2_gift_card_usage g WHERE g.user_id = u.id)
-                  AND NOT EXISTS (SELECT 1 FROM v2_user invited WHERE invited.invite_user_id = u.id)
-                "#,
-            )
-            .execute(&self.db)
-            .await?;
-            Ok(res.rows_affected())
+            // Round-4 T6: also protect anyone who ever came online
+            // (last_online_at) or holds a gift code, and delete in
+            // bounded batches instead of one giant DELETE.
+            let mut total: u64 = 0;
+            loop {
+                let res = sqlx::query(
+                    r#"
+                    DELETE FROM v2_user u
+                    WHERE u.id IN (
+                        SELECT cand.id FROM v2_user cand
+                        WHERE cand.created_at < NOW() - INTERVAL '30 days'
+                          AND cand.balance_debt = 0
+                          AND cand.commission_debt = 0
+                          AND cand.plan_id IS NULL
+                          AND cand.transfer_enable = 0
+                          AND (cand.expired_at IS NULL OR cand.expired_at = TO_TIMESTAMP(0))
+                          AND cand.last_login_at IS NULL
+                          AND cand.last_online_at IS NULL
+                          AND cand.is_admin = FALSE
+                          AND cand.is_staff = FALSE
+                          AND cand.balance = 0
+                          AND cand.commission_balance = 0
+                          AND NOT EXISTS (SELECT 1 FROM v2_order o WHERE o.user_id = cand.id)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM v2_commission_log c
+                              WHERE c.user_id = cand.id OR c.invite_user_id = cand.id
+                          )
+                          AND NOT EXISTS (SELECT 1 FROM v2_ticket t WHERE t.user_id = cand.id)
+                          AND NOT EXISTS (SELECT 1 FROM v2_gift_card_usage g WHERE g.user_id = cand.id)
+                          AND NOT EXISTS (SELECT 1 FROM v2_gift_card_code gc WHERE gc.user_id = cand.id)
+                          AND NOT EXISTS (SELECT 1 FROM v2_user invited WHERE invited.invite_user_id = cand.id)
+                          AND NOT EXISTS (SELECT 1 FROM v2_user child WHERE child.parent_id = cand.id)
+                          AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.user_id = cand.id)
+                        ORDER BY cand.id
+                        LIMIT 1000
+                    )
+                    "#,
+                )
+                .execute(&self.db)
+                .await?;
+                let n = res.rows_affected();
+                total += n;
+                if n < 1000 {
+                    break;
+                }
+            }
+            Ok(total)
         })
     }
 
@@ -2002,11 +3263,421 @@ impl OpsCliStore for PgRedisOpsCliStore {
     fn import_legacy_bundle(
         &self,
         bundle: LegacyMigrationBundle,
-        settings_to_save: Vec<(String, Option<String>)>,
+        settings_to_save: Vec<(String, Option<String>, bool)>,
+        force: bool,
     ) -> BoxFuture<'_, AppResult<MigrateSummary>> {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
             let mut summary = MigrateSummary::default();
+            // Round-6 V7 (D6-L5): protected settings never import
+            // from a bundle (auth/update switches are operator
+            // decisions on the target, not migration data).
+            let settings_to_save: Vec<(String, Option<String>, bool)> = settings_to_save
+                .into_iter()
+                .filter(|(name, _, _)| {
+                    // D7-P2-1: single source of truth.
+                    let protected = crate::services::admin::is_protected_config_key(name);
+                    if protected {
+                        summary.settings_protected_skipped += 1;
+                    }
+                    !protected
+                })
+                .collect();
+
+            // M25: one supervised transaction. The pool's 25s
+            // statement / 30s idle-in-transaction timeouts would kill
+            // a large legitimate import mid-flight (Rust-side row
+            // processing between statements counts as idle), so both
+            // are lifted for THIS transaction only; lock waits stay
+            // bounded so the import fails fast instead of queueing
+            // behind live traffic. An advisory lock refuses a second
+            // concurrent import (whose setval calls would race).
+            sqlx::raw_sql(
+                "SET LOCAL statement_timeout = '0'; \
+                 SET LOCAL idle_in_transaction_session_timeout = '0'; \
+                 SET LOCAL lock_timeout = '30s';",
+            )
+            .execute(&mut *tx)
+            .await?;
+            let import_lock: bool = sqlx::query_scalar(
+                "SELECT pg_try_advisory_xact_lock(hashtext('xboard-legacy-import'))",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            if !import_lock {
+                return Err(AppError::validation(
+                    "已有另一个数据导入正在运行，请等待其完成后再导入",
+                ));
+            }
+
+            // M23/M25 guardrails + round-2 R4 (D-H3/D-M17/D-M18):
+            //  - Offline check: live API connections mean the panel
+            //    is still serving. The CLI shares the panel's
+            //    application_name and pool config, so the guard
+            //    must exclude THIS process's own pool connections
+            //    (D-H3: previously the CLI counted itself and a
+            //    fresh-DB import always demanded --force). We
+            //    briefly hold every idle connection of our own
+            //    pool and exclude their backend pids; connections
+            //    of any OTHER process still count. A connection
+            //    our own process holds elsewhere cannot be
+            //    identified and counts conservatively.
+            //  - Re-import guard: overlapping rows, existing
+            //    orders/balances, or pre-existing rows in
+            //    bundle-covered tables that the bundle does not
+            //    contain (a force import is a MERGE that retains
+            //    them, D-M19) require explicit `--force`.
+            //  - Guard queries fail CLOSED: an error aborts the
+            //    import instead of reading as "no activity".
+            let mut own_pool_conns = Vec::new();
+            let mut own_pids: Vec<i32> = Vec::new();
+            while let Some(mut conn) = self.db.try_acquire() {
+                let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                    .fetch_one(&mut *conn)
+                    .await?;
+                own_pids.push(pid);
+                own_pool_conns.push(conn);
+                if own_pool_conns.len() >= 64 {
+                    break;
+                }
+            }
+            // The CLI process itself also holds one pool connection
+            // permanently for the WS outbox PgListener (spawned in
+            // CoreContext::bootstrap); it is never idle in the pool,
+            // so try_acquire above cannot exclude it and an empty-DB
+            // import still counted 1 "panel" connection (staging
+            // round-2 validation, 2026-12-28). Exclude LISTEN
+            // sessions: a genuinely running panel is still detected
+            // through its regular pool connections.
+            // R3 P1-13 (D3-M5): the connection count itself is
+            // taken AFTER the table locks below (see there). The
+            // old order counted first, so a panel starting between
+            // the count and the lock was waved through to read the
+            // pre-import snapshot; and `query NOT ILIKE` silently
+            // excluded rows whose query text is NULL.
+
+            let bundle_user_ids: Vec<i64> = bundle
+                .users
+                .iter()
+                .filter_map(|u| u.id)
+                .filter(|id| *id > 0)
+                .collect();
+            let bundle_user_emails: Vec<String> = bundle
+                .users
+                .iter()
+                .map(|u| u.email.trim().to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect();
+            let bundle_order_ids: Vec<i64> = bundle
+                .orders
+                .iter()
+                .map(|o| o.id)
+                .filter(|id| *id > 0)
+                .collect();
+
+            // D-M17 TOCTOU: lock every table this import writes in
+            // SHARE ROW EXCLUSIVE mode (blocks concurrent writers,
+            // allows readers) BEFORE the activity counts, so the
+            // counts and the writes see the same target. This also
+            // closes the setval race (D-M21): no panel transaction
+            // can insert while sequences are reset. Lock waits are
+            // bounded by the 30s lock_timeout set above; on a live
+            // panel a --force import therefore pauses writes for
+            // its duration -- it is an offline operation.
+            sqlx::raw_sql(
+                "LOCK TABLE v2_settings, v2_server_group, v2_server_route, \
+                 v2_server_machine, v2_server_machine_load_history, v2_plan, \
+                 v2_server, v2_server_runtime_state, v2_user, v2_payment, \
+                 v2_coupon, v2_order, v2_order_payment_attempt, \
+                 v2_order_open_snapshot, v2_order_clawback, \
+                 v2_payment_reconciliation, v2_commission_log, \
+                 v2_gift_card_template, v2_gift_card_code, v2_gift_card_usage, \
+                 v2_ticket, v2_ticket_message, v2_invite_code, v2_notice, \
+                 v2_knowledge, v2_mail_templates, v2_subscribe_templates, \
+                 v2_mail_log, v2_stat, v2_stat_user, v2_stat_server, \
+                 v2_traffic_reset_logs, v2_admin_audit_log, \
+                 personal_access_tokens IN SHARE ROW EXCLUSIVE MODE",
+            )
+            .execute(&mut *tx)
+            .await?;
+
+            // R3 P1-13: count live panel connections now that the
+            // write locks are held — a panel that started during
+            // the guard setup is counted, and its writes queue
+            // behind the import instead of interleaving. NULL
+            // query text counts as a connection (COALESCE), only a
+            // proven LISTEN session is excluded. Own pool
+            // connections stay held (hence excluded by pid) until
+            // the count is done.
+            let api_connections: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() \
+                   AND pid <> pg_backend_pid() \
+                   AND pid <> ALL($1) \
+                   AND application_name = 'xboard-rust' \
+                   AND COALESCE(query, '') NOT ILIKE 'LISTEN %'",
+            )
+            .bind(&own_pids)
+            .fetch_one(&mut *tx)
+            .await?;
+            drop(own_pool_conns);
+
+            let overlap_users: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM v2_user \
+                 WHERE id = ANY($1) OR LOWER(email) = ANY($2)",
+            )
+            .bind(&bundle_user_ids)
+            .bind(&bundle_user_emails)
+            .fetch_one(&mut *tx)
+            .await?;
+            let overlap_orders: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM v2_order WHERE id = ANY($1)")
+                    .bind(&bundle_order_ids)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            let existing_orders: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM v2_order")
+                .fetch_one(&mut *tx)
+                .await?;
+            let nonzero_balance_users: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM v2_user WHERE balance <> 0 OR commission_balance <> 0",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            // D-M18/D-M19: rows already in bundle-covered tables
+            // that this bundle does not contain. Under --force they
+            // are RETAINED (merge, not restore); without --force
+            // their presence means the target is not fresh.
+            // Round-4 T6 (D4-M5): retained counts EVERY
+            // bundle-covered id table, not just 10. Settings are
+            // the one exclusion: install seeds defaults, so
+            // counting them would block every fresh import;
+            // sensitive setting overwrites are counted separately
+            // at write time instead.
+            let retained_rows: i64 = sqlx::query_scalar(
+                "SELECT \
+                   (SELECT COUNT(*) FROM v2_user WHERE id <> ALL($1)) \
+                 + (SELECT COUNT(*) FROM v2_order WHERE id <> ALL($2)) \
+                 + (SELECT COUNT(*) FROM v2_plan WHERE id <> 0 AND id <> ALL($3)) \
+                 + (SELECT COUNT(*) FROM v2_server WHERE id <> ALL($4)) \
+                 + (SELECT COUNT(*) FROM v2_payment WHERE id <> ALL($5)) \
+                 + (SELECT COUNT(*) FROM v2_coupon WHERE id <> ALL($6)) \
+                 + (SELECT COUNT(*) FROM v2_ticket WHERE id <> ALL($7)) \
+                 + (SELECT COUNT(*) FROM v2_gift_card_template WHERE id <> ALL($8)) \
+                 + (SELECT COUNT(*) FROM v2_gift_card_code WHERE id <> ALL($9)) \
+                 + (SELECT COUNT(*) FROM v2_commission_log WHERE id <> ALL($10)) \
+                 + (SELECT COUNT(*) FROM v2_server_group WHERE id <> ALL($11)) \
+                 + (SELECT COUNT(*) FROM v2_server_route WHERE id <> ALL($12)) \
+                 + (SELECT COUNT(*) FROM v2_server_machine WHERE id <> ALL($13)) \
+                 + (SELECT COUNT(*) FROM v2_server_machine_load_history WHERE id <> ALL($14)) \
+                 + (SELECT COUNT(*) FROM v2_invite_code WHERE id <> ALL($15)) \
+                 + (SELECT COUNT(*) FROM v2_gift_card_usage WHERE id <> ALL($16)) \
+                 + (SELECT COUNT(*) FROM v2_ticket_message WHERE id <> ALL($17)) \
+                 + (SELECT COUNT(*) FROM v2_notice WHERE id <> ALL($18)) \
+                 + (SELECT COUNT(*) FROM v2_knowledge WHERE id <> ALL($19)) \
+                 + (SELECT COUNT(*) FROM v2_mail_templates WHERE id <> ALL($20)) \
+                 + (SELECT COUNT(*) FROM v2_subscribe_templates WHERE id <> ALL($21)) \
+                 + (SELECT COUNT(*) FROM v2_mail_log WHERE id <> ALL($22)) \
+                 + (SELECT COUNT(*) FROM v2_stat WHERE id <> ALL($23)) \
+                 + (SELECT COUNT(*) FROM v2_stat_user WHERE id <> ALL($24)) \
+                 + (SELECT COUNT(*) FROM v2_stat_server WHERE id <> ALL($25)) \
+                 + (SELECT COUNT(*) FROM v2_traffic_reset_logs WHERE id <> ALL($26)) \
+                 + (SELECT COUNT(*) FROM v2_admin_audit_log WHERE id <> ALL($27)) \
+                 + (SELECT COUNT(*) FROM personal_access_tokens WHERE id <> ALL($28))",
+            )
+            .bind(&bundle_user_ids)
+            .bind(&bundle_order_ids)
+            .bind(bundle.plans.iter().map(|r| r.id).collect::<Vec<i64>>())
+            .bind(bundle.servers.iter().map(|r| r.id).collect::<Vec<i64>>())
+            .bind(bundle.payments.iter().map(|r| r.id).collect::<Vec<i64>>())
+            .bind(bundle.coupons.iter().map(|r| r.id).collect::<Vec<i64>>())
+            .bind(bundle.tickets.iter().map(|r| r.id).collect::<Vec<i64>>())
+            .bind(
+                bundle
+                    .gift_card_templates
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .gift_card_codes
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .commission_logs
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .server_groups
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .server_routes
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .server_machines
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .machine_load_history
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .invite_codes
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .gift_card_usages
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .ticket_messages
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(bundle.notices.iter().map(|r| r.id).collect::<Vec<i64>>())
+            .bind(bundle.knowledge.iter().map(|r| r.id).collect::<Vec<i64>>())
+            .bind(
+                bundle
+                    .mail_templates
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .subscribe_templates
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(bundle.mail_logs.iter().map(|r| r.id).collect::<Vec<i64>>())
+            .bind(bundle.stats.iter().map(|r| r.id).collect::<Vec<i64>>())
+            .bind(bundle.stat_users.iter().map(|r| r.id).collect::<Vec<i64>>())
+            .bind(
+                bundle
+                    .stat_servers
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .traffic_reset_logs
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .admin_audit_logs
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .bind(
+                bundle
+                    .access_tokens
+                    .iter()
+                    .map(|r| r.id)
+                    .collect::<Vec<i64>>(),
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            summary.existing_users_overwritten = overlap_users.max(0) as usize;
+            summary.existing_orders_overwritten = overlap_orders.max(0) as usize;
+            summary.api_connections_detected = api_connections.max(0) as usize;
+            summary.existing_rows_retained = retained_rows.max(0) as usize;
+            let target_has_activity = overlap_users > 0
+                || overlap_orders > 0
+                || existing_orders > 0
+                || nonzero_balance_users > 0
+                || retained_rows > 0;
+            if !force && (target_has_activity || api_connections > 0) {
+                return Err(AppError::validation(format!(
+                    "导入已拒绝：目标库已有活动数据（与 bundle 重叠的用户 {overlap_users} 位、\
+                     重叠订单 {overlap_orders} 笔、现有订单 {existing_orders} 笔、\
+                     余额/佣金非零用户 {nonzero_balance_users} 位、bundle 未覆盖的已有行 {retained_rows} 行、\
+                     运行中的面板连接 {api_connections} 个）。\
+                     重新导入旧 bundle 会覆盖线上余额/流量/到期时间（--force 是合并而非还原，bundle 外的行会保留）。\
+                     请先停面板、做备份，确认无误后加 --force 重新运行"
+                )));
+            }
+            if force && (target_has_activity || api_connections > 0) {
+                tracing::warn!(
+                    overlap_users,
+                    overlap_orders,
+                    existing_orders,
+                    nonzero_balance_users,
+                    retained_rows,
+                    api_connections,
+                    "legacy import proceeding under --force over an active target (merge, not restore)"
+                );
+            }
+
+            // D-M23 preflight: duplicate keys inside the bundle
+            // itself fail here with counts, instead of aborting
+            // mid-import on a bare unique violation after partial
+            // (transactional, but opaque) work.
+            validate_bundle_uniqueness(&bundle)?;
+            // D-M23: admin/staff/banned flips this bundle would
+            // apply to pre-existing users (old bundle demoting a
+            // promoted admin under --force is counted, not silent).
+            if overlap_users > 0 {
+                let bundle_admin: Vec<(i64, bool, bool, bool)> = bundle
+                    .users
+                    .iter()
+                    .filter_map(|u| {
+                        u.id.filter(|id| *id > 0)
+                            .map(|id| (id, u.is_admin, u.is_staff, u.banned))
+                    })
+                    .collect();
+                if !bundle_admin.is_empty() {
+                    let existing: Vec<(i64, bool, bool, bool)> = sqlx::query_as(
+                        "SELECT id, is_admin, is_staff, banned FROM v2_user \
+                         WHERE id = ANY($1)",
+                    )
+                    .bind(&bundle_user_ids)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    let existing_map: std::collections::HashMap<i64, (bool, bool, bool)> = existing
+                        .into_iter()
+                        .map(|(id, a, s, b)| (id, (a, s, b)))
+                        .collect();
+                    summary.users_admin_status_changed = bundle_admin
+                        .iter()
+                        .filter(|(id, a, s, b)| {
+                            existing_map.get(id).is_some_and(|cur| cur != &(*a, *s, *b))
+                        })
+                        .count();
+                }
+            }
 
             // Retention cutoffs — ONE definition, anchored at EXPORT
             // time (except `stat_users`, anchored at the dump's
@@ -2037,36 +3708,80 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 )));
             }
 
+            // Round-4 T6: settings decision inside the transaction,
+            // under the v2_settings table lock taken above.
+            // Overwrite entries upsert; insert-only entries use
+            // ON CONFLICT DO NOTHING so a setting created after the
+            // bundle was read is never silently replaced.
+            let mut saved_setting_names: Vec<String> = Vec::new();
             if !settings_to_save.is_empty() {
-                let mut names = Vec::with_capacity(settings_to_save.len());
-                let mut values = Vec::with_capacity(settings_to_save.len());
-                for (k, v) in &settings_to_save {
-                    names.push(k.clone());
-                    values.push(v.clone());
-                }
-                sqlx::query(
-                    r#"
-                    INSERT INTO v2_settings (name, value, created_at, updated_at)
-                    SELECT u.name, u.value, NOW(), NOW()
-                    FROM UNNEST($1::text[], $2::text[]) AS u(name, value)
-                    ON CONFLICT (name)
-                    DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-                    "#,
+                let entry_names: Vec<String> =
+                    settings_to_save.iter().map(|(k, _, _)| k.clone()).collect();
+                let existing_settings: Vec<(String, Option<String>)> = sqlx::query_as(
+                    "SELECT LOWER(name), value FROM v2_settings WHERE LOWER(name) = ANY($1)",
                 )
-                .bind(&names)
-                .bind(&values)
-                .execute(&mut *tx)
+                .bind(&entry_names)
+                .fetch_all(&mut *tx)
                 .await?;
-                summary.settings_imported = settings_to_save.len();
+                let existing_map: std::collections::HashMap<String, Option<String>> =
+                    existing_settings.into_iter().collect();
+                for (name, value, overwrite) in &settings_to_save {
+                    if *overwrite
+                        && existing_map.contains_key(name)
+                        && matches!(name.as_str(), "secure_path" | "server_token")
+                        && existing_map.get(name) != Some(value)
+                    {
+                        summary.settings_sensitive_overwritten += 1;
+                        tracing::warn!(
+                            setting = %name,
+                            "legacy import overwriting sensitive setting under --overwrite-settings"
+                        );
+                    }
+                }
+                for overwrite in [true, false] {
+                    let batch: Vec<&(String, Option<String>, bool)> = settings_to_save
+                        .iter()
+                        .filter(|(_, _, o)| *o == overwrite)
+                        .collect();
+                    if batch.is_empty() {
+                        continue;
+                    }
+                    let names: Vec<String> = batch.iter().map(|(k, _, _)| k.clone()).collect();
+                    let values: Vec<Option<String>> =
+                        batch.iter().map(|(_, v, _)| v.clone()).collect();
+                    let sql = if overwrite {
+                        "INSERT INTO v2_settings (name, value, created_at, updated_at) \
+                         SELECT u.name, u.value, NOW(), NOW() \
+                         FROM UNNEST($1::text[], $2::text[]) AS u(name, value) \
+                         ON CONFLICT (LOWER(name)) \
+                         DO UPDATE SET value = EXCLUDED.value, updated_at = NOW() \
+                         RETURNING LOWER(name)"
+                    } else {
+                        "INSERT INTO v2_settings (name, value, created_at, updated_at) \
+                         SELECT u.name, u.value, NOW(), NOW() \
+                         FROM UNNEST($1::text[], $2::text[]) AS u(name, value) \
+                         ON CONFLICT (LOWER(name)) DO NOTHING \
+                         RETURNING LOWER(name)"
+                    };
+                    let saved: Vec<String> = sqlx::query_scalar(sql)
+                        .bind(&names)
+                        .bind(&values)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                    if !overwrite {
+                        summary.settings_skipped_existing +=
+                            batch.len().saturating_sub(saved.len());
+                    }
+                    saved_setting_names.extend(saved);
+                }
+                summary.settings_imported = saved_setting_names.len();
             }
 
             // Per-setting `group` / `type` metadata, applied only for settings
             // actually (re)written by this import (see `LegacyMigrationBundle`).
             if !bundle.settings_meta.is_empty() {
-                let saved_names: std::collections::HashSet<&str> = settings_to_save
-                    .iter()
-                    .map(|(name, _)| name.as_str())
-                    .collect();
+                let saved_names: std::collections::HashSet<&str> =
+                    saved_setting_names.iter().map(|n| n.as_str()).collect();
                 for (raw_name, meta) in &bundle.settings_meta {
                     let lower = raw_name.trim().to_ascii_lowercase();
                     if lower.is_empty() || !saved_names.contains(lower.as_str()) {
@@ -2115,7 +3830,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.server_groups.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_server_group', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_server_group), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_server_group', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_server_group), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_server_group', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_server_group', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_server_group', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -2152,7 +3867,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.server_routes.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_server_route', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_server_route), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_server_route', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_server_route), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_server_route', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_server_route', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_server_route', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -2214,13 +3929,26 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.server_machines.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_server_machine', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_server_machine), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_server_machine', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_server_machine), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_server_machine', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_server_machine', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_server_machine', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
             }
 
             for plan in &bundle.plans {
+                // Round-10 C10-P1-2: negative plan limits scrub to
+                // the migration-00005 meaning (speed/device NULL =
+                // unlimited, capacity 0 = sold out) instead of
+                // tripping the new CHECK and aborting the import.
+                let plan_speed = plan.speed_limit.filter(|v| *v >= 0);
+                let plan_device = plan.device_limit.filter(|v| *v >= 0);
+                let plan_capacity = plan.capacity_limit.map(|v| v.max(0));
+                if plan_speed != plan.speed_limit
+                    || plan_device != plan.device_limit
+                    || plan_capacity != plan.capacity_limit
+                {
+                    summary.numeric_values_clamped += 1;
+                }
                 let prices = plan.resolved_prices();
                 let transfer_bytes = plan_transfer_to_bytes(plan.transfer_enable);
                 let tags = normalize_json_string_vec(&plan.tags);
@@ -2263,8 +3991,8 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .bind(transfer_bytes)
                 .bind(&plan.name)
                 .bind(sqlx::types::Json(prices))
-                .bind(plan.speed_limit)
-                .bind(plan.device_limit)
+                .bind(plan_speed)
+                .bind(plan_device)
                 .bind(plan.show)
                 .bind(plan.sell)
                 .bind(plan.renew)
@@ -2272,7 +4000,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .bind(sqlx::types::Json(tags))
                 .bind(plan.sort)
                 .bind(plan.reset_traffic_method)
-                .bind(plan.capacity_limit)
+                .bind(plan_capacity)
                 .bind(c_at)
                 .bind(u_at)
                 .execute(&mut *tx)
@@ -2281,7 +4009,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.plans.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_plan', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_plan), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_plan', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_plan), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_plan', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_plan', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_plan', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -2290,9 +4018,16 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // Pass 1: insert/upsert all servers with `parent_id = NULL` so children appearing
             // before their parent in legacy dumps never fail the self-referencing FK.
             for srv in &bundle.servers {
-                let rate_bps = srv
+                // Negative/garbage rates clamp to 0 (exporter
+                // quarantines them; a hand-made bundle must not
+                // create a negative traffic multiplier).
+                let rate_bps_raw = srv
                     .rate_bps
                     .unwrap_or_else(|| srv.rate.as_deref().map_or(10_000, parse_rate_to_bps));
+                let rate_bps = rate_bps_raw.clamp(0, 1_000_000);
+                if rate_bps != rate_bps_raw {
+                    summary.numeric_values_clamped += 1;
+                }
                 let port_str = match &srv.port {
                     Value::String(s) => s.clone(),
                     Value::Number(n) => n.to_string(),
@@ -2310,6 +4045,24 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 // exists in the target (bundle v2 imports machines first).
                 // A dangling reference imports as NULL and is counted, so one
                 // bad row never fails the whole migration.
+                // Round-10 D10-P2-6: string-encoded JSON shapes
+                // parse first (like cert_config/excludes), instead
+                // of being silently cleared by the shape sanitizer.
+                let mut protocol_settings =
+                    normalize_json_nullable(&srv.protocol_settings).unwrap_or_else(|| json!({}));
+                let mut custom_outbounds =
+                    normalize_json_nullable(&srv.custom_outbounds).unwrap_or(Value::Null);
+                let mut custom_routes =
+                    normalize_json_nullable(&srv.custom_routes).unwrap_or(Value::Null);
+                if sanitize_imported_multiplex(&srv.server_type, &mut protocol_settings) {
+                    summary.servers_mux_sanitized += 1;
+                }
+                summary.servers_shape_fields_stripped += sanitize_imported_server_shapes(
+                    &srv.server_type,
+                    &mut protocol_settings,
+                    &mut custom_outbounds,
+                    &mut custom_routes,
+                );
                 let machine_id = match srv.machine_id.filter(|&m| m > 0) {
                     Some(mid) => {
                         let exists: bool = sqlx::query_scalar(
@@ -2375,7 +4128,12 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     "#,
                 )
                 .bind(srv.id)
-                .bind(srv.server_type.trim().to_ascii_lowercase())
+                // Round-14 D14-P2-2: importer stores canonical
+                // type (alias folded); legacy alias rows are
+                // recognized consumption-side until re-saved.
+                .bind(crate::models::ServerType::canonical_storage_type_round14(
+                    &srv.server_type,
+                ))
                 .bind(code)
                 .bind(machine_id)
                 .bind(sqlx::types::Json(group_ids))
@@ -2393,9 +4151,9 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .bind(&srv.host)
                 .bind(&port_str)
                 .bind(srv.server_port)
-                .bind(sqlx::types::Json(srv.protocol_settings.clone()))
-                .bind(normalize_json_nullable(&srv.custom_outbounds).map(sqlx::types::Json))
-                .bind(normalize_json_nullable(&srv.custom_routes).map(sqlx::types::Json))
+                .bind(sqlx::types::Json(protocol_settings))
+                .bind(normalize_json_nullable(&custom_outbounds).map(sqlx::types::Json))
+                .bind(normalize_json_nullable(&custom_routes).map(sqlx::types::Json))
                 .bind(normalize_json_nullable(&srv.cert_config).map(sqlx::types::Json))
                 .bind(srv.show)
                 .bind(srv.enabled.unwrap_or(true))
@@ -2406,19 +4164,19 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .await?;
                 summary.servers_imported += 1;
             }
-            // Pass 2: link valid non-self parent references once all servers exist in `v2_server`.
+            // Pass 2: link valid non-self parent references once
+            // all servers exist. D-M23: a bundle parent that is
+            // absent/dangling/self CLEARS any stale link from a
+            // previous import instead of leaving it in place.
             for srv in &bundle.servers {
-                let Some(parent_id) = srv.parent_id.filter(|&pid| pid > 0 && pid != srv.id) else {
-                    continue;
-                };
+                let parent_id = srv.parent_id.filter(|&pid| pid > 0 && pid != srv.id);
                 sqlx::query(
                     r#"
                     UPDATE v2_server AS child
-                    SET parent_id = parent.id,
+                    SET parent_id = (SELECT parent.id FROM v2_server AS parent
+                                     WHERE parent.id = $2),
                         updated_at = NOW()
-                    FROM v2_server AS parent
                     WHERE child.id = $1
-                      AND parent.id = $2
                     "#,
                 )
                 .bind(srv.id)
@@ -2428,7 +4186,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.servers.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_server', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_server), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_server', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_server), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_server', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_server', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_server', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -2458,6 +4216,38 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // "fresh ids sort after preserved ids" invariant (and, on a
             // non-empty target, risking a duplicate-key collision with
             // a later preserved id).
+            // D-M23: user group/plan references that dangle (the
+            // group/plan was quarantined at export or never
+            // existed) import as NULL with a count -- exporter
+            // semantics -- instead of aborting on FK.
+            let valid_group_ids: HashSet<i64> =
+                sqlx::query_scalar("SELECT id FROM v2_server_group")
+                    .fetch_all(&mut *tx)
+                    .await?
+                    .into_iter()
+                    .collect();
+            let valid_plan_ids: HashSet<i64> = sqlx::query_scalar("SELECT id FROM v2_plan")
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect();
+            // D7-P2-2: identity is write-once on upsert; a
+            // regenerated value for an EXISTING row is discarded,
+            // so only count regeneration for genuinely new rows.
+            let existing_user_ids: HashSet<i64> = sqlx::query_scalar("SELECT id FROM v2_user")
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect();
+            // Round-8 D8-P2-5: id-less rows can still conflict on
+            // email (write-once identity discarded) -- count only
+            // genuinely new rows by id OR email.
+            let existing_user_emails: HashSet<String> =
+                sqlx::query_scalar("SELECT lower(email) FROM v2_user")
+                    .fetch_all(&mut *tx)
+                    .await?
+                    .into_iter()
+                    .collect();
             let mut user_seq_resynced = false;
             // R3-L6: the sequence floor must cover EVERY legacy id in
             // the bundle, including rows skipped below (empty email
@@ -2491,21 +4281,73 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     continue;
                 }
                 let legacy_id = usr.id.filter(|&i| i > 0);
-                let uuid = usr
+                // Round-6 V4 (D6-M3): trim like the precheck (a
+                // whitespace-padded uuid/token used to silently
+                // regenerate, killing subscription links), and
+                // count genuine regenerations.
+                let parsed_uuid = usr
                     .uuid
                     .as_deref()
-                    .and_then(|s| Uuid::parse_str(s).ok())
-                    .unwrap_or_else(Uuid::new_v4);
-                let token = usr
+                    .and_then(|s| Uuid::parse_str(s.trim()).ok());
+                let parsed_token = usr
                     .token
                     .as_deref()
+                    .map(str::trim)
                     .filter(|t| t.len() == 32 && t.bytes().all(|b| b.is_ascii_hexdigit()))
-                    .map(str::to_string)
-                    .unwrap_or_else(random_hex_32);
+                    .map(str::to_string);
+                if (parsed_uuid.is_none() || parsed_token.is_none())
+                    && !legacy_id.is_some_and(|id| existing_user_ids.contains(&id))
+                    && !existing_user_emails.contains(&norm_email.to_ascii_lowercase())
+                {
+                    summary.users_identity_regenerated += 1;
+                }
+                let uuid = parsed_uuid.unwrap_or_else(Uuid::new_v4);
+                let token = parsed_token.unwrap_or_else(random_hex_32);
+                // Round-6 V7 (D6-L6): telegram_id <= 0 means unbound.
+                let telegram_id = usr.telegram_id.filter(|&tg| tg > 0);
+                // Round-6 V3 (D6-M2): clamp rates to 100%.
+                let discount = usr.discount.map(|d| {
+                    let c = d.clamp(0, 100);
+                    if c != d {
+                        summary.numeric_values_clamped += 1;
+                    }
+                    c
+                });
+                let commission_rate = usr.commission_rate.map(|r| {
+                    let c = r.clamp(0, 100);
+                    if c != r {
+                        summary.numeric_values_clamped += 1;
+                    }
+                    c
+                });
+                let group_id = match usr.group_id.filter(|&g| g > 0) {
+                    Some(g) if valid_group_ids.contains(&g) => Some(g),
+                    Some(_) => {
+                        summary.users_dangling_ref_nulled += 1;
+                        None
+                    }
+                    None => None,
+                };
+                let plan_id = match usr.plan_id.filter(|&pl| pl > 0) {
+                    Some(pl) if valid_plan_ids.contains(&pl) => Some(pl),
+                    Some(_) => {
+                        summary.users_dangling_ref_nulled += 1;
+                        None
+                    }
+                    None => None,
+                };
                 let exp_at = ts_opt(usr.expired_at);
                 let c_at = ts_or_now(usr.created_at);
                 let u_at = ts_or_now(usr.updated_at.or(usr.created_at));
                 let last_login_ip = normalize_last_login_ip(usr.last_login_ip.as_ref());
+                // Round-11 D11-P2-3: user-level negative limits
+                // scrub to NULL (plan parity; migration 00006
+                // CHECKs the column).
+                let user_speed = usr.speed_limit.filter(|v| *v >= 0);
+                let user_device = usr.device_limit.filter(|v| *v >= 0);
+                if user_speed != usr.speed_limit || user_device != usr.device_limit {
+                    summary.numeric_values_clamped += 1;
+                }
 
                 // A row imported earlier under a DIFFERENT id but the same
                 // email (or telegram_id) cannot be fixed by either ON CONFLICT
@@ -2519,7 +4361,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                         "SELECT id, email FROM v2_user WHERE email = $1 OR telegram_id = $2",
                     )
                     .bind(&norm_email)
-                    .bind(usr.telegram_id)
+                    .bind(telegram_id)
                     .fetch_all(&mut *tx)
                     .await?;
                     if let Some((have_id, have_email)) =
@@ -2539,7 +4381,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 // after all preserved ids regardless of bundle order.
                 if legacy_id.is_none() && !user_seq_resynced {
                     sqlx::query(
-                        "SELECT setval(pg_get_serial_sequence('v2_user', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_user), $1, 1), true)",
+                        "SELECT setval(pg_get_serial_sequence('v2_user', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_user), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_user', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_user', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_user', 'id'), '^.*[.]', '')), 1), $1, 1), true)",
                     )
                     .bind(max_legacy_user_id)
                     .execute(&mut *tx)
@@ -2585,6 +4427,11 @@ impl OpsCliStore for PgRedisOpsCliStore {
                             commission_rate = EXCLUDED.commission_rate,
                             commission_auto_check = EXCLUDED.commission_auto_check,
                             commission_balance = EXCLUDED.commission_balance,
+                            balance_debt = 0,
+                            commission_debt = 0,
+                            traffic_remainder_u = 0,
+                            traffic_remainder_d = 0,
+                            online_count_version = 0,
                             t = EXCLUDED.t,
                             u = EXCLUDED.u,
                             d = EXCLUDED.d,
@@ -2615,11 +4462,11 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     .bind(&usr.password)
                     .bind(&usr.password_algo)
                     .bind(&usr.password_salt)
-                    .bind(usr.telegram_id)
+                    .bind(telegram_id)
                     .bind(usr.balance)
-                    .bind(usr.discount)
+                    .bind(discount)
                     .bind(usr.commission_type.unwrap_or(0))
-                    .bind(usr.commission_rate)
+                    .bind(commission_rate)
                     .bind(usr.commission_auto_check.unwrap_or(true))
                     .bind(usr.commission_balance)
                     .bind(ts_opt(usr.t))
@@ -2633,10 +4480,10 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     .bind(last_login_ip)
                     .bind(uuid)
                     .bind(&token)
-                    .bind(usr.group_id)
-                    .bind(usr.plan_id)
-                    .bind(usr.speed_limit)
-                    .bind(usr.device_limit)
+                    .bind(group_id)
+                    .bind(plan_id)
+                    .bind(user_speed)
+                    .bind(user_device)
                     .bind(usr.online_count.unwrap_or(0))
                     .bind(ts_opt(usr.last_online_at))
                     .bind(usr.remind_expire.unwrap_or(true))
@@ -2689,6 +4536,11 @@ impl OpsCliStore for PgRedisOpsCliStore {
                             commission_rate = EXCLUDED.commission_rate,
                             commission_auto_check = EXCLUDED.commission_auto_check,
                             commission_balance = EXCLUDED.commission_balance,
+                            balance_debt = 0,
+                            commission_debt = 0,
+                            traffic_remainder_u = 0,
+                            traffic_remainder_d = 0,
+                            online_count_version = 0,
                             t = EXCLUDED.t,
                             u = EXCLUDED.u,
                             d = EXCLUDED.d,
@@ -2718,11 +4570,11 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     .bind(&usr.password)
                     .bind(&usr.password_algo)
                     .bind(&usr.password_salt)
-                    .bind(usr.telegram_id)
+                    .bind(telegram_id)
                     .bind(usr.balance)
-                    .bind(usr.discount)
+                    .bind(discount)
                     .bind(usr.commission_type.unwrap_or(0))
-                    .bind(usr.commission_rate)
+                    .bind(commission_rate)
                     .bind(usr.commission_auto_check.unwrap_or(true))
                     .bind(usr.commission_balance)
                     .bind(ts_opt(usr.t))
@@ -2736,10 +4588,10 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     .bind(last_login_ip)
                     .bind(uuid)
                     .bind(&token)
-                    .bind(usr.group_id)
-                    .bind(usr.plan_id)
-                    .bind(usr.speed_limit)
-                    .bind(usr.device_limit)
+                    .bind(group_id)
+                    .bind(plan_id)
+                    .bind(user_speed)
+                    .bind(user_device)
                     .bind(usr.online_count.unwrap_or(0))
                     .bind(ts_opt(usr.last_online_at))
                     .bind(usr.remind_expire.unwrap_or(true))
@@ -2781,43 +4633,42 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 let Some(child_id) = child_id else {
                     continue;
                 };
-                if let Some(inviter) = usr.invite_user_id.filter(|&i| i > 0 && i != child_id) {
-                    sqlx::query(
-                        r#"
-                        UPDATE v2_user AS child
-                        SET invite_user_id = parent.id
-                        FROM v2_user AS parent
-                        WHERE child.id = $1
-                          AND parent.id = $2
-                        "#,
-                    )
-                    .bind(child_id)
-                    .bind(inviter)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                if let Some(parent) = usr.parent_id.filter(|&i| i > 0 && i != child_id) {
-                    sqlx::query(
-                        r#"
-                        UPDATE v2_user AS child
-                        SET parent_id = parent.id
-                        FROM v2_user AS parent
-                        WHERE child.id = $1
-                          AND parent.id = $2
-                        "#,
-                    )
-                    .bind(child_id)
-                    .bind(parent)
-                    .execute(&mut *tx)
-                    .await?;
-                }
+                // D-M23: set-or-clear. A bundle invite/parent that
+                // is absent, dangling, or self clears any stale
+                // link from a previous import.
+                let inviter = usr.invite_user_id.filter(|&i| i > 0 && i != child_id);
+                sqlx::query(
+                    r#"
+                    UPDATE v2_user AS child
+                    SET invite_user_id = (SELECT parent.id FROM v2_user AS parent
+                                          WHERE parent.id = $2)
+                    WHERE child.id = $1
+                    "#,
+                )
+                .bind(child_id)
+                .bind(inviter)
+                .execute(&mut *tx)
+                .await?;
+                let parent = usr.parent_id.filter(|&i| i > 0 && i != child_id);
+                sqlx::query(
+                    r#"
+                    UPDATE v2_user AS child
+                    SET parent_id = (SELECT parent.id FROM v2_user AS parent
+                                     WHERE parent.id = $2)
+                    WHERE child.id = $1
+                    "#,
+                )
+                .bind(child_id)
+                .bind(parent)
+                .execute(&mut *tx)
+                .await?;
             }
             if !bundle.users.is_empty() {
                 // R3-L6: same floor as the lazy resync above — without
                 // it this final resync could LOWER the sequence back
                 // below a skipped legacy id.
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_user', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_user), $1, 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_user', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_user), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_user', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_user', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_user', 'id'), '^.*[.]', '')), 1), $1, 1), true)",
                 )
                 .bind(max_legacy_user_id)
                 .execute(&mut *tx)
@@ -2973,16 +4824,35 @@ impl OpsCliStore for PgRedisOpsCliStore {
                         pay.name, pay.id
                     )));
                 }
+                // Round-7 D7-P1-2: direct bps clamped like the
+                // percent path (20000 bps = 200% fee imported
+                // verbatim before); fixed fee negative -> 0.
                 let fee_bps = pay
                     .handling_fee_percent_bps
-                    .or_else(|| pay.handling_fee_percent.map(percent_to_bps));
+                    .or_else(|| pay.handling_fee_percent.map(percent_to_bps))
+                    .map(|b| {
+                        let c = b.clamp(0, 10_000);
+                        if c != b {
+                            summary.numeric_values_clamped += 1;
+                        }
+                        c
+                    });
+                // Round-9 A9-P2-4: same 10,000,000-cent cap as
+                // save-time; over-cap clamps + counts.
+                let fee_fixed = pay.handling_fee_fixed.map(|f| {
+                    let c = f.clamp(0, 10_000_000);
+                    if c != f {
+                        summary.numeric_values_clamped += 1;
+                    }
+                    c
+                });
                 // R-M1: normalise the method string to its canonical driver
                 // name before storing, so a non-canonical spelling
                 // ("stripe", "StripeCheckout", "epay") can never bypass the
                 // F-25 secret masking that matches on canonical names.
                 // Unknown methods are kept verbatim, never silently dropped.
-                let canonical = crate::plugins::forms::canonical_payment_method(&pay.payment)
-                    .unwrap_or_else(|| pay.payment.trim());
+                let canonical_opt = crate::plugins::forms::canonical_payment_method(&pay.payment);
+                let canonical = canonical_opt.unwrap_or_else(|| pay.payment.trim());
                 let (payment_key, trunc) = truncate_varchar(canonical, 32);
                 if trunc {
                     summary.strings_truncated += 1;
@@ -3004,6 +4874,40 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 } else {
                     None
                 };
+                // Round-8 A8-P2-6: import must not bypass the
+                // save-time currency rejection (enabled Stripe JPY
+                // reached production verbatim) nor enable a channel
+                // missing required secrets. Force-disable + count;
+                // the row still imports for operator repair.
+                let pay_config = normalize_json_nullable(&pay.config).unwrap_or_else(|| json!({}));
+                let mut pay_enable = pay.enable.unwrap_or(false);
+                // Round-9 A9-P2-4: unknown driver must not import
+                // enabled (save/toggle both reject it).
+                if canonical_opt.is_none() && pay_enable {
+                    summary.numeric_values_clamped += 1;
+                    pay_enable = false;
+                    tracing::warn!(
+                        payment_id = pay.id,
+                        method = %canonical,
+                        "imported payment channel disabled: unknown payment driver"
+                    );
+                }
+                if crate::services::admin::validate_payment_currency_draft(canonical, &pay_config)
+                    .is_err()
+                    || (pay_enable
+                        && crate::services::admin::validate_payment_config(canonical, &pay_config)
+                            .is_err())
+                {
+                    if pay_enable {
+                        summary.numeric_values_clamped += 1;
+                    }
+                    pay_enable = false;
+                    tracing::warn!(
+                        payment_id = pay.id,
+                        method = %canonical,
+                        "imported payment channel disabled: currency/required-config validation failed"
+                    );
+                }
                 let c_at = ts_or_now(pay.created_at);
                 let u_at = ts_or_now(pay.updated_at.or(pay.created_at));
                 sqlx::query(
@@ -3029,13 +4933,11 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .bind(&payment_key)
                 .bind(&name)
                 .bind(&pay.icon)
-                .bind(sqlx::types::Json(
-                    normalize_json_nullable(&pay.config).unwrap_or_else(|| json!({})),
-                ))
+                .bind(sqlx::types::Json(pay_config))
                 .bind(notify_domain)
-                .bind(pay.handling_fee_fixed)
+                .bind(fee_fixed)
                 .bind(fee_bps)
-                .bind(pay.enable.unwrap_or(false))
+                .bind(pay_enable)
                 .bind(pay.sort)
                 .bind(c_at)
                 .bind(u_at)
@@ -3047,7 +4949,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.payments.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_payment', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_payment), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_payment', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_payment), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_payment', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_payment', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_payment', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -3104,6 +5006,33 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 };
                 let started_at = ts_or_now(cpn.started_at);
                 let ended_at = ts_or_now(cpn.ended_at);
+                // Round-10 A10-P2-5: import must not bypass the
+                // generation-time coupon ranges. Out-of-range rows
+                // import disabled (show=false) + counted, percent
+                // clamped to 100, so a dirty bundle cannot put a
+                // >100% / negative coupon live.
+                let mut cpn_value = cpn.value;
+                let mut cpn_show = cpn.show.unwrap_or(false);
+                let cpn_invalid = match cpn.coupon_type {
+                    1 => cpn_value <= 0,
+                    2 => !(1..=100).contains(&cpn_value),
+                    _ => true,
+                } || cpn.limit_use.is_some_and(|v| v < 0)
+                    || cpn.limit_use_with_user.is_some_and(|v| v < 0)
+                    || started_at > ended_at;
+                if cpn.coupon_type == 2 {
+                    cpn_value = cpn_value.clamp(0, 100);
+                }
+                if cpn_invalid {
+                    if cpn_show {
+                        summary.numeric_values_clamped += 1;
+                        tracing::warn!(
+                            coupon_id = cpn.id,
+                            "imported coupon disabled: value/limit/window out of generation range"
+                        );
+                    }
+                    cpn_show = false;
+                }
                 let c_at = ts_or_now(cpn.created_at);
                 let u_at = ts_or_now(cpn.updated_at.or(cpn.created_at));
                 sqlx::query(
@@ -3129,8 +5058,8 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .bind(&code)
                 .bind(&name)
                 .bind(cpn.coupon_type)
-                .bind(cpn.value)
-                .bind(cpn.show.unwrap_or(false))
+                .bind(cpn_value)
+                .bind(cpn_show)
                 .bind(cpn.limit_use)
                 .bind(cpn.limit_use_with_user)
                 .bind(limit_plan_ids)
@@ -3147,7 +5076,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.coupons.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_coupon', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_coupon), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_coupon', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_coupon), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_coupon', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_coupon', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_coupon', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -3201,7 +5130,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.invite_codes.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_invite_code', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_invite_code), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_invite_code', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_invite_code), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_invite_code', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_invite_code', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_invite_code', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -3254,7 +5183,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .execute(&mut *tx)
                 .await?;
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_plan', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_plan), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_plan', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_plan), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_plan', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_plan', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_plan', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -3264,6 +5193,15 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // Callback dedup keeps the EARLIEST row (m2's order rule — the
             // opposite direction from coupons, mirroring the migration
             // itself), so the claim pass runs in ASCENDING id order.
+            // Round-11 A附带②: coupon finite-limit map for the
+            // coupon_limit_deducted backfill below (coupons are
+            // imported before orders, so this sees bundle rows).
+            let coupon_limit_use: std::collections::HashMap<i64, Option<i32>> =
+                sqlx::query_as("SELECT id, limit_use FROM v2_coupon")
+                    .fetch_all(&mut *tx)
+                    .await?
+                    .into_iter()
+                    .collect();
             let mut orders_sorted: Vec<&LegacyOrderRecord> = bundle.orders.iter().collect();
             orders_sorted.sort_by_key(|o| o.id);
             for ord in orders_sorted {
@@ -3349,6 +5287,16 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 // `callback_no = NULL`. Other callbacks dedup with the m2
                 // `-dup-<id>` rule against (payment_id, callback_no).
                 let (manual_paid, mut callback_no) = split_manual_callback(ord.callback_no.clone());
+                // Round-6 V7 (D6-M4): truncate BEFORE dedup so two
+                // over-long callbacks sharing a 255-char prefix
+                // dedupe instead of aborting on the unique index.
+                if let Some(cb) = callback_no.clone() {
+                    let (truncated, was_truncated) = truncate_varchar(&cb, 255);
+                    if was_truncated {
+                        summary.strings_truncated += 1;
+                        callback_no = Some(truncated);
+                    }
+                }
                 if let (Some(pid), Some(cb)) = (payment_id, callback_no.clone())
                     && !cb.is_empty()
                 {
@@ -3398,7 +5346,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                         total_amount, handling_amount, discount_amount, surplus_amount,
                         surplus_credit, balance_amount, surplus_order_ids,
                         status, commission_status, commission_balance, actual_commission_balance,
-                        paid_at, manual_paid, created_at, updated_at
+                        paid_at, manual_paid, created_at, updated_at, coupon_limit_deducted
                     )
                     VALUES (
                         $1, $2, $3, $4, $5, $6,
@@ -3406,7 +5354,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                         $11, $12, $13, $14,
                         $15, $16, $17,
                         $18, $19, $20, $21,
-                        $22, $23, $24, $25
+                        $22, $23, $24, $25, $26
                     )
                     ON CONFLICT (id) DO UPDATE SET
                         invite_user_id = EXCLUDED.invite_user_id,
@@ -3431,7 +5379,8 @@ impl OpsCliStore for PgRedisOpsCliStore {
                         actual_commission_balance = EXCLUDED.actual_commission_balance,
                         paid_at = EXCLUDED.paid_at,
                         manual_paid = EXCLUDED.manual_paid,
-                        updated_at = EXCLUDED.updated_at
+                        updated_at = EXCLUDED.updated_at,
+                        coupon_limit_deducted = EXCLUDED.coupon_limit_deducted
                     "#,
                 )
                 .bind(ord.id)
@@ -3459,6 +5408,19 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .bind(manual_paid)
                 .bind(c_at)
                 .bind(u_at)
+                // Round-10 A10-P2-2/D10-P2-4 + A15-P2-2
+                // (`round15_coupon_marker_backfill`): pending/
+                // processing AND completed(3)/discounted(4)
+                // coupon orders deducted limit_use at the source;
+                // completed/discounted may still claw back, so
+                // their marker must exist for the pool restore.
+                // Only when the coupon has a finite limit
+                // (creation parity); unlimited deducts nothing.
+                .bind(
+                    coupon_id
+                        .is_some_and(|cid| coupon_limit_use.get(&cid).is_some_and(|l| l.is_some()))
+                        && matches!(status, 0 | 1 | 3 | 4),
+                )
                 .execute(&mut *tx)
                 .await?;
                 trade_no_owner.insert(trade_no, ord.id);
@@ -3466,10 +5428,35 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.orders.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_order', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_order), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_order', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_order), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_order', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_order', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_order', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
+            }
+            // D-M20: clear newer financial state for bundle-covered
+            // orders before backfilling attempts. A force re-import
+            // overwrites the order/user money columns from the
+            // bundle; leaving snapshot/clawback/reconciliation/
+            // attempt rows from the newer state would let debt be
+            // deducted twice or a clawback re-apply against
+            // restored balances. Rows for orders NOT in the bundle
+            // are retained (merge semantics, counted in
+            // `existing_rows_retained`).
+            if !bundle_order_ids.is_empty() {
+                let mut cleared = 0u64;
+                for delete_sql in [
+                    "DELETE FROM v2_order_open_snapshot WHERE order_id = ANY($1)",
+                    "DELETE FROM v2_order_clawback WHERE order_id = ANY($1)",
+                    "DELETE FROM v2_payment_reconciliation WHERE order_id = ANY($1)",
+                    "DELETE FROM v2_order_payment_attempt WHERE order_id = ANY($1)",
+                ] {
+                    let res = sqlx::query(delete_sql)
+                        .bind(&bundle_order_ids)
+                        .execute(&mut *tx)
+                        .await?;
+                    cleared += res.rows_affected();
+                }
+                summary.order_financial_state_cleared = cleared as usize;
             }
             // Backfill `v2_order_payment_attempt` for pending/processing
             // orders bound to a channel — the same SELECT as migration
@@ -3480,7 +5467,8 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     r#"
                     INSERT INTO v2_order_payment_attempt (
                         order_id, trade_no, payment_id, payment_method, payment_uuid,
-                        total_amount, handling_amount, payable_amount, currency, created_at
+                        total_amount, handling_amount, payable_amount, currency,
+                        created_at, expires_at
                     )
                     SELECT
                         o.id,
@@ -3504,10 +5492,12 @@ impl OpsCliStore for PgRedisOpsCliStore {
                                 THEN UPPER(NULLIF(p.config ->> 'mgate_source_currency', ''))
                             ELSE NULL
                         END,
-                        COALESCE(o.updated_at, o.created_at)
+                        COALESCE(o.updated_at, o.created_at),
+                        COALESCE(o.updated_at, o.created_at) + INTERVAL '2 hours'
                     FROM v2_order o
                     JOIN v2_payment p ON p.id = o.payment_id
-                    WHERE o.payment_id IS NOT NULL
+                    WHERE o.id = ANY($1)
+                      AND o.payment_id IS NOT NULL
                       AND o.status IN (0, 1)
                       AND NOT EXISTS (
                           SELECT 1
@@ -3517,6 +5507,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                       )
                     "#,
                 )
+                .bind(&bundle_order_ids)
                 .execute(&mut *tx)
                 .await?;
                 summary.orders_payment_attempts_created = attempts.rows_affected() as usize;
@@ -3609,7 +5600,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.commission_logs.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_commission_log', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_commission_log), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_commission_log', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_commission_log), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_commission_log', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_commission_log', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_commission_log', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -3693,6 +5684,35 @@ impl OpsCliStore for PgRedisOpsCliStore {
                         ))
                     })?;
                 }
+                // Round-10 A10-P2-3: imported templates run the same
+                // validation as admin save (bool/id-list/negative
+                // shapes included) -- never import fail-open.
+                let gift_validate = (|| -> Result<(), String> {
+                    validate_gift_card_conditions(tpl_conditions.as_ref())?;
+                    validate_gift_card_limits(tpl_limits.as_ref())?;
+                    validate_gift_card_special_config(tpl_special.as_ref())?;
+                    validate_gift_card_rewards(
+                        tpl.template_type,
+                        &tpl_rewards,
+                        tpl_special.as_ref(),
+                    )
+                })();
+                // Invalid templates import DISABLED + counted
+                // (fail-closed, codes still FK-import; operator
+                // repairs then re-enables) rather than aborting a
+                // whole migration or importing fail-open.
+                let mut tpl_status = tpl.status;
+                if let Err(e) = gift_validate {
+                    if tpl_status {
+                        summary.numeric_values_clamped += 1;
+                    }
+                    tpl_status = false;
+                    tracing::warn!(
+                        template_id = tpl.id,
+                        error = %e,
+                        "imported gift-card template disabled: validation failed"
+                    );
+                }
                 let c_at = ts_or_now(tpl.created_at);
                 let u_at = ts_or_now(tpl.updated_at.or(tpl.created_at));
                 sqlx::query(
@@ -3720,7 +5740,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .bind(&name)
                 .bind(&tpl.description)
                 .bind(tpl.template_type)
-                .bind(tpl.status)
+                .bind(tpl_status)
                 .bind(tpl_conditions.map(sqlx::types::Json))
 .bind(sqlx::types::Json(tpl_rewards))
                 .bind(tpl_limits.map(sqlx::types::Json))
@@ -3739,7 +5759,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.gift_card_templates.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_gift_card_template', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_gift_card_template), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_gift_card_template', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_gift_card_template), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_gift_card_template', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_gift_card_template', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_gift_card_template', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -3824,8 +5844,8 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .bind(ts_opt(code.used_at))
                 .bind(ts_opt(code.expires_at))
                 .bind(normalize_json_nullable(&code.actual_rewards).map(sqlx::types::Json))
-                .bind(code.usage_count.unwrap_or(0))
-                .bind(code.max_usage.unwrap_or(1))
+                .bind(code.usage_count.unwrap_or(0).max(0))
+                .bind(code.max_usage.unwrap_or(1).max(0))
                 .bind(normalize_json_nullable(&code.metadata).map(sqlx::types::Json))
                 .bind(c_at)
                 .bind(u_at)
@@ -3837,7 +5857,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.gift_card_codes.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_gift_card_code', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_gift_card_code), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_gift_card_code', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_gift_card_code), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_gift_card_code', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_gift_card_code', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_gift_card_code', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -3931,7 +5951,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.gift_card_usages.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_gift_card_usage', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_gift_card_usage), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_gift_card_usage', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_gift_card_usage), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_gift_card_usage', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_gift_card_usage', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_gift_card_usage', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -3991,7 +6011,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .bind(tick.id)
                 .bind(tick.user_id)
                 .bind(&subject)
-                .bind(tick.level.unwrap_or(0))
+                .bind(tick.level.unwrap_or(0).max(0))
                 .bind(status)
                 .bind(reply_status)
                 .bind(last_reply_user_id)
@@ -4004,7 +6024,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.tickets.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_ticket', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_ticket), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_ticket', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_ticket), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_ticket', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_ticket', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_ticket', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4051,7 +6071,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.ticket_messages.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_ticket_message', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_ticket_message), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_ticket_message', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_ticket_message), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_ticket_message', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_ticket_message', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_ticket_message', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4107,7 +6127,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.notices.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_notice', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_notice), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_notice', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_notice), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_notice', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_notice', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_notice', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4157,7 +6177,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.knowledge.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_knowledge', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_knowledge), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_knowledge', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_knowledge), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_knowledge', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_knowledge', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_knowledge', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4166,17 +6186,21 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // Mail + subscribe templates. `name` is UNIQUE: a clash under a
             // different id fails loudly (same rule as the user email clash).
             for tpl in &bundle.mail_templates {
-                if let Some(&owner) = mail_template_owner.get(&tpl.name)
+                // R3 P1-10 (D3-M2): truncate FIRST, then check the
+                // owner map with the stored form. Checking the raw
+                // name let two >64-char names sharing a prefix both
+                // pass and abort on the UNIQUE constraint mid-import.
+                let (name, trunc) = truncate_varchar(&tpl.name, 64);
+                if trunc {
+                    summary.strings_truncated += 1;
+                }
+                if let Some(&owner) = mail_template_owner.get(&name)
                     && owner != tpl.id
                 {
                     return Err(AppError::validation(format!(
                         "邮件模板 {} 已被 id={owner} 的模板占用（bundle id={}），请修正 bundle",
                         tpl.name, tpl.id
                     )));
-                }
-                let (name, trunc) = truncate_varchar(&tpl.name, 64);
-                if trunc {
-                    summary.strings_truncated += 1;
                 }
                 let (subject, trunc) = truncate_varchar(&tpl.subject, 255);
                 if trunc {
@@ -4208,24 +6232,28 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.mail_templates.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_mail_templates', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_mail_templates), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_mail_templates', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_mail_templates), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_mail_templates', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_mail_templates', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_mail_templates', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
             }
 
             for tpl in &bundle.subscribe_templates {
-                if let Some(&owner) = subscribe_template_owner.get(&tpl.name)
+                // R3 P1-10 (D3-M2): truncate FIRST, then check the
+                // owner map with the stored form. Checking the raw
+                // name let two >64-char names sharing a prefix both
+                // pass and abort on the UNIQUE constraint mid-import.
+                let (name, trunc) = truncate_varchar(&tpl.name, 64);
+                if trunc {
+                    summary.strings_truncated += 1;
+                }
+                if let Some(&owner) = subscribe_template_owner.get(&name)
                     && owner != tpl.id
                 {
                     return Err(AppError::validation(format!(
                         "订阅模板 {} 已被 id={owner} 的模板占用（bundle id={}），请修正 bundle",
                         tpl.name, tpl.id
                     )));
-                }
-                let (name, trunc) = truncate_varchar(&tpl.name, 64);
-                if trunc {
-                    summary.strings_truncated += 1;
                 }
                 let c_at = ts_or_now(tpl.created_at);
                 let u_at = ts_or_now(tpl.updated_at.or(tpl.created_at));
@@ -4251,7 +6279,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.subscribe_templates.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_subscribe_templates', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_subscribe_templates), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_subscribe_templates', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_subscribe_templates), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_subscribe_templates', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_subscribe_templates', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_subscribe_templates', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4299,7 +6327,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.mail_logs.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_mail_log', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_mail_log), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_mail_log', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_mail_log), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_mail_log', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_mail_log', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_mail_log', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4308,17 +6336,74 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // Aggregate stats — the original never deletes `v2_stat`, so
             // every row is imported. `record_at` is the local-day start
             // (`StatisticalService`); the instant is preserved as-is.
-            for st in &bundle.stats {
-                let record_type = validate_record_type("统计", st.id, &st.record_type)?;
-                let (transfer_used_total, unparseable) =
-                    parse_transfer_used_total(&st.transfer_used_total);
-                if unparseable {
-                    summary.stats_transfer_total_unparseable += 1;
-                }
-                let record_at = ts_or_now(st.record_at);
+            let (agg_stats, merged, unparseable) = aggregate_stats(&bundle.stats);
+            summary.stat_rows_merged += merged;
+            summary.stats_transfer_total_unparseable += unparseable;
+            for st in &agg_stats {
+                let record_type = match validate_record_type("统计", st.id, &st.record_type) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        summary.stat_rows_skipped_invalid_record_type += 1;
+                        continue;
+                    }
+                };
+                let (transfer_used_total, _) = parse_transfer_used_total(&st.transfer_used_total);
+                // R3 D3-M6: missing record_at is skipped+counted,
+                // never imported as "now" (it also bypassed
+                // retention that way).
+                let Some(record_at) = ts_opt(st.record_at) else {
+                    summary.rows_skipped_missing_timestamp += 1;
+                    continue;
+                };
                 let c_at = ts_or_now(st.created_at);
                 let u_at = ts_or_now(st.updated_at.or(st.created_at));
-                sqlx::query(
+                // Round-4 T6 (D4-M3): id/unique-key cross collision.
+                // If this id exists under a different key while the
+                // target key is held by another id, ON CONFLICT on
+                // the unique key cannot arbitrate the PK and the
+                // whole import aborts. The bundle row is
+                // authoritative for its key: drop the stale id row
+                // first, then upsert by key.
+                // Round-5 U6: delete the stale id row ONLY on a true
+                // cross collision (another id holds the target key);
+                // count it. No collision: the upsert below arbitrates
+                // on id and moves the row to the bundle key.
+                let stat_collision: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM v2_stat WHERE record_type = $1 AND record_at = $2 AND id <> $3)",
+                )
+                .bind(&record_type)
+                .bind(record_at)
+                .bind(st.id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if stat_collision {
+                    let deleted = sqlx::query(
+                        "DELETE FROM v2_stat WHERE id = $1 AND NOT (record_type = $2 AND record_at = $3)",
+                    )
+                    .bind(st.id)
+                    .bind(&record_type)
+                    .bind(record_at)
+                    .execute(&mut *tx)
+                    .await?;
+                    summary.stat_stale_rows_deleted += deleted.rows_affected() as usize;
+                }
+                sqlx::query(if stat_collision {
+                    r#"
+                    INSERT INTO v2_stat (id, record_at, record_type, order_count, order_total, commission_count, commission_total, paid_count, paid_total, register_count, invite_count, transfer_used_total, created_at, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                    ON CONFLICT (record_type, record_at) DO UPDATE SET
+                        order_count = EXCLUDED.order_count,
+                        order_total = EXCLUDED.order_total,
+                        commission_count = EXCLUDED.commission_count,
+                        commission_total = EXCLUDED.commission_total,
+                        paid_count = EXCLUDED.paid_count,
+                        paid_total = EXCLUDED.paid_total,
+                        register_count = EXCLUDED.register_count,
+                        invite_count = EXCLUDED.invite_count,
+                        transfer_used_total = EXCLUDED.transfer_used_total,
+                        updated_at = EXCLUDED.updated_at
+                    "#
+                } else {
                     r#"
                     INSERT INTO v2_stat (id, record_at, record_type, order_count, order_total, commission_count, commission_total, paid_count, paid_total, register_count, invite_count, transfer_used_total, created_at, updated_at)
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
@@ -4335,29 +6420,43 @@ impl OpsCliStore for PgRedisOpsCliStore {
                         invite_count = EXCLUDED.invite_count,
                         transfer_used_total = EXCLUDED.transfer_used_total,
                         updated_at = EXCLUDED.updated_at
-                    "#,
-                )
+                    "#
+                })
                 .bind(st.id)
                 .bind(record_at)
                 .bind(&record_type)
-                .bind(st.order_count.unwrap_or(0))
-                .bind(st.order_total.unwrap_or(0))
-                .bind(st.commission_count.unwrap_or(0))
-                .bind(st.commission_total.unwrap_or(0))
-                .bind(st.paid_count.unwrap_or(0))
-                .bind(st.paid_total.unwrap_or(0))
-                .bind(st.register_count.unwrap_or(0))
-                .bind(st.invite_count.unwrap_or(0))
-                .bind(transfer_used_total)
+                .bind(st.order_count.unwrap_or(0).max(0))
+                .bind(st.order_total.unwrap_or(0).max(0))
+                .bind(st.commission_count.unwrap_or(0).max(0))
+                .bind(st.commission_total.unwrap_or(0).max(0))
+                .bind(st.paid_count.unwrap_or(0).max(0))
+                .bind(st.paid_total.unwrap_or(0).max(0))
+                .bind(st.register_count.unwrap_or(0).max(0))
+                .bind(st.invite_count.unwrap_or(0).max(0))
+                .bind(transfer_used_total.max(0))
                 .bind(c_at)
                 .bind(u_at)
                 .execute(&mut *tx)
                 .await?;
+                summary.numeric_values_clamped += [
+                    st.order_count.map(i64::from),
+                    st.order_total,
+                    st.commission_count.map(i64::from),
+                    st.commission_total,
+                    st.paid_count.map(i64::from),
+                    st.paid_total,
+                    st.register_count.map(i64::from),
+                    st.invite_count.map(i64::from),
+                    Some(transfer_used_total),
+                ]
+                .iter()
+                .filter(|v| v.is_some_and(|n| n < 0))
+                .count();
                 summary.stats_imported += 1;
             }
             if !bundle.stats.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_stat', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_stat), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_stat', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_stat), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_stat', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_stat', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_stat', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4367,12 +6466,22 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // most recent 7 days (manifest cutoff), so older rows are
             // skipped (counted), not imported. Ownerless rows (user
             // gone) are skipped the same way (derived aggregate).
-            for su in &bundle.stat_users {
-                let record_type = validate_record_type("用户统计", su.id, &su.record_type)?;
-                let record_at = ts_opt(su.record_at);
-                if let Some(at) = record_at
-                    && stat_cutoff.is_some_and(|cutoff| at < cutoff)
+            let (agg_stat_users, merged) = aggregate_stat_users(&bundle.stat_users);
+            summary.stat_rows_merged += merged;
+            for su in &agg_stat_users {
+                let record_type = match validate_record_type("用户统计", su.id, &su.record_type)
                 {
+                    Ok(t) => t,
+                    Err(_) => {
+                        summary.stat_rows_skipped_invalid_record_type += 1;
+                        continue;
+                    }
+                };
+                let Some(record_at) = ts_opt(su.record_at) else {
+                    summary.rows_skipped_missing_timestamp += 1;
+                    continue;
+                };
+                if stat_cutoff.is_some_and(|cutoff| record_at < cutoff) {
                     summary.stat_users_skipped_retention += 1;
                     continue;
                 }
@@ -4385,7 +6494,39 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     .or_else(|| su.server_rate.map(decimal_to_bps));
                 let c_at = ts_or_now(su.created_at);
                 let u_at = ts_or_now(su.updated_at.or(su.created_at));
-                sqlx::query(
+                let stat_collision: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM v2_stat_user WHERE user_id = $1 AND server_rate_bps = $2 AND record_type = $3 AND record_at = $4 AND id <> $5)",
+                )
+                .bind(su.user_id)
+                .bind(server_rate_bps.unwrap_or(10_000))
+                .bind(&record_type)
+                .bind(record_at)
+                .bind(su.id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if stat_collision {
+                    let deleted = sqlx::query(
+                        "DELETE FROM v2_stat_user WHERE id = $1 AND NOT (user_id = $2 AND server_rate_bps = $3 AND record_type = $4 AND record_at = $5)",
+                    )
+                    .bind(su.id)
+                    .bind(su.user_id)
+                    .bind(server_rate_bps.unwrap_or(10_000))
+                    .bind(&record_type)
+                    .bind(record_at)
+                    .execute(&mut *tx)
+                    .await?;
+                    summary.stat_stale_rows_deleted += deleted.rows_affected() as usize;
+                }
+                sqlx::query(if stat_collision {
+                    r#"
+                    INSERT INTO v2_stat_user (id, user_id, server_rate_bps, u, d, record_type, record_at, created_at, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                    ON CONFLICT (user_id, server_rate_bps, record_type, record_at) DO UPDATE SET
+                        u = EXCLUDED.u,
+                        d = EXCLUDED.d,
+                        updated_at = EXCLUDED.updated_at
+                    "#
+                } else {
                     r#"
                     INSERT INTO v2_stat_user (id, user_id, server_rate_bps, u, d, record_type, record_at, created_at, updated_at)
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -4397,24 +6538,28 @@ impl OpsCliStore for PgRedisOpsCliStore {
                         record_type = EXCLUDED.record_type,
                         record_at = EXCLUDED.record_at,
                         updated_at = EXCLUDED.updated_at
-                    "#,
-                )
+                    "#
+                })
                 .bind(su.id)
                 .bind(su.user_id)
                 .bind(server_rate_bps.unwrap_or(10_000))
-                .bind(su.u.unwrap_or(0))
-                .bind(su.d.unwrap_or(0))
+                .bind(su.u.unwrap_or(0).max(0))
+                .bind(su.d.unwrap_or(0).max(0))
                 .bind(&record_type)
-                .bind(record_at.unwrap_or_else(Utc::now))
+                .bind(record_at)
                 .bind(c_at)
                 .bind(u_at)
                 .execute(&mut *tx)
                 .await?;
+                summary.numeric_values_clamped += [su.u, su.d]
+                    .iter()
+                    .filter(|v| v.is_some_and(|n| n < 0))
+                    .count();
                 summary.stat_users_imported += 1;
             }
             if !bundle.stat_users.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_stat_user', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_stat_user), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_stat_user', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_stat_user), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_stat_user', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_stat_user', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_stat_user', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4423,12 +6568,22 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // Per-server stats — the manifest's `stat_servers` 2-month
             // retention cutoff (not the 7-day `stat_users` cutoff), with
             // the same ownerless-skip rule as per-user stats.
-            for ss in &bundle.stat_servers {
-                let record_type = validate_record_type("节点统计", ss.id, &ss.record_type)?;
-                let record_at = ts_opt(ss.record_at);
-                if let Some(at) = record_at
-                    && server_stat_cutoff.is_some_and(|cutoff| at < cutoff)
+            let (agg_stat_servers, merged) = aggregate_stat_servers(&bundle.stat_servers);
+            summary.stat_rows_merged += merged;
+            for ss in &agg_stat_servers {
+                let record_type = match validate_record_type("节点统计", ss.id, &ss.record_type)
                 {
+                    Ok(t) => t,
+                    Err(_) => {
+                        summary.stat_rows_skipped_invalid_record_type += 1;
+                        continue;
+                    }
+                };
+                let Some(record_at) = ts_opt(ss.record_at) else {
+                    summary.rows_skipped_missing_timestamp += 1;
+                    continue;
+                };
+                if server_stat_cutoff.is_some_and(|cutoff| record_at < cutoff) {
                     summary.stat_servers_skipped_retention += 1;
                     continue;
                 }
@@ -4442,7 +6597,39 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 }
                 let c_at = ts_or_now(ss.created_at);
                 let u_at = ts_or_now(ss.updated_at.or(ss.created_at));
-                sqlx::query(
+                let stat_collision: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM v2_stat_server WHERE server_id = $1 AND server_type = $2 AND record_type = $3 AND record_at = $4 AND id <> $5)",
+                )
+                .bind(ss.server_id)
+                .bind(&server_type)
+                .bind(&record_type)
+                .bind(record_at)
+                .bind(ss.id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if stat_collision {
+                    let deleted = sqlx::query(
+                        "DELETE FROM v2_stat_server WHERE id = $1 AND NOT (server_id = $2 AND server_type = $3 AND record_type = $4 AND record_at = $5)",
+                    )
+                    .bind(ss.id)
+                    .bind(ss.server_id)
+                    .bind(&server_type)
+                    .bind(&record_type)
+                    .bind(record_at)
+                    .execute(&mut *tx)
+                    .await?;
+                    summary.stat_stale_rows_deleted += deleted.rows_affected() as usize;
+                }
+                sqlx::query(if stat_collision {
+                    r#"
+                    INSERT INTO v2_stat_server (id, server_id, server_type, u, d, record_type, record_at, created_at, updated_at)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                    ON CONFLICT (server_id, server_type, record_type, record_at) DO UPDATE SET
+                        u = EXCLUDED.u,
+                        d = EXCLUDED.d,
+                        updated_at = EXCLUDED.updated_at
+                    "#
+                } else {
                     r#"
                     INSERT INTO v2_stat_server (id, server_id, server_type, u, d, record_type, record_at, created_at, updated_at)
                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
@@ -4454,24 +6641,28 @@ impl OpsCliStore for PgRedisOpsCliStore {
                         record_type = EXCLUDED.record_type,
                         record_at = EXCLUDED.record_at,
                         updated_at = EXCLUDED.updated_at
-                    "#,
-                )
+                    "#
+                })
                 .bind(ss.id)
                 .bind(ss.server_id)
                 .bind(&server_type)
-                .bind(ss.u.unwrap_or(0))
-                .bind(ss.d.unwrap_or(0))
+                .bind(ss.u.unwrap_or(0).max(0))
+                .bind(ss.d.unwrap_or(0).max(0))
                 .bind(&record_type)
-                .bind(record_at.unwrap_or_else(Utc::now))
+                .bind(record_at)
                 .bind(c_at)
                 .bind(u_at)
                 .execute(&mut *tx)
                 .await?;
+                summary.numeric_values_clamped += [ss.u, ss.d]
+                    .iter()
+                    .filter(|v| v.is_some_and(|n| n < 0))
+                    .count();
                 summary.stat_servers_imported += 1;
             }
             if !bundle.stat_servers.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_stat_server', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_stat_server), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_stat_server', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_stat_server), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_stat_server', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_stat_server', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_stat_server', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4481,6 +6672,10 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // cutoff; a row whose user is gone is skipped (operational
             // history with no owner and no consumer).
             for rl in &bundle.traffic_reset_logs {
+                if ts_opt(rl.reset_time).is_none() {
+                    summary.rows_skipped_missing_timestamp += 1;
+                    continue;
+                }
                 if !user_ids.contains(&rl.user_id) {
                     summary.traffic_reset_logs_skipped_missing_user += 1;
                     continue;
@@ -4534,7 +6729,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.traffic_reset_logs.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_traffic_reset_logs', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_traffic_reset_logs), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_traffic_reset_logs', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_traffic_reset_logs), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_traffic_reset_logs', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_traffic_reset_logs', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_traffic_reset_logs', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4546,10 +6741,11 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // are NOT imported at all (drop with a report, per assessment);
             // the exporter reports their count.
             for al in &bundle.admin_audit_logs {
-                let created = ts_opt(al.created_at);
-                if let Some(at) = created
-                    && audit_cutoff.is_some_and(|cutoff| at < cutoff)
-                {
+                let Some(created) = ts_opt(al.created_at) else {
+                    summary.rows_skipped_missing_timestamp += 1;
+                    continue;
+                };
+                if audit_cutoff.is_some_and(|cutoff| created < cutoff) {
                     summary.audit_logs_skipped_retention += 1;
                     continue;
                 }
@@ -4561,7 +6757,15 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 if trunc {
                     summary.strings_truncated += 1;
                 }
-                let (uri, trunc) = truncate_varchar(&al.uri, 512);
+                // Round-4 T3 (D4-M1/L10): imported audit rows go
+                // through the same scrub as live writes. The old
+                // bundle predates the scrub, so request_data can
+                // carry key_content/passwords and uri the real
+                // secure_path / subscription token; importing them
+                // verbatim re-polluted the cleaned table (00004 only
+                // cleaned rows present at migration time).
+                let sanitized_uri = sanitize_audit_uri(&al.uri);
+                let (uri, trunc) = truncate_varchar(&sanitized_uri, 512);
                 if trunc {
                     summary.strings_truncated += 1;
                 }
@@ -4578,6 +6782,14 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 } else {
                     None
                 };
+                let raw_request_data = normalize_json_nullable(&al.request_data);
+                let request_data = raw_request_data
+                    .as_ref()
+                    .map(sanitize_audit_payload)
+                    .filter(|v| !v.is_null());
+                if request_data != raw_request_data || sanitized_uri != al.uri {
+                    summary.audit_logs_sanitized += 1;
+                }
                 let c_at = ts_or_now(al.created_at);
                 let u_at = ts_or_now(al.updated_at.or(al.created_at));
                 sqlx::query(
@@ -4599,7 +6811,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .bind(&action)
                 .bind(&method)
                 .bind(&uri)
-                .bind(normalize_json_nullable(&al.request_data).map(sqlx::types::Json))
+                .bind(request_data.map(sqlx::types::Json))
                 .bind(ip)
                 .bind(c_at)
                 .bind(u_at)
@@ -4609,7 +6821,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.admin_audit_logs.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_admin_audit_log', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_admin_audit_log), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_admin_audit_log', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_admin_audit_log), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_admin_audit_log', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_admin_audit_log', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_admin_audit_log', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4619,6 +6831,16 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // logged-in sessions across cutover. A session whose user is
             // gone is skipped (ephemeral auth state, no owner).
             for tok in &bundle.access_tokens {
+                // Round-5 U7: tokenable_type skip FIRST — a non-User
+                // row with empty token must skip, not abort the
+                // import, and must not pollute abilities counters.
+                match tok.tokenable_type.as_deref() {
+                    Some(tt) if tt.trim() == "App\\Models\\User" => {}
+                    _ => {
+                        summary.sessions_skipped_invalid += 1;
+                        continue;
+                    }
+                }
                 if !user_ids.contains(&tok.tokenable_id) {
                     summary.sessions_skipped_missing_user += 1;
                     continue;
@@ -4641,10 +6863,25 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 if trunc {
                     summary.strings_truncated += 1;
                 }
+                // R3 P1-12 (D3-M4): only a genuinely absent/null
+                // abilities gets Sanctum's full-access default. A
+                // present-but-not-an-array value (object, string,
+                // number) is corrupt data — it used to be promoted
+                // to ["*"], turning damage into a valid full
+                // session. Now it imports as [] (no access) and is
+                // counted.
                 let abilities = match normalize_json_nullable(&tok.abilities) {
+                    None => {
+                        summary.sessions_abilities_defaulted += 1;
+                        sqlx::types::Json(json!(["*"]))
+                    }
                     Some(Value::Array(arr)) => sqlx::types::Json(Value::Array(arr)),
-                    _ => sqlx::types::Json(json!(["*"])),
+                    Some(_) => {
+                        summary.sessions_abilities_invalid += 1;
+                        sqlx::types::Json(json!([]))
+                    }
                 };
+                // tokenable_type checked at loop top (round-5 U7).
                 let c_at = ts_or_now(tok.created_at);
                 let u_at = ts_or_now(tok.updated_at.or(tok.created_at));
                 sqlx::query(
@@ -4663,11 +6900,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     "#,
                 )
                 .bind(tok.id)
-                .bind(
-                    tok.tokenable_type
-                        .as_deref()
-                        .unwrap_or("App\\Models\\User"),
-                )
+                .bind("App\\Models\\User")
                 .bind(tok.tokenable_id)
                 .bind(&name)
                 .bind(&tok.token)
@@ -4683,7 +6916,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.access_tokens.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('personal_access_tokens', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM personal_access_tokens), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('personal_access_tokens', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM personal_access_tokens), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('personal_access_tokens', 'id')) > 0 THEN split_part(pg_get_serial_sequence('personal_access_tokens', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('personal_access_tokens', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4694,10 +6927,11 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // heartbeats), so older rows are skipped (counted). A row whose
             // machine is gone is skipped the same way (telemetry, no owner).
             for lh in &bundle.machine_load_history {
-                let recorded = ts_opt(lh.recorded_at);
-                if let Some(at) = recorded
-                    && load_cutoff.is_some_and(|cutoff| at < cutoff)
-                {
+                let Some(recorded) = ts_opt(lh.recorded_at) else {
+                    summary.rows_skipped_missing_timestamp += 1;
+                    continue;
+                };
+                if load_cutoff.is_some_and(|cutoff| recorded < cutoff) {
                     summary.machine_load_skipped_retention += 1;
                     continue;
                 }
@@ -4705,10 +6939,14 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     summary.machine_load_skipped_missing_machine += 1;
                     continue;
                 }
-                let cpu_bps = lh
+                let cpu_bps_raw = lh
                     .cpu_bps
                     .or_else(|| lh.cpu.map(percent_to_bps))
                     .unwrap_or(0);
+                let cpu_bps = cpu_bps_raw.clamp(0, 10_000);
+                if cpu_bps != cpu_bps_raw {
+                    summary.numeric_values_clamped += 1;
+                }
                 let c_at = ts_or_now(lh.created_at);
                 let u_at = ts_or_now(lh.updated_at.or(lh.created_at));
                 sqlx::query(
@@ -4731,13 +6969,13 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .bind(lh.id)
                 .bind(lh.machine_id)
                 .bind(cpu_bps)
-                .bind(lh.mem_total.unwrap_or(0))
-                .bind(lh.mem_used.unwrap_or(0))
-                .bind(lh.disk_total.unwrap_or(0))
-                .bind(lh.disk_used.unwrap_or(0))
-                .bind(lh.net_in_speed.map(|v| v.round() as i64))
-                .bind(lh.net_out_speed.map(|v| v.round() as i64))
-                .bind(recorded.unwrap_or_else(Utc::now))
+                .bind(lh.mem_total.unwrap_or(0).max(0))
+                .bind(lh.mem_used.unwrap_or(0).max(0))
+                .bind(lh.disk_total.unwrap_or(0).max(0))
+                .bind(lh.disk_used.unwrap_or(0).max(0))
+                .bind(lh.net_in_speed.map(|v| (v.round() as i64).max(0)))
+                .bind(lh.net_out_speed.map(|v| (v.round() as i64).max(0)))
+                .bind(recorded)
                 .bind(c_at)
                 .bind(u_at)
                 .execute(&mut *tx)
@@ -4746,7 +6984,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
             }
             if !bundle.machine_load_history.is_empty() {
                 sqlx::query(
-                    "SELECT setval(pg_get_serial_sequence('v2_server_machine_load_history', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_server_machine_load_history), 1), true)",
+                    "SELECT setval(pg_get_serial_sequence('v2_server_machine_load_history', 'id'), GREATEST((SELECT COALESCE(MAX(id), 1) FROM v2_server_machine_load_history), COALESCE((SELECT last_value FROM pg_sequences WHERE schemaname = CASE WHEN position('.' in pg_get_serial_sequence('v2_server_machine_load_history', 'id')) > 0 THEN split_part(pg_get_serial_sequence('v2_server_machine_load_history', 'id'), '.', 1) ELSE current_schema() END AND sequencename = regexp_replace(pg_get_serial_sequence('v2_server_machine_load_history', 'id'), '^.*[.]', '')), 1), 1), true)",
                 )
                 .execute(&mut *tx)
                 .await?;
@@ -4756,6 +6994,32 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // neither native nor externally imported plugin records are
             // imported, and no inventory is kept. Count only, for the report.
             summary.plugins_skipped = bundle.plugins.len();
+
+            // R3 P1-13: final guard recheck before commit. A panel
+            // that started DURING the import has been serving the
+            // pre-import snapshot with its writes queued behind our
+            // locks; without --force that is exactly what the
+            // offline check promises to prevent, so roll back
+            // (dropping tx) instead of committing under it.
+            if !force {
+                let late_connections: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM pg_stat_activity \
+                     WHERE datname = current_database() \
+                       AND pid <> pg_backend_pid() \
+                       AND pid <> ALL($1) \
+                       AND application_name = 'xboard-rust' \
+                       AND COALESCE(query, '') NOT ILIKE 'LISTEN %'",
+                )
+                .bind(&own_pids)
+                .fetch_one(&mut *tx)
+                .await?;
+                if late_connections > 0 {
+                    return Err(AppError::validation(format!(
+                        "导入已中止并回滚：导入期间检测到 {late_connections} 个面板连接启动。\
+                         请先停面板、做备份，确认无误后重新运行（或加 --force）"
+                    )));
+                }
+            }
 
             tx.commit().await?;
             Ok(summary)
@@ -4869,6 +7133,10 @@ pub struct V2ManifestQuarantine {
     pub sha256: Option<String>,
     #[serde(default)]
     pub reasons: BTreeMap<String, usize>,
+    /// Round-28: Step4 shape may omit reasons; only a
+    /// declared histogram reconciles against actual rows.
+    #[serde(skip)]
+    pub reasons_declared_round28: bool,
 }
 
 /// `manifest.json`, tolerant of both WS2 manifest shapes. Unknown fields
@@ -5182,6 +7450,902 @@ pub fn ensure_v1_input_is_not_chunked_bundle(path: &Path) -> AppResult<()> {
     Ok(())
 }
 
+/// D-M25/B-L9: bundle files are operator-supplied input. Reject
+/// symlinks (a bundle dir must be self-contained; a link could
+/// point at files outside it) and cap sizes before reading into
+/// memory (manifest 64MiB, bundle.json 256MiB -- same caps as
+/// verify.py).
+fn read_bundle_file_bounded(path: &Path, max_bytes: u64, label: &str) -> AppResult<Vec<u8>> {
+    use std::io::Read as _;
+    // Round-4 T6 (D4-L1): O_NOFOLLOW closes the check-then-read
+    // symlink TOCTOU; the take() cap bounds memory even if the
+    // file grows between metadata and read.
+    // Round-5 U7: refuse FIFO/device before open (open would block).
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.is_file()
+    {
+        return Err(AppError::validation(format!(
+            "{label} 不是普通文件，导入已中止"
+        )));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc_o_nofollow());
+    }
+    let mut fh = opts.open(path).map_err(|err| {
+        AppError::validation(format!(
+            "无法读取 {}（符号链接会被拒绝）：{err}",
+            path.display()
+        ))
+    })?;
+    let meta = fh
+        .metadata()
+        .map_err(|err| AppError::validation(format!("无法读取 {}：{err}", path.display())))?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Err(AppError::validation(format!(
+            "{label} 过大或不是普通文件（{} 字节，上限 {max_bytes}），导入已中止",
+            meta.len()
+        )));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    fh.by_ref()
+        .take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| AppError::validation(format!("无法读取 {}：{err}", path.display())))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(AppError::validation(format!(
+            "{label} 过大（超过 {max_bytes} 字节上限），导入已中止"
+        )));
+    }
+    Ok(buf)
+}
+
+/// O_NOFOLLOW value without a libc dependency.
+/// Linux: 0x20000 (0400000); macOS: 0x0100.
+#[cfg(unix)]
+fn libc_o_nofollow() -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        0x0100
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0x20000
+    }
+}
+
+/// Round-28 D28-P2-6 (`round28_manifest_subobjects`):
+/// importer mirror of verify.py declared-sub-object
+/// shapes. Garbage declarations abort instead of being
+/// silently ignored on both sides.
+fn validate_manifest_subobjects_round28(manifest: &Value, bundle: &Value) -> AppResult<()> {
+    fn bad(msg: String) -> AppError {
+        AppError::validation(format!("{msg}（导入已中止）"))
+    }
+    fn is_int(v: &Value) -> bool {
+        v.as_i64().is_some() || v.as_u64().is_some()
+    }
+    fn is_nonneg(v: &Value) -> bool {
+        v.as_u64().is_some()
+    }
+    fn obj<'a>(
+        parent: &'a Value,
+        key: &str,
+        known: &[&str],
+    ) -> AppResult<Option<&'a serde_json::Map<String, Value>>> {
+        let Some(v) = parent.get(key) else {
+            return Ok(None);
+        };
+        if v.is_null() {
+            return Ok(None);
+        }
+        let Some(map) = v.as_object() else {
+            return Err(bad(format!("manifest.json {key} 必须是对象")));
+        };
+        for k in map.keys() {
+            if !known.contains(&k.as_str()) {
+                return Err(bad(format!("manifest.json {key} 含未知字段 {k:?}")));
+            }
+        }
+        Ok(Some(map))
+    }
+    fn int_map(manifest: &Value, key: &str, nonneg: bool) -> AppResult<()> {
+        let Some(v) = manifest.get(key) else {
+            return Ok(());
+        };
+        if v.is_null() {
+            return Ok(());
+        }
+        let Some(map) = v.as_object() else {
+            return Err(bad(format!("manifest.json {key} 必须是对象")));
+        };
+        for (k, val) in map {
+            if !(if nonneg { is_nonneg(val) } else { is_int(val) }) {
+                return Err(bad(format!("manifest.json {key}.{k} 必须是整数")));
+            }
+        }
+        Ok(())
+    }
+    // Round-30 D30-P2-4 (`round30_declaration_layer2`):
+    // declaration strings must not carry NUL (iterative).
+    {
+        let mut stack: Vec<&Value> = vec![manifest];
+        while let Some(v) = stack.pop() {
+            match v {
+                Value::String(text) => {
+                    if text.contains('\0') {
+                        return Err(bad("manifest.json 声明字符串含 NUL".into()));
+                    }
+                }
+                Value::Object(map) => {
+                    if map.keys().any(|k| k.contains('\0')) {
+                        return Err(bad("manifest.json 声明字符串含 NUL".into()));
+                    }
+                    stack.extend(map.values());
+                }
+                Value::Array(rows) => stack.extend(rows.iter()),
+                _ => {}
+            }
+        }
+    }
+    // Round-30 D30-P2-3 (`round30_tolerant_values_reject`):
+    // top-level exported_at grammar matches verify --
+    // integer epoch in chrono range or RFC3339 string;
+    // a float used to truncate-accept here, reject there.
+    if let Some(v) = manifest.get("exported_at")
+        && !v.is_null()
+    {
+        let ok = v
+            .as_i64()
+            .is_some_and(|n| (-62_167_219_200..=253_402_300_799).contains(&n))
+            || v.as_str().is_some_and(|text| {
+                DateTime::parse_from_rfc3339(text).is_ok()
+                    || DateTime::parse_from_rfc3339(&text.replacen(' ', "T", 1)).is_ok()
+            });
+        if !ok {
+            return Err(bad(
+                "manifest.json exported_at 必须使用 exported_at 语法".into()
+            ));
+        }
+    }
+    int_map(manifest, "warnings", true)?;
+    int_map(manifest, "extra_counts", false)?;
+    int_map(manifest, "unmapped_tables", true)?;
+    if let Some(we) = manifest.get("warning_examples")
+        && !we.is_null()
+    {
+        let Some(map) = we.as_object() else {
+            return Err(bad("manifest.json warning_examples 必须是对象".into()));
+        };
+        for (k, v) in map {
+            // Round-29 D29-P2-5 (`round29_declaration_values`).
+            if !v
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(|x| is_int(x) || x.is_string()))
+            {
+                return Err(bad(format!(
+                    "manifest.json warning_examples.{k} 必须是整数/字符串数组"
+                )));
+            }
+        }
+    }
+    if let Some(rewrites) = obj(
+        manifest,
+        "rewrites",
+        &[
+            "coupon_codes",
+            "callback_nos",
+            "trade_nos",
+            "user_uuids",
+            "user_tokens",
+        ],
+    )? {
+        for (k, v) in rewrites {
+            let Some(rows) = v.as_array() else {
+                return Err(bad(format!("manifest.json rewrites.{k} 必须是数组")));
+            };
+            for entry in rows {
+                let Some(map) = entry.as_object() else {
+                    return Err(bad(format!("manifest.json rewrites.{k} 条目必须是对象")));
+                };
+                for field in map.keys() {
+                    if !["id", "user_id", "old", "new"].contains(&field.as_str()) {
+                        return Err(bad(format!(
+                            "manifest.json rewrites.{k} 条目含未知字段 {field:?}"
+                        )));
+                    }
+                }
+                if !map.get("id").is_some_and(is_int) && !map.get("user_id").is_some_and(is_int) {
+                    return Err(bad(format!(
+                        "manifest.json rewrites.{k} 条目缺少整数 id/user_id"
+                    )));
+                }
+                // Round-30 D30-P2-4 (`round30_declaration_layer2`).
+                for field in ["id", "user_id"] {
+                    if let Some(v) = map.get(field)
+                        && !is_int(v)
+                    {
+                        return Err(bad(format!(
+                            "manifest.json rewrites.{k} 条目 {field} 必须是整数"
+                        )));
+                    }
+                }
+                for field in ["old", "new"] {
+                    if !map.get(field).is_some_and(Value::is_string) {
+                        return Err(bad(format!(
+                            "manifest.json rewrites.{k} 条目 {field} 必须是字符串"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    for key in ["dropped_tables", "skipped_tables"] {
+        let Some(v) = manifest.get(key) else { continue };
+        if v.is_null() {
+            continue;
+        }
+        let Some(map) = v.as_object() else {
+            return Err(bad(format!("manifest.json {key} 必须是对象")));
+        };
+        for (table, info) in map {
+            let Some(info) = info.as_object() else {
+                return Err(bad(format!("manifest.json {key}.{table} 必须是对象")));
+            };
+            for field in info.keys() {
+                if !["rows", "min_created_at", "max_created_at", "reason"].contains(&field.as_str())
+                {
+                    return Err(bad(format!(
+                        "manifest.json {key}.{table} 含未知字段 {field:?}"
+                    )));
+                }
+            }
+            if let Some(rows) = info.get("rows")
+                && !is_nonneg(rows)
+            {
+                return Err(bad(format!(
+                    "manifest.json {key}.{table}.rows 必须是非负整数"
+                )));
+            }
+            for field in ["min_created_at", "max_created_at"] {
+                if let Some(v) = info.get(field)
+                    && !v.is_null()
+                    && !is_int(v)
+                {
+                    return Err(bad(format!(
+                        "manifest.json {key}.{table}.{field} 必须是整数或 null"
+                    )));
+                }
+            }
+            if let Some(v) = info.get("reason")
+                && !v.is_null()
+                && !v.is_string()
+            {
+                return Err(bad(format!(
+                    "manifest.json {key}.{table}.reason 必须是字符串"
+                )));
+            }
+        }
+    }
+    if let Some(dor) = manifest.get("dropped_other_rows")
+        && !dor.is_null()
+    {
+        let Some(map) = dor.as_object() else {
+            return Err(bad("manifest.json dropped_other_rows 必须是对象".into()));
+        };
+        for (kind, rows) in map {
+            let Some(rows) = rows.as_array() else {
+                return Err(bad(format!(
+                    "manifest.json dropped_other_rows.{kind} 必须是数组"
+                )));
+            };
+            for entry in rows {
+                let Some(entry) = entry.as_object() else {
+                    return Err(bad(format!(
+                        "manifest.json dropped_other_rows.{kind} 条目必须是对象"
+                    )));
+                };
+                for field in entry.keys() {
+                    if !["id", "reason", "name", "tokenable_type"].contains(&field.as_str()) {
+                        return Err(bad(format!(
+                            "manifest.json dropped_other_rows.{kind} 条目含未知字段 {field:?}"
+                        )));
+                    }
+                }
+                if !entry.contains_key("id") || !entry.get("reason").is_some_and(Value::is_string) {
+                    return Err(bad(format!(
+                        "manifest.json dropped_other_rows.{kind} 条目缺少 id/reason"
+                    )));
+                }
+                if !entry.get("id").is_some_and(|v| is_int(v) || v.is_string()) {
+                    return Err(bad(format!(
+                        "manifest.json dropped_other_rows.{kind} 条目 id 必须是整数或字符串"
+                    )));
+                }
+                for field in ["name", "tokenable_type"] {
+                    if let Some(v) = entry.get(field)
+                        && !v.is_null()
+                        && !v.is_string()
+                    {
+                        return Err(bad(format!(
+                            "manifest.json dropped_other_rows.{kind} 条目 {field} 必须是字符串"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(notes) = manifest.get("schema_notes")
+        && !notes.is_null()
+        && !notes
+            .as_array()
+            .is_some_and(|rows| rows.iter().all(Value::is_string))
+    {
+        return Err(bad("manifest.json schema_notes 必须是字符串数组".into()));
+    }
+    if let Some(source) = obj(
+        manifest,
+        "source",
+        &["dump_file", "dump_sha256", "dump_bytes", "source_tz"],
+    )? {
+        for field in ["dump_file", "dump_sha256", "source_tz"] {
+            if let Some(v) = source.get(field)
+                && !v.is_null()
+                && !v.is_string()
+            {
+                return Err(bad(format!("manifest.json source.{field} 必须是字符串")));
+            }
+        }
+        if let Some(v) = source.get("dump_bytes")
+            && !v.is_null()
+            && !is_nonneg(v)
+        {
+            return Err(bad("manifest.json source.dump_bytes 必须是非负整数".into()));
+        }
+        if let Some(v) = source.get("dump_sha256")
+            && !v.is_null()
+            && !v
+                .as_str()
+                .is_some_and(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(bad(
+                "manifest.json source.dump_sha256 必须是 64 位十六进制".into()
+            ));
+        }
+    }
+    if let Some(retention) = obj(
+        manifest,
+        "retention",
+        &[
+            "rule",
+            "stat_months",
+            "stat_users_days",
+            "audit_log_months",
+            "load_history_hours",
+            "mail_log_days",
+            "overrides_days",
+            "stat_days",
+            "audit_log_days",
+            "load_history_days",
+            "stat_users",
+            "stat_servers",
+            "admin_audit_logs",
+            "mail_logs",
+            "server_machine_load_history",
+            "machine_load_history",
+        ],
+    )? {
+        for (k, v) in retention {
+            if k == "rule" {
+                if !v.is_null() && !v.is_string() {
+                    return Err(bad("manifest.json retention.rule 必须是字符串".into()));
+                }
+            } else if k == "overrides_days" {
+                if v.is_null() {
+                    continue;
+                }
+                let Some(map) = v.as_object() else {
+                    return Err(bad(
+                        "manifest.json retention.overrides_days 必须是对象".into()
+                    ));
+                };
+                for (ok, ov) in map {
+                    if ![
+                        "stat_days",
+                        "audit_log_days",
+                        "load_history_days",
+                        "mail_log_days",
+                    ]
+                    .contains(&ok.as_str())
+                        || !ov.as_i64().is_some_and(|n| (0..=36500).contains(&n))
+                    {
+                        return Err(bad(format!(
+                            "manifest.json retention.overrides_days.{ok} 不合法"
+                        )));
+                    }
+                }
+            } else if [
+                "stat_users",
+                "stat_servers",
+                "admin_audit_logs",
+                "mail_logs",
+                "server_machine_load_history",
+                "machine_load_history",
+            ]
+            .contains(&k.as_str())
+            {
+                if !v.is_null() && !v.is_string() {
+                    return Err(bad(format!("manifest.json retention.{k} 必须是字符串")));
+                }
+            } else if !v.is_null() {
+                let cap = if k.ends_with("_months") {
+                    1200
+                } else if k.ends_with("_hours") {
+                    876000
+                } else {
+                    36500
+                };
+                if !v.as_i64().is_some_and(|n| (0..=cap).contains(&n)) {
+                    return Err(bad(format!(
+                        "manifest.json retention.{k} 必须是 [0, {cap}] 整数或 null"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(rc) = manifest.get("retention_cutoffs")
+        && !rc.is_null()
+    {
+        let Some(map) = rc.as_object() else {
+            return Err(bad("manifest.json retention_cutoffs 必须是对象".into()));
+        };
+        for (k, v) in map {
+            if ![
+                "stat_users",
+                "stat_servers",
+                "admin_audit_logs",
+                "machine_load_history",
+                "mail_logs",
+            ]
+            .contains(&k.as_str())
+            {
+                return Err(bad(format!(
+                    "manifest.json retention_cutoffs 含未知种类 {k:?}"
+                )));
+            }
+            // Round-30 D30-P2-3 (`round30_tolerant_values_reject`):
+            // value layer matches verify -- null / i64 int /
+            // finite float in i64; string/bool/huge used to
+            // drop to derived here while verify rejected.
+            let ok = v.is_null()
+                || v.as_i64().is_some()
+                || v.as_f64()
+                    .is_some_and(|f| f.is_finite() && f.abs() < 9.223_372_036_854_776e18);
+            if !ok {
+                return Err(bad(format!(
+                    "manifest.json retention_cutoffs.{k} 必须是 i64 epoch 或 null"
+                )));
+            }
+        }
+    }
+    if let Some(ao) = obj(
+        manifest,
+        "admin_override",
+        &[
+            "user_id",
+            "old_email",
+            "new_email",
+            "password_changed",
+            "password_cost",
+            "other_admin_emails",
+        ],
+    )? {
+        if let Some(v) = ao.get("user_id")
+            && !v.is_null()
+            && !is_int(v)
+        {
+            return Err(bad("manifest.json admin_override.user_id 必须是整数".into()));
+        }
+        for field in ["old_email", "new_email"] {
+            if let Some(v) = ao.get(field)
+                && !v.is_null()
+                && !v.is_string()
+            {
+                return Err(bad(format!(
+                    "manifest.json admin_override.{field} 必须是字符串"
+                )));
+            }
+        }
+        if let Some(v) = ao.get("password_changed")
+            && !v.is_null()
+            && !v.is_boolean()
+        {
+            return Err(bad(
+                "manifest.json admin_override.password_changed 必须是布尔".into(),
+            ));
+        }
+        if let Some(v) = ao.get("password_cost")
+            && !v.is_null()
+            && !is_nonneg(v)
+        {
+            return Err(bad(
+                "manifest.json admin_override.password_cost 必须是非负整数".into(),
+            ));
+        }
+        if let Some(v) = ao.get("other_admin_emails")
+            && !v.is_null()
+            && !v
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(Value::is_string))
+        {
+            return Err(bad(
+                "manifest.json admin_override.other_admin_emails 必须是字符串数组".into(),
+            ));
+        }
+        // Round-30 D30-P2-4 (`round30_declaration_layer2`):
+        // new/other are emitted rows -> ASCII LDH;
+        // old_email (replaced original) exempt explicitly.
+        if let Some(v) = ao.get("new_email").and_then(Value::as_str)
+            && !email_domain_ascii_ldh_round29(v)
+        {
+            return Err(bad(
+                "manifest.json admin_override.new_email 域名非 ASCII LDH".into(),
+            ));
+        }
+        if let Some(rows) = ao.get("other_admin_emails").and_then(Value::as_array)
+            && rows
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|em| !email_domain_ascii_ldh_round29(em))
+        {
+            return Err(bad(
+                "manifest.json admin_override.other_admin_emails 域名非 ASCII LDH".into(),
+            ));
+        }
+    }
+    if let Some(sentinel) = obj(manifest, "sentinel_plan", &["id", "name"])? {
+        if let Some(v) = sentinel.get("id")
+            && !v.is_null()
+            && !is_int(v)
+        {
+            return Err(bad("manifest.json sentinel_plan.id 必须是整数".into()));
+        }
+        if let Some(v) = sentinel.get("name")
+            && !v.is_null()
+            && !v.is_string()
+        {
+            return Err(bad("manifest.json sentinel_plan.name 必须是字符串".into()));
+        }
+    }
+    if let Some(hidden) = manifest.get("hidden_plans")
+        && !hidden.is_null()
+    {
+        let Some(rows) = hidden.as_array() else {
+            return Err(bad("manifest.json hidden_plans 必须是数组".into()));
+        };
+        for entry in rows {
+            let Some(entry) = entry.as_object() else {
+                return Err(bad("manifest.json hidden_plans 条目必须是对象".into()));
+            };
+            for field in entry.keys() {
+                if !["id", "name", "reason"].contains(&field.as_str()) {
+                    return Err(bad(format!(
+                        "manifest.json hidden_plans 条目含未知字段 {field:?}"
+                    )));
+                }
+            }
+            if !entry.get("id").is_some_and(is_int) {
+                return Err(bad("manifest.json hidden_plans 条目缺少整数 id".into()));
+            }
+            for field in ["name", "reason"] {
+                if let Some(v) = entry.get(field)
+                    && !v.is_null()
+                    && !v.is_string()
+                {
+                    return Err(bad(format!(
+                        "manifest.json hidden_plans 条目 {field} 必须是字符串"
+                    )));
+                }
+            }
+        }
+    }
+    if let Some(dropped) = manifest.get("dropped")
+        && !dropped.is_null()
+    {
+        let Some(rows) = dropped.as_array() else {
+            return Err(bad("manifest.json dropped 必须是数组".into()));
+        };
+        for entry in rows {
+            let Some(entry) = entry.as_object() else {
+                return Err(bad("manifest.json dropped 条目必须是对象".into()));
+            };
+            for field in entry.keys() {
+                if !["kind", "source_count", "reason", "target_expected_count"]
+                    .contains(&field.as_str())
+                {
+                    return Err(bad(format!(
+                        "manifest.json dropped 条目含未知字段 {field:?}"
+                    )));
+                }
+            }
+            if !entry.get("kind").is_some_and(Value::is_string) {
+                return Err(bad("manifest.json dropped 条目缺少字符串 kind".into()));
+            }
+            for field in ["source_count", "target_expected_count"] {
+                if let Some(v) = entry.get(field)
+                    && !v.is_null()
+                    && !is_nonneg(v)
+                {
+                    return Err(bad(format!(
+                        "manifest.json dropped 条目 {field} 必须是非负整数"
+                    )));
+                }
+            }
+            if let Some(v) = entry.get("reason")
+                && !v.is_null()
+                && !v.is_string()
+            {
+                return Err(bad("manifest.json dropped 条目 reason 必须是字符串".into()));
+            }
+        }
+    }
+    for key in ["tool_version", "source_db", "exporter", "panel_tz"] {
+        if let Some(v) = manifest.get(key)
+            && !v.is_null()
+            && !v.is_string()
+        {
+            return Err(bad(format!("manifest.json {key} 必须是字符串")));
+        }
+    }
+    // Kind sub-objects: latest_run / aggregation / source_money.
+    const TALLY_FIELDS: &[&str] = &[
+        "source",
+        "exported",
+        "quarantined",
+        "dropped_retention",
+        "dropped_other",
+        "malformed",
+        "resumed",
+        "merged",
+    ];
+    fn check_kind_meta(kind: &str, entry: &Value) -> AppResult<()> {
+        let Some(map) = entry.as_object() else {
+            return Err(bad(format!("manifest.json 种类 {kind} 必须是对象")));
+        };
+        if let Some(latest) = map.get("latest_run")
+            && !latest.is_null()
+        {
+            let Some(latest) = latest.as_object() else {
+                return Err(bad(format!(
+                    "manifest.json 种类 {kind}.latest_run 必须是对象"
+                )));
+            };
+            let mut accounted = 0u64;
+            for (k, v) in latest {
+                if !TALLY_FIELDS.contains(&k.as_str()) || !is_nonneg(v) {
+                    return Err(bad(format!(
+                        "manifest.json 种类 {kind}.latest_run.{k} 不合法"
+                    )));
+                }
+                if k != "source" {
+                    accounted = accounted.saturating_add(v.as_u64().unwrap_or(0));
+                }
+            }
+            if let Some(source) = latest.get("source").and_then(Value::as_u64)
+                && source != accounted
+            {
+                return Err(bad(format!(
+                    "manifest.json 种类 {kind}.latest_run tallies 不对账"
+                )));
+            }
+        }
+        if let Some(agg) = map.get("aggregation")
+            && !agg.is_null()
+        {
+            let Some(agg) = agg.as_object() else {
+                return Err(bad(format!(
+                    "manifest.json 种类 {kind}.aggregation 必须是对象"
+                )));
+            };
+            for (k, v) in agg {
+                if ![
+                    "input_rows",
+                    "output_rows",
+                    "merged",
+                    "groups",
+                    "input_u",
+                    "input_d",
+                    "output_u",
+                    "output_d",
+                    "max_group_rows",
+                ]
+                .contains(&k.as_str())
+                    || !is_nonneg(v)
+                {
+                    return Err(bad(format!(
+                        "manifest.json 种类 {kind}.aggregation.{k} 不合法"
+                    )));
+                }
+            }
+        }
+        if let Some(sm) = map.get("source_money")
+            && !sm.is_null()
+        {
+            let Some(sm) = sm.as_object() else {
+                return Err(bad(format!(
+                    "manifest.json 种类 {kind}.source_money 必须是对象"
+                )));
+            };
+            for (k, v) in sm {
+                if !k.starts_with("prices.") || k.len() <= 7 || !is_int(v) {
+                    return Err(bad(format!(
+                        "manifest.json 种类 {kind}.source_money.{k} 不合法"
+                    )));
+                }
+            }
+        }
+        if let Some(v) = map.get("source_money_unparseable")
+            && !v.is_null()
+            && !is_nonneg(v)
+        {
+            return Err(bad(format!(
+                "manifest.json 种类 {kind}.source_money_unparseable 必须是非负整数"
+            )));
+        }
+        Ok(())
+    }
+    if let Some(kinds) = manifest.get("kinds").and_then(Value::as_object) {
+        for (kind, entry) in kinds {
+            check_kind_meta(kind, entry)?;
+        }
+    }
+    if let Some(resumed) = manifest.get("resumed_from")
+        && !resumed.is_null()
+    {
+        let Some(resumed) = resumed.as_object() else {
+            return Err(bad("manifest.json resumed_from 必须是对象或 null".into()));
+        };
+        for k in resumed.keys() {
+            if !["exported_at", "previous_kinds", "dump_sha256_changed"].contains(&k.as_str()) {
+                return Err(bad(format!("manifest.json resumed_from 含未知字段 {k:?}")));
+            }
+        }
+        if let Some(v) = resumed.get("exported_at")
+            && !v.is_null()
+        {
+            let ok = v
+                .as_i64()
+                .is_some_and(|n| (-62_167_219_200..=253_402_300_799).contains(&n))
+                || v.as_str().is_some_and(|text| {
+                    DateTime::parse_from_rfc3339(text).is_ok()
+                        || DateTime::parse_from_rfc3339(&text.replacen(' ', "T", 1)).is_ok()
+                });
+            if !ok {
+                return Err(bad(
+                    "manifest.json resumed_from.exported_at 必须使用 exported_at 语法".into(),
+                ));
+            }
+        }
+        if let Some(v) = resumed.get("dump_sha256_changed")
+            && !v.is_null()
+            && !v.is_boolean()
+        {
+            return Err(bad(
+                "manifest.json resumed_from.dump_sha256_changed 必须是布尔".into(),
+            ));
+        }
+        if let Some(previous) = resumed.get("previous_kinds").and_then(Value::as_object) {
+            for (kind, entry) in previous {
+                check_kind_meta(kind, entry)?;
+            }
+        } else if resumed.get("previous_kinds").is_some_and(|v| !v.is_null()) {
+            return Err(bad(
+                "manifest.json resumed_from.previous_kinds 必须是对象".into()
+            ));
+        }
+    }
+    if let Some(previous) = manifest.get("previous_kinds")
+        && !previous.is_null()
+    {
+        let Some(previous) = previous.as_object() else {
+            return Err(bad("manifest.json previous_kinds 必须是对象".into()));
+        };
+        for (kind, entry) in previous {
+            check_kind_meta(kind, entry)?;
+        }
+    }
+    // Orphans: entry shape + double spelling.
+    let exporter_orphans = manifest
+        .get("orphans")
+        .and_then(|o| o.get("orders_missing_plan"))
+        .and_then(Value::as_array);
+    let step4_orphans = manifest.get("orphan_plan_orders").and_then(Value::as_array);
+    if exporter_orphans.is_some_and(|rows| !rows.is_empty())
+        && step4_orphans.is_some_and(|rows| !rows.is_empty())
+    {
+        return Err(bad("manifest.json orphan 订单同时用两种拼写声明".into()));
+    }
+    for rows in [exporter_orphans, step4_orphans].into_iter().flatten() {
+        for entry in rows {
+            let Some(entry) = entry.as_object() else {
+                return Err(bad("manifest.json orphan 条目必须是对象".into()));
+            };
+            for field in entry.keys() {
+                if !["order_id", "missing_plan_id", "old_plan_id"].contains(&field.as_str()) {
+                    return Err(bad(format!(
+                        "manifest.json orphan 条目含未知字段 {field:?}"
+                    )));
+                }
+            }
+            if !entry.get("order_id").is_some_and(is_int) {
+                return Err(bad("manifest.json orphan 条目缺少整数 order_id".into()));
+            }
+        }
+    }
+    if let Some(extra) = manifest
+        .get("orphans")
+        .and_then(|o| o.get("orders_missing_user_quarantined"))
+        && !extra.is_null()
+        && !extra.as_array().is_some_and(|rows| rows.iter().all(is_int))
+    {
+        return Err(bad(
+            "manifest.json orphans.orders_missing_user_quarantined 必须是整数数组".into(),
+        ));
+    }
+    // Quarantine reasons sum vs count (actual histogram
+    // is reconciled after chunk load).
+    if let Some(q) = manifest.get("quarantine").and_then(Value::as_object) {
+        let count = q.get("count").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(reasons) = q.get("reasons").and_then(Value::as_object) {
+            let sum: u64 = reasons.values().filter_map(Value::as_u64).sum();
+            if reasons.values().any(|v| !is_nonneg(v)) || sum != count {
+                return Err(bad(format!(
+                    "manifest.json quarantine.reasons 合计 {sum} 与 count {count} 不对账"
+                )));
+            }
+        } else if q.get("reasons").is_some_and(|v| !v.is_null()) {
+            return Err(bad("manifest.json quarantine.reasons 必须是对象".into()));
+        }
+    }
+    // bundle.json settings_meta: unknown keys + normalized
+    // collision (verify first-wins vs importer last-wins).
+    if let Some(meta) = bundle.get("settings_meta")
+        && !meta.is_null()
+    {
+        let Some(meta) = meta.as_object() else {
+            return Err(bad("bundle.json settings_meta 必须是对象".into()));
+        };
+        let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for (name, entry) in meta {
+            let Some(entry) = entry.as_object() else {
+                return Err(bad(format!(
+                    "bundle.json settings_meta[{name:?}] 必须是对象"
+                )));
+            };
+            for field in entry.keys() {
+                if !["group", "type"].contains(&field.as_str()) {
+                    return Err(bad(format!(
+                        "bundle.json settings_meta[{name:?}] 含未知字段 {field:?}"
+                    )));
+                }
+            }
+            let norm = name.trim().to_ascii_lowercase();
+            if let Some(prev) = seen.get(&norm)
+                && prev != name
+            {
+                return Err(bad(format!(
+                    "bundle.json settings_meta 名称 {prev:?} 与 {name:?} 规范化后碰撞"
+                )));
+            }
+            seen.insert(norm, name.clone());
+        }
+    }
+    Ok(())
+}
+
 pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
     if !dir.is_dir() {
         return Err(AppError::validation(format!(
@@ -5190,15 +8354,22 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
         )));
     }
     let manifest_path = dir.join("manifest.json");
-    let manifest_raw = fs::read(&manifest_path).map_err(|err| {
-        AppError::validation(format!(
-            "无法读取 {}：{err}（v2 bundle 目录必须包含 manifest.json）",
-            manifest_path.display()
-        ))
-    })?;
-    let manifest: V2BundleManifest = serde_json::from_slice(&manifest_raw).map_err(|err| {
+    let manifest_raw = read_bundle_file_bounded(
+        &manifest_path,
+        64 * 1024 * 1024,
+        "manifest.json（v2 bundle 目录必须包含 manifest.json）",
+    )?;
+    let mut manifest: V2BundleManifest = serde_json::from_slice(&manifest_raw).map_err(|err| {
         AppError::validation(format!("manifest.json 解析失败：{err}（导入已中止）"))
     })?;
+    manifest.quarantine.reasons_declared_round28 = serde_json::from_slice::<Value>(&manifest_raw)
+        .ok()
+        .and_then(|v| {
+            v.get("quarantine")
+                .and_then(|q| q.get("reasons"))
+                .map(|r| !r.is_null())
+        })
+        .unwrap_or(false);
     if manifest.bundle_format_version != 2 {
         return Err(AppError::validation(format!(
             "manifest.json 的 bundle_format_version 为 {}，需要 2（导入已中止）",
@@ -5207,15 +8378,368 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
     }
 
     let bundle_path = dir.join("bundle.json");
-    let bundle_raw = fs::read(&bundle_path).map_err(|err| {
-        AppError::validation(format!(
-            "无法读取 {}：{err}（v2 bundle 目录必须包含 bundle.json）",
-            bundle_path.display()
-        ))
-    })?;
+    let bundle_raw = read_bundle_file_bounded(
+        &bundle_path,
+        256 * 1024 * 1024,
+        "bundle.json（v2 bundle 目录必须包含 bundle.json）",
+    )?;
     let mut bundle: LegacyMigrationBundle = serde_json::from_slice(&bundle_raw).map_err(|err| {
         AppError::validation(format!("bundle.json 解析失败：{err}（导入已中止）"))
     })?;
+    // D-M25: unknown manifest kinds abort (verify.py parity) --
+    // silently ignoring a kind would drop its rows.
+    // Round-25 D25-P1-1 (`round25_subscribe_empty_import`): the
+    // exporter ALWAYS emits subscribe_logs/subscribe_abuse entries
+    // (drop-kinds: exported 0, files [], min/max null) on every
+    // fresh bundle, and verify.py accepts that empty declaration.
+    // The importer must accept the empty form too -- otherwise the
+    // regular export -> verify PASS -> import flow aborts 100% at
+    // step one. Any data declaration (chunk files, a file pointer,
+    // a positive exported/count/rows total, a sha, or an id range)
+    // still aborts: those rows have nowhere to land and must never
+    // be silently dropped.
+    // Round-26 D26-P2-1 (`round26_verify_importer_parity8`):
+    // exported+count disagreeing, unknown kind-entry fields,
+    // and unknown bundle.json top-level keys all declared
+    // data one side silently dropped. Reject on both sides.
+    for (kind, entry) in &manifest.kinds {
+        if let (Some(exported), Some(count)) = (entry.exported, entry.count)
+            && exported != count
+        {
+            return Err(AppError::validation(format!(
+                "manifest.json 种类 {kind} 同时声明 exported={exported} 与 count={count}，两份总数不一致（导入已中止）"
+            )));
+        }
+    }
+    {
+        const KNOWN_KIND_FIELDS: &[&str] = &[
+            "source",
+            "exported",
+            "quarantined",
+            "dropped_retention",
+            "dropped_other",
+            "malformed",
+            "resumed",
+            "merged",
+            "latest_run",
+            "aggregation",
+            "file",
+            "files",
+            "rows_in_bundle_json",
+            "min_id",
+            "max_id",
+            "source_money",
+            "source_money_unparseable",
+            "count",
+            "sha256",
+            "hash_fields",
+            "money_columns",
+            "chunk_hashes",
+            "chunk_size",
+        ];
+        // Round-27 D27-P2-1 (`round27_verify_importer_parity9`):
+        // manifest top-level / files[] / quarantine / orphans
+        // unknown keys, file+files double declarations, and
+        // unreconciled subscribe tallies declared data both
+        // sides silently dropped. Reject on both sides
+        // (verify.py normalize_manifest mirrors this).
+        if let Ok(raw_manifest) = serde_json::from_slice::<Value>(&manifest_raw) {
+            const KNOWN_TOP_FIELDS: &[&str] = &[
+                "bundle_format_version",
+                "tool",
+                "tool_version",
+                "exported_at",
+                "source",
+                "retention",
+                "retention_cutoffs",
+                "bundle_json_sha256",
+                "kinds",
+                "files",
+                "quarantine",
+                "warnings",
+                "warning_examples",
+                "extra_counts",
+                "rewrites",
+                "orphans",
+                "dropped_other_rows",
+                "admin_override",
+                "dropped_tables",
+                "skipped_tables",
+                "unmapped_tables",
+                "schema_notes",
+                "resumed_from",
+                "orphan_plan_orders",
+                "sentinel_plan",
+                "hidden_plans",
+                "dropped",
+                "source_db",
+                "exporter",
+                "panel_tz",
+                "_resume_quarantine_subscribe_dropped",
+                "previous_kinds",
+            ];
+            if let Some(obj) = raw_manifest.as_object() {
+                for key in obj.keys() {
+                    if !KNOWN_TOP_FIELDS.contains(&key.as_str()) {
+                        return Err(AppError::validation(format!(
+                            "manifest.json 含未知顶层字段 {key:?}，其中声明的数据会被静默丢弃（导入已中止）"
+                        )));
+                    }
+                }
+            }
+            if let Some(files) = raw_manifest.get("files").and_then(Value::as_array) {
+                const KNOWN_FILE_FIELDS: &[&str] =
+                    &["kind", "path", "rows", "sha256", "min_id", "max_id"];
+                for entry in files {
+                    if let Some(obj) = entry.as_object() {
+                        for key in obj.keys() {
+                            if !KNOWN_FILE_FIELDS.contains(&key.as_str()) {
+                                return Err(AppError::validation(format!(
+                                    "manifest.json files 条目含未知字段 {key:?}，其中声明的数据会被静默丢弃（导入已中止）"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(q) = raw_manifest.get("quarantine").and_then(Value::as_object) {
+                const KNOWN_QUARANTINE_FIELDS: &[&str] =
+                    &["count", "files", "file", "sha256", "reasons"];
+                for key in q.keys() {
+                    if !KNOWN_QUARANTINE_FIELDS.contains(&key.as_str()) {
+                        return Err(AppError::validation(format!(
+                            "manifest.json quarantine 含未知字段 {key:?}，其中声明的数据会被静默丢弃（导入已中止）"
+                        )));
+                    }
+                }
+                let q_files_nonempty = q
+                    .get("files")
+                    .and_then(Value::as_array)
+                    .is_some_and(|fs| !fs.is_empty());
+                if q.get("file").is_some_and(|v| !v.is_null()) && q_files_nonempty {
+                    return Err(AppError::validation(
+                        "manifest.json quarantine 同时声明 file 与 files，两份清单重复（导入已中止）"
+                            .to_string(),
+                    ));
+                }
+            }
+            if let Some(orphans) = raw_manifest.get("orphans").and_then(Value::as_object) {
+                const KNOWN_ORPHAN_FIELDS: &[&str] =
+                    &["orders_missing_plan", "orders_missing_user_quarantined"];
+                for key in orphans.keys() {
+                    if !KNOWN_ORPHAN_FIELDS.contains(&key.as_str()) {
+                        return Err(AppError::validation(format!(
+                            "manifest.json orphans 含未知字段 {key:?}，其中声明的数据会被静默丢弃（导入已中止）"
+                        )));
+                    }
+                }
+            }
+            if let Some(kinds_obj) = raw_manifest.get("kinds").and_then(Value::as_object) {
+                for (kind, entry) in kinds_obj {
+                    if let Some(obj) = entry.as_object() {
+                        for key in obj.keys() {
+                            if !KNOWN_KIND_FIELDS.contains(&key.as_str()) {
+                                return Err(AppError::validation(format!(
+                                    "manifest.json 种类 {kind} 含未知字段 {key:?}，其中声明的数据会被静默丢弃（导入已中止）"
+                                )));
+                            }
+                        }
+                        // file + files double declaration (the
+                        // identical single-path form stays legal).
+                        let files_list: Vec<&str> = obj
+                            .get("files")
+                            .and_then(Value::as_array)
+                            .map(|fs| fs.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        if let Some(single) = obj.get("file").and_then(Value::as_str)
+                            && !files_list.is_empty()
+                            && files_list != [single]
+                        {
+                            return Err(AppError::validation(format!(
+                                "manifest.json 种类 {kind} 同时声明 file 与 files，两份清单重复（导入已中止）"
+                            )));
+                        }
+                        let mut seen_files = std::collections::HashSet::new();
+                        for f in &files_list {
+                            if !seen_files.insert(*f) {
+                                return Err(AppError::validation(format!(
+                                    "manifest.json 种类 {kind} 的 files 重复声明 {f:?}（导入已中止）"
+                                )));
+                            }
+                        }
+                        if kind == "subscribe_logs" || kind == "subscribe_abuse" {
+                            let tally =
+                                |name: &str| obj.get(name).and_then(Value::as_u64).unwrap_or(0);
+                            if obj.contains_key("source") {
+                                let accounted = tally("exported")
+                                    + tally("quarantined")
+                                    + tally("dropped_retention")
+                                    + tally("dropped_other")
+                                    + tally("malformed")
+                                    + tally("resumed")
+                                    + tally("merged");
+                                if tally("source") != accounted {
+                                    return Err(AppError::validation(format!(
+                                        "manifest.json 种类 {kind} 的 tallies 不对账：source={} accounted={accounted}（导入已中止）",
+                                        tally("source")
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const KNOWN_BUNDLE_KEYS: &[&str] = &[
+            "settings",
+            "settings_meta",
+            "server_groups",
+            "server_routes",
+            "server_machines",
+            "plans",
+            "servers",
+            "users",
+            "payments",
+            "coupons",
+            "invite_codes",
+            "orders",
+            "commission_logs",
+            "gift_card_templates",
+            "gift_card_codes",
+            "gift_card_usages",
+            "tickets",
+            "ticket_messages",
+            "notices",
+            "knowledge",
+            "mail_templates",
+            "subscribe_templates",
+            "mail_logs",
+            "stats",
+            "stat_users",
+            "stat_servers",
+            "traffic_reset_logs",
+            "admin_audit_logs",
+            "access_tokens",
+            "machine_load_history",
+            "plugins",
+            "retention_cutoffs",
+            "exported_at_epoch",
+        ];
+        if let Ok(raw_bundle) = serde_json::from_slice::<Value>(&bundle_raw)
+            && let Some(obj) = raw_bundle.as_object()
+        {
+            for key in obj.keys() {
+                if !KNOWN_BUNDLE_KEYS.contains(&key.as_str()) {
+                    return Err(AppError::validation(format!(
+                        "bundle.json 含未知顶层键 {key:?}，其中行会被静默丢弃（导入已中止）"
+                    )));
+                }
+            }
+            // Round-28 D28-P2-6 (`round28_manifest_subobjects`)
+            if let Ok(raw_manifest) = serde_json::from_slice::<Value>(&manifest_raw) {
+                validate_manifest_subobjects_round28(&raw_manifest, &raw_bundle)?;
+            }
+        }
+    }
+    for (kind, entry) in &manifest.kinds {
+        if kind == "subscribe_logs" || kind == "subscribe_abuse" {
+            let declares_data = entry.exported.is_some_and(|n| n > 0)
+                || entry.count.is_some_and(|n| n > 0)
+                || entry.rows_in_bundle_json.is_some_and(|n| n > 0)
+                || entry.files.as_deref().is_some_and(|fs| !fs.is_empty())
+                || entry.file.is_some()
+                || entry.sha256.is_some()
+                || entry.min_id.is_some()
+                || entry.max_id.is_some();
+            if declares_data {
+                return Err(AppError::validation(format!(
+                    "manifest.json 种类 {kind:?} 声明了数据行，但订阅历史不迁移、\
+                     导入器无此种类，无法导入（导入已中止，请用导出器重新导出）"
+                )));
+            }
+            continue;
+        }
+        if kind == "plugins" {
+            // Round-25 D25-P2-1 (`round25_importer_declaration_parity`):
+            // plugins rows inside bundle.json are accepted and dropped
+            // (counted), but a chunk-file declaration for plugins is
+            // data the importer cannot place -- verify.py rejects it,
+            // so the importer aborts too instead of ignoring it.
+            if entry.files.as_deref().is_some_and(|fs| !fs.is_empty())
+                || entry.file.as_deref().is_some_and(|f| f != "bundle.json")
+            {
+                return Err(AppError::validation(
+                    "manifest.json 种类 \"plugins\" 声明了 chunk 文件，无法导入（导入已中止）"
+                        .to_string(),
+                ));
+            }
+            // Round-27 D27-P2-1: declared plugins total must
+            // match bundle.json rows, else declared rows
+            // would be silently discarded.
+            if let Some(declared) = entry.exported.or(entry.count)
+                && declared != bundle.plugins.len()
+            {
+                return Err(AppError::validation(format!(
+                    "manifest.json 种类 \"plugins\" 声明 {declared} 行，但 bundle.json 只有 {} 行，声明行会被静默丢弃（导入已中止）",
+                    bundle.plugins.len()
+                )));
+            }
+            continue;
+        }
+        if !V2_BUNDLE_JSON_KINDS.contains(&kind.as_str())
+            && !V2_JSONL_KINDS.contains(&kind.as_str())
+            && kind != "quarantine"
+        {
+            return Err(AppError::validation(format!(
+                "manifest.json 含未知种类 {kind:?}，无法导入（导入已中止）"
+            )));
+        }
+    }
+    // Round-25 D25-P2-1 (`round25_importer_declaration_parity`):
+    // small-table rows inside bundle.json must be declared in the
+    // manifest with an expected total. An undeclared kind (or a
+    // declaration with no count) would import rows verify never
+    // checked -- the importer aborts instead (exporter and Step 4
+    // shapes always declare file + rows_in_bundle_json/count).
+    for kind in V2_BUNDLE_JSON_KINDS {
+        let actual = v2_bundle_json_kind_len(&bundle, kind).unwrap_or(0);
+        if actual == 0 {
+            continue;
+        }
+        let declared = manifest
+            .kinds
+            .get(*kind)
+            .and_then(|entry| entry.rows_in_bundle_json.or(entry.exported).or(entry.count));
+        if declared.is_none() {
+            return Err(AppError::validation(format!(
+                "bundle.json 种类 {kind} 有 {actual} 行，但 manifest 未声明该种类或未声明行数，\
+                 无法验证（导入已中止，请用导出器重新导出）"
+            )));
+        }
+    }
+    // D-M25: JSONL kinds must not ALSO carry rows inside
+    // bundle.json -- they would import twice (once here, once
+    // from chunks).
+    let embedded_jsonl_rows = bundle.users.len()
+        + bundle.orders.len()
+        + bundle.commission_logs.len()
+        + bundle.gift_card_codes.len()
+        + bundle.gift_card_usages.len()
+        + bundle.tickets.len()
+        + bundle.ticket_messages.len()
+        + bundle.mail_logs.len()
+        + bundle.stats.len()
+        + bundle.stat_users.len()
+        + bundle.stat_servers.len()
+        + bundle.traffic_reset_logs.len()
+        + bundle.machine_load_history.len()
+        + bundle.admin_audit_logs.len()
+        + bundle.access_tokens.len();
+    if embedded_jsonl_rows > 0 {
+        return Err(AppError::validation(format!(
+            "bundle.json 内嵌了 {embedded_jsonl_rows} 行 JSONL 种类数据，与 chunk 文件重复（导入已中止，请重新导出）"
+        )));
+    }
 
     // Resolve the file list. Exporter shape: the top-level `files` array
     // (old chunks first on a resumed bundle, then new ones). Step 4 schema
@@ -5223,6 +8747,56 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
     // `kinds.<kind>.file`. `bundle.json` entries are skipped here (already
     // parsed above); their row counts are checked afterwards.
     let mut file_entries: Vec<V2ManifestFile> = manifest.files.clone();
+    if !file_entries.is_empty() {
+        // Round-25 D25-P2-1 (`round25_importer_declaration_parity`):
+        // when the top-level `files[]` list is the file source, every
+        // per-kind file declaration must agree with it. A kind whose
+        // `files`/`file` names a chunk that `files[]` does not list
+        // would otherwise be silently ignored (verify.py cross-checks
+        // the two lists; the importer now aborts on disagreement
+        // instead of trusting only one side).
+        let listed: HashSet<&str> = file_entries.iter().map(|f| f.path.as_str()).collect();
+        for (kind, entry) in &manifest.kinds {
+            if let Some(paths) = &entry.files {
+                for path in paths {
+                    if path != "bundle.json" && !listed.contains(path.as_str()) {
+                        return Err(AppError::validation(format!(
+                            "manifest.json 种类 {kind} 声明的文件 {path:?} 不在 files 清单中，\
+                             两份清单不一致（导入已中止）"
+                        )));
+                    }
+                }
+            }
+            if let Some(path) = &entry.file
+                && path != "bundle.json"
+                && !listed.contains(path.as_str())
+            {
+                return Err(AppError::validation(format!(
+                    "manifest.json 种类 {kind} 声明的文件 {path:?} 不在 files 清单中，\
+                     两份清单不一致（导入已中止）"
+                )));
+            }
+        }
+        let q = &manifest.quarantine;
+        if let Some(paths) = &q.files {
+            for path in paths {
+                if !listed.contains(path.as_str()) {
+                    return Err(AppError::validation(format!(
+                        "manifest.json quarantine 声明的文件 {path:?} 不在 files 清单中，\
+                         两份清单不一致（导入已中止）"
+                    )));
+                }
+            }
+        }
+        if let Some(path) = &q.file
+            && !listed.contains(path.as_str())
+        {
+            return Err(AppError::validation(format!(
+                "manifest.json quarantine 声明的文件 {path:?} 不在 files 清单中，\
+                 两份清单不一致（导入已中止）"
+            )));
+        }
+    }
     if file_entries.is_empty() {
         for (kind, entry) in &manifest.kinds {
             if let Some(path) = &entry.file {
@@ -5237,6 +8811,36 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
                     min_id: entry.min_id,
                     max_id: entry.max_id,
                 });
+            }
+            // Round-25 D25-P2-1 (`round25_importer_declaration_parity`):
+            // with `files[]` empty, a kind's `files` list is also a
+            // file source -- deriving only from the singular `file`
+            // silently dropped those chunks while verify (which reads
+            // `kinds.files`) reported them verified. Derive entries
+            // from `files` too: a single chunk inherits the kind's
+            // count/sha/id-range; with several chunks there is no
+            // per-file sha to inherit, so the mandatory-hash gate
+            // below aborts loudly instead of dropping rows.
+            if let Some(paths) = &entry.files {
+                let chunks: Vec<&String> = paths.iter().filter(|p| *p != "bundle.json").collect();
+                for path in &chunks {
+                    if entry.file.as_deref() == Some(path.as_str()) {
+                        continue;
+                    }
+                    let single = chunks.len() == 1;
+                    file_entries.push(V2ManifestFile {
+                        kind: kind.clone(),
+                        path: (*path).clone(),
+                        rows: if single {
+                            entry.count.or(entry.exported)
+                        } else {
+                            None
+                        },
+                        sha256: if single { entry.sha256.clone() } else { None },
+                        min_id: if single { entry.min_id } else { None },
+                        max_id: if single { entry.max_id } else { None },
+                    });
+                }
             }
         }
         // Step 4 schema shape: the quarantine file is declared under
@@ -5261,7 +8865,17 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
                     // Multi-file quarantine has no per-file row count in
                     // this shape; only the total is checked afterwards.
                     rows: if paths.len() == 1 { q.count } else { None },
-                    sha256: None,
+                    // Round-26 D26-P2-4
+                    // (`round26_verify_importer_parity8`): a
+                    // single quarantine file inherits the
+                    // declared sha like kinds derivation;
+                    // multi-file stays hash-less and the
+                    // mandatory gate aborts loudly.
+                    sha256: if paths.len() == 1 {
+                        q.sha256.clone()
+                    } else {
+                        None
+                    },
                     min_id: None,
                     max_id: None,
                 });
@@ -5271,11 +8885,19 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
         // sort by path so chunk files are read in filename (sequence) order.
         file_entries.sort_by(|a, b| a.path.cmp(&b.path));
     }
-    // De-duplicate by path (a resumed manifest must not list a file twice;
-    // if it does, reading it twice would duplicate its rows).
+    // D-M25: a manifest listing the same path twice (or for two
+    // kinds) is corrupt -- abort instead of silently deduping,
+    // which could hide a missing chunk.
     {
         let mut seen = HashSet::new();
-        file_entries.retain(|f| seen.insert(f.path.clone()));
+        for f in &file_entries {
+            if !seen.insert(f.path.clone()) {
+                return Err(AppError::validation(format!(
+                    "manifest.json 重复列出文件 {:?}（导入已中止）",
+                    f.path
+                )));
+            }
+        }
     }
 
     // Step 4 schema shape: every small kind claims the same `sha256` for
@@ -5323,8 +8945,13 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
     };
     loaded.bundle = LegacyMigrationBundle::default();
     let mut rows_per_kind: BTreeMap<String, usize> = BTreeMap::new();
+    // Round-28 D28-P2-6: raw per-kind id range for kinds
+    // min_id/max_id declaration reconciliation.
+    let mut range_per_kind: BTreeMap<String, (Option<i64>, Option<i64>)> = BTreeMap::new();
     let mut listed_paths: HashSet<String> = HashSet::new();
 
+    let mut chunk_total_bytes: u64 = 0;
+    let mut chunk_total_rows: usize = 0;
     for entry in &file_entries {
         // The manifest must not point outside the bundle directory
         // (a tampered manifest pointing at e.g. /etc/passwd would fail
@@ -5345,7 +8972,28 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
         }
         listed_paths.insert(entry.path.clone());
         let full = dir.join(rel);
-        let fh = fs::File::open(&full).map_err(|err| {
+        // D-M25/B-L9: chunk files must not be symlinks out of the
+        // bundle directory.
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(AppError::validation(format!(
+                    "清单文件 {} 是符号链接，bundle 必须自包含（导入已中止）",
+                    entry.path
+                )));
+            }
+            _ => {}
+        }
+        let fh = {
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.custom_flags(libc_o_nofollow());
+            }
+            opts.open(&full)
+        }
+        .map_err(|err| {
             AppError::validation(format!(
                 "清单列出的文件缺失或无法读取：{}：{err}（导入已中止）",
                 entry.path
@@ -5358,6 +9006,18 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
                 entry.kind, entry.path
             )));
         }
+        // Round-4 T6: per-file and whole-bundle caps so a hostile
+        // or corrupt manifest cannot stream unbounded data into
+        // memory (merged bundle is resident by design).
+        const MAX_CHUNK_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+        const MAX_CHUNK_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+        const MAX_CHUNK_TOTAL_ROWS: usize = 50_000_000;
+        if fh.metadata().map(|m| m.len()).unwrap_or(0) > MAX_CHUNK_FILE_BYTES {
+            return Err(AppError::validation(format!(
+                "{}：chunk 文件超过 2GiB 上限（导入已中止）",
+                entry.path
+            )));
+        }
         let mut reader = BufReader::new(fh);
         let mut hasher = Sha256::new();
         let mut rows = 0usize;
@@ -5367,11 +9027,36 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
         let mut line_bytes: Vec<u8> = Vec::new();
         loop {
             line_bytes.clear();
-            let n = reader.read_until(b'\n', &mut line_bytes).map_err(|err| {
-                AppError::validation(format!("{}：读取失败：{err}（导入已中止）", entry.path))
-            })?;
+            // Bounded read: never materialize more than the line
+            // cap + 1 byte, so a newline-free multi-GB file fails
+            // fast instead of exhausting memory first (D4-L1).
+            let n = {
+                use std::io::{BufRead as _, Read as _};
+                reader
+                    .by_ref()
+                    .take(16 * 1024 * 1024 + 1)
+                    .read_until(b'\n', &mut line_bytes)
+                    .map_err(|err| {
+                        AppError::validation(format!(
+                            "{}：读取失败：{err}（导入已中止）",
+                            entry.path
+                        ))
+                    })?
+            };
             if n == 0 {
                 break;
+            }
+            if line_bytes.len() > 16 * 1024 * 1024 {
+                return Err(AppError::validation(format!(
+                    "{}：单行超过 16MiB 上限（导入已中止）",
+                    entry.path
+                )));
+            }
+            chunk_total_bytes = chunk_total_bytes.saturating_add(n as u64);
+            if chunk_total_bytes > MAX_CHUNK_TOTAL_BYTES {
+                return Err(AppError::validation(
+                    "bundle chunk 总大小超过 4GiB 上限（导入已中止）".to_string(),
+                ));
             }
             hasher.update(&line_bytes);
             lineno += 1;
@@ -5407,6 +9092,17 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
                 max_id = Some(max_id.map_or(id, |m: i64| m.max(id)));
             }
             if is_quarantine {
+                // Round-28 D28-P2-6 (`round28_quarantine_reconcile`)
+                if let Some(obj) = value.as_object() {
+                    for field in obj.keys() {
+                        if !["kind", "source_id", "reason", "row"].contains(&field.as_str()) {
+                            return Err(AppError::validation(format!(
+                                "{}:{lineno}：隔离行含未知字段 {field:?}（导入已中止）",
+                                entry.path
+                            )));
+                        }
+                    }
+                }
                 let qrow: V2QuarantineRow = serde_json::from_value(value).map_err(|err| {
                     AppError::validation(format!(
                         "{}:{lineno}：隔离行解析失败：{err}（导入已中止）",
@@ -5428,6 +9124,12 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
                 append_v2_jsonl_record(&mut bundle, &entry.kind, value, &entry.path, lineno)?;
             }
             rows += 1;
+            chunk_total_rows += 1;
+            if chunk_total_rows > MAX_CHUNK_TOTAL_ROWS {
+                return Err(AppError::validation(
+                    "bundle chunk 总行数超过 5000 万上限（导入已中止）".to_string(),
+                ));
+            }
         }
         // R-M6: hash verification is MANDATORY for every manifest entry
         // that carries data. A manifest entry without a SHA-256 fails
@@ -5475,6 +9177,15 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
             *rows_per_kind.entry("quarantine".to_string()).or_insert(0) += rows;
         } else {
             *rows_per_kind.entry(entry.kind.clone()).or_insert(0) += rows;
+            let range = range_per_kind
+                .entry(entry.kind.clone())
+                .or_insert((None, None));
+            if let Some(m) = min_id {
+                range.0 = Some(range.0.map_or(m, |x: i64| x.min(m)));
+            }
+            if let Some(m) = max_id {
+                range.1 = Some(range.1.map_or(m, |x: i64| x.max(m)));
+            }
             loaded.chunks_loaded += 1;
         }
     }
@@ -5483,15 +9194,45 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
     // A `.jsonl` file on disk that the manifest does not list is either a
     // leftover or tampering — fail loudly instead of silently ignoring it
     // (an unlisted chunk could otherwise hide imported-or-not rows).
-    if let Ok(rd) = fs::read_dir(dir) {
-        for ent in rd.flatten() {
-            let name = ent.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".jsonl") && !listed_paths.contains(&name) {
-                return Err(AppError::validation(format!(
-                    "bundle 目录中有清单未列出的 chunk 文件：{name}（导入已中止，请用导出器重新导出或核对清单）"
-                )));
+    {
+        // Recursive (D-M25): a nested unlisted .jsonl or any
+        // symlink entry is the same trap one level down.
+        fn scan(base: &Path, cur: &Path, listed: &HashSet<String>, depth: usize) -> AppResult<()> {
+            if depth > 8 {
+                return Ok(());
             }
+            let Ok(rd) = fs::read_dir(cur) else {
+                return Ok(());
+            };
+            for ent in rd.flatten() {
+                let path = ent.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    return Err(AppError::validation(format!(
+                        "bundle 目录中有符号链接：{}（导入已中止）",
+                        path.display()
+                    )));
+                }
+                if meta.is_dir() {
+                    scan(base, &path, listed, depth + 1)?;
+                } else if path.extension().is_some_and(|e| e == "jsonl") {
+                    let rel = path
+                        .strip_prefix(base)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    if !listed.contains(&rel) {
+                        return Err(AppError::validation(format!(
+                            "bundle 目录中有清单未列出的 chunk 文件：{rel}（导入已中止，请用导出器重新导出或核对清单）"
+                        )));
+                    }
+                }
+            }
+            Ok(())
         }
+        scan(dir, dir, &listed_paths, 0)?;
     }
 
     // Per-kind totals: exporter shape uses `exported` (cumulative across
@@ -5508,9 +9249,18 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
                     "bundle.json 种类 {kind}：实际 {actual} 行，清单声明 {want} 行（导入已中止）"
                 )));
             }
-        } else if V2_JSONL_KINDS.contains(&kind.as_str())
-            && let Some(want) = expected
-        {
+        } else if V2_JSONL_KINDS.contains(&kind.as_str()) {
+            // D-M25: chunks loaded for a kind with no declared
+            // total cannot be verified -- abort rather than
+            // tolerant-read.
+            let Some(want) = expected else {
+                if rows_per_kind.get(kind).copied().unwrap_or(0) > 0 {
+                    return Err(AppError::validation(format!(
+                        "种类 {kind} 有 chunk 数据但 manifest 未声明总数，无法验证（导入已中止）"
+                    )));
+                }
+                continue;
+            };
             let actual = rows_per_kind.get(kind).copied().unwrap_or(0);
             if actual != want {
                 return Err(AppError::validation(format!(
@@ -5526,6 +9276,37 @@ pub fn load_v2_bundle_dir(dir: &Path) -> AppResult<LoadedV2Bundle> {
             "隔离行：chunk 文件共 {} 行，清单声明 {want} 行（导入已中止）",
             loaded.quarantine_rows.len()
         )));
+    }
+    // Round-28 D28-P2-6 (`round28_quarantine_reconcile` +
+    // kinds min/max): declared reasons histogram and
+    // per-kind id ranges must match actual chunk rows.
+    if manifest.quarantine.reasons_declared_round28
+        && loaded.quarantine_by_reason != manifest.quarantine.reasons
+    {
+        return Err(AppError::validation(format!(
+            "隔离行 reasons 直方图 {:?} 与清单声明 {:?} 不对账（导入已中止）",
+            loaded.quarantine_by_reason, manifest.quarantine.reasons
+        )));
+    }
+    for (kind, entry) in &manifest.kinds {
+        if !V2_JSONL_KINDS.contains(&kind.as_str()) {
+            continue;
+        }
+        let (actual_min, actual_max) = range_per_kind.get(kind).copied().unwrap_or((None, None));
+        if let Some(want) = entry.min_id
+            && actual_min != Some(want)
+        {
+            return Err(AppError::validation(format!(
+                "种类 {kind}：实际 min_id 为 {actual_min:?}，清单声明 {want}（导入已中止）"
+            )));
+        }
+        if let Some(want) = entry.max_id
+            && actual_max != Some(want)
+        {
+            return Err(AppError::validation(format!(
+                "种类 {kind}：实际 max_id 为 {actual_max:?}，清单声明 {want}（导入已中止）"
+            )));
+        }
     }
 
     // Orphan orders listed by the manifest, either spelling (exporter:
@@ -5626,6 +9407,13 @@ impl OpsCliService {
     }
 
     /// `xboard-cli install` (`XboardInstall.php`).
+    ///
+    /// F-H7 semantics: re-running install is safe by default. An
+    /// existing admin password / secure_path / server_token are
+    /// PRESERVED unless `rotate_credentials` is set; an existing
+    /// non-admin account is only promoted with `promote_existing`;
+    /// password changes revoke sessions; user + settings commit in
+    /// one transaction.
     pub async fn install(&self, opts: InstallOptions) -> AppResult<InstallSummary> {
         self.store.run_db_migrations().await?;
 
@@ -5637,69 +9425,73 @@ impl OpsCliService {
         let admin_email = validate_and_normalize_email(&raw_email)
             .ok_or_else(|| AppError::validation("请输入有效的管理员邮箱地址"))?;
 
-        let admin_password = match opts.password.filter(|s| !s.is_empty()) {
-            Some(pw) => {
-                if pw.chars().count() < 8 {
-                    return Err(AppError::validation("管理员密码长度最小为8位字符"));
-                }
-                pw
-            }
-            None => random_hex_32(),
-        };
-
-        let existing_secure_path = self
-            .settings
-            .get_opt_string("secure_path")
-            .await?
-            .map(|s| s.trim().trim_matches('/').to_string())
-            .filter(|s| !s.is_empty());
-        let secure_path = opts
+        // Validate everything operator-supplied at this layer too
+        // (scripts validate, a direct CLI run previously did not).
+        if let Some(pw) = &opts.password {
+            validate_new_password(pw)?;
+        }
+        let provided_secure_path = opts
             .secure_path
             .map(|s| s.trim().trim_matches('/').to_string())
-            .filter(|s| !s.is_empty())
-            .or(existing_secure_path)
-            .unwrap_or_else(|| random_hex_32()[..8].to_string());
-
-        let existing_server_token = self
-            .settings
-            .get_opt_string("server_token")
-            .await?
-            .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let server_token = opts
+        if provided_secure_path.as_ref().is_some_and(|sp| {
+            !(4..=64).contains(&sp.len())
+                || !sp
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        }) {
+            return Err(AppError::validation(
+                "secure_path 须为 4-64 位字母/数字/_/-",
+            ));
+        }
+        let provided_server_token = opts
             .server_token
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or(existing_server_token)
-            .unwrap_or_else(random_hex_32);
+            .filter(|s| !s.is_empty());
+        if provided_server_token.as_ref().is_some_and(|tok| {
+            !(16..=256).contains(&tok.len())
+                || !tok
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        }) {
+            return Err(AppError::validation(
+                "server_token 须为 16-256 位字母/数字/._-",
+            ));
+        }
 
-        let password_hash = hash_password_argon2(&admin_password)?;
-        let uuid = Uuid::new_v4();
-        let token = random_hex_32();
+        let admin_password = opts.password.unwrap_or_else(random_hex_32);
+        let secure_path =
+            provided_secure_path.unwrap_or_else(|| format!("admin-{}", &random_hex_32()[..16]));
+        let server_token = provided_server_token.unwrap_or_else(random_hex_32);
 
-        let (admin_user_id, created_new_admin) = self
+        let outcome = self
             .store
-            .upsert_admin_user(&admin_email, &password_hash, uuid, &token)
+            .install_admin(InstallAdminRequest {
+                email: admin_email.clone(),
+                password_hash: hash_password_argon2(&admin_password)?,
+                uuid: Uuid::new_v4(),
+                token: random_hex_32(),
+                secure_path,
+                server_token,
+                rotate_credentials: opts.rotate_credentials,
+                promote_existing: opts.promote_existing,
+            })
             .await?;
-
-        let mut batch = HashMap::new();
-        batch.insert(
-            "secure_path".to_string(),
-            Value::String(secure_path.clone()),
-        );
-        batch.insert(
-            "server_token".to_string(),
-            Value::String(server_token.clone()),
-        );
-        self.settings.save_batch(&batch).await?;
+        // Settings were written in the store transaction; flush the
+        // settings cache so the running panel sees them.
+        let _ = self.settings.flush().await;
 
         Ok(InstallSummary {
-            admin_user_id,
+            admin_user_id: outcome.user_id,
             admin_email,
-            admin_password,
-            secure_path,
-            server_token,
-            created_new_admin,
+            admin_password: outcome.password_changed.then_some(admin_password),
+            secure_path: outcome.secure_path,
+            server_token: outcome.server_token,
+            created_new_admin: outcome.created_new_admin,
+            password_preserved: !outcome.password_changed,
+            secure_path_preserved: outcome.secure_path_preserved,
+            server_token_preserved: outcome.server_token_preserved,
+            promoted_existing: outcome.promoted_existing,
         })
     }
 
@@ -5757,6 +9549,9 @@ impl OpsCliService {
 
     /// `xboard-cli check-server` (`CheckServer.php`).
     pub async fn check_offline_servers(&self, now_ts: i64) -> AppResult<CheckServerSummary> {
+        if now_ts <= 0 {
+            return Err(AppError::validation("check-server 时间戳不合法"));
+        }
         let servers = self.store.list_all_servers().await?;
         let mut checked_count = 0usize;
         let mut offline_alerted = Vec::new();
@@ -5781,11 +9576,31 @@ impl OpsCliService {
                     "节点掉线通知\r\n----\r\n节点名称：{}\r\n节点地址：{}\r\n",
                     srv.name, srv.host
                 );
-                let _ = self
-                    .telegram
-                    .send_message_with_admin(&message, false)
-                    .await?;
-                self.store.delete_cache_key(&check_key).await?;
+                // D-M29: only clear the marker (and record the
+                // alert) when a message was actually delivered;
+                // sent == 0 (no bot token / no admin chat) keeps
+                // the marker so the next patrol retries instead of
+                // losing the alert forever. A send/delete error
+                // for one server must not abort the patrol.
+                let sent = match self.telegram.send_message_with_admin(&message, false).await {
+                    Ok(sent) => sent,
+                    Err(err) => {
+                        tracing::warn!(server_id = srv.id, error = %err,
+                            "check-server alert send failed; marker kept");
+                        continue;
+                    }
+                };
+                if sent == 0 {
+                    tracing::warn!(
+                        server_id = srv.id,
+                        "check-server alert not delivered (no recipient); marker kept"
+                    );
+                    continue;
+                }
+                if let Err(err) = self.store.delete_cache_key(&check_key).await {
+                    tracing::warn!(server_id = srv.id, error = %err,
+                        "check-server marker delete failed");
+                }
                 offline_alerted.push(OfflineServerAlert {
                     server_id: srv.id,
                     server_type: srv.server_type,
@@ -5808,19 +9623,36 @@ impl OpsCliService {
         &self,
         bundle: &LegacyMigrationBundle,
         overwrite_settings: bool,
-    ) -> AppResult<Vec<(String, Option<String>)>> {
-        let existing = self.settings.all().await?;
-        let mut settings_entries: Vec<(String, Option<String>)> = Vec::new();
+    ) -> AppResult<Vec<(String, Option<String>, bool)>> {
+        // Round-4 T6: do NOT decide skip-vs-overwrite here. The old
+        // code read existing settings before the import transaction
+        // opened, so a setting created/changed in between was
+        // silently overwritten. Carry the overwrite flag into the
+        // transaction; the store decides under the table lock.
+        let mut settings_entries: Vec<(String, Option<String>, bool)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for (k, v) in &bundle.settings {
+        // D-M30: case-variant duplicate keys (HashMap iteration is
+        // nondeterministic) resolve deterministically: the
+        // exact-lowercase key wins, matching the exporter and the
+        // batch-5 settings dedup.
+        let mut setting_items: Vec<(&String, &Value)> = bundle.settings.iter().collect();
+        setting_items.sort_by(|a, b| {
+            let la = a.0.trim().to_ascii_lowercase();
+            let lb = b.0.trim().to_ascii_lowercase();
+            la.cmp(&lb)
+                .then_with(|| (a.0.trim() != la).cmp(&(b.0.trim() != lb)))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        for (k, v) in setting_items {
             let lower = k.trim().to_ascii_lowercase();
             if lower.is_empty() || !seen.insert(lower.clone()) {
                 continue;
             }
-            if !overwrite_settings && existing.contains_key(&lower) {
-                continue;
-            }
-            settings_entries.push((lower, SettingService::encode_setting_value(v)));
+            settings_entries.push((
+                lower,
+                SettingService::encode_setting_value(v),
+                overwrite_settings,
+            ));
         }
         Ok(settings_entries)
     }
@@ -5830,6 +9662,7 @@ impl OpsCliService {
         &self,
         raw_json: &str,
         overwrite_settings: bool,
+        force: bool,
     ) -> AppResult<MigrateSummary> {
         let trimmed = raw_json.trim();
         if trimmed.is_empty() {
@@ -5839,7 +9672,7 @@ impl OpsCliService {
         let bundle: LegacyMigrationBundle = serde_json::from_str(trimmed)
             .map_err(|err| AppError::validation(format!("解析迁移 JSON 数据失败: {err}")))?;
 
-        self.migrate_from_v2b_bundle(bundle, overwrite_settings)
+        self.migrate_from_v2b_bundle(bundle, overwrite_settings, force)
             .await
     }
 
@@ -5851,10 +9684,11 @@ impl OpsCliService {
         &self,
         reader: R,
         overwrite_settings: bool,
+        force: bool,
     ) -> AppResult<MigrateSummary> {
         let bundle: LegacyMigrationBundle = serde_json::from_reader(reader)
             .map_err(|err| AppError::validation(format!("解析迁移 JSON 数据失败: {err}")))?;
-        self.migrate_from_v2b_bundle(bundle, overwrite_settings)
+        self.migrate_from_v2b_bundle(bundle, overwrite_settings, force)
             .await
     }
 
@@ -5864,6 +9698,7 @@ impl OpsCliService {
         &self,
         bundle: LegacyMigrationBundle,
         overwrite_settings: bool,
+        force: bool,
     ) -> AppResult<MigrateSummary> {
         let settings_entries = self
             .settings_entries_for(&bundle, overwrite_settings)
@@ -5873,7 +9708,7 @@ impl OpsCliService {
         // Only flush the settings cache after the full migration commits cleanly.
         let mut summary = self
             .store
-            .import_legacy_bundle(bundle, settings_entries)
+            .import_legacy_bundle(bundle, settings_entries, force)
             .await?;
         summary.bundle_format_version = 1;
         if summary.settings_imported > 0 {
@@ -5893,6 +9728,7 @@ impl OpsCliService {
         &self,
         dir: &Path,
         overwrite_settings: bool,
+        force: bool,
     ) -> AppResult<MigrateSummary> {
         let loaded = load_v2_bundle_dir(dir)?;
         let settings_entries = self
@@ -5900,7 +9736,7 @@ impl OpsCliService {
             .await?;
         let mut summary = self
             .store
-            .import_legacy_bundle(loaded.bundle, settings_entries)
+            .import_legacy_bundle(loaded.bundle, settings_entries, force)
             .await?;
         summary.bundle_format_version = 2;
         summary.manifest_files_verified = loaded.files_verified;
@@ -5918,6 +9754,113 @@ impl OpsCliService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r3_stat_aggregation_folds_case_variant_unique_keys() {
+        // P1-9: 'D' + 'd' same day must merge (sum), not abort.
+        let rows = vec![
+            LegacyStatServerRecord {
+                id: 2,
+                server_id: 7,
+                server_type: "vless".into(),
+                u: Some(100),
+                d: Some(200),
+                record_type: Some("D".into()),
+                record_at: Some(1_700_000_000),
+                ..Default::default()
+            },
+            LegacyStatServerRecord {
+                id: 1,
+                server_id: 7,
+                server_type: "vless".into(),
+                u: Some(1),
+                d: Some(2),
+                record_type: Some("d".into()),
+                record_at: Some(1_700_000_000),
+                ..Default::default()
+            },
+            LegacyStatServerRecord {
+                id: 3,
+                server_id: 7,
+                server_type: "vless".into(),
+                u: Some(5),
+                d: Some(5),
+                record_type: Some("d".into()),
+                record_at: None,
+                ..Default::default()
+            },
+        ];
+        let (out, merged) = aggregate_stat_servers(&rows);
+        assert_eq!(merged, 1);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].id, 1);
+        assert_eq!(out[0].u, Some(101));
+        assert_eq!(out[0].d, Some(202));
+        assert_eq!(
+            out[1].record_at, None,
+            "missing-ts row passes through for skip+count"
+        );
+
+        let stats = vec![
+            LegacyStatRecord {
+                id: 1,
+                record_at: Some(100),
+                record_type: Some("D".into()),
+                order_count: Some(2),
+                transfer_used_total: json!("300"),
+                ..Default::default()
+            },
+            LegacyStatRecord {
+                id: 2,
+                record_at: Some(100),
+                record_type: Some("d".into()),
+                order_count: Some(3),
+                transfer_used_total: json!("junk"),
+                ..Default::default()
+            },
+        ];
+        let (out, merged, unparseable) = aggregate_stats(&stats);
+        assert_eq!((out.len(), merged, unparseable), (1, 1, 1));
+        assert_eq!(out[0].order_count, Some(5));
+        assert_eq!(out[0].transfer_used_total, json!(300));
+    }
+
+    #[test]
+    fn r3_bundle_uniqueness_covers_all_kinds_and_truncated_names() {
+        // P1-11: duplicate id in a previously-unchecked kind.
+        let mut bundle = LegacyMigrationBundle {
+            notices: vec![
+                LegacyNoticeRecord {
+                    id: 5,
+                    ..Default::default()
+                },
+                LegacyNoticeRecord {
+                    id: 5,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let err = validate_bundle_uniqueness(&bundle).unwrap_err();
+        assert!(err.to_string().contains("notices"), "{err}");
+        // P1-10: template names colliding only after truncation.
+        let long = "x".repeat(70);
+        bundle.notices.clear();
+        bundle.mail_templates = vec![
+            LegacyMailTemplateRecord {
+                id: 1,
+                name: format!("{long}a"),
+                ..Default::default()
+            },
+            LegacyMailTemplateRecord {
+                id: 2,
+                name: format!("{long}b"),
+                ..Default::default()
+            },
+        ];
+        let err = validate_bundle_uniqueness(&bundle).unwrap_err();
+        assert!(err.to_string().contains("mail_templates"), "{err}");
+    }
 
     #[test]
     fn legacy_timestamp_and_ip_helpers() {
@@ -6430,6 +10373,30 @@ mod tests {
         assert_eq!(parse_rate_to_bps("1.5"), 15_000);
         assert_eq!(parse_rate_to_bps("0.25"), 2_500);
         assert_eq!(parse_rate_to_bps("2.125"), 21_250);
+        // D-L2 edges: .5, negative, garbage (not 1.0x), rounding.
+        assert_eq!(parse_rate_to_bps(".5"), 5_000);
+        assert_eq!(parse_rate_to_bps("-1.5"), -15_000);
+        assert_eq!(parse_rate_to_bps("abc"), 0);
+        assert_eq!(parse_rate_to_bps("1.23456"), 12_346);
+        assert_eq!(parse_rate_to_bps(""), 10_000);
+        assert_eq!(decimal_to_bps(f64::NAN), 0);
+        assert_eq!(decimal_to_bps(f64::INFINITY), 0);
+    }
+
+    #[test]
+    fn bundle_uniqueness_preflight_catches_duplicates() {
+        let mut bundle = LegacyMigrationBundle::default();
+        assert!(validate_bundle_uniqueness(&bundle).is_ok());
+        let user: LegacyUserRecord = serde_json::from_value(serde_json::json!({
+            "id": 1, "email": "a@example.com", "password": "hash"
+        }))
+        .expect("user record");
+        let mut dup = user.clone();
+        dup.id = Some(2);
+        dup.email = "A@example.com".to_string();
+        bundle.users = vec![user, dup];
+        let err = validate_bundle_uniqueness(&bundle).unwrap_err();
+        assert!(format!("{err}").contains("重复 email"), "{err}");
     }
 
     // --- WS2 step 2b: v2 chunked bundle reader tests ---------------------
@@ -6611,11 +10578,23 @@ mod tests {
             "dropped_retention": 0, "dropped_other": 0, "malformed": 0,
             "resumed": 0, "files": [], "min_id": null, "max_id": null
         });
+        // Round-25 D25-P1-1: the real exporter ALWAYS emits these two
+        // drop-kind entries (source rows dropped, exported 0, no
+        // files). The standard bundle carries them so every load test
+        // runs against the true exporter shape.
+        for (kind, source) in [("subscribe_logs", 5), ("subscribe_abuse", 2)] {
+            kinds[kind] = json!({
+                "source": source, "exported": 0, "quarantined": 0,
+                "dropped_retention": 0, "dropped_other": source,
+                "malformed": 0, "resumed": 0, "merged": 0,
+                "files": [], "min_id": null, "max_id": null
+            });
+        }
         let manifest = json!({
             "bundle_format_version": 2,
             "tool": "export_mysql.py", "tool_version": "1.0.0",
             "exported_at": "2026-12-07T00:00:00+00:00",
-            "source": {"dump_file": "panel-dump.sql", "dump_sha256": "00",
+            "source": {"dump_file": "panel-dump.sql", "dump_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
                 "dump_bytes": 1, "source_tz": "Asia/Shanghai"},
             "retention": {"mail_log_days": 0, "stat_days": 60,
                 "audit_log_days": 90, "load_history_days": 0},
@@ -6834,6 +10813,323 @@ mod tests {
             err.to_string()
         );
         let _ = fs::remove_dir_all(&solo);
+    }
+
+    #[test]
+    fn round28_manifest_subobjects_abort() {
+        // D28-P2-6 (`round28_manifest_subobjects` +
+        // `round28_quarantine_reconcile`): declared
+        // sub-object garbage, orphan double spelling,
+        // quarantine histogram and kinds min/max mismatch
+        // abort in the importer like verify.py.
+        for (name, patch) in [
+            ("r28-warnings", json!({"warnings": {"a": "x"}})),
+            ("r28-rewrites", json!({"rewrites": {"bogus": []}})),
+            (
+                "r28-retention-kind",
+                json!({"retention_cutoffs": {"bogus": 1}}),
+            ),
+            (
+                "r28-orphan-double",
+                json!({
+                    "orphan_plan_orders": [
+                        {"order_id": 103, "old_plan_id": 999}
+                    ]
+                }),
+            ),
+            (
+                "r28-quarantine-reasons",
+                json!({
+                    "quarantine": {
+                        "count": 2,
+                        "files": ["quarantine.000001.jsonl"],
+                        "reasons": {"duplicate_email": 2}
+                    }
+                }),
+            ),
+        ] {
+            let (dir, mut manifest) = v2_standard_bundle(name);
+            for (k, v) in patch.as_object().unwrap() {
+                manifest[k] = v.clone();
+            }
+            fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            let err = load_v2_bundle_dir(&dir).expect_err("round28 sub-object garbage must abort");
+            assert!(!err.to_string().is_empty(), "{name}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Kinds min/max declaration vs actual chunk rows.
+        let (dir, mut manifest) = v2_standard_bundle("r28-kind-minmax");
+        manifest["kinds"]["users"]["min_id"] = json!(999);
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let err = load_v2_bundle_dir(&dir).expect_err("kinds min_id mismatch must abort");
+        assert!(err.to_string().contains("min_id"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+        // settings_meta unknown key / normalized collision.
+        for (name, meta) in [
+            (
+                "r28-meta-unknown",
+                json!({"app_name": {"group": "g", "bogus": 1}}),
+            ),
+            (
+                "r28-meta-collision",
+                json!({
+                    "App_Name": {"group": "a"},
+                    "app_name": {"group": "b"}
+                }),
+            ),
+        ] {
+            let (dir, mut manifest) = v2_standard_bundle(name);
+            let bundle_path = dir.join("bundle.json");
+            let mut bundle: Value =
+                serde_json::from_slice(&fs::read(&bundle_path).unwrap()).unwrap();
+            bundle["settings_meta"] = meta;
+            let bundle_text = serde_json::to_string_pretty(&bundle).unwrap();
+            fs::write(&bundle_path, &bundle_text).unwrap();
+            manifest["bundle_json_sha256"] = json!(sha256_hex(bundle_text.as_bytes()));
+            fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            let err = load_v2_bundle_dir(&dir).expect_err("settings_meta garbage must abort");
+            assert!(err.to_string().contains("settings_meta"), "{err}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn round29_declaration_values_email_retention_anchor() {
+        // D29-P2-5 declaration value layer (importer mirror).
+        for (name, patch) in [
+            (
+                "r29-rewrites",
+                json!({"rewrites": {"trade_nos": [
+                    {"id": "x", "old": 1, "new": null}]}}),
+            ),
+            (
+                "r29-warning-obj",
+                json!({"warning_examples": {"a": [1, {"x": 1}]}}),
+            ),
+            (
+                "r29-dropped-other",
+                json!({"dropped_other_rows": {"users": [
+                    {"id": {}, "reason": "r", "name": 3}]}}),
+            ),
+            (
+                "r29-hidden",
+                json!({"hidden_plans": [
+                    {"id": 1, "name": 2, "reason": 3}]}),
+            ),
+            (
+                "r29-retention-neg",
+                json!({"retention": {"stat_users_days": -5}}),
+            ),
+            (
+                "r29-retention-huge",
+                json!({"retention": {"audit_log_months": 999999}}),
+            ),
+            (
+                "r29-resumed",
+                json!({"resumed_from": {"exported_at": {"x": 1}}}),
+            ),
+            ("r29-source-sha", json!({"source": {"dump_sha256": "zz"}})),
+        ] {
+            let (dir, mut manifest) = v2_standard_bundle(name);
+            for (k, v) in patch.as_object().unwrap() {
+                manifest[k] = v.clone();
+            }
+            fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            let err = load_v2_bundle_dir(&dir).expect_err("round29 declaration garbage must abort");
+            assert!(!err.to_string().is_empty(), "{name}");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // D29-P2-1 email domain both-reject + punycode ok.
+        for email in [
+            "a@m\u{fc}nchen.de",
+            "a@%65xample.com",
+            "a@ex_ample.com",
+            "a@-example.com",
+        ] {
+            let bundle = LegacyMigrationBundle {
+                users: vec![
+                    serde_json::from_value(json!({
+                        "id": 1, "email": email, "password": "hash"
+                    }))
+                    .expect("user record"),
+                ],
+                ..Default::default()
+            };
+            let err = validate_bundle_uniqueness(&bundle).unwrap_err();
+            assert!(format!("{err}").contains("ASCII LDH"), "{err}");
+        }
+        let bundle = LegacyMigrationBundle {
+            users: vec![
+                serde_json::from_value(json!({
+                    "id": 1, "email": "A@XN--MNCHEN-3YA.DE",
+                    "password": "hash"
+                }))
+                .expect("user record"),
+            ],
+            ..Default::default()
+        };
+        assert!(validate_bundle_uniqueness(&bundle).is_ok());
+        // D29-P2-4 retention anchor-missing rejects; explicit
+        // keep-all null or exported_at anchor passes.
+        let stat: LegacyStatUserRecord = serde_json::from_value(json!({
+            "id": 1, "user_id": 1, "record_at": 1_700_000_000
+        }))
+        .expect("stat record");
+        let mut bundle = LegacyMigrationBundle {
+            stat_users: vec![stat],
+            ..Default::default()
+        };
+        let err = validate_bundle_uniqueness(&bundle).unwrap_err();
+        assert!(format!("{err}").contains("exported_at"), "{err}");
+        bundle
+            .retention_cutoffs
+            .insert("stat_users".to_string(), None);
+        assert!(validate_bundle_uniqueness(&bundle).is_ok());
+        bundle.retention_cutoffs.clear();
+        bundle.exported_at_epoch = Some(1_799_000_000);
+        assert!(validate_bundle_uniqueness(&bundle).is_ok());
+    }
+
+    #[test]
+    fn round30_tolerant_declaration_anchor() {
+        // D30-P2-3/4 importer mirror: tolerant values and
+        // declaration layer-2 abort like verify.
+        for (name, patch) in [
+            (
+                "r30-cutoff-string",
+                json!({"retention_cutoffs": {"stat_users": "1799000000"}}),
+            ),
+            (
+                "r30-cutoff-bool",
+                json!({"retention_cutoffs": {"stat_users": true}}),
+            ),
+            ("r30-exported-float", json!({"exported_at": 1799000000.5})),
+            (
+                "r30-rewrites-dual",
+                json!({"rewrites": {"trade_nos": [
+                    {"id": 1, "user_id": "x", "old": "a", "new": "b"}]}}),
+            ),
+            (
+                "r30-override-idn",
+                json!({"admin_override": {"new_email": "a@ex_ample.com"}}),
+            ),
+            (
+                "r30-decl-nul",
+                json!({"warning_examples": {"a": ["x\u{0}y"]}}),
+            ),
+        ] {
+            let (dir, mut manifest) = v2_standard_bundle(name);
+            for (k, v) in patch.as_object().unwrap() {
+                manifest[k] = v.clone();
+            }
+            fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            assert!(load_v2_bundle_dir(&dir).is_err(), "{name} must abort");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Anchor beyond chrono representability rejects.
+        let mut bundle = LegacyMigrationBundle {
+            exported_at_epoch: Some(253_402_300_800),
+            ..Default::default()
+        };
+        assert!(validate_bundle_uniqueness(&bundle).is_err());
+        bundle.exported_at_epoch = Some(253_402_300_799);
+        assert!(validate_bundle_uniqueness(&bundle).is_ok());
+    }
+
+    #[test]
+    fn round25_subscribe_empty_declaration_loads_and_data_aborts() {
+        // D25-P1-1: exporter-shape bundle (empty subscribe_logs /
+        // subscribe_abuse drop declarations, already in the standard
+        // bundle) loads end to end through the importer reader.
+        let (dir, manifest) = v2_standard_bundle("subscribe-empty");
+        assert_eq!(manifest["kinds"]["subscribe_logs"]["exported"], json!(0));
+        assert_eq!(manifest["kinds"]["subscribe_abuse"]["files"], json!([]));
+        let loaded = load_v2_bundle_dir(&dir).expect("exporter-shape bundle loads");
+        assert_eq!(loaded.bundle.users.len(), 3);
+        assert_eq!(loaded.bundle.orders.len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Any data declaration on a subscribe kind still aborts.
+        for (name, patch) in [
+            ("subscribe-exported", json!({"exported": 3})),
+            ("subscribe-count", json!({"count": 1})),
+            (
+                "subscribe-files",
+                json!({"files": ["subscribe_logs.000001.jsonl"]}),
+            ),
+            ("subscribe-file", json!({"file": "subscribe_abuse.jsonl"})),
+        ] {
+            let (dir, mut manifest) = v2_standard_bundle(name);
+            let kind = if name == "subscribe-file" {
+                "subscribe_abuse"
+            } else {
+                "subscribe_logs"
+            };
+            for (k, v) in patch.as_object().unwrap() {
+                manifest["kinds"][kind][k] = v.clone();
+            }
+            fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_string_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+            let err = load_v2_bundle_dir(&dir).expect_err("subscribe data must abort");
+            assert!(err.to_string().contains(kind), "{}", err.to_string());
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // D25-P2-1 importer side: a per-kind file declaration that
+        // disagrees with files[] aborts instead of being ignored,
+        // and undeclared small-table rows abort.
+        let (dir, mut manifest) = v2_standard_bundle("kind-files-disagree");
+        manifest["kinds"]["users"]["files"] = json!([
+            "users.000001.jsonl",
+            "users.000002.jsonl",
+            "users.000003.jsonl"
+        ]);
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let err = load_v2_bundle_dir(&dir).expect_err("disagreeing kind files must abort");
+        assert!(
+            err.to_string().contains("users.000003.jsonl"),
+            "{}",
+            err.to_string()
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let (dir, mut manifest) = v2_standard_bundle("undeclared-small-rows");
+        manifest["kinds"].as_object_mut().unwrap().remove("plans");
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        let err = load_v2_bundle_dir(&dir).expect_err("undeclared plans rows must abort");
+        assert!(err.to_string().contains("plans"), "{}", err.to_string());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7195,10 +11491,12 @@ mod tests {
         );
         let mut kinds = v2_bundle_json_counts(1, 1, 1);
         kinds["users"] = json!({
-            "source": 1, "exported": 3, "quarantined": 0,
+            // Round-28: exporter latest_run source counts
+            // resumed rows too (3 = 1 exported + 2 resumed).
+            "source": 3, "exported": 3, "quarantined": 0,
             "dropped_retention": 0, "dropped_other": 0, "malformed": 0,
             "resumed": 2,
-            "latest_run": {"source": 1, "exported": 1, "quarantined": 0,
+            "latest_run": {"source": 3, "exported": 1, "quarantined": 0,
                 "dropped_retention": 0, "dropped_other": 0, "malformed": 0,
                 "resumed": 2},
             "files": ["users.000001.jsonl", "users.000002.jsonl"],
@@ -7393,6 +11691,15 @@ mod tests {
             .status()
             .expect("run export_mysql.py");
         assert!(status.success(), "exporter failed");
+        // Round-25 D25-P1-1: the real manifest always carries the two
+        // empty subscribe drop declarations; pin that shape here so
+        // the exporter/reader agreement cannot drift unnoticed again.
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(out.join("manifest.json")).unwrap()).unwrap();
+        for kind in ["subscribe_logs", "subscribe_abuse"] {
+            assert_eq!(manifest["kinds"][kind]["exported"], json!(0), "{kind}");
+            assert_eq!(manifest["kinds"][kind]["files"], json!([]), "{kind}");
+        }
         let loaded = load_v2_bundle_dir(&out).expect("reader loads real exporter output");
         assert!(
             !loaded.bundle.users.is_empty(),
@@ -7435,5 +11742,85 @@ mod tests {
         assert!(m4.contains("idx_v2_order_paid_effective_at"));
         assert!(m4.contains("v2_traffic_report_dedup"));
         assert!(m4.contains("lease_token"));
+    }
+
+    #[test]
+    fn round6_sanitize_multiplex_five_forms() {
+        // Brutal stripped, mux kept.
+        let mut s = json!({"multiplex": {"enabled": true, "protocol": "YAMUX",
+            "brutal": {"enabled": true, "up_mbps": 100}}});
+        assert!(sanitize_imported_multiplex("vless", &mut s));
+        assert_eq!(s["multiplex"]["protocol"], "yamux");
+        assert!(s["multiplex"].get("brutal").is_none());
+        // Vision disables mux.
+        let mut s = json!({"flow": "xtls-rprx-vision",
+            "multiplex": {"enabled": true, "padding": true}});
+        assert!(sanitize_imported_multiplex("vless", &mut s));
+        assert_eq!(s["multiplex"]["enabled"], false);
+        assert_eq!(s["multiplex"]["padding"], false);
+        // AnyTLS extras removed, max_streams clamped to 1024.
+        let mut s = json!({"multiplex": {"enabled": true, "protocol": "yamux",
+            "max_connections": 4, "max_streams": 99999, "padding": true}});
+        assert!(sanitize_imported_multiplex("anytls", &mut s));
+        assert_eq!(s["multiplex"]["max_streams"], 1024);
+        assert!(s["multiplex"].get("protocol").is_none());
+        // Counts clamped; max_connections XOR streams.
+        let mut s = json!({"multiplex": {"enabled": true,
+            "max_connections": 99999, "min_streams": 8, "max_streams": 4}});
+        assert!(sanitize_imported_multiplex("trojan", &mut s));
+        assert_eq!(s["multiplex"]["max_connections"], 1024);
+        assert!(s["multiplex"].get("min_streams").is_none());
+        // Non-mux failure does not touch healthy mux; shape strip separate.
+        let mut s = json!({"listen_ip": "not-an-ip",
+            "multiplex": {"enabled": true, "protocol": "yamux", "max_streams": 16}});
+        assert!(!sanitize_imported_multiplex("vless", &mut s));
+        let mut co = json!({"not": "array"});
+        let mut cr = json!([]);
+        assert_eq!(
+            sanitize_imported_server_shapes("vless", &mut s, &mut co, &mut cr),
+            2
+        );
+        assert!(s.get("listen_ip").is_none());
+        assert_eq!(s["multiplex"]["max_streams"], 16);
+        assert!(co.is_null());
+    }
+
+    #[test]
+    fn round11_tls_object_import_by_server_type() {
+        // D11-P1-1: hy2/tuic/anytls keep the tls object (known
+        // fields cleaned), numeric protocols strip it, object
+        // protocols strip the numeric form.
+        for ty in ["hysteria", "hysteria2", " Hysteria2 ", "tuic", "anytls"] {
+            let mut s = json!({"tls": {"server_name": " sni.example.com ",
+                "allow_insecure": "true", "alpn": "h3, h2",
+                "ech": {"enabled": 1, "config": "c"}, "custom": 1}});
+            let mut co = json!(null);
+            let mut cr = json!(null);
+            sanitize_imported_server_shapes(ty, &mut s, &mut co, &mut cr);
+            assert_eq!(s["tls"]["server_name"], "sni.example.com", "{ty}");
+            assert_eq!(s["tls"]["allow_insecure"], true, "{ty}");
+            assert_eq!(s["tls"]["alpn"], json!(["h3", "h2"]), "{ty}");
+            assert_eq!(s["tls"]["ech"]["enabled"], true, "{ty}");
+            assert_eq!(s["tls"]["custom"], 1, "{ty}");
+            let mut s2 = json!({"tls": 1});
+            sanitize_imported_server_shapes(ty, &mut s2, &mut co, &mut cr);
+            assert!(s2.get("tls").is_none(), "{ty} numeric stripped");
+        }
+        let mut s = json!({"tls": {"server_name": "x"}});
+        let mut co = json!(null);
+        let mut cr = json!(null);
+        assert_eq!(
+            sanitize_imported_server_shapes("vless", &mut s, &mut co, &mut cr),
+            1
+        );
+        assert!(s.get("tls").is_none());
+        // Dirty known fields stripped, object kept.
+        let mut s = json!({"tls": {"server_name": 42, "allow_insecure": "yes",
+            "alpn": [1, "h3"], "ech": "nope"}});
+        sanitize_imported_server_shapes("hysteria", &mut s, &mut co, &mut cr);
+        assert!(s["tls"].get("server_name").is_none());
+        assert!(s["tls"].get("allow_insecure").is_none());
+        assert_eq!(s["tls"]["alpn"], json!(["h3"]));
+        assert!(s["tls"].get("ech").is_none());
     }
 }

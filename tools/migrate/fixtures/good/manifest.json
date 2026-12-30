@@ -8,7 +8,7 @@
     "settings": {
       "file": "bundle.json",
       "count": 4,
-      "sha256": "0541b423fd40f2b8ce5f91a01585ef8e0241c93fbeb7c502af97390835666710",
+      "sha256": "584a7ca7726eb88f7d3ea183097403e751947c1f2beda8710a5d0120c95dc278",
       "min_id": null,
       "max_id": null,
       "hash_fields": [
@@ -18,6 +18,14 @@
         ],
         [
           "value",
+          "str"
+        ],
+        [
+          "group",
+          "str"
+        ],
+        [
+          "type",
           "str"
         ]
       ],
@@ -29,14 +37,14 @@
           "first_id": null,
           "last_id": null,
           "rows": 4,
-          "sha256": "e02303ac8626f58d929cc798b060889ad953d88d813f339fc6fdb21f6ad73308"
+          "sha256": "2c173f28fe142e6fb93de5e1ac08c09740dae93ec58589023abda5b1dd9f0aa4"
         }
       ]
     },
     "server_groups": {
       "file": "bundle.json",
       "count": 1,
-      "sha256": "0541b423fd40f2b8ce5f91a01585ef8e0241c93fbeb7c502af97390835666710",
+      "sha256": "584a7ca7726eb88f7d3ea183097403e751947c1f2beda8710a5d0120c95dc278",
       "min_id": 1,
       "max_id": 1,
       "hash_fields": [
@@ -65,14 +73,14 @@
           "first_id": 1,
           "last_id": 1,
           "rows": 1,
-          "sha256": "f7d9b04d5a451dbe1cef57445b4c917b03c7f31f3247283ccb54b77c1360addb"
+          "sha256": "79a37d25a56116a179229c2786afed6609ae4d28ccc1b9c1c71dd97664de62c9"
         }
       ]
     },
     "plans": {
       "file": "bundle.json",
       "count": 3,
-      "sha256": "0541b423fd40f2b8ce5f91a01585ef8e0241c93fbeb7c502af97390835666710",
+      "sha256": "584a7ca7726eb88f7d3ea183097403e751947c1f2beda8710a5d0120c95dc278",
       "min_id": 0,
       "max_id": 11,
       "hash_fields": [
@@ -162,14 +170,14 @@
           "first_id": 0,
           "last_id": 11,
           "rows": 3,
-          "sha256": "846f14266027e0e766a82ecf6c7bc9c04aaedec2e36d8ff99acf52a2d8fb3acd"
+          "sha256": "489c7bd566bd754da69553238a091f966ad9294c6b4dfd10187c61d67d042217"
         }
       ]
     },
     "servers": {
       "file": "bundle.json",
       "count": 2,
-      "sha256": "0541b423fd40f2b8ce5f91a01585ef8e0241c93fbeb7c502af97390835666710",
+      "sha256": "584a7ca7726eb88f7d3ea183097403e751947c1f2beda8710a5d0120c95dc278",
       "min_id": 20,
       "max_id": 21,
       "hash_fields": [
@@ -298,7 +306,7 @@
           "first_id": 20,
           "last_id": 21,
           "rows": 2,
-          "sha256": "e1056cd638aec8d9bc403a77f6fa304ecb7ef59eacae54d3d6057010949931ee"
+          "sha256": "397485db314b412e8cfe06d141f15b06d2a723e0e07f998add6d725ee5d89ac0"
         }
       ]
     },
@@ -410,6 +418,10 @@
           "ts"
         ],
         [
+          "last_online_at",
+          "ts"
+        ],
+        [
           "remind_expire",
           "bool"
         ],
@@ -438,6 +450,26 @@
           "str"
         ],
         [
+          "balance_debt",
+          "int"
+        ],
+        [
+          "commission_debt",
+          "int"
+        ],
+        [
+          "traffic_remainder_u",
+          "int"
+        ],
+        [
+          "traffic_remainder_d",
+          "int"
+        ],
+        [
+          "online_count_version",
+          "int"
+        ],
+        [
           "created_at",
           "ts"
         ],
@@ -457,7 +489,7 @@
           "first_id": 100,
           "last_id": 102,
           "rows": 3,
-          "sha256": "a97983bc8abfbf5d5bf29425a63b95c80aa93a948283c74887b6652211db0395"
+          "sha256": "e706eb1b01bd7f98a00f1a17048fcf3a21bf51479eb9e3881556e79b67b497d9"
         }
       ]
     },
@@ -553,8 +585,16 @@
           "int"
         ],
         [
+          "manual_paid",
+          "bool"
+        ],
+        [
           "paid_at",
           "ts"
+        ],
+        [
+          "coupon_limit_deducted",
+          "bool"
         ],
         [
           "created_at",
@@ -582,7 +622,7 @@
           "first_id": 1000,
           "last_id": 1003,
           "rows": 4,
-          "sha256": "234cc01a8f8df487ca89a5c378a775253be658f2ca130250ba9365524f5ecad1"
+          "sha256": "c1e362056f64d4554b834ec075b0de3588448c7fbec2064d773ee633a1c45568"
         }
       ]
     },
@@ -638,7 +678,7 @@
           "first_id": 5000,
           "last_id": 5001,
           "rows": 2,
-          "sha256": "b6095e0c7fed891f09d4024c08c3fae5ddfdbd9615c6bfe197ac9d54217f985c"
+          "sha256": "e6de7a703f90a09a77c58bfee7ad7ebd333cbf4ceeddd44daf0081ec0efdf604"
         }
       ]
     }

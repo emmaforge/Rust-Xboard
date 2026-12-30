@@ -12,7 +12,7 @@ import {
   Trash2,
   UserPlus,
 } from 'lucide-react';
-import { type FormEvent, useEffect, useMemo, useState } from 'react';
+import { type FormEvent, useEffect, useMemo, useState, useRef } from 'react';
 import {
   ApiRequestError,
   adminPathParams,
@@ -22,6 +22,7 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
+import { PageHero } from '@/components/layout/PageHero';
 import { Switch } from '@/components/ui/controls';
 import { type ColumnDef, DataTable, type SortingState } from '@/components/ui/data-table';
 import {
@@ -43,6 +44,8 @@ import {
   formatDate,
   formatDateTime,
   giBToBytes,
+  parseStrictNonNegativeInt,
+  parseYuanToCents,
   planPeriodLabel,
   unixToDateInput,
 } from '@/lib/format';
@@ -50,6 +53,7 @@ import { copyTextToClipboard } from '@/lib/clipboard';
 import { downloadTextFile } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
+import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
 
 interface FilterRow {
   field: string;
@@ -93,28 +97,27 @@ const ASSIGN_PERIODS = [
 const EXPIRY_QUICK_DAYS = [7, 30, 90, 180, 365] as const;
 
 function addExpiryDays(current: string, days: number): string {
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  let base = today;
+  // Round-14 C14-P2-8: base is Beijing today (UTC+8 fixed),
+  // not the browser-local day; arithmetic on UTC YMD parts.
+  const bj = new Date(Date.now() + 8 * 3600 * 1000);
+  const todayMs = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate());
+  let baseMs = todayMs;
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(current.trim());
   if (m) {
-    const parsed = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-    if (!Number.isNaN(parsed.getTime()) && parsed.getTime() > today.getTime()) {
-      base = parsed;
-    }
+    const parsedMs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    if (parsedMs > todayMs) baseMs = parsedMs;
   }
-  const next = new Date(base);
-  next.setDate(next.getDate() + days);
-  const yyyy = next.getFullYear();
-  const mm = String(next.getMonth() + 1).padStart(2, '0');
-  const dd = String(next.getDate()).padStart(2, '0');
+  const next = new Date(baseMs + days * 86400000);
+  const yyyy = next.getUTCFullYear();
+  const mm = String(next.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(next.getUTCDate()).padStart(2, '0');
   return `${yyyy}-${mm}-${dd}`;
 }
 
 const MENU_ITEM_CLS =
-  'block w-full px-3.5 py-2 text-left text-xs font-medium text-foreground hover:bg-subtle transition-colors';
+  'flex min-h-11 w-full items-center px-4 py-2 text-left text-[15px] font-medium text-foreground hover:bg-subtle transition-colors';
 const MENU_DANGER_CLS =
-  'block w-full px-3.5 py-2 text-left text-xs font-medium text-danger hover:bg-subtle transition-colors';
+  'flex min-h-11 w-full items-center px-4 py-2 text-left text-[15px] font-medium text-danger hover:bg-subtle transition-colors';
 
 const ORDER_STATUS_LABELS: Record<number, string> = {
   0: 'orders.k001',
@@ -145,6 +148,10 @@ export function UsersPage() {
   // (never silently dropped, never mis-applied to a different row).
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   // Pending batch action awaiting confirmation.
+  // R3 P1-15: filtered-scope batch actions (ban/mail/export)
+  // require a count confirmation — they used to fire on one click
+  // with no preview of how many users the filter matched.
+  const [filteredConfirm, setFilteredConfirm] = useState<null | 'ban' | 'mail' | 'export'>(null);
   const [confirmAction, setConfirmAction] = useState<null | {
     kind: 'ban' | 'unban' | 'destroy' | 'resetSecret' | 'resetTraffic';
     ids: number[];
@@ -198,6 +205,13 @@ export function UsersPage() {
   const [editIsStaff, setEditIsStaff] = useState(false);
 
   const [generateOpen, setGenerateOpen] = useState(false);
+  const [genSaving, setGenSaving] = useState(false);
+  const genSavingRef = useRef(false);
+  // Round-14 C14-P2-6: one mutex for every user mutation
+  // (filtered ban/mail vs selected unban included).
+  const userMutex = useActionMutex();
+  const editSessionRef = useRef(0);
+  const exportCsvRef = useRef(false);
   const [genPrefix, setGenPrefix] = useState('');
   const [genSuffix, setGenSuffix] = useState('example.com');
   const [genCount, setGenCount] = useState('1');
@@ -207,6 +221,12 @@ export function UsersPage() {
   const [mailOpen, setMailOpen] = useState(false);
   const [mailSubject, setMailSubject] = useState('');
   const [mailBody, setMailBody] = useState('');
+
+  // Round-8 C8-P2-8: filter changes reset to page 1 so the count
+  // and rows always describe the same scope.
+  useEffect(() => {
+    setPage(1);
+  }, [quickEmail, appliedFilters]);
 
   const combinedFilters = useMemo(() => {
     const list = [...appliedFilters];
@@ -271,6 +291,10 @@ export function UsersPage() {
     });
 
   const openEditUser = (u: Schemas['AdminUserDto']) => {
+    // C15-P2-3 (`round15_users_entry_guard`): no new edit
+    // session while a user mutation is in flight.
+    if (userMutex.pendingRef.current) return;
+    editSessionRef.current += 1;
     setEditingUser(u);
     setEditEmail(u.email);
     setEditPassword('');
@@ -283,8 +307,8 @@ export function UsersPage() {
     setEditDownloadGb(String(bytesToGiBNumber(u.d)));
     setEditPlanId(u.plan_id ? String(u.plan_id) : '');
     setEditExpireDate(unixToDateInput(u.expired_at));
-    setEditSpeedLimit(u.speed_limit ? String(u.speed_limit) : '');
-    setEditDeviceLimit(u.device_limit ? String(u.device_limit) : '');
+    setEditSpeedLimit(u.speed_limit != null ? String(u.speed_limit) : '');
+    setEditDeviceLimit(u.device_limit != null ? String(u.device_limit) : '');
     setEditRemarks(u.remarks ?? '');
     setEditBanned(u.banned);
     setEditIsAdmin(u.is_admin);
@@ -292,47 +316,111 @@ export function UsersPage() {
   };
 
   const updateUserMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (_session: number) => {
       if (!editingUser) throw new ApiRequestError('No user');
-      const gbNum = Number.parseFloat(editQuotaGb);
-      const upNum = Number.parseFloat(editUploadGb);
-      const downNum = Number.parseFloat(editDownloadGb);
+      // R3 P1-14 (C-M3/A3-3): dirty-only payload. The old save
+      // rewrote EVERY field from the opened snapshot: quota/u/d
+      // were rounded to 0.01 GiB on open (open+save silently
+      // changed them), balance/commission overwrote concurrent
+      // credits, and invalid numeric input became 0. Now a field
+      // is sent only when it differs from the opened value, and
+      // an invalid edited number aborts the save.
+      const u = editingUser;
+      const body: Record<string, unknown> = { id: u.id };
+      const invalid = () => {
+        throw new ApiRequestError(t('users.k164'));
+      };
+      if (editEmail.trim() !== u.email) body.email = editEmail.trim();
+      // Passwords are exact: never trim (leading/trailing spaces
+      // are significant and login matches exactly).
+      if (editPassword) body.password = editPassword;
+      const yuanField = (raw: string, cents: number, key: string) => {
+        if (raw.trim() === (cents / 100).toFixed(2)) return;
+        if (!/^-?\d+(\.\d{1,2})?$/.test(raw.trim())) invalid();
+        body[key] = raw.trim();
+        // Field-level optimistic lock: backend 409s if a
+        // concurrent credit changed this balance since open.
+        body[`expected_${key}_cents`] = cents;
+      };
+      yuanField(editBalanceYuan, u.balance_cents, 'balance');
+      yuanField(editCommYuan, u.commission_balance_cents, 'commission_balance');
+      const intOrNullField = (
+        raw: string,
+        orig: number | null | undefined,
+        key: string,
+      ) => {
+        const origStr = orig !== null && orig !== undefined ? String(orig) : '';
+        if (raw.trim() === origStr) return;
+        if (raw.trim() === '') {
+          body[key] = null;
+          return;
+        }
+        const v = Number.parseInt(raw, 10);
+        if (!Number.isFinite(v) || String(v) !== raw.trim()) invalid();
+        body[key] = v;
+      };
+      // Round-14 C14-P2-9: commission_rate/discount are
+      // percents, 0..100 only (negatives/>100 rejected here).
+      const pctField = (
+        raw: string,
+        orig: number | null | undefined,
+        key: string,
+      ) => {
+        intOrNullField(raw, orig, key);
+        const v = body[key];
+        if (typeof v === 'number' && (v < 0 || v > 100)) invalid();
+      };
+      pctField(editCommRate, u.commission_rate, 'commission_rate');
+      pctField(editDiscount, u.discount, 'discount');
+      const gbField = (raw: string, bytes: number, key: string) => {
+        if (raw.trim() === String(bytesToGiBNumber(bytes))) return;
+        if (!/^\d+(\.\d+)?$/.test(raw.trim())) invalid();
+        const v = Number.parseFloat(raw);
+        if (!Number.isFinite(v) || v < 0) invalid();
+        body[key] = giBToBytes(v);
+      };
+      gbField(editQuotaGb, u.transfer_enable, 'transfer_enable');
+      gbField(editUploadGb, u.u, 'u');
+      gbField(editDownloadGb, u.d, 'd');
+      const origPlan = u.plan_id ? String(u.plan_id) : '';
+      if (editPlanId !== origPlan) {
+        body.plan_id = editPlanId ? Number.parseInt(editPlanId, 10) : null;
+      }
+      if (editExpireDate !== unixToDateInput(u.expired_at)) {
+        body.expired_at = editExpireDate ? dateInputToUnix(editExpireDate) : null;
+      }
+      // Empty (or 0) = unlimited: explicit null clears the limit,
+      // but only when the admin actually changed the field.
+      const limitField = (raw: string, orig: number | null | undefined, key: string) => {
+        const origStr = orig != null ? String(orig) : '';
+        if (raw.trim() === origStr) return;
+        // Round-11 C11-P2-1: strict parse -- parseInt truncated
+        // "0.5" to 0 = unlimited, silently widening the limit.
+        const v = parseStrictNonNegativeInt(raw);
+        if (v === null) {
+          invalid();
+          return;
+        }
+        body[key] = v !== undefined && v > 0 ? v : null;
+      };
+      limitField(editSpeedLimit, u.speed_limit, 'speed_limit');
+      limitField(editDeviceLimit, u.device_limit, 'device_limit');
+      if (editRemarks.trim() !== (u.remarks ?? '')) {
+        body.remarks = editRemarks.trim() || null;
+      }
+      if (editBanned !== u.banned) body.banned = editBanned;
+      if (editIsAdmin !== u.is_admin) body.is_admin = editIsAdmin;
+      if (editIsStaff !== u.is_staff) body.is_staff = editIsStaff;
       return unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/user/update', {
           params: { path: adminPathParams() },
-          body: {
-            id: editingUser.id,
-            email: editEmail.trim(),
-            ...(editPassword.trim() ? { password: editPassword.trim() } : {}),
-            balance: editBalanceYuan.trim() || '0',
-            commission_balance: editCommYuan.trim() || '0',
-            commission_rate: editCommRate.trim() ? Number.parseInt(editCommRate, 10) : null,
-            discount: editDiscount.trim() ? Number.parseInt(editDiscount, 10) : null,
-            transfer_enable: Number.isFinite(gbNum) ? giBToBytes(gbNum) : 0,
-            u: Number.isFinite(upNum) ? giBToBytes(upNum) : 0,
-            d: Number.isFinite(downNum) ? giBToBytes(downNum) : 0,
-            plan_id: editPlanId ? Number.parseInt(editPlanId, 10) : null,
-            expired_at: editExpireDate ? dateInputToUnix(editExpireDate) : null,
-            // Empty (or 0) = unlimited, like the original panel: send
-            // explicit null so the backend clears any previous limit.
-            speed_limit: (() => {
-              const v = Number.parseInt(editSpeedLimit, 10);
-              return Number.isFinite(v) && v > 0 ? v : null;
-            })(),
-            device_limit: (() => {
-              const v = Number.parseInt(editDeviceLimit, 10);
-              return Number.isFinite(v) && v > 0 ? v : null;
-            })(),
-            remarks: editRemarks.trim() || null,
-            banned: editBanned,
-            is_admin: editIsAdmin,
-            is_staff: editIsStaff,
-          },
+          body: body as never,
         }),
       );
     },
-    onSuccess: () => {
-      setEditingUser(null);
+    onSuccess: (_data, session) => {
+      // Round-9 C9-P1-2: only close the same open session.
+      if (editSessionRef.current === session) setEditingUser(null);
       invalidateUsers();
       toast.success(t('users.k010'));
     },
@@ -359,31 +447,42 @@ export function UsersPage() {
     const priceCents = plan?.prices?.[assignPeriod];
     if (typeof priceCents === 'number') {
       setAssignAmountYuan((priceCents / 100).toFixed(2));
+    } else {
+      // Round-8 C8-P1-4: period without a price must not keep the
+      // previous period's amount (stale-price assignment).
+      setAssignAmountYuan('');
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assignPlanId, assignPeriod, assignUser]);
 
   const assignOrderMutation = useMutation({
-    mutationFn: async () => {
-      if (!assignUser) throw new ApiRequestError('No user');
-      const cents = Math.round(Number.parseFloat(assignAmountYuan) * 100);
-      if (!assignPlanId || !Number.isFinite(cents) || cents < 0) {
+    // C16-P2-3 (`round16_dialog_input_disable`): vars snapshot
+    // the assignee identity; success closes only that dialog.
+    mutationFn: async (vars: {
+      assignUserId: number;
+      email: string;
+      planId: string;
+      period: string;
+      amountYuan: string;
+    }) => {
+      const cents = parseYuanToCents(vars.amountYuan);
+      if (!vars.planId || cents === null || cents < 0) {
         throw new ApiRequestError(t('users.k137'));
       }
       return unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/order/assign', {
           params: { path: adminPathParams() },
           body: {
-            email: assignUser.email,
-            plan_id: Number.parseInt(assignPlanId, 10),
-            period: assignPeriod,
+            email: vars.email,
+            plan_id: Number.parseInt(vars.planId, 10),
+            period: vars.period,
             total_amount: cents,
           },
         }),
       );
     },
-    onSuccess: (tradeNo) => {
-      setAssignUser(null);
+    onSuccess: (tradeNo, vars) => {
+      setAssignUser((cur) => (cur?.id === vars.assignUserId ? null : cur));
       toast.success(t('users.k136', { v0: tradeNo }));
     },
     onError: (err) => {
@@ -456,6 +555,8 @@ export function UsersPage() {
   });
 
   const handleExportCsv = async () => {
+    if (exportCsvRef.current) return;
+    exportCsvRef.current = true;
     try {
       const csv = await fetchAdminAttachment('user/dumpCSV', {
         method: 'POST',
@@ -465,12 +566,25 @@ export function UsersPage() {
       toast.success(t('users.k014'));
     } catch (err) {
       toast.error(err instanceof ApiRequestError ? err.message : t('common.exportFailed'));
+    } finally {
+      exportCsvRef.current = false;
     }
   };
 
   const handleGenerateUsers = async (e: FormEvent) => {
     e.preventDefault();
-    const count = Number.parseInt(genCount, 10) || 1;
+    if (genSavingRef.current || userMutex.pendingRef.current) return;
+    genSavingRef.current = true;
+    setGenSaving(true);
+    // Round-11 C11-P2-2: cleared count must error, not
+    // silently generate a default batch.
+    const count = parseStrictNonNegativeInt(genCount);
+    if (count === null || count === undefined || count < 1) {
+      toast.error(t('users.k164'));
+      genSavingRef.current = false;
+      setGenSaving(false);
+      return;
+    }
     try {
       const payload = {
         email_prefix: genPrefix.trim() || null,
@@ -498,27 +612,32 @@ export function UsersPage() {
       toast.success(t('users.k015'));
     } catch (err) {
       toast.error(err instanceof ApiRequestError ? err.message : t('users.k016'));
+    } finally {
+      genSavingRef.current = false;
+      setGenSaving(false);
     }
   };
 
   const sendMailMutation = useMutation({
-    mutationFn: async () =>
+    // C15-P2-9 (`round15_snapshot_clear`): snapshot vars; only
+    // clear/close values that did not change during flight.
+    mutationFn: async (vars: { subject: string; body: string }) =>
       unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/user/sendMail', {
           params: { path: adminPathParams() },
           body: {
-            subject: mailSubject.trim(),
-            content: mailBody.trim(),
+            subject: vars.subject.trim(),
+            content: vars.body.trim(),
             scope: 'filtered',
             filter: combinedFilters,
           },
         }),
       ),
-    onSuccess: (data) => {
+    onSuccess: (data, vars) => {
       const sent = (data as unknown as { sent?: number } | null)?.sent ?? 0;
-      setMailOpen(false);
-      setMailSubject('');
-      setMailBody('');
+      setMailSubject((prev) => (prev === vars.subject ? '' : prev));
+      setMailBody((prev) => (prev === vars.body ? '' : prev));
+      if (mailSubject === vars.subject && mailBody === vars.body) setMailOpen(false);
       toast.success(t('users.k017', { count: sent }));
     },
   });
@@ -578,7 +697,7 @@ export function UsersPage() {
       unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/user/batchDestroy', {
           params: { path: adminPathParams() },
-          body: { ids },
+          body: { ids, confirm_destroy: true },
         }),
       ),
     onSuccess: (result) => handleBatchResult(result, t('users.k022')),
@@ -615,14 +734,21 @@ export function UsersPage() {
     },
   });
 
-  const batchPending =
-    batchSetBannedMutation.isPending ||
-    batchDestroyMutation.isPending ||
-    batchResetSecretMutation.isPending ||
-    batchResetTrafficMutation.isPending;
+  const userPending = useMutexPendingList(userMutex, 'users', [
+    genSaving,
+    updateUserMutation.isPending,
+    assignOrderMutation.isPending,
+    sendMailMutation.isPending,
+    batchBanMutation.isPending,
+    batchSetBannedMutation.isPending,
+    batchDestroyMutation.isPending,
+    batchResetSecretMutation.isPending,
+    batchResetTrafficMutation.isPending,
+  ]);
+  const batchPending = userPending;
 
   const runConfirmAction = () => {
-    if (!confirmAction) return;
+    if (!confirmAction || userPending) return;
     const { kind, ids } = confirmAction;
     setConfirmAction(null);
     if (kind === 'ban' || kind === 'unban') {
@@ -852,22 +978,26 @@ export function UsersPage() {
     ],
   );
 
+  const pageStats = [
+    { label: `${t('operator.online')} (${t('operator.thisPage')})`, value: pageUsers.filter((u) => u.online_count > 0).length, cls: '' },
+    { label: `${t('operator.banned')} (${t('operator.thisPage')})`, value: pageUsers.filter((u) => u.banned).length, cls: 'is-alert' },
+    { label: `${t('operator.overDevice')} (${t('operator.thisPage')})`, value: pageUsers.filter((u) => u.device_limit != null && u.device_limit > 0 && u.online_count > u.device_limit).length, cls: 'is-alert' },
+    { label: `${t('operator.expiring7')} (${t('operator.thisPage')})`, value: pageUsers.filter((u) => { const d = u.expired_at ? daysUntilExpiry(u.expired_at) : null; return d !== null && d >= 0 && d <= 7; }).length, cls: 'is-warn' },
+  ];
   return (
-    <div className="space-y-5">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-semibold text-foreground">{t('users.k040')}</h1>
-          <p className="text-xs text-secondary">
-            {t('users.k101')}
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Button type="button" variant="outline" size="sm" onClick={() => setMailOpen(true)}>
+    <div className="space-y-4">
+      <PageHero
+        title={t('users.k040')}
+        description={t('users.k101')}
+        statValue={usersQuery.data?.total ?? 0}
+        statLabel={t('users.k040')}
+        actions={
+          <>
+            <Button type="button" variant="outline" size="sm" disabled={userPending} onClick={() => { if (!userPending) setMailOpen(true); }}>
             <Mail className="h-3.5 w-3.5" />
             <span>{t('users.k041')}</span>
           </Button>
-          <Button type="button" variant="outline" size="sm" onClick={() => void handleExportCsv()}>
+          <Button type="button" variant="outline" size="sm" onClick={() => setFilteredConfirm('export')}>
             <Download className="h-3.5 w-3.5" />
             <span>{t('users.k042')}</span>
           </Button>
@@ -876,57 +1006,45 @@ export function UsersPage() {
               type="button"
               variant="danger"
               size="sm"
-              onClick={() => batchBanMutation.mutate()}
+              disabled={userPending}
+              onClick={() => { if (!userPending) setFilteredConfirm('ban'); }}
             >
               <Ban className="h-3.5 w-3.5" />
               <span>{t('users.k043')}</span>
             </Button>
           )}
-          <Button type="button" size="sm" onClick={() => setGenerateOpen(true)}>
+          <Button type="button" size="sm" disabled={userPending} onClick={() => { if (!userPending) setGenerateOpen(true); }}>
             <UserPlus className="h-3.5 w-3.5" />
             <span>{t('users.k044')}</span>
           </Button>
-        </div>
-      </div>
+          </>
+        }
+      />
 
-      {/* Search & Filter Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="relative w-full sm:w-72">
+      <div className="xb-operator-strip" aria-label={t('operator.thisPage')}>
+        {pageStats.map((cell) => (
+          <div key={cell.label} className={cell.value > 0 ? cell.cls : ''}>
+            <b>{cell.value}</b><span>{t('operator.thisPage')} · {cell.label}</span>
+          </div>
+        ))}
+      </div>
+      <div className="xb-operator-bar">
+        <div className="relative min-w-56 flex-1 sm:max-w-md">
           <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
-          <Input
-            placeholder={t('users.k045')}
-            value={quickEmail}
-            onChange={(e) => {
-              setQuickEmail(e.target.value);
-              setPage(1);
-            }}
-            className="pl-9"
-          />
+          <Input placeholder={t('users.k045')} value={quickEmail}
+            onChange={(e) => { setQuickEmail(e.target.value); setPage(1); }} className="pl-9" />
         </div>
-
-        <div className="flex items-center gap-2">
-          {appliedFilters.length > 0 && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              onClick={() => setAppliedFilters([])}
-            >
-              {t('users.k100', { v0: appliedFilters.length })}
-            </Button>
-          )}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => setFilterDrawerOpen(true)}
-          >
-            <Filter className="h-3.5 w-3.5" />
-            <span>{t('users.k046')}</span>
+        <Button type="button" variant="outline" size="sm" disabled={userPending} onClick={() => { if (!userPending) setFilterDrawerOpen(true); }}>
+          <Filter className="h-3.5 w-3.5" /><span>{t('users.k046')}</span>
+        </Button>
+        {appliedFilters.length > 0 && (
+          <Button type="button" variant="ghost" size="sm" onClick={() => setAppliedFilters([])}>
+            {t('users.k100', { v0: appliedFilters.length })}
           </Button>
-        </div>
+        )}
+        <span className="ml-auto hidden text-xs font-medium text-secondary lg:inline">{t('operator.clickRowEdit')}</span>
       </div>
-
+      <div className="min-w-0 space-y-4">
       {/* Batch Action Bar (appears when rows are selected) */}
       {selectedIds.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-surface px-4 py-3">
@@ -1009,7 +1127,9 @@ export function UsersPage() {
           total: usersQuery.data?.total ?? 0,
           onPageChange: setPage,
         }}
+        onRowClick={openEditUser}
       />
+      </div>
 
       {/* Advanced Filter Drawer */}
       <Dialog open={filterDrawerOpen} onOpenChange={setFilterDrawerOpen}>
@@ -1101,7 +1221,8 @@ export function UsersPage() {
       <Dialog
         open={editingUser !== null}
         onOpenChange={(open) => {
-          if (!open) setEditingUser(null);
+          // Round-17 C17-P2-1: no close while save in flight.
+          if (!open && !updateUserMutation.isPending) setEditingUser(null);
         }}
       >
         <DrawerContent className="max-w-xl" disableOverlayDismiss>
@@ -1114,7 +1235,10 @@ export function UsersPage() {
                 </DialogDescription>
               </DialogHeader>
 
-              <div className="mt-5 space-y-4 pb-6">
+              <fieldset
+                disabled={updateUserMutation.isPending}
+                className="mt-5 min-w-0 space-y-4 pb-6"
+              >
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <Label>{t('users.k051')}</Label>
@@ -1327,25 +1451,31 @@ export function UsersPage() {
                 </div>
 
                 <div className="flex justify-end gap-2 border-t border-border pt-4">
-                  <Button type="button" variant="outline" onClick={() => setEditingUser(null)}>
+                  <Button type="button" variant="outline" disabled={updateUserMutation.isPending} onClick={() => { if (!updateUserMutation.isPending) setEditingUser(null); }}>
                     {t('users.k091')}
                   </Button>
                   <Button
                     type="button"
-                    disabled={updateUserMutation.isPending}
-                    onClick={() => updateUserMutation.mutate()}
+                    disabled={userPending}
+                    onClick={() => { if (!userPending) updateUserMutation.mutate(editSessionRef.current); }}
                   >
                     {t('users.k094')}
                   </Button>
                 </div>
-              </div>
+              </fieldset>
             </>
           )}
         </DrawerContent>
       </Dialog>
 
       {/* Batch Generate Users Modal */}
-      <Dialog open={generateOpen} onOpenChange={setGenerateOpen}>
+      <Dialog
+        open={generateOpen}
+        onOpenChange={(open) => {
+          if (!open && genSaving) return;
+          setGenerateOpen(open);
+        }}
+      >
         <DialogContent className="max-w-md" disableOverlayDismiss>
           <DialogHeader>
             <DialogTitle>{t('users.k070')}</DialogTitle>
@@ -1353,6 +1483,7 @@ export function UsersPage() {
           </DialogHeader>
 
           <form onSubmit={(e) => void handleGenerateUsers(e)} className="space-y-4">
+            <fieldset disabled={genSaving} className="min-w-0 space-y-4">
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label>{t('users.k072')}</Label>
@@ -1394,11 +1525,12 @@ export function UsersPage() {
             </label>
 
             <div className="flex justify-end gap-2">
-              <Button type="button" variant="outline" onClick={() => setGenerateOpen(false)}>
+              <Button type="button" variant="outline" disabled={genSaving} onClick={() => { if (!genSaving) setGenerateOpen(false); }}>
                 {t('users.k091')}
               </Button>
-              <Button type="submit">{t('users.k077')}</Button>
+              <Button type="submit" disabled={userPending}>{t('users.k077')}</Button>
             </div>
+            </fieldset>
           </form>
         </DialogContent>
       </Dialog>
@@ -1428,8 +1560,8 @@ export function UsersPage() {
               </Button>
               <Button
                 type="button"
-                disabled={!mailSubject.trim() || !mailBody.trim() || sendMailMutation.isPending}
-                onClick={() => sendMailMutation.mutate()}
+                disabled={!mailSubject.trim() || !mailBody.trim() || userPending}
+                onClick={() => setFilteredConfirm('mail')}
               >
                 {t('users.k092')}
               </Button>
@@ -1484,6 +1616,48 @@ export function UsersPage() {
         </DialogContent>
       </Dialog>
 
+      {/* R3 P1-15: filtered-scope confirmation with matched count */}
+      <Dialog
+        open={filteredConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open) setFilteredConfirm(null);
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>{t('users.k165')}</DialogTitle>
+            <DialogDescription>
+              {filteredConfirm === 'ban' &&
+                t('users.k161', { v0: usersQuery.data?.total ?? 0 })}
+              {filteredConfirm === 'export' &&
+                t('users.k162', { v0: usersQuery.data?.total ?? 0 })}
+              {filteredConfirm === 'mail' &&
+                t('users.k163', { v0: usersQuery.data?.total ?? 0 })}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="outline" onClick={() => setFilteredConfirm(null)}>
+              {t('users.k091')}
+            </Button>
+            <Button
+              type="button"
+              variant={filteredConfirm === 'ban' ? 'danger' : undefined}
+              disabled={userPending || usersQuery.isFetching}
+              onClick={() => {
+                const kind = filteredConfirm;
+                setFilteredConfirm(null);
+                if (userPending) return;
+                if (kind === 'ban') batchBanMutation.mutate();
+                else if (kind === 'export') void handleExportCsv();
+                else if (kind === 'mail') sendMailMutation.mutate({ subject: mailSubject, body: mailBody });
+              }}
+            >
+              {t('users.k090')}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
       {/* Row action menu: the original 9 items, in the original order. */}
       {menuAnchor && (
         <div className="fixed inset-0 z-50" onClick={() => setMenuAnchor(null)}>
@@ -1498,6 +1672,7 @@ export function UsersPage() {
             <button
               type="button"
               className={MENU_ITEM_CLS}
+              disabled={userPending}
               onClick={() => {
                 const u = menuAnchor.user;
                 setMenuAnchor(null);
@@ -1509,6 +1684,7 @@ export function UsersPage() {
             <button
               type="button"
               className={MENU_ITEM_CLS}
+              disabled={userPending}
               onClick={() => {
                 const u = menuAnchor.user;
                 setMenuAnchor(null);
@@ -1534,6 +1710,7 @@ export function UsersPage() {
             <button
               type="button"
               className={MENU_ITEM_CLS}
+              disabled={userPending}
               onClick={() => {
                 const u = menuAnchor.user;
                 setMenuAnchor(null);
@@ -1581,6 +1758,7 @@ export function UsersPage() {
             <button
               type="button"
               className={MENU_ITEM_CLS}
+              disabled={userPending}
               onClick={() => {
                 const u = menuAnchor.user;
                 setMenuAnchor(null);
@@ -1592,6 +1770,7 @@ export function UsersPage() {
             <button
               type="button"
               className={MENU_DANGER_CLS}
+              disabled={userPending}
               onClick={() => {
                 const u = menuAnchor.user;
                 setMenuAnchor(null);
@@ -1608,7 +1787,7 @@ export function UsersPage() {
       <Dialog
         open={assignUser !== null}
         onOpenChange={(open) => {
-          if (!open) setAssignUser(null);
+          if (!open && !assignOrderMutation.isPending) setAssignUser(null);
         }}
       >
         <DialogContent className="max-w-md" disableOverlayDismiss>
@@ -1618,7 +1797,8 @@ export function UsersPage() {
               {assignUser?.email}
             </DialogDescription>
           </DialogHeader>
-          <div className="space-y-4">
+          {/* C16-P2-3 (`round16_dialog_input_disable`): inputs are disabled while the save is in flight, so success cannot close over newer edits. */}
+          <fieldset disabled={assignOrderMutation.isPending} className="space-y-4 min-w-0">
             <div className="space-y-1.5">
               <Label>{t('users.k133')}</Label>
               <Select value={assignPlanId} onChange={(e) => setAssignPlanId(e.target.value)}>
@@ -1651,18 +1831,24 @@ export function UsersPage() {
             </div>
             <p className="text-xs text-secondary">{t('users.k158')}</p>
             <div className="flex justify-end gap-2">
-              <Button type="button" variant="outline" onClick={() => setAssignUser(null)}>
+              <Button type="button" variant="outline" disabled={assignOrderMutation.isPending} onClick={() => { if (!assignOrderMutation.isPending) setAssignUser(null); }}>
                 {t('users.k091')}
               </Button>
               <Button
                 type="button"
-                disabled={!assignPlanId || assignOrderMutation.isPending}
-                onClick={() => assignOrderMutation.mutate()}
+                disabled={!assignPlanId || userPending}
+                onClick={() => { if (!userPending && assignUser) assignOrderMutation.mutate({
+                      assignUserId: assignUser.id,
+                      email: assignUser.email,
+                      planId: assignPlanId,
+                      period: assignPeriod,
+                      amountYuan: assignAmountYuan,
+                    }); }}
               >
                 {t('users.k090')}
               </Button>
             </div>
-          </div>
+          </fieldset>
         </DialogContent>
       </Dialog>
 

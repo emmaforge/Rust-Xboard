@@ -83,13 +83,11 @@
 //!   call cannot compile here. `df -k --output=avail` (coreutils, present
 //!   in the Debian-based runtime image) is the documented fallback; see
 //!   [`free_disk_bytes`].
-//! * **Download progress is reported while writing to disk, not while
-//!   receiving.** The workspace builds `reqwest` without the `stream`
-//!   feature, so the body is fetched with `Response::bytes()` (bounded by
-//!   [`MAX_ASSET_BYTES`]) and progress is reported per 64 KiB chunk
-//!   written. Enabling true streaming would mean adding the `stream`
-//!   feature to the shared workspace `reqwest` dependency — flagged as a
-//!   follow-up, not done unilaterally.
+//! * **Downloads are streamed with a hard cap (M48).** The body is
+//!   read chunk-by-chunk (`reqwest` `stream` feature) and aborted the
+//!   moment it exceeds [`MAX_ASSET_BYTES`] /
+//!   [`MAX_CHECKSUM_FILE_BYTES`] — a chunked response with no
+//!   `Content-Length` can no longer buffer unboundedly in memory.
 //! * **Download URLs are never caller-supplied.** [`UpdateService::download_release`]
 //!   only fetches URLs that appear in the release's own asset list
 //!   (asset, `SHA256SUMS.txt`, `SHA256SUMS.txt.sig`), so a crafted
@@ -97,9 +95,11 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -435,10 +435,20 @@ impl UpdateConfig {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        // H12: a custom API base must pass the same https+allowlist
+        // validation as download URLs; anything else falls back to
+        // the default with a warning (never silently honoured).
         let api_base_url = std::env::var("UPDATE_API_BASE_URL")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+            .and_then(|candidate| match validate_update_url(&candidate) {
+                Ok(_) => Some(candidate),
+                Err(e) => {
+                    warn!(error = %e, "UPDATE_API_BASE_URL rejected; using default GitHub API base");
+                    None
+                }
+            })
             .unwrap_or_else(|| DEFAULT_API_BASE_URL.to_string());
         let update_dir = std::env::var("UPDATE_DIR")
             .ok()
@@ -463,10 +473,31 @@ impl UpdateConfig {
         // historically set the var present-but-empty, which must not
         // shadow the compiled-in operator key. An explicit non-empty
         // value still overrides (trimmed, like the sibling vars).
+        // H12: overriding the compiled-in trust anchor requires an
+        // explicit second opt-in, so a stray env edit cannot silently
+        // re-anchor verification to an attacker's key.
+        let signing_override_allowed = std::env::var("UPDATE_ALLOW_SIGNING_KEY_OVERRIDE")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false);
         let signing_public_key_hex = std::env::var("UPDATE_SIGNING_PUBLIC_KEY")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
+            .and_then(|candidate| {
+                if candidate.eq_ignore_ascii_case(DEFAULT_UPDATE_SIGNING_PUBLIC_KEY)
+                    || signing_override_allowed
+                {
+                    Some(candidate)
+                } else {
+                    warn!("UPDATE_SIGNING_PUBLIC_KEY override ignored: set UPDATE_ALLOW_SIGNING_KEY_OVERRIDE=1 to re-anchor the trust root");
+                    None
+                }
+            })
             .unwrap_or_else(|| DEFAULT_UPDATE_SIGNING_PUBLIC_KEY.to_string());
         let allow_prerelease = std::env::var("UPDATE_ALLOW_PRERELEASE")
             .ok()
@@ -541,7 +572,17 @@ pub fn validate_tag(tag: &str) -> Result<(), UpdateError> {
 fn validate_repo(repo: &str) -> Result<(), UpdateError> {
     let mut parts = repo.split('/');
     let (owner, name, extra) = (parts.next(), parts.next(), parts.next());
-    let ok = matches!((owner, name, extra), (Some(o), Some(n), None) if !o.is_empty() && !n.is_empty())
+    // F-M11: reject "."/".." segments (path traversal in the API URL:
+    // `../../` would escape /repos/) and dot/dash-leading segments.
+    let segment_ok = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && !seg.starts_with('.')
+            && !seg.starts_with('-')
+            && !seg.ends_with('.')
+    };
+    let ok = matches!((owner, name, extra), (Some(o), Some(n), None) if segment_ok(o) && segment_ok(n))
         && repo
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'));
@@ -549,6 +590,144 @@ fn validate_repo(repo: &str) -> Result<(), UpdateError> {
         Ok(())
     } else {
         Err(UpdateError::InvalidRepo(repo.to_string()))
+    }
+}
+
+/// Hosts the updater may ever talk to (H12): the GitHub API, the
+/// release download redirect chain, and nothing else. A custom
+/// `UPDATE_API_BASE_URL` or a crafted asset URL pointing elsewhere is
+/// refused, so the updater cannot be turned into an SSRF/token-leak
+/// fetcher. Loopback http is allowed only for local test stubs.
+pub const ALLOWED_UPDATE_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codeload.github.com",
+];
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "::1" | "localhost")
+}
+
+/// Whether loopback update URLs are allowed at all: only when the
+/// operator explicitly opted in for a local stub/mirror
+/// (`UPDATE_ALLOW_LOOPBACK=1`) or the configured API base itself is
+/// loopback (test stub). F-M11: previously any asset URL could point
+/// at 127.0.0.1 in production (SSRF into local services).
+pub fn loopback_update_allowed(api_base_url: &str) -> bool {
+    if std::env::var("UPDATE_ALLOW_LOOPBACK").is_ok_and(|v| v == "1") {
+        return true;
+    }
+    url::Url::parse(api_base_url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| h.trim_matches(['[', ']']).to_ascii_lowercase())
+        })
+        .is_some_and(|h| is_loopback_host(&h))
+}
+
+/// Validates an update URL (API base or asset download): https +
+/// allowlisted host. Loopback http is refused unless
+/// `UPDATE_ALLOW_LOOPBACK=1` (see [`validate_update_url_with_loopback`]
+/// for the configured-stub case). Embedded credentials and
+/// non-default ports on allowlisted hosts are refused.
+pub fn validate_update_url(raw: &str) -> Result<url::Url, UpdateError> {
+    validate_update_url_with_loopback(
+        raw,
+        std::env::var("UPDATE_ALLOW_LOOPBACK").is_ok_and(|v| v == "1"),
+    )
+}
+
+pub fn validate_update_url_with_loopback(
+    raw: &str,
+    allow_loopback: bool,
+) -> Result<url::Url, UpdateError> {
+    let parsed = url::Url::parse(raw.trim())
+        .map_err(|_| UpdateError::InvalidResponse("update URL does not parse".to_string()))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(UpdateError::InvalidResponse(
+            "update URL must not contain credentials".to_string(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| UpdateError::InvalidResponse("update URL has no host".to_string()))?
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if is_loopback_host(&host) {
+        if !allow_loopback {
+            return Err(UpdateError::InvalidResponse(
+                "loopback update URL refused (set UPDATE_ALLOW_LOOPBACK=1 only for a local test stub)"
+                    .to_string(),
+            ));
+        }
+        if matches!(parsed.scheme(), "http" | "https") {
+            return Ok(parsed);
+        }
+        return Err(UpdateError::InvalidResponse(
+            "loopback update URL must be http(s)".to_string(),
+        ));
+    }
+    if parsed.scheme() != "https" {
+        return Err(UpdateError::InvalidResponse(
+            "update URL must use https".to_string(),
+        ));
+    }
+    if !ALLOWED_UPDATE_HOSTS.contains(&host.as_str()) {
+        return Err(UpdateError::InvalidResponse(format!(
+            "update host {host} is not in the allowlist"
+        )));
+    }
+    if let Some(port) = parsed.port()
+        && port != 443
+    {
+        return Err(UpdateError::InvalidResponse(
+            "update URL must use the default https port".to_string(),
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Anti-downgrade gate (H12): an update target must be strictly newer
+/// than the running version. Downgrades only ever happen through the
+/// explicit rollback path (which restores the recorded backup), never
+/// by applying an old signed release. Prerelease targets additionally
+/// require the operator opt-in.
+pub fn ensure_update_target_newer(
+    tag: &str,
+    prerelease: bool,
+    allow_prerelease: bool,
+) -> Result<semver::Version, UpdateError> {
+    let target =
+        parse_release_version(tag).ok_or_else(|| UpdateError::InvalidVersion(tag.to_string()))?;
+    let current = parse_release_version(current_version())
+        .ok_or_else(|| UpdateError::InvalidVersion(current_version().to_string()))?;
+    if target <= current {
+        return Err(UpdateError::InvalidResponse(format!(
+            "refusing to apply {tag}: not newer than current version {current} (downgrade only via rollback)"
+        )));
+    }
+    if (prerelease || !target.pre.is_empty()) && !allow_prerelease {
+        return Err(UpdateError::InvalidResponse(format!(
+            "refusing to apply prerelease {tag}: UPDATE_ALLOW_PRERELEASE is not set"
+        )));
+    }
+    Ok(target)
+}
+
+/// L41: error strings carry host+path only -- never the full URL with
+/// query (signed download URLs must not land in logs/status).
+pub fn redact_update_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(u) => format!(
+            "{}://{}{}",
+            u.scheme(),
+            u.host_str().unwrap_or("?"),
+            u.path()
+        ),
+        Err(_) => "<unparseable update URL>".to_string(),
     }
 }
 
@@ -720,48 +899,357 @@ pub fn verify_signature(
 // On-disk state + staged manifest
 // ---------------------------------------------------------------------------
 
+/// Creates `dir` (0700 on unix) if needed. Update state/backup trees
+/// hold paths and DB dumps -- never world-readable (H13/M49).
+pub fn ensure_private_dir(dir: &Path) -> Result<(), UpdateError> {
+    // F-M13: never chmod through a planted symlink, and never adopt a
+    // directory owned by someone else.
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            return Err(UpdateError::Io(format!(
+                "update directory {} is a symlink; refusing",
+                dir.display()
+            )));
+        }
+        if !meta.is_dir() {
+            return Err(UpdateError::Io(format!(
+                "update path {} exists and is not a directory",
+                dir.display()
+            )));
+        }
+    }
+    fs::create_dir_all(dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+        // Current uid via /proc/self ownership (workspace forbids
+        // unsafe, so no getuid FFI).
+        let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
+        if meta.uid() != uid && uid != 0 {
+            return Err(UpdateError::Io(format!(
+                "update directory {} is owned by uid {}, not the current user",
+                dir.display(),
+                meta.uid()
+            )));
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| UpdateError::Io(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Atomic private file write (M49): temp file in the same directory
+/// (0600 from creation), fsync, rename. Readers never see a torn
+/// state file and the file never exists with umask permissions.
+pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), UpdateError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        // Round-8 F8-P2-4: only chmod directories WE create. The
+        // old ensure_private_dir call silently tightened pre-existing
+        // parents (install root 0755 -> 0700 on .env restore, data/
+        // 0750 -> 0700 on marker write), confusing later operations.
+        if parent.exists() {
+            if let Ok(meta) = fs::symlink_metadata(parent)
+                && (meta.file_type().is_symlink() || !meta.is_dir())
+            {
+                return Err(UpdateError::Io(format!(
+                    "parent {} is not a plain directory; refusing",
+                    parent.display()
+                )));
+            }
+        } else {
+            ensure_private_dir(parent)?;
+        }
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    // F-M13: unpredictable temp name + O_EXCL create — a planted
+    // symlink at a guessable `.tmp-<pid>-<name>` must never be
+    // followed/truncated.
+    let mut tmp = PathBuf::new();
+    let mut file = None;
+    for attempt in 0..16u32 {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        tmp = parent.join(format!(
+            ".tmp-{}-{}-{attempt:x}-{:x}",
+            std::process::id(),
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            nonce ^ ((attempt as u128) << 64)
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&tmp) {
+            Ok(f) => {
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(UpdateError::Io(e.to_string())),
+        }
+    }
+    let mut file = file.ok_or_else(|| {
+        UpdateError::Io("could not create a unique temp file for atomic write".to_string())
+    })?;
+    let write_result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| UpdateError::Io(e.to_string()));
+    drop(file);
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, path).map_err(|e| UpdateError::Io(e.to_string()))?;
+    // Round-15 F15-P2-7 (`round15_atomic_parent_fsync`): rename
+    // is not durable until the parent directory is fsynced; a
+    // power loss could otherwise drop the marker/state rename
+    // while callers already reported success. Failure propagates
+    // (marker path must know), it is not swallowed.
+    File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| UpdateError::Io(format!("fsync parent {}: {e}", parent.display())))?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// R3 P1-23: read a small state/lock file without following
+/// symlinks and without ever blocking on a FIFO or buffering an
+/// unbounded file. O_NOFOLLOW makes a planted symlink fail at
+/// open; O_NONBLOCK makes a FIFO open succeed so the fstat
+/// regular-file check can reject it instead of hanging; the
+/// length cap is enforced on the opened fd and again while
+/// reading (the file could grow between fstat and read).
+pub fn read_private_file_limited(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file; refusing", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds {max_bytes} bytes; refusing", path.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds {max_bytes} bytes; refusing", path.display()),
+        ));
+    }
+    Ok(buf)
+}
+
 /// Writes `<update_dir>/state.json` (the record the detached CLI and the
 /// API both read). Creates the directory if needed.
 pub fn write_update_state(dir: &Path, record: &UpdateStateRecord) -> Result<(), UpdateError> {
-    fs::create_dir_all(dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+    ensure_private_dir(dir)?;
     let text = serde_json::to_string_pretty(record).map_err(UpdateError::from)?;
-    fs::write(dir.join(STATE_FILE_NAME), text).map_err(|e| UpdateError::Io(e.to_string()))?;
-    Ok(())
+    write_private_file_atomic(&dir.join(STATE_FILE_NAME), text.as_bytes())
 }
 
 /// Reads `<update_dir>/state.json`. `Ok(None)` when no state has been
 /// written yet; corrupt JSON is an error (never silently treated as Idle).
 pub fn read_update_state(dir: &Path) -> Result<Option<UpdateStateRecord>, UpdateError> {
     let path = dir.join(STATE_FILE_NAME);
-    match fs::read_to_string(&path) {
-        Ok(text) => {
+    match read_private_file_limited(&path, 1024 * 1024) {
+        Ok(bytes) => {
+            let text =
+                String::from_utf8(bytes).map_err(|e| UpdateError::StateError(e.to_string()))?;
             let record: UpdateStateRecord =
                 serde_json::from_str(&text).map_err(|e| UpdateError::StateError(e.to_string()))?;
             Ok(Some(record))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(UpdateError::Io(e.to_string())),
+        Err(e) => Err(UpdateError::StateError(e.to_string())),
     }
 }
 
 /// Writes `<staged_dir>/staged.json` for a verified staged release.
 pub fn write_staged_manifest(staged_dir: &Path, staged: &StagedUpdate) -> Result<(), UpdateError> {
     let text = serde_json::to_string_pretty(staged).map_err(UpdateError::from)?;
-    fs::write(staged_dir.join(STAGED_MANIFEST_NAME), text)
-        .map_err(|e| UpdateError::Io(e.to_string()))?;
-    Ok(())
+    write_private_file_atomic(&staged_dir.join(STAGED_MANIFEST_NAME), text.as_bytes())
 }
 
 /// Reads `<staged_dir>/staged.json`.
 pub fn read_staged_manifest(staged_dir: &Path) -> Result<StagedUpdate, UpdateError> {
-    let text = fs::read_to_string(staged_dir.join(STAGED_MANIFEST_NAME))
+    let path = staged_dir.join(STAGED_MANIFEST_NAME);
+    let bytes = read_private_file_limited(&path, 1024 * 1024)
         .map_err(|e| UpdateError::Io(e.to_string()))?;
+    let text = String::from_utf8(bytes).map_err(|e| UpdateError::Io(e.to_string()))?;
     serde_json::from_str(&text).map_err(UpdateError::from)
 }
 
 // ---------------------------------------------------------------------------
 // Preflight helpers (called by the CLI; command construction only where noted)
 // ---------------------------------------------------------------------------
+
+/// Resolves a system binary to an absolute path (M57): fixed system
+/// directories only, never the inherited PATH. Falls back to the bare
+/// name only when no known location exists (the exec then fails
+/// closed with a clear error rather than running a PATH plant).
+pub fn resolve_system_binary(name: &str) -> PathBuf {
+    // Operator/test override: an absolute directory set explicitly in
+    // the service environment (same trust level as the unit file
+    // itself; PATH is never consulted).
+    if let Ok(dir) = std::env::var("XBOARD_SYSTEM_BIN_DIR")
+        && dir.starts_with('/')
+    {
+        let candidate = Path::new(&dir).join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    for dir in [
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+    ] {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
+/// Round-15 F15-P2-1 (`round15_probe_timeout`): run a short
+/// probe command with a hard timeout. stdout/stderr go to
+/// capped temp files (no pipe deadlock); on timeout the child
+/// is killed and success=false with a timeout note. Probes
+/// (systemctl show / pg_dump --version / df) must never hang
+/// the updater while it holds the update lock.
+/// F16-P2-4 (`round16_probe_group_kill`): TERM the probe's
+/// process group, brief grace, then KILL the group. No libc
+/// (workspace forbids unsafe): signal via /bin/sh builtin.
+fn kill_probe_group_round16(pid: u32) {
+    #[cfg(unix)]
+    {
+        for sig in ["TERM", "KILL"] {
+            let _ = Command::new("/bin/sh")
+                .args(["-c", &format!("kill -{sig} -{pid} 2>/dev/null")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if sig == "TERM" {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+pub fn run_probe_timeout_round15(
+    mut cmd: Command,
+    timeout: Duration,
+) -> std::io::Result<(bool, String, String)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let base = std::env::temp_dir().join(format!(
+        "xboard-probe-{}-{seq}-{nonce:x}",
+        std::process::id()
+    ));
+    let out_path = base.with_extension("out");
+    let err_path = base.with_extension("err");
+    let mk = |path: &Path| -> std::io::Result<File> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        opts.open(path)
+    };
+    let out_file = mk(&out_path)?;
+    let err_file = mk(&err_path)?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    // F16-P2-4 (`round16_probe_group_kill`): own process
+    // group so a timeout kills grandchildren too (mirror of
+    // update_apply run_command_timeout), and temp outputs are
+    // size-watched below (`round16_probe_output_cap`).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn()?;
+    let start = std::time::Instant::now();
+    // Round-19 F19-P2-5 (`round19_probe_kill_reserve`): the
+    // timeout budget INCLUDES the kill grace (TERM + 200ms
+    // + KILL + wait). Reserve it up front so the whole
+    // probe returns inside `timeout` instead of overshooting
+    // by ~220ms; very small budgets reserve at most half.
+    let kill_reserve = Duration::from_millis(250).min(timeout / 2);
+    let run_deadline = timeout.saturating_sub(kill_reserve);
+    let (success, timed_out) = loop {
+        match child.try_wait()? {
+            Some(status) => break (status.success(), false),
+            None => {
+                let out_len = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+                let err_len = fs::metadata(&err_path).map(|m| m.len()).unwrap_or(0);
+                if start.elapsed() >= run_deadline
+                    || out_len > 16 * 1024 * 1024
+                    || err_len > 16 * 1024 * 1024
+                {
+                    kill_probe_group_round16(child.id());
+                    let _ = child.wait();
+                    break (false, true);
+                }
+                std::thread::sleep(
+                    Duration::from_millis(20).min(run_deadline.saturating_sub(start.elapsed())),
+                );
+            }
+        }
+    };
+    let read_capped = |path: &Path| -> String {
+        let Ok(mut f) = File::open(path) else {
+            return String::new();
+        };
+        let mut buf = Vec::new();
+        let _ = std::io::Read::by_ref(&mut f)
+            .take(64 * 1024)
+            .read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+    let stdout = read_capped(&out_path);
+    let mut stderr = read_capped(&err_path);
+    let _ = fs::remove_file(&out_path);
+    let _ = fs::remove_file(&err_path);
+    if timed_out {
+        stderr = format!("timed out after {}s: {stderr}", timeout.as_secs());
+    }
+    Ok((success, stdout, stderr))
+}
 
 /// Free bytes available on the filesystem containing `path`.
 ///
@@ -770,19 +1258,18 @@ pub fn read_staged_manifest(staged_dir: &Path) -> Result<StagedUpdate, UpdateErr
 /// coreutils `df` in the runtime image — same image that already needs
 /// `pg_dump` (see [`build_pg_backup_command`]).
 pub fn free_disk_bytes(path: &Path) -> Result<u64, UpdateError> {
-    let output = Command::new("df")
-        .args(["-k", "--output=avail"])
-        .arg(path)
-        .output()
+    // F15-P2-1: df on a hung filesystem must not hang preflight.
+    let mut cmd = Command::new(resolve_system_binary("df"));
+    cmd.args(["-k", "--output=avail", "--"]).arg(path);
+    let (ok, stdout, stderr) = run_probe_timeout_round15(cmd, Duration::from_secs(30))
         .map_err(|e| UpdateError::DiskCheckFailed(format!("failed to run df: {e}")))?;
-    if !output.status.success() {
+    if !ok {
         return Err(UpdateError::DiskCheckFailed(format!(
-            "df exited {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            "df failed: {}",
+            stderr.trim()
         )));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = stdout;
     let mut lines = text.lines();
     let _header = lines
         .next()
@@ -819,13 +1306,31 @@ pub fn required_bytes_for_asset(asset_size: u64) -> u64 {
         .saturating_add(64 * 1024 * 1024)
 }
 
-/// A held update lock (`<update_dir>/update.lock`). Dropping it removes
-/// the lockfile, but only if it still contains our own pid (a stale-lock
-/// replacement by another process is never deleted out from under it).
+/// A held update lock (`<update_dir>/update.lock`).
+///
+/// R3 P1-23: ownership is an OS advisory lock (`File::try_lock`,
+/// flock on Linux) held on the opened fd for the guard's whole
+/// life, not merely a pid written in a file. The old stale-cleanup
+/// read the pid, judged it dead, then renamed whatever was at the
+/// path — a fresh lock created between the read and the rename
+/// was renamed away and deleted, letting two updaters run. Now:
+/// the file is opened O_NOFOLLOW|O_NONBLOCK (symlink/FIFO plants
+/// fail closed), flock decides liveness, and every unlink is
+/// identity-checked (dev+inode of the path must still be the fd
+/// we hold) while the flock is held. A waiter that opened the
+/// file before an unlink re-checks identity after flocking and
+/// retries on the new file instead of holding an unlinked inode.
+/// The pid/start-time record is kept for diagnostics, re-entrancy
+/// detection, and honouring a live legacy (pre-flock) holder.
 #[derive(Debug)]
 pub struct UpdateLock {
     path: PathBuf,
     pid: u32,
+    /// False for a re-entrant acquisition by the lock-holding process
+    /// itself (apply holds the lock, then download re-acquires):
+    /// dropping it must not release the outer lock.
+    owned: bool,
+    file: Option<File>,
 }
 
 impl UpdateLock {
@@ -840,15 +1345,18 @@ impl UpdateLock {
 
 impl Drop for UpdateLock {
     fn drop(&mut self) {
-        if let Ok(content) = fs::read_to_string(&self.path) {
-            let ours = content
-                .lines()
-                .next()
-                .and_then(|l| l.trim().parse::<u32>().ok())
-                == Some(self.pid);
-            if ours {
+        if !self.owned {
+            return;
+        }
+        if let Some(file) = &self.file {
+            // Unlink only while holding the flock and only if the
+            // path still names our inode with our pid record.
+            if lock_path_matches_fd(&self.path, file)
+                && read_lock_content(file).is_some_and(|c| lock_pid(&c) == Some(self.pid))
+            {
                 let _ = fs::remove_file(&self.path);
             }
+            let _ = file.unlock();
         }
     }
 }
@@ -859,86 +1367,220 @@ fn pid_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
 }
 
-fn try_create_lock(path: &Path) -> Result<UpdateLock, UpdateError> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| UpdateError::LockFailed(e.to_string()))?;
-    let pid = std::process::id();
-    writeln!(file, "{pid}").map_err(|e| UpdateError::LockFailed(e.to_string()))?;
-    writeln!(file, "{}", Utc::now().to_rfc3339())
-        .map_err(|e| UpdateError::LockFailed(e.to_string()))?;
-    Ok(UpdateLock {
-        path: path.to_path_buf(),
-        pid,
-    })
+/// Process start time (field 22 of /proc/<pid>/stat), the pid-reuse
+/// discriminator for the update lock (M49).
+pub fn proc_start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = stat.rsplit_once(") ")?.1;
+    // Fields after comm: state is field 3, so starttime (22) is the
+    // 20th token here.
+    after.split_whitespace().nth(19)?.parse().ok()
 }
 
-/// Whether the lockfile at `path` is stale: held by a dead pid, or an
-/// unparsable pid whose mtime is over 5 minutes old (so a concurrent writer
-/// mid-write is never mistaken for stale). Shared by
-/// [`acquire_update_lock`] and [`clear_stale_update_lock`] so the CLI and
-/// the API route apply exactly the same rule (R-M7).
-fn lock_is_stale(path: &Path) -> bool {
-    let content = fs::read_to_string(path).unwrap_or_default();
-    let pid = content
+fn lock_pid(content: &str) -> Option<u32> {
+    content
         .lines()
         .next()
-        .and_then(|l| l.trim().parse::<u32>().ok());
-    match pid {
-        Some(p) => !pid_alive(p),
-        None => fs::metadata(path)
-            .and_then(|m| m.modified())
-            .map(|t| t.elapsed().map(|d| d.as_secs() > 300).unwrap_or(false))
-            .unwrap_or(false),
+        .and_then(|l| l.trim().parse::<u32>().ok())
+}
+
+fn lock_recorded_start(content: &str) -> Option<u64> {
+    content
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("start:"))
+        .and_then(|v| v.parse::<u64>().ok())
+}
+
+/// Whether `content` names a live holder (pid alive and, when a
+/// start time was recorded, still the same process incarnation).
+fn lock_content_is_live(content: &str) -> bool {
+    let Some(pid) = lock_pid(content) else {
+        return false;
+    };
+    if !pid_alive(pid) {
+        return false;
+    }
+    match (lock_recorded_start(content), proc_start_time(pid)) {
+        (Some(recorded), Some(actual)) => recorded == actual,
+        _ => true,
     }
 }
 
-/// Removes the update lock under `dir` when it is stale (see
-/// [`lock_is_stale`]) and reports whether a lock was removed. Read-only
-/// with respect to a live lock: a lock held by a live pid is never
-/// touched. The API route uses this to un-wedge the admin UI after a
-/// crashed/killed apply instead of requiring manual lockfile deletion.
+/// Open the lock file without following symlinks and without
+/// blocking on a FIFO; reject anything that is not a regular file.
+fn open_lock_file(path: &Path, create: bool) -> Result<File, UpdateError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(create);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    let file = opts
+        .open(path)
+        .map_err(|e| UpdateError::LockFailed(e.to_string()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| UpdateError::LockFailed(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(UpdateError::LockFailed(format!(
+            "update lock {} is not a regular file; refusing",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+/// Whether `path` still names the same inode as the opened `file`
+/// (and is not a symlink). The identity check that makes unlink
+/// and post-flock acquisition race-safe.
+fn lock_path_matches_fd(path: &Path, file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(path_meta) = fs::symlink_metadata(path) else {
+            return false;
+        };
+        if path_meta.file_type().is_symlink() || !path_meta.is_file() {
+            return false;
+        }
+        let Ok(fd_meta) = file.metadata() else {
+            return false;
+        };
+        path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        path.is_file()
+    }
+}
+
+/// Bounded lock-record read from an opened fd (never the path, so
+/// no symlink/FIFO can be substituted between check and read).
+fn read_lock_content(file: &File) -> Option<String> {
+    let mut handle = file.try_clone().ok()?;
+    handle.seek(SeekFrom::Start(0)).ok()?;
+    let mut buf = Vec::new();
+    handle.take(4097).read_to_end(&mut buf).ok()?;
+    if buf.len() > 4096 {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn write_lock_record(file: &File, pid: u32) -> Result<(), UpdateError> {
+    let mut handle = file
+        .try_clone()
+        .map_err(|e| UpdateError::LockFailed(e.to_string()))?;
+    handle
+        .set_len(0)
+        .and_then(|()| handle.seek(SeekFrom::Start(0)))
+        .map_err(|e| UpdateError::LockFailed(e.to_string()))?;
+    writeln!(handle, "{pid}").map_err(|e| UpdateError::LockFailed(e.to_string()))?;
+    writeln!(handle, "{}", Utc::now().to_rfc3339())
+        .map_err(|e| UpdateError::LockFailed(e.to_string()))?;
+    if let Some(start) = proc_start_time(pid) {
+        writeln!(handle, "start:{start}").map_err(|e| UpdateError::LockFailed(e.to_string()))?;
+    }
+    handle
+        .sync_all()
+        .map_err(|e| UpdateError::LockFailed(e.to_string()))
+}
+
+/// Removes the update lock under `dir` when it is stale and reports
+/// whether a lock was removed. A lock is stale only when its flock
+/// is free AND its pid record is not a live holder (dead pid, or
+/// unparsable with an mtime over 5 minutes old, so a concurrent
+/// legacy writer mid-write is never mistaken for stale). The
+/// unlink happens while holding the flock after an identity
+/// check, so a fresh lock can never be deleted by this cleanup.
 pub fn clear_stale_update_lock(dir: &Path) -> bool {
     let path = dir.join(LOCK_FILE_NAME);
-    if !path.exists() {
+    let Ok(file) = open_lock_file(&path, false) else {
         return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(_) => return false, // flock held: a live updater owns it
     }
-    if lock_is_stale(&path) {
-        fs::remove_file(&path).is_ok()
-    } else {
-        false
-    }
+    let cleared = lock_path_matches_fd(&path, &file) && {
+        let content = read_lock_content(&file).unwrap_or_default();
+        let stale = if lock_pid(&content).is_some() {
+            !lock_content_is_live(&content)
+        } else {
+            file.metadata()
+                .and_then(|m| m.modified())
+                .map(|t| t.elapsed().map(|d| d.as_secs() > 300).unwrap_or(false))
+                .unwrap_or(false)
+        };
+        stale && fs::remove_file(&path).is_ok()
+    };
+    let _ = file.unlock();
+    cleared
 }
 
 /// Acquires the update lock under `dir` (creating the dir if needed).
-/// A lock held by a live pid fails with [`UpdateError::UpdateInProgress`];
-/// a lock whose pid is dead (or whose pid is unparsable *and* whose mtime
-/// is over 5 minutes old — so a concurrent writer mid-write is never
-/// mistaken for stale) is removed and the lock retried once.
+/// A flock held by another process, or a live legacy pid record,
+/// fails with [`UpdateError::UpdateInProgress`]. Re-acquisition by
+/// the holding process itself returns a non-owning guard.
 pub fn acquire_update_lock(dir: &Path) -> Result<UpdateLock, UpdateError> {
-    fs::create_dir_all(dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+    ensure_private_dir(dir)?;
     let path = dir.join(LOCK_FILE_NAME);
-    match try_create_lock(&path) {
-        Ok(lock) => return Ok(lock),
-        Err(UpdateError::LockFailed(_)) => {
-            // Lockfile already exists (or another create error) — inspect below.
+    let pid = std::process::id();
+    // Bounded retries cover the unlink/recreate race: a waiter that
+    // flocked an inode another holder just unlinked sees the path
+    // identity mismatch and retries against the current file.
+    for _ in 0..8 {
+        let file = open_lock_file(&path, true)?;
+        match file.try_lock() {
+            Ok(()) => {
+                if !lock_path_matches_fd(&path, &file) {
+                    let _ = file.unlock();
+                    continue;
+                }
+                let content = read_lock_content(&file).unwrap_or_default();
+                // Honour a live legacy holder that never took the
+                // flock (older binary still running an update).
+                if lock_pid(&content).is_some_and(|p| p != pid) && lock_content_is_live(&content) {
+                    let holder = lock_pid(&content).unwrap_or(0);
+                    let _ = file.unlock();
+                    return Err(UpdateError::UpdateInProgress { pid: holder });
+                }
+                write_lock_record(&file, pid)?;
+                return Ok(UpdateLock {
+                    path,
+                    pid,
+                    owned: true,
+                    file: Some(file),
+                });
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let content = read_lock_content(&file).unwrap_or_default();
+                // Re-entrant: this process already holds the lock
+                // (apply -> download). Compare the recorded start
+                // time too: a reused pid equal to ours by
+                // coincidence must not look re-entrant.
+                let start_matches = match (lock_recorded_start(&content), proc_start_time(pid)) {
+                    (Some(recorded), Some(actual)) => recorded == actual,
+                    _ => true,
+                };
+                if lock_pid(&content) == Some(pid) && start_matches {
+                    return Ok(UpdateLock {
+                        path,
+                        pid,
+                        owned: false,
+                        file: None,
+                    });
+                }
+                return Err(UpdateError::UpdateInProgress {
+                    pid: lock_pid(&content).unwrap_or(0),
+                });
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(UpdateError::LockFailed(e.to_string()));
+            }
         }
-        Err(other) => return Err(other),
     }
-    if lock_is_stale(&path) {
-        let _ = fs::remove_file(&path);
-        return try_create_lock(&path);
-    }
-    let content = fs::read_to_string(&path).unwrap_or_default();
-    let pid = content
-        .lines()
-        .next()
-        .and_then(|l| l.trim().parse::<u32>().ok());
-    Err(UpdateError::UpdateInProgress {
-        pid: pid.unwrap_or(0),
-    })
+    Err(UpdateError::LockFailed(
+        "update lock kept changing identity during acquisition".to_string(),
+    ))
 }
 
 /// Output path for the pre-update database backup
@@ -991,7 +1633,7 @@ fn percent_decode_component(s: &str) -> String {
 /// * `--no-password` prevents an interactive password prompt from hanging
 ///   the detached step. Never log the built command.
 pub fn build_pg_backup_command(database_url: &str, output_path: &Path) -> Command {
-    let mut cmd = Command::new("pg_dump");
+    let mut cmd = Command::new(resolve_system_binary("pg_dump"));
     let mut dbname = database_url.to_string();
     if let Ok(mut url) = url::Url::parse(database_url)
         && let Some(password) = url.password()
@@ -1068,9 +1710,28 @@ impl UpdateService {
         // from `github.com` to object storage (`objects.githubusercontent.com`),
         // so redirects cannot be refused outright. Five is enough for the
         // single redirect GitHub performs and still bounds redirect loops.
+        // H12: every redirect hop must stay on the https allowlist
+        // (GitHub's one legitimate 302 to object storage included);
+        // a redirect off-allowlist is refused, not followed.
+        // F-M11: loopback targets only when the configured API base
+        // is itself a loopback stub (or explicit env opt-in).
+        let allow_loopback = loopback_update_allowed(&config.api_base_url);
+        let redirect_policy = Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("too many update redirects");
+            }
+            match validate_update_url_with_loopback(attempt.url().as_str(), allow_loopback) {
+                Ok(_) => attempt.follow(),
+                Err(_) => attempt.error("update redirect left the host allowlist"),
+            }
+        });
+        // F-M11: no 30 s TOTAL timeout (a 100+ MiB tarball on a slow
+        // link could never finish); bound connect + per-read stall
+        // instead. Byte caps bound the total work.
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(Policy::limited(5))
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(Duration::from_secs(60))
+            .redirect(redirect_policy)
             .user_agent(UPDATE_USER_AGENT)
             .build()
             .map_err(|e| UpdateError::Http(format!("failed to build HTTP client: {e}")))?;
@@ -1139,9 +1800,14 @@ impl UpdateService {
         let repo = self.config.repo.clone().ok_or(UpdateError::NotConfigured)?;
         validate_repo(&repo)?;
 
+        // M49: a future/absurd checked_at must not suppress checks
+        // for longer than the TTL.
+        let now_ts = Utc::now().timestamp();
         if !force
             && let Some((checked_at, mut info)) = self.read_cached_check().await
-            && Utc::now().timestamp() - checked_at < CHECK_CACHE_TTL_SECS
+            && checked_at > 0
+            && checked_at <= now_ts + 300
+            && now_ts - checked_at < CHECK_CACHE_TTL_SECS
         {
             info.from_cache = true;
             return Ok(info);
@@ -1224,80 +1890,115 @@ impl UpdateService {
     }
 
     async fn fetch_latest_release(&self, repo: &str) -> Result<UpdateInfo, UpdateError> {
-        let url = format!(
-            "{}/repos/{}/releases?per_page=20",
-            self.config.api_base_url.trim_end_matches('/'),
-            repo
-        );
-        let resp = self
-            .http
-            .get(&url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(UpdateError::Http(format!(
-                "GET {url} -> HTTP {}",
-                resp.status()
-            )));
-        }
-        let releases: Vec<GithubRelease> = resp.json().await?;
+        use futures_util::StreamExt;
         let current = parse_release_version(current_version())
             .ok_or_else(|| UpdateError::InvalidVersion(current_version().to_string()))?;
-        // A release with no asset for this host's architecture is NOT a
-        // candidate (R-M14): fall through to an older release that has one
-        // instead of returning the newest release and failing later at
-        // download with `MissingAsset`.
         let asset_suffix = arch_suffix_for(std::env::consts::ARCH)
             .ok_or_else(|| UpdateError::UnsupportedArch(std::env::consts::ARCH.to_string()))?;
-        // GitHub lists newest first; the first candidate in API order is
-        // the "latest" release (same newest-first semantics as the PHP
-        // check over the commit list).
-        for release in &releases {
-            if release.draft {
-                continue;
-            }
-            if release.prerelease && !self.config.allow_prerelease {
-                continue;
-            }
-            let Some(latest) = parse_release_version(&release.tag_name) else {
-                warn!(tag = %release.tag_name, "update: skipping release with unparseable tag");
-                continue;
-            };
-            let assets: Vec<ReleaseAsset> = release
-                .assets
-                .iter()
-                .filter(|a| !a.download_url.is_empty())
-                .map(|a| ReleaseAsset {
-                    name: a.name.clone(),
-                    download_url: a.download_url.clone(),
-                    size: a.size,
-                })
-                .collect();
-            let expected_asset = format!(
-                "xboard-rust-{}-linux-{asset_suffix}.tar.gz",
-                release.tag_name
+        let allow_loopback = loopback_update_allowed(&self.config.api_base_url);
+        // F-M11: paginate (per_page=100, up to 3 pages) and pick the
+        // HIGHEST semver candidate — previously the first 20 in API
+        // order, so 20 prereleases could hide a stable release and a
+        // backport published later was reported as "latest".
+        let mut best: Option<(semver::Version, GithubRelease)> = None;
+        for page in 1..=3u32 {
+            let url = format!(
+                "{}/repos/{}/releases?per_page=100&page={page}",
+                self.config.api_base_url.trim_end_matches('/'),
+                repo
             );
-            if !assets.iter().any(|a| a.name == expected_asset) {
-                warn!(tag = %release.tag_name, "update: skipping release with no asset for this architecture (expected {expected_asset})");
-                continue;
+            validate_update_url_with_loopback(&url, allow_loopback)?;
+            let resp = self
+                .http
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Err(UpdateError::Http(format!(
+                    "GET {} -> HTTP {}",
+                    redact_update_url(&url),
+                    resp.status()
+                )));
             }
-            return Ok(UpdateInfo {
-                has_update: latest > current,
-                is_local_newer: current > latest,
-                current_version: current.to_string(),
-                latest_version: latest.to_string(),
-                tag: release.tag_name.clone(),
-                prerelease: release.prerelease,
-                html_url: release.html_url.clone(),
-                release_notes: release.body.clone(),
-                published_at: release.published_at.clone(),
-                assets,
-                from_cache: false,
-                check_error: None,
-            });
+            // Cap the JSON body (streamed) instead of resp.json().
+            const MAX_RELEASES_JSON: u64 = 8 * 1024 * 1024;
+            if let Some(len) = resp.content_length()
+                && len > MAX_RELEASES_JSON
+            {
+                return Err(UpdateError::DownloadTooLarge(len));
+            }
+            let mut stream = resp.bytes_stream();
+            let mut body: Vec<u8> = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                if body.len() as u64 + chunk.len() as u64 > MAX_RELEASES_JSON {
+                    return Err(UpdateError::DownloadTooLarge(
+                        body.len() as u64 + chunk.len() as u64,
+                    ));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let releases: Vec<GithubRelease> = serde_json::from_slice(&body)
+                .map_err(|e| UpdateError::InvalidResponse(format!("releases JSON: {e}")))?;
+            let page_len = releases.len();
+            for release in releases {
+                if release.draft {
+                    continue;
+                }
+                if release.prerelease && !self.config.allow_prerelease {
+                    continue;
+                }
+                let Some(version) = parse_release_version(&release.tag_name) else {
+                    warn!(tag = %release.tag_name, "update: skipping release with unparseable tag");
+                    continue;
+                };
+                // A release with no asset for this arch is NOT a
+                // candidate (R-M14).
+                let expected_asset = format!(
+                    "xboard-rust-{}-linux-{asset_suffix}.tar.gz",
+                    release.tag_name
+                );
+                if !release
+                    .assets
+                    .iter()
+                    .any(|a| a.name == expected_asset && !a.download_url.is_empty())
+                {
+                    continue;
+                }
+                if best.as_ref().is_none_or(|(v, _)| version > *v) {
+                    best = Some((version, release));
+                }
+            }
+            if page_len < 100 {
+                break;
+            }
         }
-        Err(UpdateError::NoReleaseFound)
+        let (latest, release) = best.ok_or(UpdateError::NoReleaseFound)?;
+        let assets: Vec<ReleaseAsset> = release
+            .assets
+            .iter()
+            .filter(|a| !a.download_url.is_empty())
+            .map(|a| ReleaseAsset {
+                name: a.name.clone(),
+                download_url: a.download_url.clone(),
+                size: a.size,
+            })
+            .collect();
+        Ok(UpdateInfo {
+            has_update: latest > current,
+            is_local_newer: current > latest,
+            current_version: current.to_string(),
+            latest_version: latest.to_string(),
+            tag: release.tag_name.clone(),
+            prerelease: release.prerelease,
+            html_url: release.html_url.clone(),
+            release_notes: release.body.clone(),
+            published_at: release.published_at.clone(),
+            assets,
+            from_cache: false,
+            check_error: None,
+        })
     }
 
     // -- download ------------------------------------------------------------
@@ -1319,13 +2020,21 @@ impl UpdateService {
     ) -> Result<StagedUpdate, UpdateError> {
         // Fail closed before any network: no pubkey => no download.
         let _ = decode_public_key(&self.config.signing_public_key_hex)?;
+        // H12: anti-downgrade + prerelease gate at download time too
+        // (not only in the admin API path).
+        ensure_update_target_newer(&info.tag, info.prerelease, self.config.allow_prerelease)?;
         let asset = select_asset_for_arch(info, std::env::consts::ARCH)?.clone();
         validate_tag(&info.tag)?;
+        // M49: hold the update lock for the whole download so a
+        // concurrent apply/download cannot delete the staged dir
+        // mid-flight.
+        ensure_private_dir(&self.config.update_dir)?;
+        let _lock = acquire_update_lock(&self.config.update_dir)?;
         let staged_dir = self.config.update_dir.join(&info.tag);
         if staged_dir.exists() {
             fs::remove_dir_all(&staged_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
         }
-        fs::create_dir_all(&staged_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
+        ensure_private_dir(&staged_dir)?;
 
         match self
             .download_release_inner(info, &asset, &staged_dir, progress)
@@ -1360,12 +2069,9 @@ impl UpdateService {
         staged_dir: &Path,
         progress: Option<&mut (dyn FnMut(u64, u64) + Send)>,
     ) -> Result<StagedUpdate, UpdateError> {
-        let asset_bytes = self
-            .fetch_bytes(&asset.download_url, MAX_ASSET_BYTES)
-            .await?;
-        let asset_path = staged_dir.join(&asset.name);
-        write_bytes_with_progress(&asset_path, &asset_bytes, asset.size, progress)?;
-
+        // Round-4 F4-08: fetch + verify the small checksum files
+        // BEFORE downloading the large asset, so a release without
+        // valid signed sums never costs a full tarball download.
         let sums_asset = info
             .assets
             .iter()
@@ -1382,11 +2088,37 @@ impl UpdateService {
         let sig_bytes = self
             .fetch_bytes(&sig_asset.download_url, MAX_CHECKSUM_FILE_BYTES)
             .await?;
+        verify_signature(&sums_bytes, &sig_bytes, &self.config.signing_public_key_hex)?;
         let sums_text = String::from_utf8(sums_bytes.clone()).map_err(|_| {
             UpdateError::InvalidChecksumFile("SHA256SUMS.txt is not valid UTF-8".to_string())
         })?;
-        let sha256 = verify_asset_hash(&asset_bytes, &sums_text, &asset.name)?;
-        verify_signature(&sums_bytes, &sig_bytes, &self.config.signing_public_key_hex)?;
+        let expected = {
+            let entries = parse_sha256sums(&sums_text)?;
+            entries
+                .get(&asset.name)
+                .cloned()
+                .ok_or_else(|| UpdateError::ChecksumEntryMissing(asset.name.clone()))?
+        };
+        let asset_path = staged_dir.join(&asset.name);
+        self.fetch_to_file(
+            &asset.download_url,
+            &asset_path,
+            MAX_ASSET_BYTES,
+            asset.size,
+            progress,
+        )
+        .await?;
+        let sha256 = {
+            let actual = sha256_file(&asset_path)?;
+            if actual != expected {
+                return Err(UpdateError::HashMismatch {
+                    asset: asset.name.clone(),
+                    expected,
+                    actual,
+                });
+            }
+            actual
+        };
 
         let staged = StagedUpdate {
             tag: info.tag.clone(),
@@ -1403,6 +2135,8 @@ impl UpdateService {
     /// Fetches a URL (only ever called with URLs from a release's own asset
     /// list) with a byte cap enforced from `Content-Length` and after read.
     async fn fetch_bytes(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, UpdateError> {
+        use futures_util::StreamExt;
+        validate_update_url_with_loopback(url, loopback_update_allowed(&self.config.api_base_url))?;
         let resp = self
             .http
             .get(url)
@@ -1411,7 +2145,8 @@ impl UpdateService {
             .await?;
         if !resp.status().is_success() {
             return Err(UpdateError::Http(format!(
-                "GET {url} -> HTTP {}",
+                "GET {} -> HTTP {}",
+                redact_update_url(url),
                 resp.status()
             )));
         }
@@ -1420,11 +2155,105 @@ impl UpdateService {
         {
             return Err(UpdateError::DownloadTooLarge(len));
         }
-        let bytes = resp.bytes().await?;
-        if bytes.len() as u64 > max_bytes {
-            return Err(UpdateError::DownloadTooLarge(bytes.len() as u64));
+        // M48: stream with a running cap -- chunked bodies without a
+        // Content-Length abort as soon as they exceed the cap instead
+        // of buffering unboundedly.
+        let mut stream = resp.bytes_stream();
+        let mut out: Vec<u8> = Vec::new();
+        // Total deadline: read-stall timeouts alone let a trickling
+        // peer hold the update lock forever.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        while let Some(chunk) = stream.next().await {
+            if std::time::Instant::now() > deadline {
+                return Err(UpdateError::Http("download deadline exceeded".to_string()));
+            }
+            let chunk = chunk?;
+            if out.len() as u64 + chunk.len() as u64 > max_bytes {
+                return Err(UpdateError::DownloadTooLarge(
+                    out.len() as u64 + chunk.len() as u64,
+                ));
+            }
+            out.extend_from_slice(&chunk);
         }
-        Ok(bytes.to_vec())
+        Ok(out)
+    }
+}
+
+impl UpdateService {
+    /// Streams `url` to `path` with the same cap/allowlist rules as
+    /// `fetch_bytes`, reporting progress per chunk (M48).
+    async fn fetch_to_file(
+        &self,
+        url: &str,
+        path: &Path,
+        max_bytes: u64,
+        total_hint: u64,
+        mut progress: Option<&mut (dyn FnMut(u64, u64) + Send)>,
+    ) -> Result<u64, UpdateError> {
+        use futures_util::StreamExt;
+        validate_update_url_with_loopback(url, loopback_update_allowed(&self.config.api_base_url))?;
+        let resp = self
+            .http
+            .get(url)
+            .header("Accept", "application/octet-stream")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(UpdateError::Http(format!(
+                "GET {} -> HTTP {}",
+                redact_update_url(url),
+                resp.status()
+            )));
+        }
+        if let Some(len) = resp.content_length()
+            && len > max_bytes
+        {
+            return Err(UpdateError::DownloadTooLarge(len));
+        }
+        let total = if total_hint > 0 {
+            total_hint
+        } else {
+            resp.content_length().unwrap_or(0)
+        };
+        // F-M13: O_EXCL — never write through a planted symlink at
+        // the asset path. A stale regular file is removed first.
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.is_dir()
+        {
+            let _ = fs::remove_file(path);
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut file = opts
+            .open(path)
+            .map_err(|e| UpdateError::Io(e.to_string()))?;
+        let mut stream = resp.bytes_stream();
+        let mut written: u64 = 0;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1800);
+        while let Some(chunk) = stream.next().await {
+            if std::time::Instant::now() > deadline {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(UpdateError::Http("download deadline exceeded".to_string()));
+            }
+            let chunk = chunk?;
+            written += chunk.len() as u64;
+            if written > max_bytes {
+                drop(file);
+                let _ = fs::remove_file(path);
+                return Err(UpdateError::DownloadTooLarge(written));
+            }
+            file.write_all(&chunk)
+                .map_err(|e| UpdateError::Io(e.to_string()))?;
+            if let Some(cb) = progress.as_mut() {
+                cb(written, total);
+            }
+        }
+        file.sync_all()
+            .map_err(|e| UpdateError::Io(e.to_string()))?;
+        Ok(written)
     }
 }
 
@@ -1446,34 +2275,6 @@ fn default_info() -> UpdateInfo {
     }
 }
 
-/// Writes `bytes` to `path` in 64 KiB chunks, calling `progress(written,
-/// total)` after each chunk (`total` falls back to `bytes.len()` when the
-/// release asset reported no size).
-fn write_bytes_with_progress(
-    path: &Path,
-    bytes: &[u8],
-    total_hint: u64,
-    mut progress: Option<&mut (dyn FnMut(u64, u64) + Send)>,
-) -> Result<(), UpdateError> {
-    let mut file = File::create(path).map_err(|e| UpdateError::Io(e.to_string()))?;
-    let total = if total_hint > 0 {
-        total_hint
-    } else {
-        bytes.len() as u64
-    };
-    let mut written: u64 = 0;
-    for chunk in bytes.chunks(64 * 1024) {
-        file.write_all(chunk)
-            .map_err(|e| UpdateError::Io(e.to_string()))?;
-        written += chunk.len() as u64;
-        if let Some(cb) = progress.as_mut() {
-            cb(written, total);
-        }
-    }
-    file.sync_all()
-        .map_err(|e| UpdateError::Io(e.to_string()))?;
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1749,22 +2550,23 @@ mod tests {
     #[test]
     fn lock_acquire_release_and_stale_recovery() {
         let dir = test_dir("lock");
-        // Live pid (ourselves) blocks a second acquisition.
+        // Live pid (another process: our parent) blocks acquisition.
         let lock_path = dir.join(LOCK_FILE_NAME);
-        fs::write(&lock_path, format!("{}\n", std::process::id())).unwrap();
+        fs::write(&lock_path, "1\n").unwrap();
         assert!(matches!(
             acquire_update_lock(&dir),
             Err(UpdateError::UpdateInProgress { .. })
         ));
         let _ = fs::remove_file(&lock_path);
 
-        // Normal acquire + drop releases.
+        // Normal acquire + drop releases. Re-acquisition by the SAME
+        // process is re-entrant (apply -> download) and must not
+        // remove the outer lock when the inner guard drops (M49).
         let lock = acquire_update_lock(&dir).unwrap();
         assert!(lock_path.exists());
-        assert!(matches!(
-            acquire_update_lock(&dir),
-            Err(UpdateError::UpdateInProgress { .. })
-        ));
+        let inner = acquire_update_lock(&dir).unwrap();
+        drop(inner);
+        assert!(lock_path.exists(), "inner drop must not release outer lock");
         drop(lock);
         assert!(!lock_path.exists());
 
@@ -1772,6 +2574,32 @@ mod tests {
         fs::write(&lock_path, format!("{}\n", u32::MAX)).unwrap();
         assert!(!Path::new(&format!("/proc/{}", u32::MAX)).exists());
         let _lock2 = acquire_update_lock(&dir).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_and_state_refuse_symlink_and_fifo() {
+        // R3 P1-23: planted symlink/FIFO at lock/state paths must
+        // fail closed, never be followed or block the reader.
+        let dir = test_dir("lock-symlink");
+        let target = dir.join("target.txt");
+        fs::write(&target, "1\n").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(LOCK_FILE_NAME)).unwrap();
+        assert!(acquire_update_lock(&dir).is_err());
+        assert!(!clear_stale_update_lock(&dir));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "1\n");
+        fs::remove_file(dir.join(LOCK_FILE_NAME)).unwrap();
+
+        let fifo = dir.join(LOCK_FILE_NAME);
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+        assert!(acquire_update_lock(&dir).is_err());
+        assert!(!clear_stale_update_lock(&dir));
+        fs::remove_file(&fifo).unwrap();
+
+        std::os::unix::fs::symlink(&target, dir.join(STATE_FILE_NAME)).unwrap();
+        assert!(read_update_state(&dir).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2151,14 +2979,32 @@ mod tests {
                 DEFAULT_UPDATE_SIGNING_PUBLIC_KEY
             );
         });
-        // An explicit non-empty value overrides, trimmed like the
-        // sibling UPDATE_* vars.
+        // H12: an explicit value overrides ONLY with the second
+        // opt-in; without it the compiled-in key wins.
         let explicit = "ab".repeat(32);
         temp_env::with_vars(
-            [(
-                "UPDATE_SIGNING_PUBLIC_KEY",
-                Some(format!("  {explicit}  ").as_str()),
-            )],
+            [
+                (
+                    "UPDATE_SIGNING_PUBLIC_KEY",
+                    Some(format!("  {explicit}  ").as_str()),
+                ),
+                ("UPDATE_ALLOW_SIGNING_KEY_OVERRIDE", None::<&str>),
+            ],
+            || {
+                assert_eq!(
+                    UpdateConfig::from_env().signing_public_key_hex,
+                    DEFAULT_UPDATE_SIGNING_PUBLIC_KEY
+                );
+            },
+        );
+        temp_env::with_vars(
+            [
+                (
+                    "UPDATE_SIGNING_PUBLIC_KEY",
+                    Some(format!("  {explicit}  ").as_str()),
+                ),
+                ("UPDATE_ALLOW_SIGNING_KEY_OVERRIDE", Some("1")),
+            ],
             || {
                 assert_eq!(UpdateConfig::from_env().signing_public_key_hex, explicit);
             },
@@ -2199,6 +3045,102 @@ mod tests {
                     PathBuf::from(DEFAULT_UPDATE_DIR)
                 );
             },
+        );
+    }
+
+    #[test]
+    fn validate_update_url_allowlist() {
+        assert!(validate_update_url("https://api.github.com/repos/a/b/releases/latest").is_ok());
+        assert!(validate_update_url("https://objects.githubusercontent.com/x?sig=1").is_ok());
+        assert!(validate_update_url("http://api.github.com/x").is_err());
+        assert!(validate_update_url("https://evil.example.com/x").is_err());
+        assert!(validate_update_url("https://api.github.com.evil.com/x").is_err());
+        assert!(validate_update_url("https://user:pass@api.github.com/x").is_err());
+        assert!(validate_update_url("https://api.github.com:8443/x").is_err());
+        // F-M11: loopback refused by default, allowed only for a
+        // configured stub.
+        assert!(validate_update_url("http://127.0.0.1:8080/x").is_err());
+        assert!(validate_update_url_with_loopback("http://127.0.0.1:8080/x", true).is_ok());
+    }
+
+    #[test]
+    fn ensure_update_target_newer_gates() {
+        let cur = current_version();
+        assert!(ensure_update_target_newer(&format!("v{cur}"), false, false).is_err());
+        assert!(ensure_update_target_newer("v0.0.1", false, false).is_err());
+        assert!(ensure_update_target_newer("v999.0.0", false, false).is_ok());
+        assert!(ensure_update_target_newer("v999.0.0-beta.1", true, false).is_err());
+        assert!(ensure_update_target_newer("v999.0.0-beta.1", true, true).is_ok());
+    }
+
+    #[test]
+    fn redact_update_url_strips_query() {
+        assert_eq!(
+            redact_update_url("https://objects.githubusercontent.com/a/b?sig=secret"),
+            "https://objects.githubusercontent.com/a/b"
+        );
+    }
+
+    #[test]
+    fn round16_probe_timeout_kills_grandchildren() {
+        // F16-P2-4: probe timeout kills the whole process group,
+        // not just the leader.
+        let pidfile = std::env::temp_dir().join(format!(
+            "xboard-probe-grandchild-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            &format!("sleep 30 & echo $! > {}; wait", pidfile.display()),
+        ]);
+        let (ok, _out, err) = run_probe_timeout_round15(cmd, Duration::from_secs(1)).unwrap();
+        assert!(!ok);
+        assert!(err.contains("timed out"), "{err}");
+        let pid: u32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = |pid: u32| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .map(|s| {
+                    s.rsplit_once(") ")
+                        .map(|(_, rest)| rest.split_whitespace().next() != Some("Z"))
+                        .unwrap_or(true)
+                })
+                .unwrap_or(false)
+        };
+        for _ in 0..30 {
+            if !alive(pid) {
+                let _ = std::fs::remove_file(&pidfile);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("probe grandchild {pid} still alive after group kill");
+    }
+
+    #[test]
+    fn round19_probe_timeout_includes_kill_grace() {
+        // F19-P2-5: total probe wall time (run + TERM grace
+        // + KILL + wait) stays inside the timeout budget
+        // (small scheduling slack allowed), instead of
+        // timeout + ~220ms.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30"]);
+        let start = std::time::Instant::now();
+        let (ok, _out, err) = run_probe_timeout_round15(cmd, Duration::from_millis(800)).unwrap();
+        let elapsed = start.elapsed();
+        assert!(!ok);
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            elapsed < Duration::from_millis(1_050),
+            "probe overshot its 800ms budget: {elapsed:?}"
         );
     }
 }

@@ -814,6 +814,7 @@ impl OrderStore for TransactionalHarness {
                         paid_amount_cents: paid_amount_cents.unwrap_or(0).max(0),
                         expected_amount_cents: expected,
                         reason: "user_mismatch".to_string(),
+                        inserted: true,
                     });
                 }
                 if order.status != Order::STATUS_PENDING {
@@ -827,6 +828,7 @@ impl OrderStore for TransactionalHarness {
                         return Ok(PaidOutcome::Opened {
                             order_id: opened.id,
                             trade_no: opened.trade_no,
+                            duplicate_alert: None,
                         });
                     }
                     return Ok(PaidOutcome::already_processed(st));
@@ -849,6 +851,7 @@ impl OrderStore for TransactionalHarness {
                             paid_amount_cents: paid_cents,
                             expected_amount_cents: expected,
                             reason: "amount_mismatch".to_string(),
+                            inserted: true,
                         });
                     }
                     // F-AT-5: the callback currency must match the
@@ -862,6 +865,7 @@ impl OrderStore for TransactionalHarness {
                             paid_amount_cents: paid_cents,
                             expected_amount_cents: expected,
                             reason: "currency_mismatch".to_string(),
+                            inserted: true,
                         });
                     }
                 }
@@ -876,6 +880,7 @@ impl OrderStore for TransactionalHarness {
                 Ok(PaidOutcome::Opened {
                     order_id: opened.id,
                     trade_no: opened.trade_no,
+                    duplicate_alert: None,
                 })
             } else {
                 Ok(PaidOutcome::already_processed(Order::STATUS_COMPLETED))
@@ -2142,6 +2147,8 @@ fn make_user(id: i64, email: &str, password_plain: &str) -> User {
         commission_rate: None,
         commission_auto_check: true,
         commission_balance: 0,
+        commission_debt: 0,
+        balance_debt: 0,
         t: None,
         u: 0,
         d: 0,
@@ -3645,7 +3652,11 @@ async fn all_user_center_endpoints_and_openapi_spec_work() {
         kn_locked["data"]["body"]
             .as_str()
             .unwrap()
-            .contains("v2board-no-access")
+            .contains("valid subscription to view")
+    );
+    assert!(
+        !kn_locked["data"]["body"].as_str().unwrap().contains("Sub:"),
+        "paid block must be redacted"
     );
 
     // Activate subscription for buyer -> test getSubscribe, server/fetch + ETag 304, unlocked knowledge
@@ -3724,7 +3735,7 @@ async fn all_user_center_endpoints_and_openapi_spec_work() {
     let body = kn_open["data"]["QuickStart"][0]["body"].as_str().unwrap();
     assert!(body.contains("XboardRust"));
     assert!(body.contains(&new_token));
-    assert!(!body.contains("v2board-no-access"));
+    assert!(!body.contains("valid subscription to view"));
 
     let (st, cats) = send_json(
         &env.app,
@@ -5267,6 +5278,9 @@ async fn ticket_image_upload_attach_and_serve() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
+    // M53: attaching another user's image is refused (422) before the
+    // ticket-ownership check; without images the ownership check itself
+    // refuses (400). Either way the reply must not land.
     let (st, _) = send_json(
         &env.app,
         "POST",
@@ -5276,6 +5290,18 @@ async fn ticket_image_upload_attach_and_serve() {
             "id": ticket_id,
             "message": "not my ticket",
             "images": [url2],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    let (st, _) = send_json(
+        &env.app,
+        "POST",
+        "/api/v1/user/ticket/reply",
+        Some(&other_auth),
+        Some(json!({
+            "id": ticket_id,
+            "message": "not my ticket",
         })),
     )
     .await;

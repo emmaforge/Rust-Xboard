@@ -99,7 +99,7 @@ pub use xboard_core::services::update::UpdateState;
 use xboard_core::services::update::{
     UpdateConfig, UpdateService, UpdateStateRecord, clear_stale_update_lock,
     current_version as engine_current_version, expected_asset_name, parse_release_version,
-    write_update_state,
+    read_private_file_limited, resolve_system_binary, write_update_state,
 };
 use xboard_core::settings::SettingService;
 
@@ -166,6 +166,26 @@ pub struct UpdateStatusResponse {
     pub error: Option<String>,
     pub backup_path: Option<String>,
     pub updated_at: Option<String>,
+    /// Round-7 F7-P2-2: true while the rollback acceptance marker
+    /// (data/migrate-allow-unknown.env) is in effect -- the panel
+    /// is running an old binary against newer applied migrations
+    /// and the operator still owes the restore-or-forward choice.
+    pub migration_unknown_accepted: bool,
+    /// Round-8 F8-P2-1: the legacy systemd drop-in (second
+    /// acceptance source, root-only removal) is still present.
+    /// `migration_unknown_accepted` already includes it; this field
+    /// distinguishes the source so the operator knows a marker
+    /// delete alone will not restore fail-closed.
+    pub migration_unknown_legacy_dropin: bool,
+    /// Round-8 B8-P1-2: another API instance holds the
+    /// single-instance advisory lock against this database.
+    pub multi_instance_detected: bool,
+    /// Round-9 B9-P2-8: "single" | "detected" | "unknown"
+    /// (guard could not verify -- distinct from proven single).
+    pub multi_instance_status: String,
+    /// Round-9 F9-P1-2: polkit rule missing/unreadable/stale
+    /// reason; None when both units' grants verified.
+    pub polkit_rule_stale: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -179,6 +199,20 @@ pub struct UpdateCheckQuery {
 pub struct ExecuteUpdateRequest {
     /// Release tag to install (e.g. `v0.3.0`); omitted => latest from check.
     pub tag: Option<String>,
+    /// H12 step-up: admin password re-entry is REQUIRED to execute or
+    /// roll back an update (a stolen session alone must not be able
+    /// to trigger code replacement). Never logged/audited.
+    pub password: Option<String>,
+    /// H12 step-up: TOTP/recovery code, required when the admin has
+    /// 2FA enabled. Never logged/audited.
+    pub code: Option<String>,
+}
+
+/// Step-up body for rollback (same H12 rule as execute).
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+pub struct RollbackUpdateRequest {
+    pub password: Option<String>,
+    pub code: Option<String>,
 }
 
 /// Immediate response to `execute` / `rollback`: the detached step runs on.
@@ -192,6 +226,23 @@ pub struct UpdateActionResponse {
 // =============================================================================
 // Small helpers
 // =============================================================================
+
+/// H12: verify step-up credentials before execute/rollback. Fails
+/// closed when the two-factor service is unavailable.
+async fn require_step_up(
+    state: &AppState,
+    admin_id: i64,
+    password: Option<&str>,
+    code: Option<&str>,
+) -> ApiResult<()> {
+    let password = password.unwrap_or("");
+    if password.is_empty() {
+        return Err(AppError::business(403, 403003, "执行更新需要重新输入管理员密码").into());
+    }
+    let svc = state.two_factor_service()?;
+    svc.verify_step_up(admin_id, password, code).await?;
+    Ok(())
+}
 
 fn state_is_active(state: UpdateState) -> bool {
     matches!(
@@ -228,10 +279,13 @@ fn update_dir() -> PathBuf {
 /// `xboard-cli` binary path; tests override with `XBOARD_UPDATE_CLI`
 /// (e.g. `/bin/true`) so no real CLI step is ever spawned in tests.
 fn cli_binary() -> String {
+    // F-M15: env override is an operator trust boundary, but require
+    // an absolute path so a PATH plant can never be picked up.
     if let Ok(v) = std::env::var("XBOARD_UPDATE_CLI")
         && !v.trim().is_empty()
+        && std::path::Path::new(v.trim()).is_absolute()
     {
-        return v;
+        return v.trim().to_string();
     }
     // Host installs keep xboard-cli next to xboard-api (e.g.
     // /opt/xboard-rust/bin/), which is not on systemd's default PATH, so a
@@ -249,7 +303,46 @@ fn cli_binary() -> String {
 }
 
 fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    // Round-18 F18-P2-1 (`round18_claim_nanos`): nanosecond
+    // precision. Second-precision claims could not be ordered
+    // against the nanosecond apply.json terminal record: a
+    // new claim in the same second as the previous terminal
+    // was misread as the old claim and cleared by the guard
+    // (double spawn, flock as only backstop).
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+/// Round-18 F18-P2-1: apply.json terminal state strictly
+/// newer than every active claim timestamp, for the status
+/// read side (the guard already cross-checks; status kept
+/// reporting Applying for up to 6h after the guard cleared).
+/// Strictly newer: an equal timestamp cannot prove the
+/// terminal record belongs to the active claim's run.
+fn terminal_apply_overrides_active_round18(
+    dir: &std::path::Path,
+    active_claim_ats: &[Option<chrono::DateTime<Utc>>],
+) -> Option<UpdateState> {
+    let apply = read_apply_state(dir)?;
+    let state = apply.state.as_deref().and_then(parse_state_str)?;
+    if !matches!(
+        state,
+        UpdateState::Applied | UpdateState::Failed | UpdateState::RolledBack
+    ) {
+        return None;
+    }
+    let apply_at = apply
+        .updated_at
+        .as_deref()
+        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+        .map(|dt| dt.with_timezone(&Utc))?;
+    if active_claim_ats
+        .iter()
+        .all(|at| at.is_some_and(|claim_at| apply_at > claim_at))
+    {
+        Some(state)
+    } else {
+        None
+    }
 }
 
 // =============================================================================
@@ -277,8 +370,8 @@ struct DiskUpdateState {
     backup_path: Option<String>,
     backup_dir: Option<String>,
     pg_backup: Option<String>,
-    #[allow(dead_code)]
     current_version: Option<String>,
+    previous_version: Option<String>,
     updated_at: Option<String>,
 }
 
@@ -305,9 +398,20 @@ impl DiskUpdateState {
     }
 }
 
+fn read_apply_state(dir: &std::path::Path) -> Option<DiskUpdateState> {
+    // CLI-owned apply.json: same tolerant shape, same capped
+    // no-follow read as state.json.
+    let raw = read_private_file_limited(&dir.join("apply.json"), 1024 * 1024).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
 fn read_disk_state(dir: &std::path::Path) -> Option<DiskUpdateState> {
-    let raw = std::fs::read_to_string(dir.join(STATE_FILE_NAME)).ok()?;
-    serde_json::from_str(&raw).ok()
+    // R3 P1-23: O_NOFOLLOW + regular-file + 1 MiB capped read
+    // (state file is API-writable; a symlink/FIFO plant must not
+    // be followed or hang the status endpoint).
+    let path = dir.join(STATE_FILE_NAME);
+    let raw = read_private_file_limited(&path, 1024 * 1024).ok()?;
+    serde_json::from_slice(&raw).ok()
 }
 
 async fn opt_setting(settings: &SettingService, key: &str) -> Option<String> {
@@ -327,8 +431,25 @@ async fn read_status(settings: &SettingService) -> UpdateStatusResponse {
         error: None,
         backup_path: None,
         updated_at: None,
+        // Round-8 F8-P2-1/P2-2: parsed acceptance (env/marker/
+        // drop-in), not mere marker existence.
+        migration_unknown_accepted: xboard_core::db::migrate_allow_unknown_accepted(),
+        migration_unknown_legacy_dropin: xboard_core::db::legacy_migrate_dropin_present(),
+        multi_instance_detected: xboard_core::db::multi_instance_detected(),
+        multi_instance_status: xboard_core::db::multi_instance_status().to_string(),
+        // Round-10 F10-P1-2: validate the unit name the same way
+        // the updater CLI does before checking grants for it.
+        polkit_rule_stale: xboard_core::db::polkit_rule_stale_reason(
+            &xboard_core::db::validate_systemd_unit(
+                &std::env::var("UPDATE_SYSTEMD_UNIT").unwrap_or_else(|_| "xboard-api".to_string()),
+            ),
+        ),
     };
 
+    let mut settings_claim_at: Option<chrono::DateTime<Utc>> = None;
+    let mut disk_claim_at: Option<chrono::DateTime<Utc>> = None;
+    let mut settings_active = false;
+    let mut disk_active = false;
     // 1. Settings store (`update.*`) — the API/CLI mirror. Engine's
     // `update.last_status` is a bare state string; B's mirror uses
     // `update.state` (+ `update.target_tag`, `update.error`,
@@ -336,10 +457,12 @@ async fn read_status(settings: &SettingService) -> UpdateStatusResponse {
     if let Some(v) = opt_setting(settings, "update.state").await
         && let Some(s) = parse_state_str(&v)
     {
+        settings_active = state_is_active(s);
         out.state = s;
     } else if let Some(v) = opt_setting(settings, "update.last_status").await
         && let Some(s) = parse_state_str(&v)
     {
+        settings_active = state_is_active(s);
         out.state = s;
     }
     if let Some(v) = opt_setting(settings, "update.target_tag").await {
@@ -355,6 +478,9 @@ async fn read_status(settings: &SettingService) -> UpdateStatusResponse {
         out.backup_path = Some(v);
     }
     if let Some(v) = opt_setting(settings, "update.updated_at").await {
+        settings_claim_at = chrono::DateTime::parse_from_rfc3339(&v)
+            .ok()
+            .map(|dt| dt.with_timezone(&Utc));
         out.updated_at = Some(v);
     }
 
@@ -363,6 +489,7 @@ async fn read_status(settings: &SettingService) -> UpdateStatusResponse {
         if let Some(raw) = disk.state.as_deref()
             && let Some(s) = parse_state_str(raw)
         {
+            disk_active = state_is_active(s);
             out.state = s;
         }
         if let Some(v) = disk.target()
@@ -388,7 +515,31 @@ async fn read_status(settings: &SettingService) -> UpdateStatusResponse {
         if let Some(v) = disk.updated_at.as_deref()
             && !v.trim().is_empty()
         {
+            disk_claim_at = chrono::DateTime::parse_from_rfc3339(v)
+                .ok()
+                .map(|dt| dt.with_timezone(&Utc));
             out.updated_at = Some(v.to_string());
+        }
+    }
+    // Round-18 F18-P2-1: same cross-check as the guard -- an
+    // apply.json terminal record strictly newer than the
+    // active claims wins over a stale Applying mirror, unless
+    // an updater lock is live (a new run is genuinely going).
+    if state_is_active(out.state) && update_lock_state(&dir) != UpdateLockState::Live {
+        // Only ACTIVE sources' claim times gate the override;
+        // an active source with an unparseable time keeps
+        // blocking (None entry), inactive sources do not.
+        let mut active_ats: Vec<Option<chrono::DateTime<Utc>>> = Vec::new();
+        if settings_active {
+            active_ats.push(settings_claim_at);
+        }
+        if disk_active {
+            active_ats.push(disk_claim_at);
+        }
+        if !active_ats.is_empty()
+            && let Some(terminal) = terminal_apply_overrides_active_round18(&dir, &active_ats)
+        {
+            out.state = terminal;
         }
     }
 
@@ -417,13 +568,31 @@ async fn read_status(settings: &SettingService) -> UpdateStatusResponse {
 /// Previous version available for rollback: the version recorded when the
 /// update was claimed, else the on-disk backup location.
 async fn previous_version(settings: &SettingService) -> Option<String> {
+    // R3 P1-26: ONE authority order, no fake authority. The CLI's
+    // apply.json `previous_version` (recorded by the apply that
+    // took the backup, P0-3) wins; the settings claim record is
+    // the fallback for a claim whose CLI has not written apply
+    // state yet; a backup path alone only proves a rollback
+    // target exists (labelled by apply.json current_version).
+    // The old code read `current_version` from state.json — a
+    // field the shared record never carries — so that branch was
+    // dead while claiming apply.json authority.
+    let apply = read_apply_state(&update_dir());
+    if let Some(v) = apply
+        .as_ref()
+        .and_then(|d| d.previous_version.as_deref())
+        .filter(|v| !v.trim().is_empty())
+    {
+        return Some(v.to_string());
+    }
     if let Some(v) = opt_setting(settings, "update.previous_version").await {
         return Some(v);
     }
-    let disk = read_disk_state(&update_dir())?;
-    disk.backup()
-        .filter(|v| !v.trim().is_empty())
-        .map(str::to_string)
+    let apply = apply?;
+    if apply.backup().is_some_and(|v| !v.trim().is_empty()) {
+        return apply.current_version.filter(|v| !v.trim().is_empty());
+    }
+    None
 }
 
 /// What the lockfile says about a running updater.
@@ -458,7 +627,21 @@ struct ProgressSignals {
     settings_age_secs: Option<u64>,
     /// State from the on-disk `state.json` (written by the detached CLI).
     disk_state: Option<UpdateState>,
+    /// Age of the on-disk state record, when parseable.
+    disk_age_secs: Option<u64>,
     lock: UpdateLockState,
+    /// Round-17 F17-P2-1 (`round17_guard_apply_terminal`):
+    /// apply.json holds a TERMINAL state at least as new as
+    /// every active claim (disk/settings). The terminal save
+    /// order is apply.json -> shared state.json -> settings,
+    /// so a shared/settings write failure (or a kill between
+    /// them) left state.json claiming Applying for up to
+    /// 6 hours while apply.json already said Applied/Failed/
+    /// RolledBack. A terminal apply record newer than the
+    /// active claims proves the run finished; an OLDER
+    /// terminal record proves nothing (a new run may have
+    /// claimed since) and must not clear the guard.
+    apply_terminal_newer_than_active: bool,
 }
 
 /// Outcome of the in-progress guard.
@@ -480,17 +663,24 @@ enum ProgressDecision {
 /// another replica's in-flight claim, so they still block.
 const CLAIM_WITHOUT_LOCK_STALE_SECS: u64 = 60;
 
+/// R3 P1-26: an ACTIVE disk state with NO lock file used to block
+/// forever (no proof of death was ever accepted). After this age
+/// with no lock and no state progress, the run is treated as
+/// dead and reset. Long enough that a live CLI whose lock was
+/// deleted by hand is not raced in practice; the flock identity
+/// checks are the second line of defence.
+const DISK_ACTIVE_WITHOUT_LOCK_STALE_SECS: u64 = 6 * 3600;
+
 /// Decide whether a new execute/rollback may proceed (R-M7). Pure, so the
 /// rule is unit-testable without a settings store.
 ///
 /// * A live lock always blocks, whatever the state says — a live updater
 ///   is running.
 /// * An active disk state (written by the CLI) blocks unless the lock was
-///   just cleared as stale: the stale lock proves the holder died, so the
-///   recorded active state is a phantom. (This is also why the existing
-///   "downloading state file, no lock" case still blocks: with no lock
-///   file at all there is no proof the run died — the lock may have been
-///   deleted by hand while the CLI runs.)
+///   just cleared as stale (holder provably dead), or the lock is
+///   absent AND the disk record has not progressed for
+///   `DISK_ACTIVE_WITHOUT_LOCK_STALE_SECS` (R3 P1-26 age recovery:
+///   a missing lock must not wedge the panel forever).
 /// * An active settings-only state (the route's claim, no disk state from
 ///   the CLI) with no lock blocks while fresh (spawn window) and is stale
 ///   once older than `CLAIM_WITHOUT_LOCK_STALE_SECS` — the CLI never
@@ -499,13 +689,22 @@ fn decide_progress(sig: &ProgressSignals) -> ProgressDecision {
     if sig.lock == UpdateLockState::Live {
         return ProgressDecision::Blocked;
     }
+    if sig.apply_terminal_newer_than_active {
+        return ProgressDecision::Clear;
+    }
     if let Some(disk) = sig.disk_state
         && state_is_active(disk)
     {
-        return if sig.lock == UpdateLockState::Stale {
-            ProgressDecision::Stale
-        } else {
-            ProgressDecision::Blocked
+        return match sig.lock {
+            UpdateLockState::Stale => ProgressDecision::Stale,
+            UpdateLockState::Absent
+                if sig
+                    .disk_age_secs
+                    .is_some_and(|age| age >= DISK_ACTIVE_WITHOUT_LOCK_STALE_SECS) =>
+            {
+                ProgressDecision::Stale
+            }
+            _ => ProgressDecision::Blocked,
         };
     }
     if let Some(settings) = sig.settings_state
@@ -538,22 +737,83 @@ async fn progress_signals(settings: &SettingService) -> ProgressSignals {
             .await
             .and_then(|v| parse_state_str(&v)),
     };
-    let settings_age_secs = opt_setting(settings, "update.updated_at")
+    let settings_updated_at = opt_setting(settings, "update.updated_at")
         .await
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-        .map(|dt| {
-            Utc::now()
-                .signed_duration_since(dt.with_timezone(&Utc))
-                .num_seconds()
-                .max(0) as u64
-        });
-    let disk_state =
-        read_disk_state(&dir).and_then(|d| d.state.as_deref().and_then(parse_state_str));
+        .map(|dt| dt.with_timezone(&Utc));
+    let settings_age_secs = settings_updated_at
+        .map(|dt| Utc::now().signed_duration_since(dt).num_seconds().max(0) as u64);
+    disk_progress_signals_round17(
+        &dir,
+        settings_state,
+        settings_age_secs,
+        settings_updated_at,
+        lock,
+    )
+}
+
+/// Disk half of the guard signals (state.json + apply.json),
+/// split out so the round-17 A25 injection test can build the
+/// exact intermediate file shape (apply.json terminal +
+/// state.json Applying + no lock) and run the guard decision
+/// on it without a settings store.
+fn disk_progress_signals_round17(
+    dir: &std::path::Path,
+    settings_state: Option<UpdateState>,
+    settings_age_secs: Option<u64>,
+    settings_updated_at: Option<chrono::DateTime<Utc>>,
+    lock: UpdateLockState,
+) -> ProgressSignals {
+    let disk = read_disk_state(dir);
+    let disk_state = disk
+        .as_ref()
+        .and_then(|d| d.state.as_deref().and_then(parse_state_str));
+    let disk_updated_at = disk
+        .as_ref()
+        .and_then(|d| d.updated_at.as_deref())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let disk_age_secs =
+        disk_updated_at.map(|dt| Utc::now().signed_duration_since(dt).num_seconds().max(0) as u64);
+    let apply = read_apply_state(dir);
+    let apply_state = apply
+        .as_ref()
+        .and_then(|d| d.state.as_deref().and_then(parse_state_str));
+    let apply_updated_at = apply
+        .as_ref()
+        .and_then(|d| d.updated_at.as_deref())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc));
+    let apply_terminal = matches!(
+        apply_state,
+        Some(UpdateState::Applied | UpdateState::Failed | UpdateState::RolledBack)
+    );
+    // Terminal apply record at least as new as every ACTIVE
+    // claim. An active claim with an unparseable timestamp
+    // cannot be proven older, so it keeps blocking.
+    let newer_than = |active: Option<UpdateState>, at: Option<chrono::DateTime<Utc>>| -> bool {
+        match active {
+            Some(state) if state_is_active(state) => match (apply_updated_at, at) {
+                // Round-18 F18-P2-1: strictly newer (claims
+                // are nanosecond now; equality cannot prove
+                // the terminal belongs to this claim's run).
+                (Some(apply_at), Some(claim_at)) => apply_at > claim_at,
+                _ => false,
+            },
+            _ => true,
+        }
+    };
+    let apply_terminal_newer_than_active = apply_terminal
+        && (disk_state.is_some_and(state_is_active) || settings_state.is_some_and(state_is_active))
+        && newer_than(disk_state, disk_updated_at)
+        && newer_than(settings_state, settings_updated_at);
     ProgressSignals {
         settings_state,
         settings_age_secs,
         disk_state,
+        disk_age_secs,
         lock,
+        apply_terminal_newer_than_active,
     }
 }
 
@@ -579,7 +839,7 @@ async fn ensure_not_in_progress(
             // the new request (and the UI) stops seeing a phantom
             // in-flight update. Best-effort on the disk write — the
             // settings reset alone unblocks the next guard read.
-            write_settings_state(
+            let _ = write_settings_state(
                 settings,
                 UpdateState::Failed,
                 status.target_version.as_deref(),
@@ -600,40 +860,68 @@ async fn ensure_not_in_progress(
     }
 }
 
+/// F-M15: write the claim keys in ONE save_batch (atomic in the
+/// store) and surface failures — previously each key was set
+/// separately with errors ignored, so a failed claim still spawned
+/// the updater.
 async fn write_settings_state(
     settings: &SettingService,
     state: UpdateState,
     target: Option<&str>,
     progress: Option<&str>,
     error: Option<&str>,
-) {
-    let _ = settings
-        .set(
-            "update.state",
-            serde_json::Value::String(state.as_str().to_string()),
-        )
-        .await;
+) -> Result<(), AppError> {
+    write_settings_state_with_previous(settings, state, target, progress, error, None).await
+}
+
+/// R3 P1-26: the execute claim is ONE save_batch including
+/// `update.previous_version` — previously the claim and the
+/// previous-version record were two writes, so a crash/failure
+/// between them left an Applying claim with a stale (or missing)
+/// rollback version.
+async fn write_settings_state_with_previous(
+    settings: &SettingService,
+    state: UpdateState,
+    target: Option<&str>,
+    progress: Option<&str>,
+    error: Option<&str>,
+    previous_version: Option<&str>,
+) -> Result<(), AppError> {
+    let mut entries: std::collections::HashMap<String, serde_json::Value> =
+        std::collections::HashMap::new();
+    entries.insert(
+        "update.state".to_string(),
+        serde_json::Value::String(state.as_str().to_string()),
+    );
     if let Some(t) = target {
-        let _ = settings
-            .set(
-                "update.target_tag",
-                serde_json::Value::String(t.to_string()),
-            )
-            .await;
+        entries.insert(
+            "update.target_tag".to_string(),
+            serde_json::Value::String(t.to_string()),
+        );
     }
     if let Some(p) = progress {
-        let _ = settings
-            .set("update.progress", serde_json::Value::String(p.to_string()))
-            .await;
+        entries.insert(
+            "update.progress".to_string(),
+            serde_json::Value::String(p.to_string()),
+        );
     }
     if let Some(e) = error {
-        let _ = settings
-            .set("update.error", serde_json::Value::String(e.to_string()))
-            .await;
+        entries.insert(
+            "update.error".to_string(),
+            serde_json::Value::String(e.to_string()),
+        );
     }
-    let _ = settings
-        .set("update.updated_at", serde_json::Value::String(now_iso()))
-        .await;
+    if let Some(v) = previous_version {
+        entries.insert(
+            "update.previous_version".to_string(),
+            serde_json::Value::String(v.to_string()),
+        );
+    }
+    entries.insert(
+        "update.updated_at".to_string(),
+        serde_json::Value::String(now_iso()),
+    );
+    settings.save_batch(&entries).await
 }
 
 // =============================================================================
@@ -645,11 +933,23 @@ async fn write_settings_state(
 fn cli_log_stdio(dir: &std::path::Path) -> (Stdio, Stdio) {
     use std::fs::OpenOptions;
     let _ = std::fs::create_dir_all(dir);
-    match OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(CLI_LOG_FILE_NAME))
+    // F-M15: refuse symlinks, 0600, rotate at 10 MiB.
+    let log_path = dir.join(CLI_LOG_FILE_NAME);
+    if let Ok(meta) = std::fs::symlink_metadata(&log_path) {
+        if meta.file_type().is_symlink() {
+            let _ = std::fs::remove_file(&log_path);
+        } else if meta.len() > 10 * 1024 * 1024 {
+            let _ = std::fs::rename(&log_path, log_path.with_extension("log.1"));
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(0o400000); // O_NOFOLLOW
+    }
+    match opts.open(&log_path) {
         Ok(file) => match file.try_clone() {
             Ok(clone) => (Stdio::from(file), Stdio::from(clone)),
             Err(_) => (Stdio::null(), Stdio::null()),
@@ -705,7 +1005,8 @@ fn spawn_detached_cli_as(
         ));
     }
     let (stdout, stderr) = cli_log_stdio(dir);
-    match Command::new("setsid")
+    // F-M15: resolve setsid from fixed system dirs, never PATH.
+    match Command::new(resolve_system_binary("setsid"))
         .arg(cli)
         .args(args)
         .stdin(Stdio::null())
@@ -848,11 +1149,13 @@ pub async fn update_check(
     let info = check_update(svc.settings(), query.force).await?;
     // GETs are not audit-logged by the admin middleware, so record this
     // read explicitly through the same audit path (action `update.check`).
+    // F-M15: never persist the real secure_path in the audit log.
+    let _ = &secure_path;
     let log = NewAuditLog {
         admin_id: admin.user().id,
-        action: resolve_audit_action(&format!("/api/v2/{secure_path}/update/check")),
+        action: resolve_audit_action("/api/v2/{secure_path}/update/check"),
         method: "GET".to_string(),
-        uri: format!("/api/v2/{secure_path}/update/check"),
+        uri: "/api/v2/{secure_path}/update/check".to_string(),
         request_data: None,
         ip: None,
     };
@@ -890,15 +1193,24 @@ pub async fn update_status(
     request_body = ExecuteUpdateRequest,
     responses(
         (status = 200, description = "Detached update step started; poll /update/status for progress", body = ApiEnvelope<UpdateActionResponse>),
+        (status = 403, description = "Step-up re-authentication failed (password, plus 2FA code when enabled)"),
         (status = 422, description = "Channel not configured, update already in progress, or target not newer")
     )
 )]
 pub async fn update_execute(
     State(state): State<AppState>,
     Path(_secure_path): Path<String>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     OptionalFlexibleBody(req): OptionalFlexibleBody<ExecuteUpdateRequest>,
 ) -> ApiResult<Json<ApiEnvelope<UpdateActionResponse>>> {
+    // H12 step-up BEFORE any claim/spawn.
+    require_step_up(
+        &state,
+        admin.user().id,
+        req.password.as_deref(),
+        req.code.as_deref(),
+    )
+    .await?;
     let _claim = UPDATE_CLAIM_MUTEX.lock().await;
     let svc = state.admin_service()?;
     let settings = svc.settings();
@@ -931,7 +1243,16 @@ pub async fn update_execute(
 
     // 3. Resolve + validate the target tag (explicit tag, else latest check).
     let tag = match req.tag.filter(|t| !t.trim().is_empty()) {
-        Some(t) => t.trim().to_string(),
+        // F-M15: normalize a bare version to the v-prefixed tag the
+        // CLI looks up exactly on GitHub.
+        Some(t) => {
+            let t = t.trim().to_string();
+            if t.starts_with('v') || t.starts_with('V') {
+                format!("v{}", &t[1..])
+            } else {
+                format!("v{t}")
+            }
+        }
         None => {
             let info = check_update(settings, false).await?;
             match info.latest_version {
@@ -953,24 +1274,28 @@ pub async fn update_execute(
         ))
         .into());
     }
+    // H12: prerelease targets need the explicit opt-in even when the
+    // tag is typed by hand.
+    if !target.pre.is_empty() && !UpdateConfig::from_env().allow_prerelease {
+        return Err(AppError::validation(format!(
+            "目标版本 {tag} 是预发布版本，未开启 UPDATE_ALLOW_PRERELEASE 时拒绝执行"
+        ))
+        .into());
+    }
 
     // 4. Claim the update in the settings store, then spawn detached. The
     // HTTP request returns immediately; the CLI owns every later transition
     // (it creates `update.lock` and rewrites the state file + settings).
-    write_settings_state(
+    // F-M15: claim write failure must NOT spawn the updater.
+    write_settings_state_with_previous(
         settings,
         UpdateState::Applying,
         Some(&tag),
         Some("update step started"),
         None,
+        Some(CURRENT_VERSION),
     )
-    .await;
-    let _ = settings
-        .set(
-            "update.previous_version",
-            serde_json::Value::String(CURRENT_VERSION.to_string()),
-        )
-        .await;
+    .await?;
     let tag_arg = tag.clone();
     match spawn_detached_cli(&update_dir(), &["update", "apply", "--tag", &tag_arg]) {
         Ok(_child) => Ok(ApiEnvelope::success(UpdateActionResponse {
@@ -979,7 +1304,7 @@ pub async fn update_execute(
             message: "更新已开始执行（已先备份），请通过状态接口跟踪进度".to_string(),
         })),
         Err(err) => {
-            write_settings_state(
+            let _ = write_settings_state(
                 settings,
                 UpdateState::Failed,
                 Some(&tag),
@@ -1001,16 +1326,27 @@ pub async fn update_execute(
     tag = "AdminUpdate",
     security(("bearer_auth" = [])),
     params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    request_body = RollbackUpdateRequest,
     responses(
         (status = 200, description = "Detached rollback step started; poll /update/status for progress", body = ApiEnvelope<UpdateActionResponse>),
+        (status = 403, description = "Step-up re-authentication failed (password, plus 2FA code when enabled)"),
         (status = 422, description = "Rollback already in progress, or no previous version/backup exists")
     )
 )]
 pub async fn update_rollback(
     State(state): State<AppState>,
     Path(_secure_path): Path<String>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
+    OptionalFlexibleBody(req): OptionalFlexibleBody<RollbackUpdateRequest>,
 ) -> ApiResult<Json<ApiEnvelope<UpdateActionResponse>>> {
+    // H12 step-up BEFORE any claim/spawn.
+    require_step_up(
+        &state,
+        admin.user().id,
+        req.password.as_deref(),
+        req.code.as_deref(),
+    )
+    .await?;
     let _claim = UPDATE_CLAIM_MUTEX.lock().await;
     let svc = state.admin_service()?;
     let settings = svc.settings();
@@ -1048,7 +1384,7 @@ pub async fn update_rollback(
         Some("rollback"),
         None,
     )
-    .await;
+    .await?;
     match spawn_detached_cli(&update_dir(), &["update", "rollback"]) {
         Ok(_child) => Ok(ApiEnvelope::success(UpdateActionResponse {
             state: UpdateState::Applying,
@@ -1056,7 +1392,7 @@ pub async fn update_rollback(
             message: "回滚已开始执行，请通过状态接口跟踪进度".to_string(),
         })),
         Err(err) => {
-            write_settings_state(
+            let _ = write_settings_state(
                 settings,
                 UpdateState::Failed,
                 Some(&prev),
@@ -1154,7 +1490,9 @@ mod tests {
             settings_state,
             settings_age_secs,
             disk_state,
+            disk_age_secs: None,
             lock,
+            apply_terminal_newer_than_active: false,
         }
     }
 
@@ -1200,6 +1538,19 @@ mod tests {
             ProgressDecision::Blocked
         );
 
+        // R3 P1-26: active disk state, no lock, aged past the
+        // recovery threshold -> stale (was: blocked forever).
+        let mut aged = signals(
+            None,
+            None,
+            Some(UpdateState::Downloading),
+            UpdateLockState::Absent,
+        );
+        aged.disk_age_secs = Some(DISK_ACTIVE_WITHOUT_LOCK_STALE_SECS);
+        assert_eq!(decide_progress(&aged), ProgressDecision::Stale);
+        aged.disk_age_secs = Some(DISK_ACTIVE_WITHOUT_LOCK_STALE_SECS - 1);
+        assert_eq!(decide_progress(&aged), ProgressDecision::Blocked);
+
         // Settings-only claim (route claimed, CLI never wrote disk state)
         // with no lock: fresh claims are the spawn window (block), old
         // claims mean the CLI never started (stale).
@@ -1238,6 +1589,80 @@ mod tests {
             )),
             ProgressDecision::Clear
         );
+    }
+
+    #[test]
+    fn round17_guard_apply_terminal_clears_stale_applying() {
+        // F17-P2-1 / A25 injection shape: apply.json terminal
+        // (newer) + state.json Applying + no lock -> guard
+        // clears by the terminal record instead of blocking
+        // for 6 hours. Older terminal record -> still blocked
+        // (a new run may have claimed since). Live lock ->
+        // blocked regardless.
+        let dir = std::env::temp_dir().join(format!(
+            "xboard-round17-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Relative timestamps: fixed dates age past the 6h
+        // stale threshold and flip Blocked to Stale.
+        let claim_at = Utc::now() - chrono::Duration::minutes(10);
+        let terminal_at = claim_at + chrono::Duration::minutes(5);
+        let older_at = claim_at - chrono::Duration::hours(1);
+        let fmt_ts = |t: chrono::DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        std::fs::write(
+            dir.join(STATE_FILE_NAME),
+            format!(
+                r#"{{"state":"applying","tag":"v9.9.9","updated_at":"{}"}}"#,
+                fmt_ts(claim_at)
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("apply.json"),
+            format!(
+                r#"{{"state":"applied","target_tag":"v9.9.9","updated_at":"{}"}}"#,
+                fmt_ts(terminal_at)
+            ),
+        )
+        .unwrap();
+        let sig = disk_progress_signals_round17(&dir, None, None, None, UpdateLockState::Absent);
+        assert_eq!(decide_progress(&sig), ProgressDecision::Clear);
+        let sig = disk_progress_signals_round17(&dir, None, None, None, UpdateLockState::Live);
+        assert_eq!(decide_progress(&sig), ProgressDecision::Blocked);
+        // Older terminal apply record: no proof this run finished.
+        std::fs::write(
+            dir.join("apply.json"),
+            format!(
+                r#"{{"state":"applied","target_tag":"v0.3.0","updated_at":"{}"}}"#,
+                fmt_ts(older_at)
+            ),
+        )
+        .unwrap();
+        let sig = disk_progress_signals_round17(&dir, None, None, None, UpdateLockState::Absent);
+        assert_eq!(decide_progress(&sig), ProgressDecision::Blocked);
+        // Settings claim newer than terminal apply: blocked.
+        std::fs::write(
+            dir.join("apply.json"),
+            format!(
+                r#"{{"state":"failed","target_tag":"v9.9.9","updated_at":"{}"}}"#,
+                fmt_ts(terminal_at)
+            ),
+        )
+        .unwrap();
+        let settings_at = terminal_at + chrono::Duration::minutes(5);
+        let sig = disk_progress_signals_round17(
+            &dir,
+            Some(UpdateState::Applying),
+            Some(0),
+            Some(settings_at),
+            UpdateLockState::Absent,
+        );
+        assert_eq!(decide_progress(&sig), ProgressDecision::Blocked);
     }
 
     // ---- R-L20: detached spawn runs in a new session ----------------------
@@ -1300,6 +1725,74 @@ mod tests {
             .output();
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn round18_guard_same_second_claim_and_status_override() {
+        // F18-P2-1 / N10: terminal at T+0.1s, NEW claim at
+        // T+0.5s (same wall second) -> guard must NOT clear
+        // (the claim is newer), status must NOT override.
+        // Terminal strictly after the claim -> both clear /
+        // override. Equal timestamps prove nothing.
+        let dir = std::env::temp_dir().join(format!(
+            "xboard-round18-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = Utc::now() - chrono::Duration::minutes(10);
+        let claim_at = base + chrono::Duration::milliseconds(500);
+        let fmt_ts =
+            |t: chrono::DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+        std::fs::write(
+            dir.join(STATE_FILE_NAME),
+            format!(
+                r#"{{"state":"applying","tag":"v9.9.9","updated_at":"{}"}}"#,
+                fmt_ts(claim_at)
+            ),
+        )
+        .unwrap();
+        let write_apply = |at: chrono::DateTime<Utc>| {
+            std::fs::write(
+                dir.join("apply.json"),
+                format!(
+                    r#"{{"state":"applied","target_tag":"v9.9.9","updated_at":"{}"}}"#,
+                    fmt_ts(at)
+                ),
+            )
+            .unwrap();
+        };
+        // Terminal BEFORE the same-second claim.
+        write_apply(base + chrono::Duration::milliseconds(100));
+        let sig = disk_progress_signals_round17(&dir, None, None, None, UpdateLockState::Absent);
+        assert_eq!(decide_progress(&sig), ProgressDecision::Blocked);
+        assert_eq!(
+            terminal_apply_overrides_active_round18(&dir, &[Some(claim_at)]),
+            None
+        );
+        // Equal timestamps: no proof.
+        write_apply(claim_at);
+        let sig = disk_progress_signals_round17(&dir, None, None, None, UpdateLockState::Absent);
+        assert_eq!(decide_progress(&sig), ProgressDecision::Blocked);
+        assert_eq!(
+            terminal_apply_overrides_active_round18(&dir, &[Some(claim_at)]),
+            None
+        );
+        // Terminal strictly after: clear + status override.
+        write_apply(claim_at + chrono::Duration::milliseconds(100));
+        let sig = disk_progress_signals_round17(&dir, None, None, None, UpdateLockState::Absent);
+        assert_eq!(decide_progress(&sig), ProgressDecision::Clear);
+        assert_eq!(
+            terminal_apply_overrides_active_round18(&dir, &[Some(claim_at)]),
+            Some(UpdateState::Applied)
+        );
+        // Unparseable active claim time keeps blocking status.
+        assert_eq!(terminal_apply_overrides_active_round18(&dir, &[None]), None);
+        // now_iso carries sub-second precision.
+        assert!(now_iso().contains('.'), "claim timestamps are nanosecond");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

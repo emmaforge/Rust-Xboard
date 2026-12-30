@@ -68,6 +68,11 @@ pub fn verify_member(user: Option<&User>, now: DateTime<Utc>) -> VerifyVerdict {
     if u.banned {
         return VerifyVerdict::Kick(KickReason::Banned);
     }
+    // Round-8 E8-P2-5: admin/staff exempt from the subscription
+    // requirement (same calibre as /bind -- admins have no plan).
+    if u.is_admin || u.is_staff {
+        return VerifyVerdict::Allow;
+    }
     if !u.is_active(now) {
         return VerifyVerdict::Kick(KickReason::Expired);
     }
@@ -147,7 +152,18 @@ pub async fn handle_chat_member(svc: &TelegramSuiteService, update: &Value) -> A
         tracing::warn!(chat_id = ev.chat_id, user_id = ev.user_id, error = %e, "group verify: kick failed (bot may not be a group admin)");
         return Ok(());
     }
-    let _ = svc.bot.unban_chat_member(ev.chat_id, ev.user_id).await;
+    if let Err(e) = svc.bot.unban_chat_member(ev.chat_id, ev.user_id).await {
+        // R7/E-M28: a failed unban leaves the user permanently banned
+        // from the group (opposite of kick-and-rejoin) — surface it.
+        tracing::warn!(chat_id = ev.chat_id, user_id = ev.user_id, error = %e, "group verify: unban after kick failed; user remains banned from group");
+        svc.audit(
+            Some(ev.user_id),
+            "group.verify.unban_failed",
+            user.as_ref().map(|u| u.id),
+            json!({"chat_id": ev.chat_id}),
+        )
+        .await;
+    }
     svc.audit(
         Some(ev.user_id),
         "group.verify.kick",

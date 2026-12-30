@@ -44,11 +44,28 @@ export function parseYuanToCents(raw: string): number | null {
     return null;
   }
   const total = whole * 100 + frac;
+  if (!Number.isSafeInteger(total)) return null;
   return negative ? -total : total;
 }
 
+/**
+ * Round-10 C10-P1-2/P2-4: strict non-negative integer parse for
+ * limit/count fields. Empty -> undefined (caller maps to null /
+ * unlimited); anything that is not plain decimal digits ("abc",
+ * "-5", "1.9", "10abc", "1e3", "0x10") -> null (invalid, caller
+ * must error). parseInt/Number silently truncated or produced
+ * NaN -> JSON null = unlimited.
+ */
+export function parseStrictNonNegativeInt(raw: string): number | null | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!/^\d+$/.test(trimmed)) return null;
+  const n = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || bytes <= 0) {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) {
     return '0 B';
   }
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'] as const;
@@ -86,62 +103,82 @@ function resolveDateObj(raw: number | string | null | undefined): Date | null {
   return new Date(parsedMs);
 }
 
+/** L21: admin display/input timezone is fixed Asia/Shanghai (UTC+8, no
+ * DST), regardless of the operator's browser timezone. */
+const BJ_OFFSET_MS = 8 * 3600 * 1000;
+function beijingParts(d: Date) {
+  const b = new Date(d.getTime() + BJ_OFFSET_MS);
+  return {
+    y: b.getUTCFullYear(), mo: b.getUTCMonth() + 1, da: b.getUTCDate(),
+    h: b.getUTCHours(), mi: b.getUTCMinutes(), s: b.getUTCSeconds(),
+  };
+}
+const p2 = (n: number) => String(n).padStart(2, '0');
+
 export function formatDate(unixOrIso: number | string | null | undefined): string {
   const d = resolveDateObj(unixOrIso);
   if (!d) return '—';
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}`;
+  const b = beijingParts(d);
+  return `${b.y}-${p2(b.mo)}-${p2(b.da)}`;
 }
 
 export function formatDateTime(unixOrIso: number | string | null | undefined): string {
   const d = resolveDateObj(unixOrIso);
   if (!d) return '—';
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const min = String(d.getMinutes()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
+  const b = beijingParts(d);
+  return `${b.y}-${p2(b.mo)}-${p2(b.da)} ${p2(b.h)}:${p2(b.mi)}`;
 }
 
-/**
- * Whole calendar days from today until `raw` (Unix seconds or ISO string).
- * Positive = still valid, 0 = expires today, negative = expired, `null` =
- * no date (permanent). Computed on calendar days (midnight to midnight)
- * so 2027-06-06 from 2026-12-08 reads 180 days, not 179.
- *
- * NOTE: never feed a seconds timestamp straight into `new Date()` — it
- * reads it as milliseconds, lands in January 1970 and reports a future
- * date as "expired ~20775 days". That is the original Xboard admin bug
- * this helper exists to avoid; `resolveDateObj` (seconds-aware) is the
- * only conversion path.
- */
+/** Whole Beijing calendar days from today until `raw`. */
 export function daysUntilExpiry(raw: number | string | null | undefined): number | null {
   const d = resolveDateObj(raw);
   if (!d) return null;
-  const startOfToday = new Date();
-  startOfToday.setHours(0, 0, 0, 0);
-  const expiryDay = new Date(d);
-  expiryDay.setHours(0, 0, 0, 0);
-  return Math.round((expiryDay.getTime() - startOfToday.getTime()) / 86400000);
+  const dayMs = 86400000;
+  const bjDay = (ms: number) => Math.floor((ms + BJ_OFFSET_MS) / dayMs);
+  return bjDay(d.getTime()) - bjDay(Date.now());
 }
 
 export function unixToDateInput(unixOrIso: number | string | null | undefined): string {
   const d = resolveDateObj(unixOrIso);
   if (!d) return '';
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}`;
+  const b = beijingParts(d);
+  return `${b.y}-${p2(b.mo)}-${p2(b.da)}`;
 }
 
+/** Date input = that Beijing day's 00:00:00 (start of day, Beijing).
+ * R3 C-M9: window STARTS must use this — dateInputToUnix is
+ * end-of-day, so using it for a start shifted windows ~1 day. */
+function parseDateInput(value: string): [number, number, number] | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value.trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  // R3 C-L11: reject calendar-invalid dates (2026-02-31) instead
+  // of letting Date.UTC roll them into the next month.
+  const probe = new Date(Date.UTC(y, mo - 1, d));
+  if (
+    probe.getUTCFullYear() !== y ||
+    probe.getUTCMonth() !== mo - 1 ||
+    probe.getUTCDate() !== d
+  ) {
+    return null;
+  }
+  return [y, mo, d];
+}
+
+export function dateInputStartToUnix(value: string): number | null {
+  const parts = parseDateInput(value);
+  if (!parts) return null;
+  const ms = Date.UTC(parts[0], parts[1] - 1, parts[2], 0, 0, 0) - BJ_OFFSET_MS;
+  return Math.floor(ms / 1000);
+}
+
+/** Date input = that Beijing day's 23:59:59 (end of day, Beijing). */
 export function dateInputToUnix(value: string): number | null {
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  const ms = Date.parse(`${trimmed}T23:59:59`);
-  if (Number.isNaN(ms)) return null;
+  const parts = parseDateInput(value);
+  if (!parts) return null;
+  const ms = Date.UTC(parts[0], parts[1] - 1, parts[2], 23, 59, 59) - BJ_OFFSET_MS;
   return Math.floor(ms / 1000);
 }
 
@@ -191,6 +228,6 @@ export const PLAN_PERIOD_LABELS: Record<string, string> = {
 
 /** Localized billing-cycle label; unknown keys pass through unchanged. */
 export function planPeriodLabel(period: string): string {
-  const key = PLAN_PERIOD_LABELS[period];
+  const key = Object.hasOwn(PLAN_PERIOD_LABELS, period) ? PLAN_PERIOD_LABELS[period] : undefined;
   return key ? t(key) : period;
 }

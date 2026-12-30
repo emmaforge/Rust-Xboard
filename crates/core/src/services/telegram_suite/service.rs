@@ -185,11 +185,29 @@ impl TelegramSuiteService {
     pub async fn set_password(&self, plain: &str) -> AppResult<()> {
         let hash = hash_password_argon2(plain)?;
         store::kv_set(&self.pool, "admin_password_hash", &hash).await?;
-        // Changing the password clears every unlock (original).
-        store::kv_del(&self.pool, "unlocks").await?;
+        // R1/P0-9 (E-H4): changing the password clears every unlock.
+        // Unlock rows are keyed `unlock:{telegram_id}` (grant_unlock /
+        // has_active_unlock below) — the old code deleted a literal
+        // "unlocks" key that never exists, so old unlocks lived out
+        // their full 10-minute TTL after a password change. Delete by
+        // prefix; also drop the legacy literal key and the global
+        // password-attempt counter so the new password starts clean.
+        sqlx::query(
+            "DELETE FROM v2_plugin_telegram_suite_kv \
+             WHERE key LIKE 'unlock:%' OR key = 'unlocks' \
+                OR key = 'pass_attempts:global'",
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
+    /// Verifies the secondary password. Round-8 E8-P1-1: this no
+    /// longer counts attempts -- callers claim first via
+    /// `store::claim_password_attempt` (per=5 / global=10, one
+    /// counting place) and clear on success. Counting here too
+    /// double-charged the global budget and locked every admin
+    /// after ~3 mistakes.
     pub async fn verify_password(&self, plain: &str) -> AppResult<bool> {
         let Some(hash) = self.password_hash().await? else {
             return Ok(false);
@@ -225,7 +243,10 @@ impl TelegramSuiteService {
         action: &str,
         args: Value,
     ) -> AppResult<String> {
-        let nonce = hex::encode(rand_bytes_12());
+        // R1/P0-8 (E-H3): CSPRNG nonce (rand::rng is ChaCha-based, same
+        // source as random_hex_32) — the old time+pid derivation was
+        // predictable. 24 hex chars keeps the existing callback format.
+        let nonce = crate::services::random_hex_32()[..24].to_string();
         let key = format!("confirm:{nonce}");
         store::kv_set_expiring(
             &self.pool,
@@ -241,14 +262,71 @@ impl TelegramSuiteService {
     /// when the nonce is unknown/expired/already claimed/wrong owner.
     pub async fn claim_confirm(&self, nonce: &str, telegram_id: i64) -> AppResult<Option<Value>> {
         let key = format!("confirm:{nonce}");
-        let Some(value) = store::kv_get_expiring(&self.pool, &key).await? else {
+        // Read the raw row so the claim below can compare-and-delete on
+        // the exact stored value.
+        let Some(raw) = store::kv_get(&self.pool, &key).await? else {
             return Ok(None);
         };
+        let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        // Round-8 E8-P2-8: missing expires_at is dirty state --
+        // fail closed and delete, never a live confirm.
+        let expired = value
+            .get("expires_at")
+            .and_then(Value::as_i64)
+            .is_none_or(|exp| exp <= store::now_unix());
+        if expired {
+            let _ = store::kv_del(&self.pool, &key).await;
+            return Ok(None);
+        }
         if value.get("telegram_id").and_then(Value::as_i64) != Some(telegram_id) {
             return Ok(None);
         }
-        store::kv_del(&self.pool, &key).await?;
+        // R1/P0-8 (E-H3): atomic claim. The old get-then-delete let two
+        // concurrent claims (double-tap / Telegram redelivery) both read
+        // the payload and both execute. Deleting only the exact row we
+        // read means exactly one claimant's DELETE matches; the loser
+        // affects 0 rows and gets None.
+        let res =
+            sqlx::query("DELETE FROM v2_plugin_telegram_suite_kv WHERE key = $1 AND value = $2")
+                .bind(&key)
+                .bind(&raw)
+                .execute(&self.pool)
+                .await?;
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
         Ok(Some(value))
+    }
+
+    /// Cancels a confirm nonce, but only for its owner (R1/P0-8: the
+    /// cancel callbacks previously deleted any nonce without checking
+    /// who created it). Returns whether a row was removed. Callers in
+    /// admin.rs / marketing.rs still delete directly — those files are
+    /// in the R7 partition; they should switch to this method there.
+    pub async fn cancel_confirm(&self, nonce: &str, telegram_id: i64) -> AppResult<bool> {
+        let key = format!("confirm:{nonce}");
+        let Some(raw) = store::kv_get(&self.pool, &key).await? else {
+            return Ok(false);
+        };
+        let value: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        if value
+            .get("expires_at")
+            .and_then(Value::as_i64)
+            .is_none_or(|exp| exp <= store::now_unix())
+        {
+            let _ = store::kv_del(&self.pool, &key).await;
+            return Ok(false);
+        }
+        if value.get("telegram_id").and_then(Value::as_i64) != Some(telegram_id) {
+            return Ok(false);
+        }
+        let res =
+            sqlx::query("DELETE FROM v2_plugin_telegram_suite_kv WHERE key = $1 AND value = $2")
+                .bind(&key)
+                .bind(&raw)
+                .execute(&self.pool)
+                .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     // -- security notices --------------------------------------------------
@@ -273,7 +351,7 @@ impl TelegramSuiteService {
             event_hash(event, detail)
         );
         if cfg.security_tg {
-            if let Some(tg) = user.telegram_id {
+            if let Some(tg) = user.telegram_id.filter(|&tg| tg > 0) {
                 delivery::queue_telegram_text(
                     &self.pool,
                     tg,
@@ -288,6 +366,9 @@ impl TelegramSuiteService {
                 .await?;
         }
         if cfg.security_email {
+            // R7/E-M29: substituted values are HTML-escaped (the
+            // template itself is admin-authored HTML); subject strips
+            // CR as well as LF (header injection).
             let subject = cfg
                 .security_mail_subject
                 .replace("{{site}}", &site)
@@ -295,14 +376,14 @@ impl TelegramSuiteService {
                 .replace("{{email}}", &user.email)
                 .replace("{{detail}}", detail)
                 .replace("{{time}}", &when)
-                .replace('\n', " ");
+                .replace(['\n', '\r'], " ");
             let html = cfg
                 .security_mail_html
-                .replace("{{site}}", &site)
-                .replace("{{event}}", event)
-                .replace("{{email}}", &user.email)
-                .replace("{{detail}}", detail)
-                .replace("{{time}}", &when);
+                .replace("{{site}}", &templates::esc(&site))
+                .replace("{{event}}", &templates::esc(event))
+                .replace("{{email}}", &templates::esc(&user.email))
+                .replace("{{detail}}", &templates::esc(detail))
+                .replace("{{time}}", &templates::esc(&when));
             delivery::queue_email(
                 &self.pool,
                 &user.email,
@@ -326,11 +407,27 @@ impl TelegramSuiteService {
     ) -> AppResult<()> {
         let date = cst_today_string();
         let key = format!("security_once:{}:{}:{}", user.id, date, reason);
-        if store::kv_get(&self.pool, &key).await?.is_some() {
+        // R7/E-M29: atomic claim (insert-or-nothing) so concurrent
+        // callers cannot both send; on notice failure the claim is
+        // released so a later trigger can still notify today.
+        let claimed = sqlx::query(
+            "INSERT INTO v2_plugin_telegram_suite_kv (key, value, updated_at)
+             VALUES ($1, '1', $2) ON CONFLICT (key) DO NOTHING",
+        )
+        .bind(&key)
+        .bind(store::now_unix())
+        .execute(&self.pool)
+        .await?;
+        if claimed.rows_affected() == 0 {
             return Ok(());
         }
-        store::kv_set(&self.pool, &key, "1").await?;
-        self.security_notice(user, event, detail).await
+        match self.security_notice(user, event, detail).await {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = store::kv_del(&self.pool, &key).await;
+                Err(e)
+            }
+        }
     }
 
     pub async fn audit(
@@ -350,10 +447,25 @@ impl TelegramSuiteService {
     /// waiting for the answer right now). The sent message is
     /// registered for auto-cleanup (best-effort; no-op when off).
     pub async fn reply(&self, chat_id: i64, text: &str) -> AppResult<()> {
-        let id = self.bot.send_text(chat_id, text, None).await?;
-        self.cleanup_registrar()
-            .register_bot_message(chat_id, id)
-            .await;
+        self.send_interactive(chat_id, text, None).await
+    }
+
+    /// Interactive send (command/callback reply, incl. confirm
+    /// keyboards): every chunk is registered for chat auto-cleanup
+    /// (R7/E-M28 — direct bot.send_text callers bypassed cleanup and
+    /// confirm keyboards stayed in chat forever).
+    pub async fn send_interactive(
+        &self,
+        chat_id: i64,
+        text: &str,
+        reply_markup: Option<Value>,
+    ) -> AppResult<()> {
+        let ids = self.bot.send_text_ids(chat_id, text, reply_markup).await?;
+        for id in ids {
+            self.cleanup_registrar()
+                .register_bot_message(chat_id, Some(id))
+                .await;
+        }
         Ok(())
     }
 
@@ -364,11 +476,7 @@ impl TelegramSuiteService {
         rows: Vec<Vec<(String, String)>>,
     ) -> AppResult<()> {
         let keyboard = inline_keyboard(rows);
-        let id = self.bot.send_text(chat_id, text, Some(keyboard)).await?;
-        self.cleanup_registrar()
-            .register_bot_message(chat_id, id)
-            .await;
-        Ok(())
+        self.send_interactive(chat_id, text, Some(keyboard)).await
     }
 
     pub async fn answer_callback(&self, callback_query_id: &str, text: &str) -> AppResult<()> {
@@ -394,14 +502,11 @@ impl TelegramSuiteService {
     }
 
     /// User ticket created via the web/API route: notify bound admins.
-    pub async fn hook_ticket_created(&self, user_id: i64) {
-        let Ok(tickets) = store::list_user_tickets(&self.pool, user_id, 1).await else {
+    pub async fn hook_ticket_created(&self, ticket_id: i64) {
+        let Ok(Some(ticket)) = store::find_ticket(&self.pool, ticket_id).await else {
             return;
         };
-        let Some(ticket) = tickets.into_iter().next() else {
-            return;
-        };
-        let Ok(Some(user)) = store::find_user_by_id(&self.pool, user_id).await else {
+        let Ok(Some(user)) = store::find_user_by_id(&self.pool, ticket.user_id).await else {
             return;
         };
         let Ok(Some(last)) = store::latest_ticket_message(&self.pool, ticket.id).await else {
@@ -562,22 +667,6 @@ impl TelegramSuiteService {
     }
 }
 
-fn rand_bytes_12() -> [u8; 12] {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    // 96-bit nonce; the process id + nanos make collisions across
-    // restarts effectively impossible for a 5-minute token.
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let pid = std::process::id() as u64;
-    let mut out = [0u8; 12];
-    out[..8].copy_from_slice(&(nanos ^ pid.rotate_left(32)).to_le_bytes());
-    out[8..]
-        .copy_from_slice(&(pid.wrapping_mul(0x9E3779B97F4A7C15) ^ nanos >> 32).to_le_bytes()[..4]);
-    out
-}
-
 fn event_hash(event: &str, detail: &str) -> String {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
@@ -667,10 +756,19 @@ pub fn parse_week_arg(arg: &str) -> Option<(NaiveDate, NaiveDate)> {
     let (year, week) = arg.trim().split_once("-W")?;
     let year: i32 = year.parse().ok()?;
     let week: u32 = week.parse().ok()?;
+    // R7/E-M29: reject W00/W54+ and absurd years instead of letting
+    // date arithmetic overflow/panic on admin input.
+    if !(1970..=2100).contains(&year) || !(1..=53).contains(&week) {
+        return None;
+    }
     let jan4 = NaiveDate::from_ymd_opt(year, 1, 4)?;
     let monday = jan4 - chrono::Duration::days(i64::from(jan4.weekday().num_days_from_monday()));
-    let start = monday + chrono::Duration::weeks(i64::from(week) - 1);
-    Some((start, start + chrono::Duration::days(7)))
+    let start = monday.checked_add_signed(chrono::Duration::weeks(i64::from(week) - 1))?;
+    // The computed Monday must belong to the requested ISO year/week.
+    if start.iso_week().year() != year || start.iso_week().week() != week {
+        return None;
+    }
+    Some((start, start.checked_add_signed(chrono::Duration::days(7))?))
 }
 
 #[cfg(test)]
@@ -714,7 +812,10 @@ mod tests {
         let (start, end) = parse_week_arg("2026-W50").unwrap();
         assert_eq!(start, NaiveDate::from_ymd_opt(2026, 12, 7).unwrap());
         assert_eq!(end, NaiveDate::from_ymd_opt(2026, 12, 14).unwrap());
-        assert!(parse_week_arg("2026-W99").is_some()); // chrono clamps; callers validate bounds
+        // R7: out-of-range weeks/years are rejected here, not clamped.
+        assert!(parse_week_arg("2026-W99").is_none());
+        assert!(parse_week_arg("2026-W00").is_none());
+        assert!(parse_week_arg("1969-W01").is_none());
     }
 
     #[test]

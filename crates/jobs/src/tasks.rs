@@ -83,6 +83,8 @@ pub struct LogCleanupSummary {
     /// `v2_job_run_log` rows older than 30 days.
     pub job_run_log_deleted: u64,
     pub expired_gift_cards_marked: u64,
+    /// R6 E-M5: subscription risk events older than 90 days.
+    pub risk_events_deleted: u64,
 }
 
 /// Summary of expiring & high-traffic notifications dispatched in `run_send_remind`.
@@ -92,6 +94,9 @@ pub struct RemindDispatchSummary {
     pub expire_telegram_sent: u64,
     pub traffic_emails_sent: u64,
     pub traffic_telegram_sent: u64,
+    /// R6 P1-27: enqueue/send failures. Non-zero fails the daily
+    /// run so catch-up retries (dedup keys prevent duplicates).
+    pub enqueue_failures: u64,
 }
 
 /// Offline node candidate detected during `run_check_server`.
@@ -236,6 +241,27 @@ pub trait JobMaintenanceStore: Send + Sync {
         offline_before_ts: i64,
     ) -> BoxFuture<'_, AppResult<Vec<OfflineServerInfo>>>;
     fn set_schedule_heartbeat(&self, unix_ts: i64) -> BoxFuture<'_, AppResult<()>>;
+
+    /// M17: has `job_name` already succeeded for Beijing `run_date`
+    /// (YYYY-MM-DD)? Default true keeps test fakes out of catch-up.
+    fn daily_run_succeeded(
+        &self,
+        _job_name: &str,
+        _run_date: &str,
+    ) -> BoxFuture<'_, AppResult<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+
+    /// M17: record a daily job attempt outcome for catch-up.
+    fn record_daily_run(
+        &self,
+        _job_name: &str,
+        _run_date: &str,
+        _success: bool,
+        _error: Option<&str>,
+    ) -> BoxFuture<'_, AppResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Production PostgreSQL-first + optional Redis mirror store for periodic maintenance tasks.
@@ -416,12 +442,33 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
             .bind(dedup_retention_hours)
             .execute(&self.db)
             .await;
+            // M16: never silently delete undelivered outbox rows on
+            // the hourly janitor — an expired delta means the node
+            // needs a full sync, and deleting the row erases the
+            // evidence. Delivered rows go after 1h; undelivered rows
+            // are kept 7 days (a node offline that long full-syncs on
+            // reconnect anyway) and their deletion is logged.
             let _ = sqlx::query(
                 "DELETE FROM v2_ws_node_outbox \
-                 WHERE ctid IN (SELECT ctid FROM v2_ws_node_outbox WHERE created_at < NOW() - INTERVAL '1 hour' LIMIT 5000)",
+                 WHERE ctid IN (SELECT ctid FROM v2_ws_node_outbox WHERE delivered_at IS NOT NULL AND delivered_at < NOW() - INTERVAL '1 hour' LIMIT 5000)",
             )
             .execute(&self.db)
             .await;
+            if let Ok(stale) = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM v2_ws_node_outbox WHERE delivered_at IS NULL AND created_at < NOW() - INTERVAL '7 days'",
+            )
+            .fetch_one(&self.db)
+            .await
+                && stale > 0
+            {
+                error!(stale, "deleting WS outbox rows undelivered for >7 days (nodes full-sync on reconnect)");
+                let _ = sqlx::query(
+                    "DELETE FROM v2_ws_node_outbox \
+                     WHERE ctid IN (SELECT ctid FROM v2_ws_node_outbox WHERE delivered_at IS NULL AND created_at < NOW() - INTERVAL '7 days' LIMIT 5000)",
+                )
+                .execute(&self.db)
+                .await;
+            }
 
             Ok(res.rows_affected())
         })
@@ -589,6 +636,26 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
             // audit-log cleanup above (shared helper in `run_log`).
             let job_run_log_deleted =
                 delete_job_run_logs_older_than(&self.db, thirty_days_ago).await?;
+            // R6 E-M5: risk events had NO retention (unbounded
+            // growth, IPs/emails kept forever). 90 days, matching
+            // the audit log. created_at is epoch seconds (bigint).
+            let risk_cutoff_epoch = three_months_ago.timestamp();
+            let mut risk_events_deleted = 0_u64;
+            for _ in 0..200 {
+                let deleted = sqlx::query(
+                    "DELETE FROM v2_subscription_risk_events \
+                     WHERE ctid IN (SELECT ctid FROM v2_subscription_risk_events \
+                                    WHERE created_at < $1 LIMIT 5000)",
+                )
+                .bind(risk_cutoff_epoch)
+                .execute(&self.db)
+                .await?
+                .rows_affected();
+                risk_events_deleted = risk_events_deleted.saturating_add(deleted);
+                if deleted < 5000 {
+                    break;
+                }
+            }
             let expired_gift_cards_marked = sqlx::query(
                 "UPDATE v2_gift_card_code \
                  SET status = 2, updated_at = NOW() \
@@ -606,6 +673,7 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
                 machine_load_deleted,
                 job_run_log_deleted,
                 expired_gift_cards_marked,
+                risk_events_deleted,
             })
         })
     }
@@ -709,6 +777,57 @@ impl JobMaintenanceStore for PgRedisJobMaintenanceStore {
         })
     }
 
+    fn daily_run_succeeded(
+        &self,
+        job_name: &str,
+        run_date: &str,
+    ) -> BoxFuture<'_, AppResult<bool>> {
+        let job_name = job_name.to_string();
+        let run_date = run_date.to_string();
+        Box::pin(async move {
+            let row: Option<bool> = sqlx::query_scalar(
+                "SELECT success FROM v2_cron_daily_run WHERE job_name = $1 AND run_date = $2::date",
+            )
+            .bind(&job_name)
+            .bind(&run_date)
+            .fetch_optional(&self.db)
+            .await?;
+            Ok(row.unwrap_or(false))
+        })
+    }
+
+    fn record_daily_run(
+        &self,
+        job_name: &str,
+        run_date: &str,
+        success: bool,
+        error: Option<&str>,
+    ) -> BoxFuture<'_, AppResult<()>> {
+        let job_name = job_name.to_string();
+        let run_date = run_date.to_string();
+        let error = error.map(|e| e.chars().take(1000).collect::<String>());
+        Box::pin(async move {
+            sqlx::query(
+                r#"
+                INSERT INTO v2_cron_daily_run (job_name, run_date, success, attempts, last_error, updated_at)
+                VALUES ($1, $2::date, $3, 1, $4, NOW())
+                ON CONFLICT (job_name, run_date) DO UPDATE SET
+                    success = v2_cron_daily_run.success OR EXCLUDED.success,
+                    attempts = v2_cron_daily_run.attempts + 1,
+                    last_error = EXCLUDED.last_error,
+                    updated_at = NOW()
+                "#,
+            )
+            .bind(&job_name)
+            .bind(&run_date)
+            .bind(success)
+            .bind(error)
+            .execute(&self.db)
+            .await?;
+            Ok(())
+        })
+    }
+
     fn set_schedule_heartbeat(&self, unix_ts: i64) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
             let key = cache_keys::schedule_last_check_at();
@@ -792,6 +911,179 @@ impl ScheduledTasks {
         }
     }
 
+    /// Beijing calendar date (YYYY-MM-DD) for daily-run bookkeeping.
+    pub fn beijing_run_date(now: DateTime<Utc>) -> String {
+        now.with_timezone(&CST).format("%Y-%m-%d").to_string()
+    }
+
+    /// M17: run a daily job and record the outcome so the catch-up
+    /// sweep knows whether today is done. `Ok(None)` (another replica
+    /// held the lock) is not recorded as success — that replica
+    /// records its own outcome.
+    pub async fn run_daily_tracked<T>(
+        &self,
+        job_name: &str,
+        now: DateTime<Utc>,
+        outcome: AppResult<Option<T>>,
+    ) -> AppResult<Option<T>> {
+        let run_date = Self::beijing_run_date(now);
+        match &outcome {
+            Ok(Some(_)) => {
+                if let Err(err) = self
+                    .store
+                    .record_daily_run(job_name, &run_date, true, None)
+                    .await
+                {
+                    warn!(job = job_name, error = %err, "failed to record daily run success");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let _ = self
+                    .store
+                    .record_daily_run(job_name, &run_date, false, Some(&err.to_string()))
+                    .await;
+            }
+        }
+        outcome
+    }
+
+    /// M17 catch-up: daily jobs whose Beijing scheduled time has
+    /// passed today but which have no recorded success (process was
+    /// down, or the run failed) are executed now. Runs through the
+    /// same per-slot lock as the cron entry so a catch-up can never
+    /// double-run against the scheduled invocation; the sweep itself
+    /// is scheduled every 10 minutes, which also bounds retry rate.
+    pub async fn run_daily_catchup(&self, now: DateTime<Utc>) -> Vec<String> {
+        use chrono::Timelike;
+        // (job_name, Beijing hour, minute)
+        const DAILY: &[(&str, u32, u32)] = &[
+            ("reset_log", 0, 0),
+            ("telegram_ranks", 0, 5),
+            ("telegram_reports", 0, 8),
+            ("daily_statistics", 0, 10),
+            ("subscribe_guard_cleanup", 3, 0),
+            ("cleanup_ticket_images", 4, 0),
+            ("telegram_reminders", 9, 0),
+            ("send_remind", 11, 30),
+        ];
+        let bj = now.with_timezone(&CST);
+        let run_date = bj.format("%Y-%m-%d").to_string();
+        let mut ran = Vec::new();
+        // R6 P1-27: daily_statistics is a pure aggregation of
+        // yesterday, so missed days CAN be backfilled (unlike
+        // send-type jobs, where backfilling would spam stale
+        // reminders/ranks — those only catch up today). Check the
+        // past 7 Beijing dates oldest-first; each missing date runs
+        // with a synthetic 00:10 Beijing `now` for that date so it
+        // aggregates the correct previous day, and records against
+        // that run_date.
+        {
+            use chrono::TimeZone;
+            for offset in (1..=7i64).rev() {
+                let date = bj.date_naive() - Duration::days(offset);
+                let date_str = date.format("%Y-%m-%d").to_string();
+                match self
+                    .store
+                    .daily_run_succeeded("daily_statistics", &date_str)
+                    .await
+                {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(err) => {
+                        warn!(job = "daily_statistics", run_date = %date_str, error = %err, "daily statistics backfill status check failed");
+                        continue;
+                    }
+                }
+                let Some(synthetic) = date
+                    .and_hms_opt(0, 10, 0)
+                    .and_then(|naive| CST.from_local_datetime(&naive).single())
+                    .map(|dt| dt.with_timezone(&Utc))
+                else {
+                    continue;
+                };
+                warn!(job = "daily_statistics", run_date = %date_str, "daily statistics backfill running for missed date");
+                let slot = format!("slot:job:catchup:daily_statistics:{date_str}");
+                let outcome: AppResult<Option<()>> =
+                    crate::lock::run_once_per_slot(&self.lock, &slot, 600, || async {
+                        self.run_daily_statistics(synthetic)
+                            .await
+                            .map(|o| o.map(|_| ()))
+                    })
+                    .await
+                    .map(|outer| outer.flatten());
+                match self
+                    .run_daily_tracked("daily_statistics", synthetic, outcome)
+                    .await
+                {
+                    Ok(Some(())) => ran.push(format!("daily_statistics@{date_str}")),
+                    Ok(None) => {}
+                    Err(err) => {
+                        error!(job = "daily_statistics", run_date = %date_str, error = %err, "daily statistics backfill failed; will retry on next sweep");
+                    }
+                }
+            }
+        }
+        for &(name, hour, minute) in DAILY {
+            if (bj.hour(), bj.minute()) < (hour, minute) {
+                continue;
+            }
+            match self.store.daily_run_succeeded(name, &run_date).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(job = name, error = %err, "daily catch-up status check failed");
+                    continue;
+                }
+            }
+            warn!(job = name, run_date = %run_date, "daily job catch-up running (missed or failed earlier)");
+            let slot = format!("slot:job:catchup:{name}:{run_date}");
+            let outcome: AppResult<Option<()>> =
+                crate::lock::run_once_per_slot(&self.lock, &slot, 600, || async {
+                    // Inner Ok(None) = job lock held elsewhere: not a success.
+                    match name {
+                        "reset_log" => self.run_reset_log(now).await.map(|o| o.map(|_| ())),
+                        "telegram_ranks" => self
+                            .run_telegram_suite_ranks(now)
+                            .await
+                            .map(|o| o.map(|_| ())),
+                        "telegram_reports" => self
+                            .run_telegram_suite_reports(now)
+                            .await
+                            .map(|o| o.map(|_| ())),
+                        "daily_statistics" => {
+                            self.run_daily_statistics(now).await.map(|o| o.map(|_| ()))
+                        }
+                        "subscribe_guard_cleanup" => self
+                            .run_subscribe_guard_cleanup(now)
+                            .await
+                            .map(|o| o.map(|_| ())),
+                        "cleanup_ticket_images" => self
+                            .run_cleanup_ticket_images()
+                            .await
+                            .map(|o| o.map(|_| ())),
+                        "telegram_reminders" => self
+                            .run_telegram_suite_reminders(now)
+                            .await
+                            .map(|o| o.map(|_| ())),
+                        "send_remind" => self.run_send_remind(now).await.map(|o| o.map(|_| ())),
+                        _ => Ok(None),
+                    }
+                })
+                .await
+                .map(|outer| outer.flatten());
+            let tracked = self.run_daily_tracked(name, now, outcome).await;
+            match tracked {
+                Ok(Some(())) => ran.push(name.to_string()),
+                Ok(None) => {}
+                Err(err) => {
+                    error!(job = name, error = %err, detail = %err.log_detail(), "daily job catch-up failed; will retry on next sweep");
+                }
+            }
+        }
+        ran
+    }
+
     /// 1. `check:order` (every minute) — cancel pending >2h orders & open processing orders.
     pub async fn run_check_order(&self, now: DateTime<Utc>) -> AppResult<Option<OrderCheckReport>> {
         let started = Instant::now();
@@ -812,7 +1104,7 @@ impl ScheduledTasks {
         {
             let _ = dispatcher.try_dispatch(AsyncJob::SendTelegramAdmin {
                 text: format!(
-                    "⚠️{} 个已付款订单开通失败超 6 小时，已写入对账表待退款处理，请及时处理",
+                    "⚠️{} 个已付款订单开通失败超 30 分钟，已写入对账表待退款处理，请及时处理",
                     report.dead_lettered_processing
                 ),
                 include_staff: true,
@@ -915,9 +1207,13 @@ impl ScheduledTasks {
                         .iter()
                         .map(|u| json!({ "id": u.id, "uuid": u.uuid.to_string() }))
                         .collect();
-                    let mut sent_any = false;
-                    // `server_ids` is moved by the loop below; remember
-                    // whether there was any node to notify (AJ-L2).
+                    // R6 P1-28 (B-L5): ack requires EVERY server to
+                    // accept (live or outbox). The old any-server ack
+                    // dropped the lease while some nodes never got
+                    // the removal and were never retried; unacked
+                    // leases retry the whole group (duplicate remove
+                    // deltas are idempotent).
+                    let mut sent_all = true;
                     let no_servers = server_ids.is_empty();
                     for server_id in server_ids {
                         // `node_id` tagged per target: the registry
@@ -930,7 +1226,7 @@ impl ScheduledTasks {
                             "node_id": server_id,
                             "users": payload_users,
                         });
-                        if self
+                        if !self
                             .node_registry
                             .send_or_enqueue_node_event(
                                 server_id,
@@ -939,21 +1235,14 @@ impl ScheduledTasks {
                             )
                             .await
                         {
-                            sent_any = true;
+                            sent_all = false;
                         }
                     }
-                    if sent_any {
+                    if sent_all && !no_servers {
                         total_removed = total_removed.saturating_add(users.len() as u64);
                     }
                     self.node_registry.bump_users_cache_epoch();
-                    // AJ-L2: only ack (drop the lease rows) when at least
-                    // one node actually received the notice — or when
-                    // there is no node to notify at all. Acking after a
-                    // total send failure would silently drop the users'
-                    // traffic-exceeded state, and the next run would never
-                    // retry them; this matches the `find_servers` failure
-                    // path above, which `continue`s without acking.
-                    if sent_any || no_servers {
+                    if sent_all || no_servers {
                         acked_ids.extend(users.into_iter().map(|u| u.id));
                     }
                 }
@@ -1124,7 +1413,7 @@ impl ScheduledTasks {
                 if expiring.is_empty() {
                     break;
                 }
-                let expire_outcomes: Vec<(u64, u64)> = stream::iter(expiring)
+                let expire_outcomes: Vec<(u64, u64, u64)> = stream::iter(expiring)
                     .map(|user| {
                         let store = Arc::clone(&self.store);
                         let mail = self.mail.clone();
@@ -1136,6 +1425,7 @@ impl ScheduledTasks {
                         async move {
                             let mut mail_sent = 0_u64;
                             let mut tg_sent = 0_u64;
+                            let mut failures = 0_u64;
                             if let Some(ref disp) = dispatcher {
                                 // Production durable path: enqueue per-channel with business-key dedup
                                 // so transient SMTP/Telegram errors automatically retry in `v2_async_job`.
@@ -1155,11 +1445,12 @@ impl ScheduledTasks {
                                         Ok(false) => {}
                                         Err(err) => {
                                             warn!(user_id = user.id, error = %err, detail = %err.log_detail(), "Failed to enqueue expire reminder email");
+                                            failures += 1;
                                         }
                                     }
                                 }
                                 if tg_enabled
-                                    && let Some(tg_id) = user.telegram_id
+                                    && let Some(tg_id) = user.telegram_id.filter(|&tg| tg > 0)
                                 {
                                     let msg = format!(
                                         "⏰ *到期提醒*\n您的 {app_name} 订阅将在 24 小时内到期，如需继续使用请及时续费。"
@@ -1180,10 +1471,11 @@ impl ScheduledTasks {
                                         Ok(false) => {}
                                         Err(err) => {
                                             warn!(user_id = user.id, error = %err, detail = %err.log_detail(), "Failed to enqueue expire Telegram reminder");
+                                            failures += 1;
                                         }
                                     }
                                 }
-                                return (mail_sent, tg_sent);
+                                return (mail_sent, tg_sent, failures);
                             }
 
                             // Direct fallback when no durable dispatcher is attached: release the
@@ -1193,7 +1485,7 @@ impl ScheduledTasks {
                                 .await
                                 .unwrap_or(false)
                             {
-                                return (0_u64, 0_u64);
+                                return (0_u64, 0_u64, 0_u64);
                             }
                             let mut attempted_any = false;
                             if mail_enabled {
@@ -1214,11 +1506,12 @@ impl ScheduledTasks {
                                     }
                                     Err(err) => {
                                         warn!(user_id = user.id, error = %err, detail = %err.log_detail(), "Failed to send expire reminder email");
+                                        failures += 1;
                                     }
                                 }
                             }
                             if tg_enabled
-                                && let Some(tg_id) = user.telegram_id
+                                && let Some(tg_id) = user.telegram_id.filter(|&tg| tg > 0)
                             {
                                 attempted_any = true;
                                 let msg = format!(
@@ -1228,21 +1521,23 @@ impl ScheduledTasks {
                                     Ok(_) => tg_sent = 1,
                                     Err(err) => {
                                         warn!(user_id = user.id, error = %err, detail = %err.log_detail(), "Failed to send expire Telegram reminder");
+                                        failures += 1;
                                     }
                                 }
                             }
                             if attempted_any && mail_sent == 0 && tg_sent == 0 {
                                 let _ = store.clear_expire_reminded(user.id).await;
                             }
-                            (mail_sent, tg_sent)
+                            (mail_sent, tg_sent, failures)
                         }
                     })
                     .buffer_unordered(8)
                     .collect()
                     .await;
-                for (m, t) in expire_outcomes {
+                for (m, t, f) in expire_outcomes {
                     summary.expire_emails_sent += m;
                     summary.expire_telegram_sent += t;
+                    summary.enqueue_failures += f;
                 }
                 if page_len < PAGE_SIZE {
                     break;
@@ -1265,7 +1560,7 @@ impl ScheduledTasks {
                 if high_traffic.is_empty() {
                     break;
                 }
-                let traffic_outcomes: Vec<(u64, u64)> = stream::iter(high_traffic)
+                let traffic_outcomes: Vec<(u64, u64, u64)> = stream::iter(high_traffic)
                     .map(|user| {
                         let store = Arc::clone(&self.store);
                         let mail = self.mail.clone();
@@ -1277,6 +1572,7 @@ impl ScheduledTasks {
                         async move {
                             let mut mail_sent = 0_u64;
                             let mut tg_sent = 0_u64;
+                            let mut failures = 0_u64;
                             if let Some(ref disp) = dispatcher {
                                 if mail_enabled {
                                     let mut vars = HashMap::new();
@@ -1294,11 +1590,12 @@ impl ScheduledTasks {
                                         Ok(false) => {}
                                         Err(err) => {
                                             warn!(user_id = user.id, error = %err, detail = %err.log_detail(), "Failed to enqueue traffic reminder email");
+                                            failures += 1;
                                         }
                                     }
                                 }
                                 if tg_enabled
-                                    && let Some(tg_id) = user.telegram_id
+                                    && let Some(tg_id) = user.telegram_id.filter(|&tg| tg > 0)
                                 {
                                     let used = format_traffic_bytes(user.u.saturating_add(user.d));
                                     let total = format_traffic_bytes(user.transfer_enable);
@@ -1321,10 +1618,11 @@ impl ScheduledTasks {
                                         Ok(false) => {}
                                         Err(err) => {
                                             warn!(user_id = user.id, error = %err, detail = %err.log_detail(), "Failed to enqueue traffic Telegram reminder");
+                                            failures += 1;
                                         }
                                     }
                                 }
-                                return (mail_sent, tg_sent);
+                                return (mail_sent, tg_sent, failures);
                             }
 
                             if !store
@@ -1332,7 +1630,7 @@ impl ScheduledTasks {
                                 .await
                                 .unwrap_or(false)
                             {
-                                return (0_u64, 0_u64);
+                                return (0_u64, 0_u64, 0_u64);
                             }
                             let mut attempted_any = false;
                             if mail_enabled {
@@ -1353,11 +1651,12 @@ impl ScheduledTasks {
                                     }
                                     Err(err) => {
                                         warn!(user_id = user.id, error = %err, detail = %err.log_detail(), "Failed to send traffic reminder email");
+                                        failures += 1;
                                     }
                                 }
                             }
                             if tg_enabled
-                                && let Some(tg_id) = user.telegram_id
+                                && let Some(tg_id) = user.telegram_id.filter(|&tg| tg > 0)
                             {
                                 attempted_any = true;
                                 let used = format_traffic_bytes(user.u.saturating_add(user.d));
@@ -1369,27 +1668,38 @@ impl ScheduledTasks {
                                     Ok(_) => tg_sent = 1,
                                     Err(err) => {
                                         warn!(user_id = user.id, error = %err, detail = %err.log_detail(), "Failed to send traffic Telegram reminder");
+                                        failures += 1;
                                     }
                                 }
                             }
                             if attempted_any && mail_sent == 0 && tg_sent == 0 {
                                 let _ = store.clear_traffic_reminded(user.id).await;
                             }
-                            (mail_sent, tg_sent)
+                            (mail_sent, tg_sent, failures)
                         }
                     })
                     .buffer_unordered(8)
                     .collect()
                     .await;
-                for (m, t) in traffic_outcomes {
+                for (m, t, f) in traffic_outcomes {
                     summary.traffic_emails_sent += m;
                     summary.traffic_telegram_sent += t;
+                    summary.enqueue_failures += f;
                 }
                 if page_len < PAGE_SIZE {
                     break;
                 }
             }
 
+            // R6 P1-27: partial failure fails the run so the daily
+            // catch-up retries; per-user dedup keys make the retry
+            // skip everyone already enqueued.
+            if summary.enqueue_failures > 0 {
+                return Err(xboard_core::error::AppError::Internal(anyhow::anyhow!(
+                    "send_remind had {} enqueue/send failures; will retry",
+                    summary.enqueue_failures
+                )));
+            }
             Ok(summary)
         })
         .await;
@@ -1426,7 +1736,10 @@ impl ScheduledTasks {
             .unwrap_or(30)
             .max(0);
         if retention == 0 {
-            return Ok(None);
+            // R6 P1-27 (B-L4): checked-and-disabled is a completed
+            // run (recorded), not "did not run" — otherwise catch-up
+            // re-ran it every sweep all day.
+            return Ok(Some(0));
         }
         let before = now - Duration::days(retention);
         let res = run_with_lock(
@@ -1449,8 +1762,8 @@ impl ScheduledTasks {
     /// 19. `ticket-image:cleanup` (daily 04:00 Beijing, i.e. 20:00 UTC)
     ///     files attached to tickets closed longer than
     ///     `ticket_image_retention_days` (default 180 days). `0`
-    ///     disables the cleanup: the run is skipped (`Ok(None)`, no
-    ///     job-run record) instead of deleting. Only files are deleted
+    ///     disables the cleanup: the run records a checked no-op
+    ///     (`Ok(Some(0))`, R6 P1-27) instead of deleting. Only files are deleted
     ///     — ticket records and messages are untouched. A failure is
     ///     recorded in the job-run log via `record_outcome` (never
     ///     swallowed).
@@ -1463,7 +1776,10 @@ impl ScheduledTasks {
                     xboard_core::services::ticket_image::DEFAULT_TICKET_IMAGE_RETENTION_DAYS,
                 );
         if retention == 0 {
-            return Ok(None);
+            // R6 P1-27 (B-L4): checked-and-disabled is a completed
+            // run (recorded), not "did not run" — otherwise catch-up
+            // re-ran it every sweep all day.
+            return Ok(Some(0));
         }
         let res = run_with_lock(
             &self.lock,
@@ -1501,7 +1817,7 @@ impl ScheduledTasks {
             .await
             .unwrap_or(false);
         if !enabled {
-            return Ok(None);
+            return Ok(Some(0));
         }
         let res = run_with_lock(&self.lock, "lock:job:subscribe_risk_burn", 120, || async {
             self.store.rotate_due_subscribe_risk_burns(now).await
@@ -1525,7 +1841,8 @@ impl ScheduledTasks {
         let started = Instant::now();
         let _ = now;
         let Some(suite) = self.telegram.suite_service() else {
-            return Ok(None);
+            // R6 P1-27: suite absent = checked, nothing to do.
+            return Ok(Some(0));
         };
         let res = run_with_lock(
             &self.lock,
@@ -1556,7 +1873,8 @@ impl ScheduledTasks {
         let started = Instant::now();
         let _ = now;
         let Some(suite) = self.telegram.suite_service() else {
-            return Ok(None);
+            // R6 P1-27: suite absent = checked, nothing to do.
+            return Ok(Some(0));
         };
         let res = run_with_lock(
             &self.lock,
@@ -1587,7 +1905,8 @@ impl ScheduledTasks {
         let started = Instant::now();
         let _ = now;
         let Some(suite) = self.telegram.suite_service() else {
-            return Ok(None);
+            // R6 P1-27: suite absent = checked, nothing to do.
+            return Ok(Some(0));
         };
         let res = run_with_lock(
             &self.lock,
@@ -1619,7 +1938,8 @@ impl ScheduledTasks {
         let started = Instant::now();
         let _ = now;
         let Some(suite) = self.telegram.suite_service() else {
-            return Ok(None);
+            // R6 P1-27: suite absent = checked, nothing to do.
+            return Ok(Some(0));
         };
         let res = run_with_lock(
             &self.lock,
@@ -1653,7 +1973,8 @@ impl ScheduledTasks {
         let started = Instant::now();
         let _ = now;
         let Some(suite) = self.telegram.suite_service() else {
-            return Ok(None);
+            // R6 P1-27: suite absent = checked, nothing to do.
+            return Ok(Some(0));
         };
         let res = run_with_lock(&self.lock, "lock:job:telegram_suite_ranks", 600, || async {
             // O-M4 + R-L3/S-L2: one settled-ranks run for today's 00:05
@@ -1692,7 +2013,8 @@ impl ScheduledTasks {
         let started = Instant::now();
         let _ = now;
         let Some(suite) = self.telegram.suite_service() else {
-            return Ok(None);
+            // R6 P1-27: suite absent = checked, nothing to do.
+            return Ok(Some(0));
         };
         let res = run_with_lock(
             &self.lock,
@@ -1726,7 +2048,8 @@ impl ScheduledTasks {
         let started = Instant::now();
         let _ = now;
         let Some(suite) = self.telegram.suite_service() else {
-            return Ok(None);
+            // R6 P1-27: suite absent = checked, nothing to do.
+            return Ok(Some(0));
         };
         let res = run_with_lock(
             &self.lock,

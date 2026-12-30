@@ -38,7 +38,9 @@ where
                 axum::Form::<T>::from_request(req, state)
                     .await
                     .map_err(|err| {
-                        ApiError(AppError::validation(format!("Invalid form payload: {err}")))
+                        // E7-P2-19: detail to log, vague to client.
+                        tracing::debug!(error = %err, "flexible body form parse failed");
+                        ApiError(AppError::validation("请求参数格式不正确"))
                     })?;
             Ok(Self(val))
         } else {
@@ -46,7 +48,8 @@ where
                 axum::Json::<T>::from_request(req, state)
                     .await
                     .map_err(|err| {
-                        ApiError(AppError::validation(format!("Invalid JSON payload: {err}")))
+                        tracing::debug!(error = %err, "flexible body json parse failed");
+                        ApiError(AppError::validation("请求参数格式不正确"))
                     })?;
             Ok(Self(val))
         }
@@ -629,7 +632,9 @@ mod tests {
             .unwrap();
         assert_eq!(ok_v1.status(), StatusCode::OK);
 
-        // V1 global server_token for a machine-bound node -> 401 (F-05)
+        // V1 global server_token for a machine-bound node -> 403
+        // policy rejection (F-05 + B11-P2-3: correct token, not
+        // counted toward ip_ban)
         let global_v1 = app
             .clone()
             .oneshot(
@@ -640,7 +645,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(global_v1.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(global_v1.status(), StatusCode::FORBIDDEN);
 
         // V1 wrong token -> 422
         let bad_v1 = app

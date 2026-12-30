@@ -2,7 +2,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Dices, Eye, EyeOff, KeyRound, Plus, Sparkles, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import { useForm, useFieldArray } from 'react-hook-form';
+import { useForm, useFieldArray, useWatch } from 'react-hook-form';
 import { z } from 'zod';
 import {
   ApiRequestError,
@@ -34,6 +34,7 @@ import { generateTransportPath } from '@/lib/transport-path';
 import { protocolColor } from '@/lib/protocols';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
+import { useMutexPending, type ActionMutex } from '@/lib/use-action-mutex';
 
 const DEFAULT_ANYTLS_PADDING = [
   'stop=8',
@@ -166,24 +167,32 @@ function RandomPathButton({ onGenerate }: { onGenerate: () => void }) {
 }
 
 const nodeFormSchema = z.object({
-  serverType: z.enum([
-    'shadowsocks',
-    'vmess',
-    'vless',
-    'trojan',
-    'hysteria',
-    'tuic',
-    'anytls',
-    'socks',
-    'http',
-    'mieru',
-  ]),
+  // Round-21 C21-P2-1 (`round21_stock_enum_preserve`): a stored
+  // type outside the supported list (naive / unknown) must echo
+  // back verbatim, never silently become vless. The selector
+  // only offers the supported ten plus the stored value as an
+  // extra option; serialize keeps protocol_settings verbatim
+  // for an unsupported type (see serializeProtocolSettings).
+  serverType: z.string().trim().min(1),
   name: z.string().trim().min(1, t('nodeForm.k004')),
   code: z.string().trim(),
   host: z.string().trim().min(1, t('nodeForm.k005')),
   port: z.string().trim().min(1, t('nodeForm.k006')),
   serverPort: z.coerce.number<number>().int().min(1, t('nodeForm.k007')).max(65535),
-  rate: z.string().trim().min(1, t('nodeForm.k008')),
+  // Round-14 C14-P2-9: rate is a strict positive decimal
+  // ('abc'/'-1'/'0'/'1e3' never reach the backend).
+  // Round-23 C23-P2-1 (`round23_nodeform_top_exact`): exact
+  // four-decimal rate from rate_bps; stored 0 / negative
+  // values echo with sign and do not block a rename.
+  // Round-25 (`round25_nodeform_field_restore`): no
+  // frontend magnitude cap -- a stored rate beyond
+  // +/-1000x blocked even a rename here, while the
+  // backend equal-value rule preserves it and loud-
+  // rejects any NEW out-of-range rate.
+  rate: z
+    .string()
+    .trim()
+    .regex(/^-?\d+(\.\d{1,4})?$/, t('nodeForm.k008')),
   tagsText: z.string(),
   parentId: z.string(),
   machineId: z.string(),
@@ -201,11 +210,13 @@ const nodeFormSchema = z.object({
   xhttpExtraText: z.string(),
 
   // TCP + HTTP camouflage header (Xray tcpSettings.header / sing-box http transport)
-  tcpHeaderType: z.enum(['none', 'http']),
+  // Round-21 (`round21_stock_enum_preserve`): stored enum values
+  // outside the offered list echo verbatim (extra option).
+  tcpHeaderType: z.string(),
   tcpHttpHost: z.string(),
   tcpHttpPath: z.string(),
-  tcpHttpMethod: z.enum(['GET', 'POST', 'HEAD']),
-  tcpHttpVersion: z.enum(['1.1', '1.0']),
+  tcpHttpMethod: z.string(),
+  tcpHttpVersion: z.string(),
   tcpHttpExtraHeadersText: z.string(),
 
   // Shadowsocks specific
@@ -233,7 +244,9 @@ const nodeFormSchema = z.object({
   echKey: z.string(),
 
   realityServerName: z.string(),
-  realityServerPort: z.coerce.number<number>().int(),
+  // Round-17 C17-P2-3 (`round17_coerce_port_range`): empty
+  // coerces to 0 and must fail loudly, never save silently.
+  realityServerPort: z.coerce.number<number>().int().min(1).max(65535),
   realityPrivateKey: z.string(),
   realityPublicKey: z.string(),
   realityShortId: z.string(),
@@ -249,6 +262,9 @@ const nodeFormSchema = z.object({
 
   // Hysteria2 specific
   hyVersion: z.coerce.number<number>().int(),
+  // Round-17 C17-P2-3: 0 is a valid explicit value here;
+  // empty text coerces to 0 and the inputs show placeholder
+  // "0" so that is explicit, not silent.
   hyUpMbps: z.coerce.number<number>().int().min(0),
   hyDownMbps: z.coerce.number<number>().int().min(0),
   hyHopInterval: z.coerce.number<number>().int().min(0),
@@ -270,18 +286,23 @@ const nodeFormSchema = z.object({
   mieruTransport: z.string(),
   mieruTrafficPattern: z.string(),
 
-  // Multiplex (VMess / VLESS / Trojan) — original `multiplex` block.
-  // Mieru multiplexes natively and neither the node config nor the
-  // subscription renderers carry sing-mux for it, so it is not offered.
+  // Multiplex (VMess / VLESS / Trojan / AnyTLS) — original
+  // `multiplex` block. Round-4 T2: for AnyTLS only enabled +
+  // max_streams exist (RsNode server-side stream cap); subscriptions
+  // never carry smux/multiplex for AnyTLS and Brutal is not offered.
+  // Mieru multiplexes natively and neither the
+  // node config nor the subscription renderers carry sing-mux
+  // for it, so it is not offered there.
   muxEnabled: z.boolean(),
   muxProtocol: z.string(),
-  muxMaxConnections: z.coerce.number<number>().int().min(0),
-  muxMinStreams: z.coerce.number<number>().int().min(0),
-  muxMaxStreams: z.coerce.number<number>().int().min(0),
+  muxMaxConnections: z.coerce.number<number>().int().min(0).max(1024),
+  muxMinStreams: z.coerce.number<number>().int().min(0).max(65535),
+  muxMaxStreams: z.coerce.number<number>().int().min(0).max(65535),
   muxPadding: z.boolean(),
-  brutalEnabled: z.boolean(),
-  brutalUpMbps: z.coerce.number<number>().int().min(0),
-  brutalDownMbps: z.coerce.number<number>().int().min(0),
+  // Round-26 C26-P2-1 (`round26_mux_unknown_delete`): explicit
+  // admin action to drop stored unknown/brutal multiplex keys
+  // (backend loud-rejects them; previously no deletion road).
+  muxDropUnknownKeys: z.boolean(),
 
   // TLS certificate (top-level `cert_config`, original `cert_mode` values:
   // none / self / http / dns / file / content). Issuance + renewal live in
@@ -290,7 +311,9 @@ const nodeFormSchema = z.object({
   certMode: z.string(),
   certDomain: z.string(),
   certEmail: z.string(),
-  certHttpPort: z.coerce.number<number>().int().min(0),
+  // Round-17 C17-P2-3: empty used to coerce to 0 and the
+  // serializer silently fell back to 80.
+  certHttpPort: z.coerce.number<number>().int().min(1).max(65535),
   certDnsProvider: z.string(),
   certDnsEnv: z.string(),
   certFilePath: z.string(),
@@ -308,6 +331,24 @@ const nodeFormSchema = z.object({
     }),
   ),
   transferLimitGb: z.string(),
+});
+
+// C7-P2-6: min<=max streams; AnyTLS max_streams <= 1024.
+const nodeFormSchemaRefined = nodeFormSchema.superRefine((v, ctx) => {
+  if (v.muxMinStreams > 0 && v.muxMaxStreams > 0 && v.muxMinStreams > v.muxMaxStreams) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['muxMinStreams'],
+      message: 'min_streams > max_streams',
+    });
+  }
+  if (v.serverType === 'anytls' && v.muxMaxStreams > 1024) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['muxMaxStreams'],
+      message: 'max_streams > 1024',
+    });
+  }
 });
 
 type NodeFormValues = z.infer<typeof nodeFormSchema>;
@@ -328,9 +369,15 @@ function readStr(obj: Record<string, unknown>, key: string, fallback = ''): stri
 function readNum(obj: Record<string, unknown>, key: string, fallback: number): number {
   const v = obj[key];
   if (typeof v === 'number' && Number.isFinite(v)) return v;
-  if (typeof v === 'string') {
-    const parsed = Number.parseInt(v, 10);
-    if (Number.isFinite(parsed)) return parsed;
+  // Round-24 C24-P2-1 form2 (`round24_readnum_strict`):
+  // full-string strict parse only. parseInt prefix parsing
+  // rewrote dirty stored values on a pure rename
+  // ("443abc"->443, "0x10"->0, "1e3"->1); a dirty string now
+  // shows the fallback and the untouched-field restore in
+  // serializeProtocolSettings carries the raw value back.
+  if (typeof v === 'string' && /^-?\d+$/.test(v)) {
+    const parsed = Number(v);
+    if (Number.isSafeInteger(parsed)) return parsed;
   }
   return fallback;
 }
@@ -505,20 +552,42 @@ function normalizeDnsProvider(raw: string): string {
     huawei: 'huaweicloud',
   };
   if ((DNS_PROVIDERS as readonly string[]).includes(lower)) return lower;
-  return aliases[lower] ?? 'cloudflare';
+  if (aliases[lower]) return aliases[lower];
+  // Round-20 C20-P2-1 (`round20_nodeform_parse`): an unknown
+  // stored provider (imported / written by another panel)
+  // must NOT be silently rewritten to cloudflare on open --
+  // saving any unrelated field then swapped the provider
+  // while dns_env still held the original credentials.
+  // Preserve it verbatim; the Select renders it as an extra
+  // option so the admin sees exactly what will be saved.
+  return raw.trim() || 'cloudflare';
 }
 
-/** Parse `KEY=VALUE` lines into an object (xbnode wants a map, not a string). */
+/** Parse `KEY=VALUE` lines into an object (xbnode wants a map, not a string).
+ * Round-20 C20-P2-1 (`round20_nodeform_parse`): malformed lines
+ * THROW with the line number (like parseOptionalJson) instead of
+ * being silently dropped -- a pasted `CF_API_TOKEN xxx` used to
+ * save "successfully" with dns_env empty and certificate
+ * issuance failing on the node with no panel-side clue. */
 function parseDnsEnvLines(text: string): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const rawLine of text.split('\n')) {
-    const line = rawLine.trim();
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
     if (!line || line.startsWith('#')) continue;
     const eq = line.indexOf('=');
-    if (eq <= 0) continue;
+    if (eq <= 0) {
+      throw new Error(t('nodeForm.k232', { v0: i + 1 }));
+    }
     const key = line.slice(0, eq).trim();
     const value = line.slice(eq + 1).trim();
-    if (key) out[key] = value;
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      throw new Error(t('nodeForm.k233', { v0: i + 1, v1: key }));
+    }
+    if (Object.hasOwn(out, key)) {
+      throw new Error(t('nodeForm.k234', { v0: key, v1: i + 1 }));
+    }
+    out[key] = value;
   }
   return out;
 }
@@ -546,9 +615,12 @@ function bytesToGbString(v: number | null | undefined): string {
 function gbStringToBytes(raw: string): number | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  const n = Number.parseFloat(trimmed);
-  if (!Number.isFinite(n)) throw new Error(t('nodeForm.k177'));
-  if (n < 0) throw new Error(t('nodeForm.k178'));
+  // Round-14 C14-P2-9: strict decimal only -- parseFloat turned
+  // '0x10' into 0 (= unlimited, silent widening), '1abc' into
+  // 1GB and '1e3' into 1000GB. Cap at 1e6 GB sanity bound.
+  if (!/^\d+(\.\d+)?$/.test(trimmed)) throw new Error(t('nodeForm.k177'));
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n > 1_000_000) throw new Error(t('nodeForm.k177'));
   if (n === 0) return null;
   return Math.round(n * BYTES_PER_GB);
 }
@@ -646,19 +718,90 @@ function firstHeaderValue(val: unknown, fallback = ''): string {
   return fallback;
 }
 
-/** Parse `Name: value` lines (one header per line) into pairs. */
+/** Parse `Name: value` lines (one header per line) into pairs.
+ * Round-20 C20-P2-1 (`round20_nodeform_parse`): malformed
+ * lines THROW with the line number instead of being silently
+ * dropped (same silent-loss family as parseDnsEnvLines). */
 function parseHttpHeaderLines(text: string): [string, string][] {
+  // Round-21 C21-P2-1 (`round21_stock_enum_preserve`): repeated
+  // names are multi-value headers and round-trip as an array
+  // (the round-20 duplicate throw silently truncated stored
+  // multi-values on an unrelated save); an empty value is a
+  // stored value too and is kept. A Host line here used to be
+  // silently dropped at serialize time -- it now throws with
+  // the line number, pointing at the dedicated Host field.
   const out: [string, string][] = [];
-  for (const raw of text.split('\n')) {
-    const line = raw.trim();
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
     if (!line) continue;
     const idx = line.indexOf(':');
-    if (idx <= 0) continue;
+    if (idx <= 0) {
+      throw new Error(t('nodeForm.k235', { v0: i + 1 }));
+    }
     const name = line.slice(0, idx).trim();
     const value = line.slice(idx + 1).trim();
-    if (name && value) out.push([name, value]);
+    if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name)) {
+      throw new Error(t('nodeForm.k236', { v0: i + 1, v1: name }));
+    }
+    if (name.toLowerCase() === 'host') {
+      throw new Error(t('nodeForm.k239', { v0: i + 1 }));
+    }
+    out.push([name, value]);
   }
   return out;
+}
+
+/** Every stored header value as its own `Name: value` line
+ * (round-21 multi-value preservation; empty values kept). */
+// Round-22 C22-P2-1 (`round22_nodeform_preserve_top`): HTTP
+// header names are case-insensitive; a stored lowercase
+// `host` key must reach the Host field (it was filtered out
+// of the extra-headers text AND never read into the field,
+// so an unrelated save dropped it).
+function storedHostHeaderValue(headers: Record<string, unknown>): unknown {
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'host') return v;
+  }
+  return undefined;
+}
+
+function rateBpsToExactString(rateBps: number): string {
+  const sign = rateBps < 0 ? '-' : '';
+  const abs = Math.abs(Math.trunc(rateBps));
+  const whole = Math.floor(abs / 10000);
+  const frac = String(abs % 10000).padStart(4, '0').replace(/0+$/, '');
+  return frac ? `${sign}${whole}.${frac}` : `${sign}${whole}`;
+}
+
+function strictGroupId(g: unknown): number | null {
+  // Round-24 C24-P2-1 form1 (`round24_group_dirty_preserve`):
+  // no trim (" 7 " is dirty, not group 7 -- trimming widened
+  // access) and safe-integer only ("9007199254740993" must
+  // not round to ...992). Dirty elements are preserved
+  // verbatim on save, even when the selection is edited.
+  if (typeof g === 'number' && Number.isSafeInteger(g)) return g;
+  if (typeof g === 'string' && /^-?\d+$/.test(g)) {
+    const parsed = Number(g);
+    if (Number.isSafeInteger(parsed)) return parsed;
+  }
+  return null;
+}
+
+function headerValueLines(name: string, val: unknown): string[] {
+  const one = (item: unknown): string =>
+    typeof item === 'string'
+      ? item
+      : typeof item === 'number' || typeof item === 'boolean'
+        ? String(item)
+        : JSON.stringify(item) ?? '';
+  // Round-22 (`round22_nodeform_preserve_top`): a stored
+  // empty-array header renders as one empty line so the key
+  // survives; serialize restores [] while it stays empty.
+  if (Array.isArray(val)) {
+    return val.length === 0 ? [`${name}:`] : val.map((item) => `${name}: ${one(item)}`);
+  }
+  return [`${name}: ${one(val)}`];
 }
 
 function resolveExistingRealitySettings(
@@ -750,9 +893,7 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
       muxMinStreams: 0,
       muxMaxStreams: 0,
       muxPadding: false,
-      brutalEnabled: false,
-      brutalUpMbps: 100,
-      brutalDownMbps: 100,
+      muxDropUnknownKeys: false,
       certMode: 'none',
       certDomain: '',
       certEmail: '',
@@ -782,16 +923,21 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
   const bwObj = readObj(ps.bandwidth);
   const obfsObj = readObj(ps.obfs);
   const muxObj = readObj(ps.multiplex);
-  const brutalObj = readObj(muxObj.brutal);
   const certObj = readObj(node.cert_config);
 
-  const normalizedType = SUPPORTED_NODE_PROTOCOLS.some((p) => p.value === node.type)
-    ? (node.type as NodeFormValues['serverType'])
-    : 'vless';
+  // Round-21 C21-P2-1 (`round21_stock_enum_preserve`): keep the
+  // stored type verbatim (naive / unknown included). Falling
+  // back to vless here silently converted the node and rebuilt
+  // protocol_settings on an unrelated rename+save.
+  const normalizedType = node.type;
 
+  // Round-23: strict parse only -- parseInt prefix parsing
+  // turned dirty "4abc"/"6.9" into real groups (access
+  // widening). Dirty elements stay out of the selector and
+  // round-trip verbatim while the selection is untouched.
   const parsedGroupIds = node.group_ids
-    .map((g) => (typeof g === 'number' ? g : Number.parseInt(String(g), 10)))
-    .filter((n) => Number.isFinite(n));
+    .map(strictGroupId)
+    .filter((n): n is number => n !== null);
 
   const alpnArr = Array.isArray(tlsSettings.alpn)
     ? tlsSettings.alpn
@@ -801,9 +947,13 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
         ? ps.alpn
         : [];
 
+  // Round-24 form2: existing node shows exactly what is
+  // stored (empty/missing/non-array -> empty text); the
+  // default table is for NEW nodes only. Untouched save
+  // restores the raw stored value either way.
   const paddingArr = Array.isArray(ps.padding_scheme)
     ? ps.padding_scheme.map(String).join('\n')
-    : DEFAULT_ANYTLS_PADDING;
+    : '';
 
   const networkVal = readStr(ps, 'network', 'tcp');
 
@@ -813,9 +963,7 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
   const tcpHttpReqHeaders = readObj(tcpHttpReq.headers);
   const tcpHttpExtraHeadersText = Object.entries(tcpHttpReqHeaders)
     .filter(([k]) => k.toLowerCase() !== 'host')
-    .map(([k, v]): [string, string] => [k, firstHeaderValue(v)])
-    .filter(([, v]) => v !== '')
-    .map(([k, v]) => `${k}: ${v}`)
+    .flatMap(([k, v]) => headerValueLines(k, v))
     .join('\n');
 
   return {
@@ -825,7 +973,7 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
     host: node.host,
     port: node.port,
     serverPort: node.server_port,
-    rate: node.rate,
+    rate: rateBpsToExactString(node.rate_bps),
     tagsText: node.tags.join(', '),
     parentId: node.parent_id ? String(node.parent_id) : '',
     machineId: node.machine_id ? String(node.machine_id) : '',
@@ -839,16 +987,13 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
     grpcServiceName: readStr(netSettings, 'serviceName', 'grpc'),
     xhttpMode: readStr(netSettings, 'mode', 'auto'),
     xhttpExtraText: formatOptionalJson(netSettings.extra),
-    tcpHeaderType: readStr(tcpHeaderObj, 'type', 'none') === 'http' ? 'http' : 'none',
-    tcpHttpHost: firstHeaderValue(tcpHttpReqHeaders.Host),
+    // Round-21 (`round21_stock_enum_preserve`): stored enum
+    // values echo verbatim instead of falling back.
+    tcpHeaderType: readStr(tcpHeaderObj, 'type', 'none') || 'none',
+    tcpHttpHost: firstHeaderValue(storedHostHeaderValue(tcpHttpReqHeaders)),
     tcpHttpPath: firstHeaderValue(tcpHttpReq.path, '/'),
-    tcpHttpMethod:
-      readStr(tcpHttpReq, 'method', 'GET') === 'POST'
-        ? 'POST'
-        : readStr(tcpHttpReq, 'method', 'GET') === 'HEAD'
-          ? 'HEAD'
-          : 'GET',
-    tcpHttpVersion: readStr(tcpHttpReq, 'version', '1.1') === '1.0' ? '1.0' : '1.1',
+    tcpHttpMethod: readStr(tcpHttpReq, 'method', 'GET') || 'GET',
+    tcpHttpVersion: readStr(tcpHttpReq, 'version', '1.1') || '1.1',
     tcpHttpExtraHeadersText,
     ssCipher: readStr(ps, 'cipher', '2022-blake3-aes-128-gcm'),
     ssPlugin: readStr(ps, 'plugin', ''),
@@ -864,7 +1009,7 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
       'allow_insecure',
       readBool(tlsObj, 'allow_insecure', false),
     ),
-    tlsAlpnText: alpnArr.length > 0 ? alpnArr.map(String).join(',') : 'h2,http/1.1',
+    tlsAlpnText: alpnArr.map(String).join(','),
     utlsEnabled: readBool(utlsObj, 'enabled', false),
     utlsFingerprint: readStr(utlsObj, 'fingerprint', 'chrome'),
     echEnabled: readBool(echObj, 'enabled', false),
@@ -916,14 +1061,17 @@ function buildDefaultValues(node: Schemas['AdminServerDto'] | null): NodeFormVal
     mieruTrafficPattern: readStr(ps, 'traffic_pattern', ''),
     muxEnabled: readBool(muxObj, 'enabled', false),
     muxProtocol: readStr(muxObj, 'protocol', 'yamux'),
-    muxMaxConnections: readNum(muxObj, 'max_connections', 4),
+    muxMaxConnections: readNum(muxObj, 'max_connections', 0),
     muxMinStreams: readNum(muxObj, 'min_streams', 0),
     muxMaxStreams: readNum(muxObj, 'max_streams', 0),
     muxPadding: readBool(muxObj, 'padding', false),
-    brutalEnabled: readBool(brutalObj, 'enabled', false),
-    brutalUpMbps: readNum(brutalObj, 'up_mbps', 100),
-    brutalDownMbps: readNum(brutalObj, 'down_mbps', 100),
-    certMode: readStr(certObj, 'cert_mode', 'none') || 'none',
+    muxDropUnknownKeys: false,
+    // Round-22 C22-P2-1 (`round22_nodeform_preserve_top`):
+    // legacy cert_config stores the mode under `mode` (the
+    // node-config forwarder normalizes mode -> cert_mode);
+    // reading only cert_mode showed "none" and an unrelated
+    // save cleared the whole certificate config.
+    certMode: readStr(certObj, 'cert_mode', '') || readStr(certObj, 'mode', '') || 'none',
     certDomain: readStr(certObj, 'domain', '') || readStr(certObj, 'cert_domain', ''),
     certEmail: readStr(certObj, 'email', ''),
     certHttpPort: readNum(certObj, 'http_port', 80),
@@ -945,7 +1093,17 @@ function serializeProtocolSettings(
   v: NodeFormValues,
   existingProtocolSettings: unknown,
   preserveExisting: boolean,
+  initial?: NodeFormValues | null,
 ): Record<string, unknown> {
+  // Round-24 C24-P2-1 form1/2 (`round24_inner_untouched_restore`):
+  // field-level untouched preservation for protocol_settings
+  // inner fields. A field the admin did not edit carries its
+  // raw stored value back verbatim (dirty strings, non-bool
+  // bools, comma/newline elements, multi-value hosts, absent
+  // keys stay absent -- no default insertion on rename),
+  // even when an adjacent field was edited.
+  const untouched = (field: keyof NodeFormValues): boolean =>
+    preserveExisting && initial != null && v[field] === initial[field];
   const base: Record<string, unknown> = preserveExisting
     ? { ...readObj(existingProtocolSettings) }
     : {};
@@ -965,7 +1123,9 @@ function serializeProtocolSettings(
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const parsedFinalmask = parseOptionalJson(v.finalmaskText, t('nodeForm.k009'), 'object');
+  const parsedFinalmask = untouched('finalmaskText')
+    ? null
+    : parseOptionalJson(v.finalmaskText, t('nodeForm.k009'), 'object');
   const preservedTlsSettings =
     preserveExisting && base.tls_settings !== undefined ? base.tls_settings : null;
   const preservedRealitySettings =
@@ -976,8 +1136,67 @@ function serializeProtocolSettings(
       preserveExisting && readStr(base, 'network', '') === v.network
         ? { ...existingNetSettings }
         : {};
+    // Round-29 C29-P2-1 (`round29_network_switch_host`):
+    // ws/h2/httpupgrade/xhttp share the displayed Host
+    // field. Switching among them cleared netBase while
+    // the untouched guard skipped writing the displayed
+    // Host -- silent loss in all 12 directions. Chosen
+    // side: displayed Host is written in the target
+    // shape and custom (non-Host) headers are preserved.
+    const hostTransports = ['ws', 'h2', 'httpupgrade', 'xhttp'];
+    // Round-30 C30-P2-1 (`round30_host_switch_any_source`):
+    // ANY source transport (grpc/tcp/kcp/quic/unknown)
+    // switching INTO a Host transport keeps the displayed
+    // Host + custom headers; round-29 only covered
+    // Host->Host switches and the rest silently dropped.
+    const switchedHostTransport =
+      preserveExisting &&
+      initial != null &&
+      initial.network !== v.network &&
+      hostTransports.includes(v.network);
+    // Round-30 C30-P2-1 (`round30_multi_host_preserve`):
+    // every distinct stored Host (host string/array,
+    // headers Host/host string/array, extra.headers Host)
+    // rides the switch where the target shape can hold
+    // it (h2 array, ws/httpupgrade headers array); the
+    // displayed field stays the first. xhttp holds one
+    // string -- multi-host is listed in the dirty list
+    // so the collapse is explicit, never silent.
+    const storedHosts: string[] = [];
+    if (switchedHostTransport && untouched('wsHost')) {
+      const pushHost = (val: unknown) => {
+        const vals = Array.isArray(val) ? val : [val];
+        for (const item of vals) {
+          if (typeof item === 'string' && item.trim() && !storedHosts.includes(item.trim())) {
+            storedHosts.push(item.trim());
+          }
+        }
+      };
+      const srcHeaders = readObj(existingNetSettings.headers);
+      const srcExtraHeaders = readObj(readObj(existingNetSettings.extra).headers);
+      // Displayed-first order mirrors readTransportHost.
+      if (initial.network === 'xhttp' || initial.network === 'h2') {
+        pushHost(existingNetSettings.host);
+        pushHost(srcHeaders.Host); pushHost(srcHeaders.host);
+      } else {
+        pushHost(srcHeaders.Host); pushHost(srcHeaders.host);
+        pushHost(existingNetSettings.host);
+      }
+      pushHost(srcExtraHeaders.Host); pushHost(srcExtraHeaders.host);
+    }
+    const switchHosts =
+      storedHosts.length > 0 ? storedHosts : v.wsHost.trim() ? [v.wsHost.trim()] : [];
+    const hostHeadersSource = switchedHostTransport
+      ? {
+          ...readObj(existingNetSettings.headers),
+          ...readObj(readObj(existingNetSettings.extra).headers),
+        }
+      : netBase.headers;
+    const writeDisplayedHost = !untouched('wsHost') || switchedHostTransport;
     if (v.network === 'xhttp') {
-      const parsedExtra = parseOptionalJson(v.xhttpExtraText, t('nodeForm.k010'), 'object');
+      const parsedExtra = untouched('xhttpExtraText')
+        ? null
+        : parseOptionalJson(v.xhttpExtraText, t('nodeForm.k010'), 'object');
       if (parsedExtra !== null) {
         const extraHeaders = readObj((parsedExtra as Record<string, unknown>).headers);
         if (Object.keys(extraHeaders).some((k) => k.toLowerCase() === 'host')) {
@@ -989,19 +1208,37 @@ function serializeProtocolSettings(
         path: v.wsPath.trim() || '/',
         mode: v.xhttpMode.trim() || 'auto',
       };
-      // Xray XHTTP uses top-level `host` and forbids `Host` inside `headers`; strip stale `headers.Host`
-      const cleanedHeaders = stripHostHeader(netBase.headers);
-      if (cleanedHeaders) {
-        next.headers = cleanedHeaders;
-      } else {
-        delete next.headers;
+      // Xray XHTTP uses top-level `host` and forbids `Host`
+      // inside `headers` (established semantics) -- but only
+      // when the host/extra field was actually edited;
+      // untouched stored shapes round-trip verbatim.
+      if (writeDisplayedHost) {
+        const cleanedHeaders = stripHostHeader(hostHeadersSource);
+        if (cleanedHeaders) {
+          next.headers = cleanedHeaders;
+        } else {
+          delete next.headers;
+        }
+        if (switchHosts.length > 0) {
+          next.host = switchHosts[0];
+        } else {
+          delete next.host;
+        }
       }
-      if (v.wsHost.trim()) {
-        next.host = v.wsHost.trim();
-      } else {
-        delete next.host;
-      }
-      if (parsedExtra !== null) {
+      if (untouched('xhttpExtraText')) {
+        if ('extra' in netBase) next.extra = netBase.extra;
+        else if (switchedHostTransport && 'extra' in existingNetSettings) {
+          // Round-30 C30-P2-1 (`round30_extra_carry_switch`):
+          // ws->xhttp displayed extra JSON used to lose
+          // every non-headers key. Carry it; headers were
+          // merged into next.headers above, so drop the
+          // duplicate headers key (explicit dedup).
+          const carried = { ...readObj(existingNetSettings.extra) };
+          if (writeDisplayedHost) delete carried.headers;
+          if (Object.keys(carried).length > 0) next.extra = carried;
+          else delete next.extra;
+        } else delete next.extra;
+      } else if (parsedExtra !== null) {
         next.extra = parsedExtra;
       } else {
         delete next.extra;
@@ -1013,16 +1250,21 @@ function serializeProtocolSettings(
         ...netBase,
         path: v.wsPath.trim() || '/',
       };
-      const cleanedHeaders = stripHostHeader(netBase.headers);
-      if (v.wsHost.trim()) {
-        next.headers = { ...(cleanedHeaders ?? {}), Host: v.wsHost.trim() };
-        next.host = v.wsHost.trim();
-      } else {
-        delete next.host;
-        if (cleanedHeaders) {
-          next.headers = cleanedHeaders;
+      if (writeDisplayedHost) {
+        const cleanedHeaders = stripHostHeader(hostHeadersSource);
+        if (switchHosts.length > 0) {
+          next.headers = {
+            ...(cleanedHeaders ?? {}),
+            Host: switchHosts.length > 1 ? switchHosts : switchHosts[0],
+          };
+          next.host = switchHosts[0];
         } else {
-          delete next.headers;
+          delete next.host;
+          if (cleanedHeaders) {
+            next.headers = cleanedHeaders;
+          } else {
+            delete next.headers;
+          }
         }
       }
       return next;
@@ -1038,16 +1280,18 @@ function serializeProtocolSettings(
         ...netBase,
         path: v.wsPath.trim() || '/',
       };
-      const cleanedHeaders = stripHostHeader(netBase.headers);
-      if (cleanedHeaders) {
-        next.headers = cleanedHeaders;
-      } else {
-        delete next.headers;
-      }
-      if (v.wsHost.trim()) {
-        next.host = [v.wsHost.trim()];
-      } else {
-        delete next.host;
+      if (writeDisplayedHost) {
+        const cleanedHeaders = stripHostHeader(hostHeadersSource);
+        if (cleanedHeaders) {
+          next.headers = cleanedHeaders;
+        } else {
+          delete next.headers;
+        }
+        if (switchHosts.length > 0) {
+          next.host = switchHosts;
+        } else {
+          delete next.host;
+        }
       }
       return next;
     }
@@ -1062,25 +1306,145 @@ function serializeProtocolSettings(
       if (v.tcpHeaderType === 'http') {
         const headers: Record<string, unknown> = {};
         const host = v.tcpHttpHost.trim();
-        if (host) headers.Host = [host];
-        for (const [k, val] of parseHttpHeaderLines(v.tcpHttpExtraHeadersText)) {
-          if (k.toLowerCase() === 'host') continue;
-          headers[k] = [val];
+        // Round-23: untouched host + extra-header text ->
+        // stored header entries verbatim (dual-case host
+        // keys, Host:[""], empty-array case variants all
+        // survive; the single-value field cannot represent
+        // them). Edited text rebuilds canonically below.
+        if (preserveExisting) {
+          const storedReq = readObj(readObj(existingNetSettings.header).request);
+          const storedHeaders = readObj(storedReq.headers);
+          const storedExtraText = Object.entries(storedHeaders)
+            .filter(([k]) => k.toLowerCase() !== 'host')
+            .flatMap(([k, val]) => headerValueLines(k, val))
+            .join('\n');
+          const storedHostVal = storedHostHeaderValue(storedHeaders);
+          if (
+            v.tcpHttpExtraHeadersText === storedExtraText &&
+            host === firstHeaderValue(storedHostVal)
+          ) {
+            return {
+              header: {
+                ...readObj(existingNetSettings.header),
+                type: 'http',
+                request: {
+                  ...storedReq,
+                  version: v.tcpHttpVersion,
+                  method: v.tcpHttpMethod,
+                  path: (() => {
+                    const p = v.tcpHttpPath.trim() || '/';
+                    return Array.isArray(storedReq.path) &&
+                      firstHeaderValue(storedReq.path, '/') === p
+                      ? storedReq.path
+                      : [p];
+                  })(),
+                  headers: { ...storedHeaders },
+                },
+                // Round-24 form2: stored response block and
+                // request/header extra keys survive; the
+                // fixed template is only for new blocks.
+                response:
+                  readObj(existingNetSettings.header).response ??
+                  { version: '1.1', status: '200', reason: 'OK' },
+              },
+            };
+          }
         }
+        // Round-21 (`round21_stock_enum_preserve`): a stored
+        // multi-value Host / path array survives an unrelated
+        // save verbatim while the single-value field still
+        // shows its first entry; editing the field replaces it.
+        const existingHeader = readObj(existingNetSettings.header);
+        const existingReq = readObj(existingHeader.request);
+        const existingReqHeaders = readObj(existingReq.headers);
+        const storedHost = storedHostHeaderValue(existingReqHeaders);
+        // Round-24 form1: editing extra headers must not
+        // collapse dual-case host keys -- untouched host
+        // copies every stored host-case entry verbatim.
+        if (preserveExisting && untouched('tcpHttpHost')) {
+          for (const [k, val] of Object.entries(existingReqHeaders)) {
+            if (k.toLowerCase() === 'host') headers[k] = val;
+          }
+        } else if (host) {
+          headers.Host =
+            preserveExisting && firstHeaderValue(storedHost) === host
+              ? storedHost
+              : [host];
+        } else if (preserveExisting && Array.isArray(storedHost) && storedHost.length === 0) {
+          headers.Host = [];
+        }
+        // Round-25 form1d: editing Host must not parse the
+        // untouched extra-header text (a stored bad-name
+        // header blocked the edit; non-string values were
+        // String()-ified). Untouched: stored non-host
+        // entries verbatim. Edited: parse loud as before.
+        if (preserveExisting && untouched('tcpHttpExtraHeadersText')) {
+          for (const [k, val] of Object.entries(existingReqHeaders)) {
+            if (k.toLowerCase() !== 'host') headers[k] = val;
+          }
+        }
+        for (const [k, val] of preserveExisting &&
+        untouched('tcpHttpExtraHeadersText')
+          ? []
+          : parseHttpHeaderLines(v.tcpHttpExtraHeadersText)) {
+          // Exact-case grouping: X-A and x-a are distinct
+          // stored keys and must not collapse into one.
+          if (Array.isArray(headers[k])) {
+            (headers[k] as string[]).push(val);
+          } else {
+            headers[k] = [val];
+          }
+        }
+        // Round-22 (`round22_nodeform_preserve_top`): restore
+        // stored empty-array headers that still render empty.
+        if (preserveExisting) {
+          for (const [k, val] of Object.entries(existingReqHeaders)) {
+            if (
+              Array.isArray(val) &&
+              val.length === 0 &&
+              Array.isArray(headers[k]) &&
+              (headers[k] as string[]).length === 1 &&
+              (headers[k] as string[])[0] === ''
+            ) {
+              headers[k] = [];
+            }
+          }
+        }
+        const path = v.tcpHttpPath.trim() || '/';
         return {
           header: {
+            ...existingHeader,
             type: 'http',
             request: {
+              ...existingReq,
               version: v.tcpHttpVersion,
               method: v.tcpHttpMethod,
-              path: [v.tcpHttpPath.trim() || '/'],
+              path:
+                preserveExisting &&
+                Array.isArray(existingReq.path) &&
+                firstHeaderValue(existingReq.path, '/') === path
+                  ? existingReq.path
+                  : [path],
               headers,
             },
-            response: { version: '1.1', status: '200', reason: 'OK' },
+            response:
+              existingHeader.response ??
+              { version: '1.1', status: '200', reason: 'OK' },
           },
         };
       }
-      return { header: { type: 'none' } };
+      if (v.tcpHeaderType === 'none') {
+        return { header: { type: 'none' } };
+      }
+      // Stored header type outside none/http: keep the stored
+      // header block verbatim instead of rewriting it to none.
+      const existingHeader = readObj(existingNetSettings.header);
+      return {
+        header:
+          preserveExisting && Object.keys(existingHeader).length > 0
+            ? existingHeader
+            : { type: v.tcpHeaderType },
+      };
     }
     return netBase;
   };
@@ -1134,17 +1498,24 @@ function serializeProtocolSettings(
     return next;
   };
 
-  const buildEchBlock = (prevEch: unknown) =>
-    v.echEnabled
-      ? {
-          ...readObj(prevEch),
-          enabled: true,
-          config: v.echConfig.trim(),
-          key: v.echKey.trim(),
-        }
-      : { ...readObj(prevEch), enabled: false };
+  const buildEchBlock = (prevEch: unknown) => {
+    const next: Record<string, unknown> = {
+      ...readObj(prevEch),
+      enabled: v.echEnabled,
+    };
+    // Round-25 form1c: editing config/key while ECH is
+    // disabled (or dirty-enabled) must land, not be
+    // swallowed by the disabled branch.
+    if (v.echEnabled || !untouched('echConfig')) {
+      next.config = v.echConfig.trim();
+    }
+    if (v.echEnabled || !untouched('echKey')) {
+      next.key = v.echKey.trim();
+    }
+    return next;
+  };
 
-  // Original `multiplex` block (VMess / VLESS / Trojan only). When
+  // Original `multiplex` block (VMess / VLESS / Trojan / AnyTLS). When
   // disabled the key is removed so a stale enabled block never survives an
   // edit; renderers + node config already consume it.
   const applyMultiplex = (target: Record<string, unknown>) => {
@@ -1152,20 +1523,49 @@ function serializeProtocolSettings(
       delete target.multiplex;
       return target;
     }
-    const brutal: Record<string, unknown> = {
-      enabled: v.brutalEnabled,
-      up_mbps: v.brutalUpMbps > 0 ? v.brutalUpMbps : 100,
-      down_mbps: v.brutalDownMbps > 0 ? v.brutalDownMbps : 100,
-    };
+    if (v.serverType === 'anytls') {
+      // Round-4 T2: AnyTLS writes only the server-side cap. Writing
+      // protocol/max_connections/padding/brutal here previously made
+      // subscriptions emit wrong-layer smux/multiplex and could make
+      // RsNode reject the node config (brutal).
+      // Round-25 form1c: stored extra keys (protocol/extra)
+      // are preserved verbatim on an adjacent edit instead
+      // of being silently dropped; the UI still only edits
+      // enabled/max_streams and subscriptions still do not
+      // emit AnyTLS multiplex (backend face unchanged).
+      const next: Record<string, unknown> = {
+        ...(preserveExisting ? readObj(base.multiplex) : {}),
+        enabled: true,
+      };
+      if (v.muxMaxStreams > 0) next.max_streams = v.muxMaxStreams;
+      target.multiplex = next;
+      return target;
+    }
+    // Round-5 U4: Brutal is rejected on every protocol (node core
+    // refuses the whole config); never write it.
+    // Round-6 V5 (C-M1): max_connections XOR streams -- writing
+    // both is rejected by save validation. Streams win when set.
     const next: Record<string, unknown> = {
+      // Round-25 form1c: unknown stored mux keys survive an
+      // adjacent edit verbatim (backend validation loud-
+      // rejects them at save; silently deleting them here
+      // hid the stored shape from the admin).
+      ...(preserveExisting ? readObj(base.multiplex) : {}),
       enabled: true,
-      protocol: v.muxProtocol.trim() || 'yamux',
-      max_connections: v.muxMaxConnections > 0 ? v.muxMaxConnections : 4,
+      protocol: v.muxProtocol.trim().toLowerCase() || 'yamux',
       padding: v.muxPadding,
-      brutal,
     };
-    if (v.muxMinStreams > 0) next.min_streams = v.muxMinStreams;
-    if (v.muxMaxStreams > 0) next.max_streams = v.muxMaxStreams;
+    // XOR rebuild below must not keep stale stream/conn
+    // keys from the spread when the form edited them.
+    delete next.max_connections;
+    delete next.min_streams;
+    delete next.max_streams;
+    if (v.muxMinStreams > 0 || v.muxMaxStreams > 0) {
+      if (v.muxMinStreams > 0) next.min_streams = v.muxMinStreams;
+      if (v.muxMaxStreams > 0) next.max_streams = v.muxMaxStreams;
+    } else if (v.muxMaxConnections > 0) {
+      next.max_connections = v.muxMaxConnections;
+    }
     target.multiplex = next;
     return target;
   };
@@ -1178,12 +1578,22 @@ function serializeProtocolSettings(
   const applyFinalmask = (target: Record<string, unknown>) => {
     if (parsedFinalmask !== null) {
       target.finalmask = parsedFinalmask;
+    } else if (
+      preserveExisting &&
+      (untouched('finalmaskText') ||
+        v.finalmaskText === formatOptionalJson(base.finalmask)) &&
+      base.finalmask !== undefined
+    ) {
+      // Round-23: untouched empty-container finalmask ({})
+      // round-trips instead of being deleted.
+      target.finalmask = base.finalmask;
     } else {
       delete target.finalmask;
     }
     return target;
   };
 
+  const result = ((): Record<string, unknown> => {
   switch (v.serverType) {
     case 'shadowsocks':
       return applyFinalmask(
@@ -1335,7 +1745,7 @@ function serializeProtocolSettings(
 
     case 'anytls':
       return applyFinalmask(
-        dropMultiplex({
+        applyMultiplex({
           ...base,
           tls: {
             ...existingTlsObj,
@@ -1369,6 +1779,10 @@ function serializeProtocolSettings(
                   ...existingTlsSettings,
                   server_name: v.tlsServerName.trim(),
                   allow_insecure: v.tlsAllowInsecure,
+                  // Round-30 C30-P2-3 (`round30_ech_relevance`):
+                  // socks/http ECH switch was dead (spread
+                  // preserved stored ech, toggle never landed).
+                  ech: buildEchBlock(existingTlsSettings.ech),
                 }
               : preservedTlsSettings,
         }),
@@ -1387,6 +1801,10 @@ function serializeProtocolSettings(
                   ...existingTlsSettings,
                   server_name: v.tlsServerName.trim(),
                   allow_insecure: v.tlsAllowInsecure,
+                  // Round-30 C30-P2-3 (`round30_ech_relevance`):
+                  // socks/http ECH switch was dead (spread
+                  // preserved stored ech, toggle never landed).
+                  ech: buildEchBlock(existingTlsSettings.ech),
                 }
               : preservedTlsSettings,
         }),
@@ -1397,16 +1815,409 @@ function serializeProtocolSettings(
       return applyFinalmask(
         dropMultiplex({
           ...base,
-          transport: v.mieruTransport.trim().toUpperCase() === 'UDP' ? 'UDP' : 'TCP',
+          // Round-21 (`round21_stock_enum_preserve`): TCP/UDP
+          // canonicalise case; anything else is a stored value
+          // and is kept verbatim instead of becoming TCP.
+          transport: ['TCP', 'UDP'].includes(v.mieruTransport.trim().toUpperCase())
+            ? v.mieruTransport.trim().toUpperCase()
+            : v.mieruTransport.trim(),
           traffic_pattern: v.mieruTrafficPattern.trim(),
         }),
       );
+
+    default:
+      // Round-21 C21-P2-1 (`round21_stock_enum_preserve`):
+      // unsupported stored type (naive / unknown): the panel
+      // does not gain a Naive editor here -- protocol_settings
+      // is returned verbatim so a rename+save cannot destroy
+      // it. Switching to a supported protocol in the selector
+      // is the explicit conversion path (preserveExisting
+      // false, settings rebuilt for the chosen protocol).
+      return { ...base };
   }
+  })();
+  // Round-24 inner untouched restore (see `untouched`):
+  // put raw stored values back for every unedited field;
+  // absent stored keys delete any inserted default.
+  if (preserveExisting && initial) {
+    const restore = (
+      field: keyof NodeFormValues,
+      path: string[],
+      key: string,
+      existingObj: Record<string, unknown>,
+    ) => {
+      if (!untouched(field)) return;
+      let tgt: Record<string, unknown> = result;
+      for (const seg of path) {
+        const next = tgt[seg];
+        if (typeof next !== 'object' || next === null || Array.isArray(next)) return;
+        tgt = next as Record<string, unknown>;
+      }
+      if (key in existingObj) tgt[key] = existingObj[key];
+      else delete tgt[key];
+    };
+    const existingMux = readObj(base.multiplex);
+    // Round-25 C25-P2-1 form1 (`round25_nodeform_field_restore`):
+    // tls is a mode number only for vmess/vless/trojan/
+    // socks/http. For hy/tuic/anytls it is the TLS object:
+    // the old guard restored the (absent/dirty) stored tls
+    // over the built block and swallowed SNI/ALPN edits.
+    // Now: mode protocols restore the mode; object
+    // protocols keep the built block when a TLS field was
+    // edited (missing/non-object stored tls is replaced by
+    // the edit) and carry the raw stored value back only
+    // when every TLS field is untouched.
+    const tlsObjectProtocol = ['hysteria', 'tuic', 'anytls'].includes(
+      v.serverType,
+    );
+    if (!tlsObjectProtocol) {
+      restore('tlsMode', [], 'tls', base);
+    } else if (
+      untouched('tlsServerName') &&
+      untouched('tlsAllowInsecure') &&
+      untouched('tlsAlpnText') &&
+      untouched('echEnabled') &&
+      untouched('echConfig') &&
+      untouched('echKey')
+    ) {
+      if ('tls' in base) result.tls = base.tls;
+      else delete result.tls;
+    }
+    restore('hyVersion', [], 'version', base);
+    restore('tuicVersion', [], 'version', base);
+    restore('socksVersion', [], 'version', base);
+    restore('hyUpMbps', ['bandwidth'], 'up', existingBw);
+    restore('hyDownMbps', ['bandwidth'], 'down', existingBw);
+    restore('hyHopInterval', [], 'hop_interval', base);
+    restore('ssCipher', [], 'cipher', base);
+    restore('ssPlugin', [], 'plugin', base);
+    restore('ssPluginOpts', [], 'plugin_opts', base);
+    restore('vlessFlow', [], 'flow', base);
+    restore('vlessEncryptionEnabled', ['encryption'], 'enabled', existingEncryption);
+    restore('vlessEncryption', ['encryption'], 'encryption', existingEncryption);
+    restore('vlessDecryption', ['encryption'], 'decryption', existingEncryption);
+    restore('network', [], 'network', base);
+    // Round-28 C28-P2-2 (`round28_network_switch_no_residue`):
+    // transport field restore only within the SAME stored
+    // transport. Across a switch it resurrected the old
+    // transport's path/serviceName/mode and deleted the
+    // displayed default of the new one (tcp->ws left
+    // network_settings:{}, ws->grpc kept path).
+    const storedNetwork = readStr(base, 'network', '');
+    if (storedNetwork === v.network) {
+      restore('wsPath', ['network_settings'], 'path', existingNetSettings);
+      restore('grpcServiceName', ['network_settings'], 'serviceName', existingNetSettings);
+      restore('xhttpMode', ['network_settings'], 'mode', existingNetSettings);
+    }
+    restore('tlsServerName', ['tls_settings'], 'server_name', existingTlsSettings);
+    restore('tlsServerName', ['tls'], 'server_name', existingTlsObj);
+    restore('tlsAllowInsecure', ['tls_settings'], 'allow_insecure', existingTlsSettings);
+    restore('tlsAllowInsecure', ['tls'], 'allow_insecure', existingTlsObj);
+    restore('tlsAlpnText', ['tls_settings'], 'alpn', existingTlsSettings);
+    restore('tlsAlpnText', ['tls'], 'alpn', existingTlsObj);
+    restore('tlsAlpnText', [], 'alpn', base);
+    restore('utlsEnabled', ['utls'], 'enabled', existingUtls);
+    restore('utlsFingerprint', ['utls'], 'fingerprint', existingUtls);
+    if (untouched('utlsEnabled') && untouched('utlsFingerprint') && !('utls' in base)) {
+      delete result.utls;
+    }
+    // Round-25 form1c: ECH field-level restore (was
+    // whole-group: editing config collapsed a dirty
+    // enabled). echPublicName is derived from config, so
+    // it has no stored key of its own.
+    for (const parent of ['tls_settings', 'tls'] as const) {
+      const existingParent =
+        parent === 'tls' ? existingTlsObj : existingTlsSettings;
+      const existingEch = readObj(existingParent.ech);
+      restore('echEnabled', [parent, 'ech'], 'enabled', existingEch);
+      restore('echConfig', [parent, 'ech'], 'config', existingEch);
+      restore('echKey', [parent, 'ech'], 'key', existingEch);
+      if (
+        untouched('echEnabled') &&
+        untouched('echConfig') &&
+        untouched('echKey') &&
+        !('ech' in existingParent)
+      ) {
+        const tgt = result[parent];
+        if (typeof tgt === 'object' && tgt !== null && !Array.isArray(tgt)) {
+          delete (tgt as Record<string, unknown>).ech;
+        }
+      }
+    }
+    const realityFields = [
+      'realityServerName',
+      'realityServerPort',
+      'realityPrivateKey',
+      'realityPublicKey',
+      'realityShortId',
+      'realitySpiderX',
+      'realityMldsa65Seed',
+      'realityMldsa65Verify',
+      'realitySupportX25519Mlkem768',
+    ] as const;
+    if (realityFields.every((f) => untouched(f))) {
+      if ('reality_settings' in base) result.reality_settings = base.reality_settings;
+      // Round-25 form1b: missing reality_settings is NOT
+      // inserted as a default block on rename, even when
+      // tlsMode=2 (empty private_key block落库). Editing a
+      // reality field or switching tlsMode builds it.
+      // Round-26 C26-P2-1: a tlsMode switch away from
+      // Reality must not insert reality_settings:null
+      // when none was stored.
+      else if (result.reality_settings === null || untouched('tlsMode')) delete result.reality_settings;
+    } else if (result.reality_settings) {
+      // Round-25 form1c: field-level restore inside the
+      // reality block; editing one field no longer
+      // collapses dirty neighbours (server_port string,
+      // allow_insecure 'yes', spider_x spaces, mldsa65
+      // dual keys, support flag string).
+      const rs = ['reality_settings'];
+      restore('realityServerName', rs, 'server_name', existingReality);
+      restore('realityServerPort', rs, 'server_port', existingReality);
+      restore('realityPrivateKey', rs, 'private_key', existingReality);
+      restore('realityPublicKey', rs, 'public_key', existingReality);
+      restore('realityShortId', rs, 'short_id', existingReality);
+      restore('realitySpiderX', rs, 'spider_x', existingReality);
+      if (untouched('realityMldsa65Seed')) {
+        restore('realityMldsa65Seed', rs, 'mldsa65Seed', existingReality);
+        restore('realityMldsa65Seed', rs, 'mldsa65_seed', existingReality);
+      }
+      if (untouched('realityMldsa65Verify')) {
+        restore('realityMldsa65Verify', rs, 'mldsa65Verify', existingReality);
+        restore('realityMldsa65Verify', rs, 'mldsa65_verify', existingReality);
+        restore('realityMldsa65Verify', rs, 'pqv', existingReality);
+      }
+      if (untouched('realitySupportX25519Mlkem768')) {
+        restore(
+          'realitySupportX25519Mlkem768',
+          rs,
+          'support_x25519mlkem768',
+          existingReality,
+        );
+        restore(
+          'realitySupportX25519Mlkem768',
+          rs,
+          'support-x25519mlkem768',
+          existingReality,
+        );
+      }
+      // allow_insecure / dest have no form field: raw
+      // stored values always carry back; dest port sync
+      // only when server_port was actually edited.
+      const realityOut = readObj(result.reality_settings);
+      if ('allow_insecure' in existingReality) {
+        realityOut.allow_insecure = existingReality.allow_insecure;
+      } else {
+        delete realityOut.allow_insecure;
+      }
+      if (untouched('realityServerPort') && 'dest' in existingReality) {
+        realityOut.dest = existingReality.dest;
+      }
+      result.reality_settings = realityOut;
+    }
+    const muxFields = [
+      'muxEnabled',
+      'muxProtocol',
+      'muxMaxConnections',
+      'muxMinStreams',
+      'muxMaxStreams',
+      'muxPadding',
+    ] as const;
+    // Round-26 C26-P1-1 (`round26_mux_toggle_off`): an
+    // explicit toggle-off deletes the whole block. The
+    // round-25 revival branch below only serves a stored
+    // DISABLED block whose sub-fields were edited; it must
+    // not resurrect a block the admin just switched off
+    // (clean vmess/vless/trojan/anytls mux could not be
+    // turned off, and Vision+mux had no self-rescue).
+    if (!untouched('muxEnabled') && !v.muxEnabled) {
+      delete result.multiplex;
+    } else if (muxFields.every((f) => untouched(f)) && !v.muxDropUnknownKeys) {
+      // Disabled/absent mux block stays exactly as stored;
+      // enabled XOR fields are not dropped on rename.
+      if ('multiplex' in base) result.multiplex = base.multiplex;
+      else delete result.multiplex;
+    } else if ('multiplex' in base) {
+      // Round-25 form1c: field-level restore; editing
+      // max_streams no longer collapses dirty protocol /
+      // padding / XOR neighbours or unknown keys. A
+      // disabled stored block edited in a sub-field keeps
+      // its stored shape plus the edited field.
+      if (!result.multiplex) {
+        result.multiplex = { ...existingMux };
+        if (!untouched('muxMaxStreams')) {
+          if (v.muxMaxStreams > 0) {
+            (result.multiplex as Record<string, unknown>).max_streams =
+              v.muxMaxStreams;
+          } else {
+            delete (result.multiplex as Record<string, unknown>)
+              .max_streams;
+          }
+        }
+        if (!untouched('muxMinStreams')) {
+          if (v.muxMinStreams > 0) {
+            (result.multiplex as Record<string, unknown>).min_streams =
+              v.muxMinStreams;
+          } else {
+            delete (result.multiplex as Record<string, unknown>)
+              .min_streams;
+          }
+        }
+        if (!untouched('muxMaxConnections')) {
+          if (v.muxMaxConnections > 0) {
+            (result.multiplex as Record<string, unknown>).max_connections =
+              v.muxMaxConnections;
+          } else {
+            delete (result.multiplex as Record<string, unknown>)
+              .max_connections;
+          }
+        }
+        if (!untouched('muxProtocol')) {
+          (result.multiplex as Record<string, unknown>).protocol =
+            v.muxProtocol;
+        }
+        if (!untouched('muxPadding')) {
+          (result.multiplex as Record<string, unknown>).padding =
+            v.muxPadding;
+        }
+      }
+      const mx = ['multiplex'];
+      restore('muxEnabled', mx, 'enabled', existingMux);
+      restore('muxProtocol', mx, 'protocol', existingMux);
+      restore('muxMaxConnections', mx, 'max_connections', existingMux);
+      restore('muxMinStreams', mx, 'min_streams', existingMux);
+      restore('muxMaxStreams', mx, 'max_streams', existingMux);
+      restore('muxPadding', mx, 'padding', existingMux);
+    }
+    if (v.muxDropUnknownKeys && result.multiplex && typeof result.multiplex === 'object' && !Array.isArray(result.multiplex)) {
+      const allowed = v.serverType === 'anytls'
+        ? ['enabled', 'max_streams']
+        : ['enabled', 'protocol', 'max_connections', 'min_streams', 'max_streams', 'padding'];
+      const kept: Record<string, unknown> = {};
+      for (const k of allowed) {
+        if (k in (result.multiplex as Record<string, unknown>)) {
+          kept[k] = (result.multiplex as Record<string, unknown>)[k];
+        }
+      }
+      result.multiplex = kept;
+    }
+    restore('anytlsPaddingText', [], 'padding_scheme', base);
+    restore('mieruTransport', [], 'transport', base);
+    restore('mieruTrafficPattern', [], 'traffic_pattern', base);
+    restore('tuicCongestion', [], 'congestion_control', base);
+    restore('tuicUdpRelayMode', [], 'udp_relay_mode', base);
+    if (untouched('hyObfsOpen') && untouched('hyObfsPassword')) {
+      if ('obfs' in base) result.obfs = base.obfs;
+      else delete result.obfs;
+    } else if (result.obfs) {
+      // Round-25 form1c: editing obfs password no longer
+      // collapses dirty open/type.
+      restore('hyObfsOpen', ['obfs'], 'open', existingObfs);
+      restore('hyObfsPassword', ['obfs'], 'password', existingObfs);
+      const obfsOut = readObj(result.obfs);
+      // Round-26 C26-P2-1: editing the password of a
+      // missing/non-object obfs must not insert a
+      // type:'salamander' default the admin never chose.
+      if ('type' in existingObfs) obfsOut.type = existingObfs.type;
+      else delete obfsOut.type;
+      result.obfs = obfsOut;
+    }
+    const tcpFields = [
+      'tcpHeaderType',
+      'tcpHttpHost',
+      'tcpHttpPath',
+      'tcpHttpMethod',
+      'tcpHttpVersion',
+      'tcpHttpExtraHeadersText',
+    ] as const;
+    if (
+      v.network === 'tcp' &&
+      readStr(base, 'network', '') === 'tcp' &&
+      (tcpFields.every((f) => untouched(f)) ||
+        (untouched('tcpHeaderType') && v.tcpHeaderType !== 'http'))
+    ) {
+      restore('tcpHeaderType', ['network_settings'], 'header', existingNetSettings);
+    }
+    restore('finalmaskText', [], 'finalmask', base);
+    // Round-25 form1f: non-object nested containers carry
+    // back verbatim while their fields are untouched
+    // (string network_settings/tls_settings/utls/
+    // encryption/bandwidth used to collapse to {}).
+    // Round-25 form1b: missing containers are not
+    // inserted as {} / null on rename.
+    const container = (
+      key: string,
+      fields: (keyof NodeFormValues)[],
+    ) => {
+      if (!fields.every((f) => untouched(f))) return;
+      if (key in base) result[key] = base[key];
+      else delete result[key];
+    };
+    container('network_settings', [
+      'network',
+      'wsPath',
+      'wsHost',
+      'grpcServiceName',
+      'xhttpMode',
+      'xhttpExtraText',
+      'tcpHeaderType',
+      'tcpHttpHost',
+      'tcpHttpPath',
+      'tcpHttpMethod',
+      'tcpHttpVersion',
+      'tcpHttpExtraHeadersText',
+    ]);
+    container('tls_settings', [
+      'tlsMode',
+      'tlsServerName',
+      'tlsAllowInsecure',
+      'tlsAlpnText',
+      'echEnabled',
+      'echConfig',
+      'echKey',
+    ]);
+    container('utls', ['utlsEnabled', 'utlsFingerprint']);
+    container('encryption', [
+      'vlessEncryptionEnabled',
+      'vlessEncryption',
+      'vlessDecryption',
+    ]);
+    container('bandwidth', ['hyUpMbps', 'hyDownMbps']);
+    // Round-26 C26-P2-1 (`round26_no_empty_container_insert`):
+    // a tlsMode switch / adjacent edit must not insert an
+    // empty tls_settings/tls container that was never
+    // stored (vless 2->1 inserted tls_settings:{}, tuic
+    // ALPN-only edit inserted tls:{}).
+    // Round-28 C28-P2-2: network switch (tcp->kcp/quic)
+    // and adjacent edits must not insert empty
+    // network_settings/utls/encryption/bandwidth/obfs
+    // containers that were never stored either.
+    for (const key of [
+      'tls_settings', 'tls', 'reality_settings',
+      'network_settings', 'utls', 'encryption', 'bandwidth', 'obfs',
+    ] as const) {
+      const val = result[key];
+      if (
+        !(key in base) &&
+        (val === null ||
+          (typeof val === 'object' && val !== null && !Array.isArray(val) &&
+            Object.keys(val as Record<string, unknown>).length === 0))
+      ) {
+        // Round-27 C27-P2-1 (`round27_tls_null_no_insert`):
+        // reverse tlsMode switches inserted
+        // tls_settings:null when it was never stored.
+        delete result[key];
+      }
+    }
+  }
+  return result;
 }
 
 interface NodeFormDrawerProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  // Round-14 C14-P2-2: drawer save registers in the page mutex.
+  actionMutex?: ActionMutex;
   editingNode: Schemas['AdminServerDto'] | null;
   allNodes: Schemas['AdminServerDto'][];
   groups: Schemas['ServerGroupDto'][];
@@ -1446,9 +2257,16 @@ function RequiredMark() {
   return <span className="ml-0.5 text-danger">*</span>;
 }
 
+const FALLBACK_MUTEX: ActionMutex = {
+  pending: false,
+  pendingRef: { current: false },
+  register: () => {},
+};
+
 export function NodeFormDrawer({
   open,
   onOpenChange,
+  actionMutex,
   editingNode,
   allNodes,
   groups,
@@ -1459,7 +2277,7 @@ export function NodeFormDrawer({
   const queryClient = useQueryClient();
 
   const form = useForm<NodeFormValues>({
-    resolver: zodResolver(nodeFormSchema),
+    resolver: zodResolver(nodeFormSchemaRefined),
     defaultValues: buildDefaultValues(editingNode),
   });
 
@@ -1475,8 +2293,22 @@ export function NodeFormDrawer({
     }
   };
 
+  // R3 C-M8: populate ONCE per (open, node id); list refetch
+  // creates a new editingNode identity and must not wipe edits.
+  const populatedForRef = useRef<string | null>(null);
+  // Round-9 C9-P1-2: identity is per-open session, not node id
+  // (new<->new and same-id reopen must not share identity).
+  const drawerSessionRef = useRef(0);
   useEffect(() => {
-    if (open) {
+    if (!open) {
+      populatedForRef.current = null;
+      drawerSessionRef.current += 1;
+      return;
+    }
+    const key = `${drawerSessionRef.current}:${String(editingNode?.id ?? 'new')}`;
+    if (populatedForRef.current === key) return;
+    populatedForRef.current = key;
+    {
       const defaults = buildDefaultValues(editingNode);
       form.reset(defaults);
       updateCertDnsEnvHasValue(Boolean(defaults.certDnsEnv));
@@ -1485,15 +2317,358 @@ export function NodeFormDrawer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editingNode, form, open]);
 
-  const serverType = form.watch('serverType');
-  const network = form.watch('network');
-  const tcpHeaderType = form.watch('tcpHeaderType');
-  const tlsMode = Number(form.watch('tlsMode'));
-  const echEnabled = form.watch('echEnabled');
-  const vlessEncryptionEnabled = form.watch('vlessEncryptionEnabled');
-  const hyObfsOpen = form.watch('hyObfsOpen');
-  const selectedGroups = form.watch('groupIds');
-  const selectedRoutes = form.watch('routeIds');
+  const serverType = useWatch({ control: form.control, name: 'serverType' });
+  const network = useWatch({ control: form.control, name: 'network' });
+  const tcpHeaderType = useWatch({ control: form.control, name: 'tcpHeaderType' });
+  const tcpHttpMethod = useWatch({ control: form.control, name: 'tcpHttpMethod' });
+  const tcpHttpVersion = useWatch({ control: form.control, name: 'tcpHttpVersion' });
+  const mieruTransport = useWatch({ control: form.control, name: 'mieruTransport' });
+  const tlsMode = Number(useWatch({ control: form.control, name: 'tlsMode' }));
+  const echEnabled = useWatch({ control: form.control, name: 'echEnabled' });
+  const vlessEncryptionEnabled = useWatch({ control: form.control, name: 'vlessEncryptionEnabled' });
+  const hyObfsOpen = useWatch({ control: form.control, name: 'hyObfsOpen' });
+  const selectedGroups = useWatch({ control: form.control, name: 'groupIds' });
+  const selectedRoutes = useWatch({ control: form.control, name: 'routeIds' });
+  // Round-25 form1e/5 (`round25_nodeform_field_restore`):
+  // stored enum values outside the offered lists render
+  // as an explicit extra option (k238) instead of the
+  // select silently showing the first/blank entry; dirty
+  // tags/group elements and dirty inner values are
+  // listed loudly since they are preserved on save.
+  const storedDefaults = editingNode ? buildDefaultValues(editingNode) : null;
+  const storedOption = (
+    field: keyof NodeFormValues,
+    options: string[],
+  ) => {
+    if (!storedDefaults) return null;
+    const raw = storedDefaults[field];
+    const value = raw === null || raw === undefined ? '' : String(raw);
+    if (!value || options.includes(value)) return null;
+    return (
+      <option value={value}>{t('nodeForm.k238', { v0: value })}</option>
+    );
+  };
+  const dirtyPreservedList = editingNode
+    ? [
+        ...editingNode.tags
+          .filter((tg) => tg !== tg.trim() || tg.includes(',') || tg === '')
+          .map((tg) => `tag=${JSON.stringify(tg)}`),
+        ...editingNode.group_ids
+          .filter((g) => strictGroupId(g) === null)
+          .map((g) => `group_id=${JSON.stringify(g)}`),
+      ]
+    : [];
+  const dirtyInnerList = (() => {
+    if (!editingNode) return [] as string[];
+    const ps = readObj(editingNode.protocol_settings);
+    const out: string[] = [];
+    const check = (label: string, value: unknown, ok: boolean) => {
+      if (value !== undefined && !ok) {
+        out.push(`${label}=${JSON.stringify(value)}`);
+      }
+    };
+    // Round-28 C28-P2-1: float numbers (version 2.5,
+    // tls 1.5, max_streams 1.5) display as fallback too.
+    const num = (v: unknown) =>
+      (typeof v === 'number' && Number.isInteger(v)) ||
+      (typeof v === 'string' && /^-?\d+$/.test(v));
+    check('version', ps.version, num(ps.version));
+    const bw = readObj(ps.bandwidth);
+    // Round-29 C29-P2-2 (`round29_dirty_value_ranges`):
+    // negative bandwidth / out-of-range ports display
+    // as-is but cannot be valid; list them.
+    const numIn = (v: unknown, lo: number, hi: number) =>
+      num(v) && Number(v) >= lo && Number(v) <= hi;
+    check('bandwidth.up', bw.up, numIn(bw.up, 0, Number.MAX_SAFE_INTEGER));
+    check('bandwidth.down', bw.down, numIn(bw.down, 0, Number.MAX_SAFE_INTEGER));
+    check('hop_interval', ps.hop_interval, numIn(ps.hop_interval, 0, Number.MAX_SAFE_INTEGER));
+    const tlsObj = readObj(ps.tls);
+    const tlsSettings = readObj(ps.tls_settings);
+    // Round-28 C28-P2-1: alpn/padding checked once via
+    // the strArray checks below (was listed twice).
+    const obfs = readObj(ps.obfs);
+    check('obfs.open', obfs.open, typeof obfs.open === 'boolean');
+    // Round-26 C26-P2-1 (`round26_dirty_inner_list_full`):
+    // the round-25 list checked only 8 items. Cover every
+    // dirty family the form displays as a fallback:
+    // non-object containers (editing a field inside one
+    // rebuilds it from the edited fields -- k243 says so),
+    // dirty mode/bool/number leaves, mux unknown keys and
+    // cert dirt. Unedited values still carry back verbatim.
+    const isObj = (v: unknown) =>
+      typeof v === 'object' && v !== null && !Array.isArray(v);
+    const bool = (v: unknown) => typeof v === 'boolean';
+    for (const key of [
+      'network_settings', 'tls_settings', 'reality_settings',
+      'utls', 'encryption', 'bandwidth', 'obfs', 'multiplex',
+    ] as const) {
+      check(key, ps[key], isObj(ps[key]));
+    }
+    if (!['hysteria', 'tuic', 'anytls'].includes(editingNode.type)) {
+      check(
+        'tls',
+        ps.tls,
+        num(ps.tls) && [0, 1, 2].includes(Number(ps.tls)),
+      );
+    } else {
+      check('tls', ps.tls, isObj(ps.tls));
+    }
+    const reality = readObj(ps.reality_settings);
+    check('reality_settings.server_port', reality.server_port, num(reality.server_port) && Number(reality.server_port) >= 1 && Number(reality.server_port) <= 65535);
+    check('reality_settings.allow_insecure', reality.allow_insecure, bool(reality.allow_insecure));
+    const mux = readObj(ps.multiplex);
+    check('multiplex.enabled', mux.enabled, bool(mux.enabled));
+    check('multiplex.padding', mux.padding, bool(mux.padding));
+    check('multiplex.protocol', mux.protocol, typeof mux.protocol === 'string');
+    for (const key of ['max_connections', 'min_streams', 'max_streams'] as const) {
+      check(`multiplex.${key}`, mux[key], num(mux[key]));
+    }
+    const muxAllowed = editingNode.type === 'anytls'
+      ? ['enabled', 'max_streams']
+      : ['enabled', 'protocol', 'max_connections', 'min_streams', 'max_streams', 'padding'];
+    for (const key of Object.keys(mux)) {
+      if (!muxAllowed.includes(key)) {
+        out.push(`multiplex.${key}=${JSON.stringify(mux[key])}`);
+      }
+    }
+    const utls = readObj(ps.utls);
+    check('utls.enabled', utls.enabled, bool(utls.enabled));
+    const encryption = readObj(ps.encryption);
+    check('encryption.enabled', encryption.enabled, bool(encryption.enabled));
+    for (const [parentName, parent] of [
+      ['tls_settings', tlsSettings],
+      ['tls', tlsObj],
+    ] as const) {
+      check(`${parentName}.ech`, parent.ech, isObj(parent.ech));
+      const ech = readObj(parent.ech);
+      check(`${parentName}.ech.enabled`, ech.enabled, bool(ech.enabled));
+    }
+    check('obfs.type', obfs.type, typeof obfs.type === 'string');
+    const cert = editingNode.cert_config;
+    check('cert_config', cert, cert === null || isObj(cert));
+    const certObj = readObj(cert);
+    check('cert_config.http_port', certObj.http_port, num(certObj.http_port) && Number(certObj.http_port) >= 1 && Number(certObj.http_port) <= 65535);
+    check(
+      'cert_config.dns_env',
+      certObj.dns_env,
+      typeof certObj.dns_env === 'string' || isObj(certObj.dns_env),
+    );
+    // Round-27 C27-P2-1 (`round27_dirty_lists_full`): the
+    // remaining display-fallback families -- dirty bools
+    // shown as off, non-string leaves shown as
+    // stringified/blank/default, array non-string elements
+    // shown String()-mapped, non-object nested containers.
+    const str = (v: unknown) => typeof v === 'string';
+    check('tls_settings.allow_insecure', tlsSettings.allow_insecure, bool(tlsSettings.allow_insecure));
+    check('tls.allow_insecure', tlsObj.allow_insecure, bool(tlsObj.allow_insecure));
+    check('tls_settings.server_name', tlsSettings.server_name, str(tlsSettings.server_name));
+    check('tls.server_name', tlsObj.server_name, str(tlsObj.server_name));
+    check(
+      'reality_settings.support_x25519mlkem768',
+      reality.support_x25519mlkem768,
+      bool(reality.support_x25519mlkem768),
+    );
+    check(
+      'reality_settings.support-x25519mlkem768',
+      reality['support-x25519mlkem768'],
+      bool(reality['support-x25519mlkem768']),
+    );
+    for (const key of [
+      'server_name', 'dest', 'private_key', 'public_key', 'short_id',
+      'spider_x', 'spiderX', 'mldsa65Seed', 'mldsa65_seed',
+      'mldsa65Verify', 'mldsa65_verify', 'pqv',
+    ] as const) {
+      check(`reality_settings.${key}`, reality[key], str(reality[key]));
+    }
+    check('utls.fingerprint', utls.fingerprint, str(utls.fingerprint));
+    check('encryption.encryption', encryption.encryption, str(encryption.encryption));
+    check('encryption.decryption', encryption.decryption, str(encryption.decryption));
+    for (const [parentName, parent] of [
+      ['tls_settings', tlsSettings],
+      ['tls', tlsObj],
+    ] as const) {
+      const ech = readObj(parent.ech);
+      check(`${parentName}.ech.config`, ech.config, str(ech.config));
+      check(`${parentName}.ech.key`, ech.key, str(ech.key));
+    }
+    for (const key of [
+      'cipher', 'congestion_control', 'udp_relay_mode',
+      'transport', 'traffic_pattern',
+    ] as const) {
+      check(key, ps[key], str(ps[key]));
+    }
+    // Round-28 C28-P2-1: plugin/plugin_opts/flow null is
+    // the form's own saved shape, not dirt.
+    for (const key of ['plugin', 'plugin_opts', 'flow'] as const) {
+      check(key, ps[key], ps[key] === null || str(ps[key]));
+    }
+    check(
+      'network',
+      ps.network,
+      str(ps.network) &&
+        ['tcp', 'ws', 'grpc', 'h2', 'httpupgrade', 'xhttp', 'kcp', 'quic'].includes(
+          ps.network as string,
+        ),
+    );
+    const strArray = (v: unknown) =>
+      Array.isArray(v) && v.every((e) => typeof e === 'string');
+    // Round-29: alpn joins with ',' for display; empty or
+    // comma-bearing elements collapse on save -- list.
+    const alpnArray = (v: unknown) =>
+      Array.isArray(v) &&
+      v.every((e) => typeof e === 'string' && e !== '' && !e.includes(','));
+    check('tls_settings.alpn[]', tlsSettings.alpn, alpnArray(tlsSettings.alpn));
+    check('tls.alpn[]', tlsObj.alpn, alpnArray(tlsObj.alpn));
+    check('alpn[]', ps.alpn, alpnArray(ps.alpn));
+    check('padding_scheme[]', ps.padding_scheme, strArray(ps.padding_scheme));
+    const netSettings = readObj(ps.network_settings);
+    check('network_settings.header', netSettings.header, isObj(netSettings.header));
+    check('network_settings.headers', netSettings.headers, isObj(netSettings.headers));
+    const tcpHeader = readObj(netSettings.header);
+    check('network_settings.header.request', tcpHeader.request, isObj(tcpHeader.request));
+    const tcpRequest = readObj(tcpHeader.request);
+    check(
+      'network_settings.header.request.headers',
+      tcpRequest.headers,
+      isObj(tcpRequest.headers),
+    );
+    for (const key of ['path', 'serviceName', 'mode'] as const) {
+      check(`network_settings.${key}`, netSettings[key], str(netSettings[key]));
+    }
+    check(
+      'network_settings.host',
+      netSettings.host,
+      str(netSettings.host) ||
+        (Array.isArray(netSettings.host) &&
+          netSettings.host.every((e) => str(e))),
+    );
+    check('obfs.password', obfs.password, str(obfs.password));
+    if (obfs.type === '') {
+      out.push('obfs.type=""');
+    }
+    for (const key of [
+      'cert_mode', 'mode', 'domain', 'cert_domain', 'email',
+      'dns_provider', 'cert_file', 'key_file', 'cert_content',
+      'key_content',
+    ] as const) {
+      check(`cert_config.${key}`, certObj[key], str(certObj[key]));
+    }
+    // Round-28 C28-P2-1 (`round28_dirty_inner_list_shape`):
+    // header values, xhttp extra, finalmask and tcp
+    // header leaves that display String()-ified / raw.
+    const headerValueOk = (v: unknown) =>
+      str(v) || (Array.isArray(v) && v.every((e) => str(e)));
+    if (isObj(netSettings.headers)) {
+      for (const [k, v] of Object.entries(netSettings.headers as Record<string, unknown>)) {
+        check(`network_settings.headers.${k}`, v, headerValueOk(v));
+      }
+    }
+    if (isObj(tcpRequest.headers)) {
+      for (const [k, v] of Object.entries(tcpRequest.headers as Record<string, unknown>)) {
+        check(
+          `network_settings.header.request.headers.${k}`,
+          v,
+          headerValueOk(v),
+        );
+      }
+    }
+    check('network_settings.extra', netSettings.extra, isObj(netSettings.extra));
+    check('finalmask', ps.finalmask, ps.finalmask === null || isObj(ps.finalmask));
+    check('network_settings.header.type', tcpHeader.type, str(tcpHeader.type));
+    check(
+      'network_settings.header.request.version',
+      tcpRequest.version,
+      str(tcpRequest.version),
+    );
+    check(
+      'network_settings.header.request.method',
+      tcpRequest.method,
+      str(tcpRequest.method),
+    );
+    check(
+      'network_settings.header.request.path',
+      tcpRequest.path,
+      headerValueOk(tcpRequest.path),
+    );
+    if (isObj(certObj.dns_env)) {
+      for (const [k, v] of Object.entries(certObj.dns_env as Record<string, unknown>)) {
+        check(`cert_config.dns_env.${k}`, v, str(v));
+      }
+    }
+    // Round-29 C29-P2-2: xhttp extra inner headers --
+    // a non-string Host inside extra.headers was invisible
+    // to the list (extra only checked isObj).
+    const extraObj = readObj(netSettings.extra);
+    check(
+      'network_settings.extra.headers',
+      extraObj.headers,
+      isObj(extraObj.headers),
+    );
+    if (isObj(extraObj.headers)) {
+      for (const [k, v] of Object.entries(extraObj.headers as Record<string, unknown>)) {
+        check(`network_settings.extra.headers.${k}`, v, headerValueOk(v));
+      }
+    }
+    // Round-30 C30-P2-1 (`round30_multi_host_preserve`):
+    // multi-value / dual-source Host collapses in
+    // single-string shapes (xhttp) -- list it explicitly.
+    {
+      const hosts = new Set<string>();
+      const collect = (val: unknown) => {
+        for (const item of Array.isArray(val) ? val : [val]) {
+          if (typeof item === 'string' && item.trim()) hosts.add(item.trim());
+        }
+      };
+      const hdrs = readObj(netSettings.headers);
+      collect(netSettings.host); collect(hdrs.Host); collect(hdrs.host);
+      if (hosts.size > 1) out.push(`network_settings.host=[${[...hosts].join(',')}]`);
+    }
+    // Round-29 C29-P2-2 (`round29_dirty_protocol_relevance`):
+    // only list families this protocol's form actually
+    // displays/edits. An SS node carrying garbage
+    // tls/network/version keys (preserved verbatim via
+    // base spread) used to list all three as display
+    // fallbacks the UI never shows.
+    const T = editingNode.type;
+    const inSet = (set: string[]) => set.includes(T);
+    const transport = inSet(['vmess', 'vless', 'trojan']);
+    const tlsModeP = inSet(['vmess', 'vless', 'trojan', 'socks', 'http']);
+    const tlsObjP = inSet(['hysteria', 'tuic', 'anytls']);
+    const relevant = (label: string): boolean => {
+      if (label.startsWith('cert_config') || label === 'finalmask') return true;
+      if (label === 'version') return inSet(['hysteria', 'tuic', 'socks']);
+      if (label.startsWith('bandwidth') || label === 'hop_interval' || label.startsWith('obfs'))
+        return T === 'hysteria';
+      if (label === 'network') return transport || T === 'socks';
+      if (label.startsWith('network_settings')) return transport;
+      if (label === 'tls') return tlsModeP || tlsObjP;
+      // Round-30 C30-P2-3 (`round30_ech_relevance`):
+      // ECH switch shows for tlsModeP (incl. socks/http)
+      // and hysteria only -- not tuic/anytls.
+      if (label.startsWith('tls_settings')) return tlsModeP;
+      if (label.startsWith('tls.'))
+        return tlsObjP && !(label.includes('.ech') && T !== 'hysteria');
+      if (label.startsWith('reality_settings')) return inSet(['vless', 'trojan']);
+      if (label.startsWith('multiplex')) return inSet(['vmess', 'vless', 'trojan', 'anytls']);
+      if (label.startsWith('utls')) return inSet(['vmess', 'vless', 'trojan', 'anytls']);
+      if (label.startsWith('encryption') || label === 'flow') return T === 'vless';
+      if (label === 'cipher' || label.startsWith('plugin')) return T === 'shadowsocks';
+      if (label === 'congestion_control' || label === 'udp_relay_mode') return T === 'tuic';
+      if (label === 'transport' || label === 'traffic_pattern') return T === 'mieru';
+      if (label === 'alpn[]') return T === 'tuic';
+      if (label === 'padding_scheme[]') return T === 'anytls';
+      return true;
+    };
+    return out.filter((entry) => relevant(entry.split('=')[0]));
+  })();
+  const muxUnknownKeys = (() => {
+    if (!editingNode) return [] as string[];
+    const mux = readObj(readObj(editingNode.protocol_settings).multiplex);
+    const allowed = editingNode.type === 'anytls'
+      ? ['enabled', 'max_streams']
+      : ['enabled', 'protocol', 'max_connections', 'min_streams', 'max_streams', 'padding'];
+    return Object.keys(mux).filter((k) => !allowed.includes(k));
+  })();
 
   // Advanced protocol settings dialog (original "高级协议配置": TLS /
   // Multiplex / Custom Outbounds / Custom Routes tabs).
@@ -1528,18 +2703,34 @@ export function NodeFormDrawer({
     control: form.control,
     name: 'rateTimeRules',
   });
-  const rateTimeEnabled = form.watch('rateTimeEnable');
-  const muxEnabled = form.watch('muxEnabled');
-  const brutalEnabled = form.watch('brutalEnabled');
-  const certMode = form.watch('certMode');
-  const certDnsProvider = form.watch('certDnsProvider');
+  const rateTimeEnabled = useWatch({ control: form.control, name: 'rateTimeEnable' });
+  const muxEnabled = useWatch({ control: form.control, name: 'muxEnabled' });
+  const vlessFlow = useWatch({ control: form.control, name: 'vlessFlow' });
+  const visionFlow = typeof vlessFlow === 'string' && vlessFlow.startsWith('xtls-rprx-vision');
+  const certMode = useWatch({ control: form.control, name: 'certMode' });
+  const certDnsProvider = useWatch({ control: form.control, name: 'certDnsProvider' });
+  const ssPlugin = useWatch({ control: form.control, name: 'ssPlugin' });
+  const realitySupportX25519Mlkem768 = useWatch({ control: form.control, name: 'realitySupportX25519Mlkem768' });
+  const tlsAllowInsecure = useWatch({ control: form.control, name: 'tlsAllowInsecure' });
+  const showNode = useWatch({ control: form.control, name: 'show' });
+  const enabledNode = useWatch({ control: form.control, name: 'enabled' });
+  const muxPadding = useWatch({ control: form.control, name: 'muxPadding' });
+  const muxMaxConnections = Number(useWatch({ control: form.control, name: 'muxMaxConnections' })) || 0;
+  const muxMinStreams = Number(useWatch({ control: form.control, name: 'muxMinStreams' })) || 0;
+  const muxMaxStreams = Number(useWatch({ control: form.control, name: 'muxMaxStreams' })) || 0;
+  const muxStreamsSet = muxMinStreams > 0 || muxMaxStreams > 0;
   // dns_env holds provider secrets: masked by default (CSS text-security),
   // eye toggle reveals the plaintext for editing. The form value itself
   // is untouched either way.
   const [certDnsEnvVisible, setCertDnsEnvVisible] = useState(false);
 
+  // Round-8 C8-P1-2: key generation is async; if the drawer was
+  // closed/reopened for another node meanwhile, the result must
+  // not write into the new node's form (key cross-write).
+  const drawerIdentity = () => populatedForRef.current;
   const echMutation = useMutation({
-    mutationFn: async (domain: string) => {
+    mutationFn: async (vars: { domain: string; forKey: string | null }) => {
+      const domain = vars.domain;
       return unwrapEnvelope(
         await apiClient.GET('/api/v2/{secure_path}/server/manage/generateEchKey', {
           params: {
@@ -1549,7 +2740,9 @@ export function NodeFormDrawer({
         }),
       );
     },
-    onSuccess: (pair, domain) => {
+    onSuccess: (pair, vars) => {
+      if (!open || drawerIdentity() !== vars.forKey) return;
+      const domain = vars.domain;
       form.setValue('echEnabled', true);
       form.setValue('echPublicName', domain);
       form.setValue('echConfig', pair.config);
@@ -1571,7 +2764,8 @@ export function NodeFormDrawer({
   const [vlessencPendingAuth, setVlessencPendingAuth] = useState<'mlkem768' | 'x25519'>('mlkem768');
 
   const vlessencMutation = useMutation({
-    mutationFn: async (auth: 'mlkem768' | 'x25519') => {
+    mutationFn: async (vars: { auth: 'mlkem768' | 'x25519'; forKey: string | null }) => {
+      const auth = vars.auth;
       return unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/server/manage/generateVlessenc', {
           params: { path: adminPathParams() },
@@ -1579,7 +2773,8 @@ export function NodeFormDrawer({
         }),
       );
     },
-    onSuccess: (pair) => {
+    onSuccess: (pair, vars) => {
+      if (!open || drawerIdentity() !== vars.forKey) return;
       form.setValue('vlessEncryption', pair.encryption);
       form.setValue('vlessDecryption', pair.decryption);
       toast.success(t('nodeForm.k129'));
@@ -1597,52 +2792,98 @@ export function NodeFormDrawer({
       setVlessencPendingAuth(vlessencAuth);
       setVlessencConfirmOpen(true);
     } else {
-      vlessencMutation.mutate(vlessencAuth);
+      vlessencMutation.mutate({ auth: vlessencAuth, forKey: drawerIdentity() });
     }
   };
 
   const saveMutation = useMutation({
-    mutationFn: async (values: NodeFormValues) => {
-      const tags = values.tagsText
-        .split(',')
-        .map((t) => t.trim())
-        .filter(Boolean);
+    mutationFn: async ({ values }: { values: NodeFormValues; session: number }) => {
+      const defaultsForPreserve = editingNode ? buildDefaultValues(editingNode) : null;
+      // Round-23: untouched tags/group selection round-trip
+      // verbatim (comma tags, dirty group_ids); only an
+      // edited field re-serializes.
+      // Round-24 form1: editing tags/groups preserves
+      // unrepresentable dirty elements verbatim (comma /
+      // spaced / empty tags; dirty group_ids) instead of
+      // silently deleting them.
+      const dirtyTags = editingNode
+        ? editingNode.tags.filter(
+            (tg) => tg !== tg.trim() || tg.includes(',') || tg === '',
+          )
+        : [];
+      const tags =
+        editingNode && defaultsForPreserve && values.tagsText === defaultsForPreserve.tagsText
+          ? editingNode.tags
+          : [
+              ...values.tagsText
+                .split(',')
+                .map((t) => t.trim())
+                .filter(Boolean),
+              ...dirtyTags,
+            ];
+      const dirtyGroupIds = editingNode
+        ? editingNode.group_ids.filter((g) => strictGroupId(g) === null)
+        : [];
+      const groupIdsOut =
+        editingNode &&
+        defaultsForPreserve &&
+        JSON.stringify(values.groupIds) === JSON.stringify(defaultsForPreserve.groupIds)
+          ? editingNode.group_ids
+          : [...values.groupIds, ...dirtyGroupIds];
       const preserveExisting = editingNode?.type === values.serverType;
       const protocolSettings = serializeProtocolSettings(
         values,
         editingNode?.protocol_settings,
         preserveExisting,
+        defaultsForPreserve,
       );
-      const customOutbounds = parseOptionalJson(
-        values.customOutboundsText,
-        t('nodeForm.k014'),
-        'array',
-      );
-      const customRoutes = parseOptionalJson(
-        values.customRoutesText,
-        t('nodeForm.k015'),
-        'array',
-      );
-      const rateTimeRules = values.rateTimeEnable
-        ? values.rateTimeRules.map((r) => {
+      const customOutbounds =
+        editingNode &&
+        defaultsForPreserve &&
+        values.customOutboundsText === defaultsForPreserve.customOutboundsText
+          ? (editingNode.custom_outbounds ?? null)
+          : parseOptionalJson(values.customOutboundsText, t('nodeForm.k014'), 'array');
+      const customRoutes =
+        editingNode &&
+        defaultsForPreserve &&
+        values.customRoutesText === defaultsForPreserve.customRoutesText
+          ? (editingNode.custom_routes ?? null)
+          : parseOptionalJson(values.customRoutesText, t('nodeForm.k015'), 'array');
+      // Round-22 C22-P2-1 (`round22_nodeform_preserve_top`):
+      // turning the dynamic-rate switch off used to clear
+      // stored rules on save. Unchanged rules round-trip
+      // verbatim (extra keys / dirty shapes included, switch
+      // on or off); only edited rules are re-serialized.
+      const storedRateRanges = editingNode?.rate_time_ranges ?? null;
+      const rateRulesUnchanged =
+        JSON.stringify(values.rateTimeRules) ===
+        JSON.stringify(readRateRules(storedRateRanges));
+      const rateTimeRangesOut: unknown = rateRulesUnchanged
+        ? storedRateRanges
+        : values.rateTimeRules.map((r) => {
             const start = r.start.trim();
             const end = r.end.trim();
             const rateRaw = r.rate.trim();
-            if (!start) throw new Error(t('nodeForm.k182'));
-            if (!end) throw new Error(t('nodeForm.k183'));
-            if (!rateRaw) throw new Error(t('nodeForm.k184'));
-            const rate = Number.parseFloat(rateRaw);
-            if (!Number.isFinite(rate) || rate < 0) {
+            // C15-P2-7 (`round15_rate_rule_strict`): same strict
+            // decimal as main rate (0 = explicit free window is
+            // allowed, but 0x10/1abc/1e3 never parse), HH:mm times.
+            const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
+            if (!hhmm.test(start)) throw new Error(t('nodeForm.k182'));
+            if (!hhmm.test(end) && end !== '24:00') throw new Error(t('nodeForm.k183'));
+            if (!/^\d+(\.\d+)?$/.test(rateRaw)) throw new Error(t('nodeForm.k184'));
+            const rate = Number(rateRaw);
+            if (!Number.isFinite(rate) || rate < 0 || rate > 1000) {
               throw new Error(t('nodeForm.k184'));
             }
             return { start, end, rate };
-          })
-        : [];
+          });
       const transferEnable = gbStringToBytes(values.transferLimitGb);
       // TLS certificate config: issuance + renewal live in xbnode; the panel
       // only stores `cert_config` and forwards it with the node config.
       // `dns_env` must be an OBJECT (`map[string]string` in xbnode).
-      const buildCertConfig = (): Record<string, unknown> | null => {
+      const buildCertConfig = (
+    editedCertFields?: ReadonlySet<string>,
+  ): Record<string, unknown> | null => {
         const mode = values.certMode;
         if (!mode || mode === 'none') return null;
         const domain = values.certDomain.trim();
@@ -1658,7 +2899,14 @@ export function NodeFormDrawer({
           };
         }
         if (mode === 'dns') {
-          const dnsEnv = parseDnsEnvLines(values.certDnsEnv);
+          // Round-25 form1d: untouched dns_env is never
+          // parsed (a stored bad line blocked editing
+          // domain); the merge below only copies edited
+          // fields, so the placeholder never lands.
+          const dnsEnv =
+            !editedCertFields || editedCertFields.has('certDnsEnv')
+              ? parseDnsEnvLines(values.certDnsEnv)
+              : {};
           return {
             cert_mode: 'dns',
             domain,
@@ -1675,6 +2923,21 @@ export function NodeFormDrawer({
             key_file: values.certKeyPath.trim(),
           };
         }
+        if (mode !== 'content') {
+          // Round-22 (`round22_nodeform_preserve_top`): an
+          // unknown stored mode round-trips verbatim while
+          // untouched; inventing a new unknown mode is a
+          // loud error, never a silent clear.
+          const storedCert = readObj(editingNode?.cert_config);
+          const storedMode =
+            readStr(storedCert, 'cert_mode', '') || readStr(storedCert, 'mode', '');
+          // Round-24 form1: unknown mode + edited cert field
+          // must not save-success-swallow the edit.
+          if (editingNode && storedMode === mode) {
+            throw new Error(t('nodeForm.k241'));
+          }
+          throw new Error(`cert_mode: ${mode}`);
+        }
         // content: PEM pasted in the panel, pushed to the node as-is.
         return {
           cert_mode: 'content',
@@ -1683,7 +2946,83 @@ export function NodeFormDrawer({
           key_content: values.certKeyContent.trim(),
         };
       };
-      const certConfig = buildCertConfig();
+      // Round-22 (`round22_nodeform_preserve_top`): cert
+      // fields untouched -> stored cert_config verbatim
+      // (legacy `mode` shape included, byte-for-byte);
+      // edited with the same mode -> merge so stored extra
+      // keys survive; a mode switch rebuilds cleanly.
+      const certConfig = ((): unknown => {
+        if (!editingNode) return buildCertConfig();
+        const defaults = buildDefaultValues(editingNode);
+        const certFields = [
+          'certMode',
+          'certDomain',
+          'certEmail',
+          'certHttpPort',
+          'certDnsProvider',
+          'certDnsEnv',
+          'certFilePath',
+          'certKeyPath',
+          'certContent',
+          'certKeyContent',
+        ] as const;
+        const storedCert = readObj(editingNode.cert_config);
+        // Round-23: untouched check BEFORE buildCertConfig --
+        // dirty dns_env must not throw on a rename, and
+        // none-with-extra-keys / non-object stored shapes
+        // round-trip verbatim instead of clearing to null.
+        if (certFields.every((f) => values[f] === defaults[f])) {
+          return editingNode.cert_config ?? null;
+        }
+        const storedMode =
+          readStr(storedCert, 'cert_mode', '') || readStr(storedCert, 'mode', '');
+        if (values.certMode === 'none' || !values.certMode) {
+          if (storedMode === 'none' || storedMode === '') {
+            // Round-24 form1: none mode + edited cert field
+            // (e.g. domain) previously saved successfully
+            // and swallowed the edit. Loud now.
+            throw new Error(t('nodeForm.k241'));
+          }
+          return null;
+        }
+        const editedCertFields = new Set(
+          certFields.filter((f) => values[f] !== defaults[f]),
+        );
+        const built = buildCertConfig(
+          storedMode === values.certMode ? editedCertFields : undefined,
+        );
+        if (built === null) return null;
+        if (storedMode === values.certMode) {
+          // Round-24 form1 field-level merge: only EDITED
+          // cert fields overwrite; untouched dns_env
+          // (non-string values, comments, spaces), provider
+          // alias, email etc. stay verbatim.
+          const merged: Record<string, unknown> = { ...storedCert };
+          const fieldKeys: [string, string[]][] = [
+            ['certDomain', ['domain']],
+            ['certEmail', ['email']],
+            ['certHttpPort', ['http_port']],
+            ['certDnsProvider', ['dns_provider']],
+            ['certDnsEnv', ['dns_env']],
+            ['certFilePath', ['cert_file']],
+            ['certKeyPath', ['key_file']],
+            ['certContent', ['cert_content']],
+            ['certKeyContent', ['key_content']],
+          ];
+          for (const [field, keys] of fieldKeys) {
+            if (values[field as keyof typeof values] !== defaults[field as keyof typeof defaults]) {
+              for (const k of keys) {
+                if (k in built) merged[k] = built[k];
+              }
+            }
+          }
+          merged.cert_mode = built.cert_mode;
+          delete merged.mode;
+          if (values.certDomain !== defaults.certDomain) delete merged.cert_domain;
+          return merged;
+        }
+        return built;
+      })();
 
       return unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/server/manage/save', {
@@ -1694,14 +3033,29 @@ export function NodeFormDrawer({
             code: values.code.trim() || null,
             parent_id: values.parentId ? Number.parseInt(values.parentId, 10) : null,
             machine_id: values.machineId ? Number.parseInt(values.machineId, 10) : null,
-            group_ids: values.groupIds,
+            group_ids: groupIdsOut,
             route_ids: values.routeIds,
             name: values.name.trim(),
             rate: values.rate.trim(),
             rate_time_enable: values.rateTimeEnable,
-            rate_time_ranges: rateTimeRules.length > 0 ? rateTimeRules : null,
-            transfer_enable: transferEnable,
+            rate_time_ranges: rateRulesUnchanged
+              ? (rateTimeRangesOut ?? null)
+              : Array.isArray(rateTimeRangesOut) && rateTimeRangesOut.length === 0
+                ? null
+                : (rateTimeRangesOut ?? null),
+            transfer_enable:
+              editingNode &&
+              values.transferLimitGb ===
+                bytesToGbString(editingNode.transfer_enable ?? undefined)
+                ? (editingNode.transfer_enable ?? null)
+                : transferEnable,
             tags,
+            // Round-22 (`round22_nodeform_preserve_top`): the
+            // form has no excludes/ips editor; echo the stored
+            // values back instead of letting the save clear
+            // them to null.
+            excludes: editingNode?.excludes ?? null,
+            ips: editingNode?.ips ?? null,
             host: values.host.trim(),
             port: values.port.trim(),
             server_port: values.serverPort,
@@ -1715,9 +3069,11 @@ export function NodeFormDrawer({
         }),
       );
     },
-    onSuccess: () => {
+    onSuccess: (_data, vars) => {
       void queryClient.invalidateQueries({ queryKey: ['admin', 'nodes'] });
-      onOpenChange(false);
+      // Round-14 drawer identity: only close if this save still
+      // belongs to the current drawer session.
+      if (vars.session === drawerSessionRef.current) onOpenChange(false);
       toast.success(editingNode ? t('nodeForm.k016') : t('nodeForm.k017'));
     },
     onError: (err) => {
@@ -1730,6 +3086,28 @@ export function NodeFormDrawer({
       );
     },
   });
+
+  // Round-14 C14-P2-2: report save pending to the page mutex
+  // under the drawer's own id (cleanup removes only this).
+  useMutexPending(
+    actionMutex ?? FALLBACK_MUTEX,
+    'node-drawer-save',
+    saveMutation.isPending,
+  );
+  // C16-P2-8 (`round16_node_gen_mutex`): ECH/VLESSENC key
+  // generation joins the same mutex; submit/close must not
+  // race a generation whose result would land after save.
+  useMutexPending(
+    actionMutex ?? FALLBACK_MUTEX,
+    'node-drawer-ech',
+    echMutation.isPending,
+  );
+  useMutexPending(
+    actionMutex ?? FALLBACK_MUTEX,
+    'node-drawer-vlessenc',
+    vlessencMutation.isPending,
+  );
+  const generationPending = echMutation.isPending || vlessencMutation.isPending;
 
   const handleGenerateReality = () => {
     const kp = generateRealityKeyPair();
@@ -1764,7 +3142,10 @@ export function NodeFormDrawer({
     serverType === 'anytls' ||
     ((serverType === 'socks' || serverType === 'http') && tlsMode === 1);
   const supportsMultiplex =
-    serverType === 'vmess' || serverType === 'vless' || serverType === 'trojan';
+    serverType === 'vmess' ||
+    serverType === 'vless' ||
+    serverType === 'trojan' ||
+    serverType === 'anytls';
   const supportsReality =
     (serverType === 'vless' || serverType === 'trojan') && tlsMode === 2;
 
@@ -1781,7 +3162,13 @@ export function NodeFormDrawer({
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && (saveMutation.isPending || generationPending)) return;
+        onOpenChange(next);
+      }}
+    >
       <DrawerContent className="max-w-3xl" disableOverlayDismiss>
         <DialogHeader className="-mx-6 -mt-6 rounded-t-2xl border-b border-border bg-muted/20 px-6 pr-12 pt-6 pb-4">
           <div className="flex flex-nowrap items-center gap-2">
@@ -1795,6 +3182,7 @@ export function NodeFormDrawer({
               {serverType.toUpperCase()}
             </span>
             <ProtocolSelect
+              disabled={saveMutation.isPending || generationPending}
               value={serverType}
               onValueChange={(next) => {
                 const value = next as NodeFormValues['serverType'];
@@ -1817,6 +3205,17 @@ export function NodeFormDrawer({
                 </span>
               </ProtocolSelectTrigger>
               <ProtocolSelectContent>
+                {!SUPPORTED_NODE_PROTOCOLS.some((p) => p.value === serverType) && (
+                  <ProtocolSelectItem value={serverType}>
+                    <span className="flex items-center gap-2 font-mono text-xs">
+                      <span
+                        className="h-2.5 w-2.5 rounded-full shrink-0"
+                        style={{ background: protocolColor(serverType) }}
+                      />
+                      {t('nodeForm.k238', { v0: serverType.toUpperCase() })}
+                    </span>
+                  </ProtocolSelectItem>
+                )}
                 {SUPPORTED_NODE_PROTOCOLS.map((proto) => (
                   <ProtocolSelectItem key={proto.value} value={proto.value}>
                     <span className="flex items-center gap-2 font-mono text-xs">
@@ -1837,9 +3236,19 @@ export function NodeFormDrawer({
         </DialogHeader>
 
         <form
-          onSubmit={form.handleSubmit((vals) => saveMutation.mutate(vals))}
+          onSubmit={form.handleSubmit((vals) => { if (!saveMutation.isPending && !generationPending) saveMutation.mutate({ values: vals, session: drawerSessionRef.current }); })}
           className="w-full min-w-0 space-y-8"
         >
+          {/* Round-17 C17-P2-1 (`round17_inflight_fieldset`):
+              whole form frozen while saving or generating keys,
+              so in-flight edits cannot be silently discarded
+              or overwritten by the generation result. The
+              advanced dialog entry sits inside, so it cannot
+              open mid-save either. */}
+          <fieldset
+            disabled={saveMutation.isPending || generationPending}
+            className="min-w-0 space-y-8"
+          >
           {/* Base Node Fields (original order: name + rate, dynamic rate,
               traffic limit, code, tags, groups, machine, host, port + sync,
               server port, parent, route). */}
@@ -1952,6 +3361,11 @@ export function NodeFormDrawer({
             <div className="space-y-1.5">
               <Label>{t('nodeForm.k030')}</Label>
               <Input placeholder={t('nodeForm.k031')} {...form.register('tagsText')} />
+              {dirtyPreservedList.length > 0 && (
+                <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                  {t('nodeForm.k242', { v0: dirtyPreservedList.join(', ') })}
+                </p>
+              )}
             </div>
 
             <div className="space-y-2">
@@ -1984,6 +3398,7 @@ export function NodeFormDrawer({
             <div className="space-y-1.5">
               <Label>{t('nodeForm.k034')}</Label>
               <Select {...form.register('machineId')}>
+                      {storedOption('machineId', ['', ...machines.map((m) => String(m.id))])}
                 <option value="">{t('nodeForm.k035')}</option>
                 {machines.map((m) => (
                   <option key={m.id} value={String(m.id)}>
@@ -2032,6 +3447,7 @@ export function NodeFormDrawer({
             <div className="space-y-1.5">
               <Label>{t('nodeForm.k032')}</Label>
               <Select {...form.register('parentId')}>
+                      {storedOption('parentId', ['', ...allNodes.map((n) => String(n.id))])}
                 <option value="">{t('nodeForm.k033')}</option>
                 {allNodes
                   .filter((n) => n.id !== editingNode?.id && n.type === serverType)
@@ -2074,6 +3490,11 @@ export function NodeFormDrawer({
 
             {/* Dynamic Protocol Settings Section */}
           <FormSection title={t('nodeForm.k118', { v0: serverType.toUpperCase() })} hint={t('nodeForm.k119')}>
+            {dirtyInnerList.length > 0 && (
+              <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                {t('nodeForm.k243', { v0: dirtyInnerList.join(', ') })}
+              </p>
+            )}
 
             {/* 1. Shadowsocks */}
             {serverType === 'shadowsocks' && (
@@ -2081,6 +3502,7 @@ export function NodeFormDrawer({
                 <div className="space-y-1.5">
                   <Label>{t('nodeForm.k040')}</Label>
                   <Select {...form.register('ssCipher')}>
+                      {storedOption('ssCipher', ['2022-blake3-aes-128-gcm', '2022-blake3-aes-256-gcm', '2022-blake3-chacha20-poly1305', 'aes-128-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305'])}
                     <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
                     <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
                     <option value="2022-blake3-chacha20-poly1305">
@@ -2095,6 +3517,7 @@ export function NodeFormDrawer({
                 <div className="space-y-1.5">
                   <Label>{t('nodeForm.k041')}</Label>
                   <Select {...form.register('ssPlugin')}>
+                      {storedOption('ssPlugin', ['', 'obfs', 'v2ray-plugin', 'shadow-tls', 'restls'])}
                     <option value="">{t('nodeForm.k042')}</option>
                     <option value="obfs">simple-obfs</option>
                     <option value="v2ray-plugin">v2ray-plugin</option>
@@ -2103,7 +3526,7 @@ export function NodeFormDrawer({
                   </Select>
                 </div>
 
-                {form.watch('ssPlugin') && (
+                {ssPlugin && (
                   <div className="space-y-1.5 sm:col-span-2">
                     <Label>{t('nodeForm.k043')}</Label>
                     <Input
@@ -2123,9 +3546,10 @@ export function NodeFormDrawer({
                   <div className="space-y-1.5">
                     <Label>{t('nodeForm.k044')}</Label>
                     <Select {...form.register('vlessFlow')}>
+                      {storedOption('vlessFlow', ['', 'xtls-rprx-vision', 'xtls-rprx-vision-udp443'])}
                       <option value="">{t('nodeForm.k045')}</option>
-                      <option value="xtls-rprx-vision">xtls-rprx-vision (TCP + Reality/TLS)</option>
-                      <option value="xtls-rprx-vision-udp443">
+                      <option value="xtls-rprx-vision" disabled={muxEnabled}>xtls-rprx-vision (TCP + Reality/TLS)</option>
+                      <option value="xtls-rprx-vision-udp443" disabled={muxEnabled}>
                         {t('nodeForm.k117')}
                       </option>
                     </Select>
@@ -2160,8 +3584,8 @@ export function NodeFormDrawer({
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={vlessencMutation.isPending}
-                        onClick={handleVlessencGenerate}
+                        disabled={vlessencMutation.isPending || saveMutation.isPending}
+                        onClick={() => { if (!saveMutation.isPending) handleVlessencGenerate(); }}
                       >
                         <Sparkles className="h-3.5 w-3.5 text-brand" />
                         <span>{t('nodeForm.k124')}</span>
@@ -2195,6 +3619,7 @@ export function NodeFormDrawer({
                   <div className="space-y-1.5">
                     <Label>{t('nodeForm.k051')}</Label>
                     <Select {...form.register('network')}>
+                      {storedOption('network', ['tcp', 'ws', 'grpc', 'h2', 'httpupgrade', 'xhttp'])}
                       <option value="tcp">TCP</option>
                       <option value="ws">WebSocket (WS)</option>
                       <option value="grpc">gRPC</option>
@@ -2255,6 +3680,11 @@ export function NodeFormDrawer({
                       <div className="space-y-1.5">
                         <Label>{t('nodeForm.k216')}</Label>
                         <Select {...form.register('tcpHeaderType')}>
+                          {!['none', 'http'].includes(tcpHeaderType) && (
+                            <option value={tcpHeaderType}>
+                              {t('nodeForm.k238', { v0: tcpHeaderType })}
+                            </option>
+                          )}
                           <option value="none">{t('nodeForm.k224')}</option>
                           <option value="http">{t('nodeForm.k225')}</option>
                         </Select>
@@ -2290,6 +3720,11 @@ export function NodeFormDrawer({
                           <div className="space-y-1.5">
                             <Label>{t('nodeForm.k219')}</Label>
                             <Select {...form.register('tcpHttpMethod')}>
+                              {!['GET', 'POST', 'HEAD'].includes(tcpHttpMethod) && (
+                                <option value={tcpHttpMethod}>
+                                  {t('nodeForm.k238', { v0: tcpHttpMethod })}
+                                </option>
+                              )}
                               <option value="GET">GET</option>
                               <option value="POST">POST</option>
                               <option value="HEAD">HEAD</option>
@@ -2298,6 +3733,11 @@ export function NodeFormDrawer({
                           <div className="space-y-1.5">
                             <Label>{t('nodeForm.k220')}</Label>
                             <Select {...form.register('tcpHttpVersion')}>
+                              {!['1.1', '1.0'].includes(tcpHttpVersion) && (
+                                <option value={tcpHttpVersion}>
+                                  {t('nodeForm.k238', { v0: tcpHttpVersion })}
+                                </option>
+                              )}
                               <option value="1.1">1.1</option>
                               <option value="1.0">1.0</option>
                             </Select>
@@ -2347,6 +3787,7 @@ export function NodeFormDrawer({
                     <div className="space-y-1.5">
                       <Label>{t('nodeForm.k054')}</Label>
                       <Select {...form.register('xhttpMode')}>
+                      {storedOption('xhttpMode', ['auto', 'packet-up', 'stream-up', 'stream-one'])}
                         <option value="auto">{t('nodeForm.k055')}</option>
                         <option value="packet-up">{t('nodeForm.k056')}</option>
                         <option value="stream-up">{t('nodeForm.k057')}</option>
@@ -2376,6 +3817,7 @@ export function NodeFormDrawer({
                 <div className="space-y-1.5">
                   <Label>{t('nodeForm.k060')}</Label>
                   <Select {...form.register('tlsMode')}>
+                      {storedOption('tlsMode', ['0', '1', '2'])}
                     {serverType !== 'trojan' && <option value={0}>{t('nodeForm.k061')}</option>}
                     <option value={1}>{t('nodeForm.k062')}</option>
                     {(serverType === 'vless' || serverType === 'trojan') && (
@@ -2387,6 +3829,7 @@ export function NodeFormDrawer({
                 <div className="space-y-1.5">
                   <Label>{t('nodeForm.k064')}</Label>
                   <Select {...form.register('utlsFingerprint')}>
+                      {storedOption('utlsFingerprint', ['chrome', 'firefox', 'safari', 'ios', 'android', 'edge', '360', 'qq', 'random', 'randomized'])}
                     <option value="chrome">{t('nodeForm.k065')}</option>
                     <option value="firefox">Firefox</option>
                     <option value="safari">Safari</option>
@@ -2494,7 +3937,7 @@ export function NodeFormDrawer({
                   <div className="sm:col-span-2 pt-1">
                     <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
                       <Switch
-                        checked={form.watch('realitySupportX25519Mlkem768')}
+                        checked={realitySupportX25519Mlkem768}
                         onCheckedChange={(v) => form.setValue('realitySupportX25519Mlkem768', v)}
                       />
                       <span>
@@ -2513,21 +3956,22 @@ export function NodeFormDrawer({
                   <div className="min-w-0 space-y-1.5">
                     <Label>{t('nodeForm.k079')}</Label>
                     <Select {...form.register('hyVersion')}>
+                      {storedOption('hyVersion', ['2', '1'])}
                       <option value={2}>Hysteria 2</option>
                       <option value={1}>Hysteria 1</option>
                     </Select>
                   </div>
                   <div className="min-w-0 space-y-1.5">
                     <Label>{t('nodeForm.k080')}</Label>
-                    <Input type="number" {...form.register('hyUpMbps')} />
+                    <Input type="number" placeholder="0" {...form.register('hyUpMbps')} />
                   </div>
                   <div className="min-w-0 space-y-1.5">
                     <Label>{t('nodeForm.k081')}</Label>
-                    <Input type="number" {...form.register('hyDownMbps')} />
+                    <Input type="number" placeholder="0" {...form.register('hyDownMbps')} />
                   </div>
                   <div className="min-w-0 space-y-1.5">
                     <Label>{t('nodeForm.k082')}</Label>
-                    <Input type="number" {...form.register('hyHopInterval')} />
+                    <Input type="number" placeholder="0" {...form.register('hyHopInterval')} />
                   </div>
                 </div>
 
@@ -2568,6 +4012,7 @@ export function NodeFormDrawer({
                 <div className="space-y-1.5">
                   <Label>{t('nodeForm.k084')}</Label>
                   <Select {...form.register('tuicVersion')}>
+                      {storedOption('tuicVersion', ['5', '4'])}
                     <option value={5}>TUIC v5</option>
                     <option value={4}>TUIC v4</option>
                   </Select>
@@ -2575,6 +4020,7 @@ export function NodeFormDrawer({
                 <div className="space-y-1.5">
                   <Label>{t('nodeForm.k085')}</Label>
                   <Select {...form.register('tuicCongestion')}>
+                      {storedOption('tuicCongestion', ['bbr', 'cubic', 'new_reno'])}
                     <option value="bbr">BBR</option>
                     <option value="cubic">Cubic</option>
                     <option value="new_reno">New Reno</option>
@@ -2583,6 +4029,7 @@ export function NodeFormDrawer({
                 <div className="space-y-1.5">
                   <Label>{t('nodeForm.k086')}</Label>
                   <Select {...form.register('tuicUdpRelayMode')}>
+                      {storedOption('tuicUdpRelayMode', ['native', 'quic'])}
                     <option value="native">Native</option>
                     <option value="quic">QUIC</option>
                   </Select>
@@ -2617,12 +4064,14 @@ export function NodeFormDrawer({
                 <div className="space-y-1.5">
                   <Label>{t('nodeForm.k181')}</Label>
                   <Select {...form.register('socksVersion')}>
+                      {storedOption('socksVersion', ['5'])}
                     <option value={5}>SOCKS5</option>
                   </Select>
                 </div>
                 <div className="space-y-1.5">
                   <Label>{t('nodeForm.k051')}</Label>
                   <Select {...form.register('network')}>
+                    {storedOption('network', ['tcp', 'ws'])}
                     <option value="tcp">TCP</option>
                     <option value="ws">WebSocket</option>
                   </Select>
@@ -2633,6 +4082,7 @@ export function NodeFormDrawer({
                     value={String(tlsMode)}
                     onChange={(e) => form.setValue('tlsMode', Number(e.target.value))}
                   >
+                    {storedOption('tlsMode', ['0', '1'])}
                     <option value={0}>{t('nodeForm.k061')}</option>
                     <option value={1}>{t('nodeForm.k062')}</option>
                   </Select>
@@ -2649,6 +4099,7 @@ export function NodeFormDrawer({
                     value={String(tlsMode)}
                     onChange={(e) => form.setValue('tlsMode', Number(e.target.value))}
                   >
+                    {storedOption('tlsMode', ['0', '1'])}
                     <option value={0}>{t('nodeForm.k061')}</option>
                     <option value={1}>{t('nodeForm.k062')}</option>
                   </Select>
@@ -2662,6 +4113,11 @@ export function NodeFormDrawer({
                 <div className="space-y-1.5">
                   <Label>{t('nodeForm.k188')}</Label>
                   <Select {...form.register('mieruTransport')}>
+                    {!['TCP', 'UDP'].includes(mieruTransport.trim().toUpperCase()) && (
+                      <option value={mieruTransport}>
+                        {t('nodeForm.k238', { v0: mieruTransport })}
+                      </option>
+                    )}
                     <option value="TCP">TCP</option>
                     <option value="UDP">UDP</option>
                   </Select>
@@ -2691,7 +4147,7 @@ export function NodeFormDrawer({
                 <div className="flex flex-wrap items-center justify-between gap-4">
                   <label className="inline-flex items-center gap-2 text-xs text-foreground cursor-pointer">
                     <Switch
-                      checked={form.watch('tlsAllowInsecure')}
+                      checked={tlsAllowInsecure}
                       onCheckedChange={(v) => form.setValue('tlsAllowInsecure', v)}
                     />
                     <span>{t('nodeForm.k089')}</span>
@@ -2708,14 +4164,14 @@ export function NodeFormDrawer({
                         type="button"
                         variant="outline"
                         size="sm"
-                        disabled={echMutation.isPending}
+                        disabled={echMutation.isPending || saveMutation.isPending}
                         onClick={() => {
                           const domain = resolveEchPublicName();
                           if (!domain) {
                             toast.error(t('nodeForm.k123'));
                             return;
                           }
-                          echMutation.mutate(domain);
+                          echMutation.mutate({ domain, forKey: drawerIdentity() });
                         }}
                       >
                         <Sparkles className="h-3.5 w-3.5 text-brand" />
@@ -2774,8 +4230,21 @@ export function NodeFormDrawer({
                   rows={3}
                   className="font-mono text-xs"
                   placeholder='{"tcp":[{"type":"fragment","settings":{"packets":"tlshello","length":"10-20","interval":"10-20"}}]}'
+                  // Round-22 C22-P2-1
+                  // (`round22_nodeform_preserve_top`): for a
+                  // stored type outside the supported list
+                  // (naive / unknown) protocol_settings is
+                  // preserved verbatim and finalmask edits
+                  // would silently not save -- read-only with
+                  // an explicit note instead of fake editing.
+                  readOnly={
+                    !SUPPORTED_NODE_PROTOCOLS.some((p) => p.value === serverType)
+                  }
                   {...form.register('finalmaskText')}
                 />
+                {!SUPPORTED_NODE_PROTOCOLS.some((p) => p.value === serverType) && (
+                  <p className="text-[11px] text-secondary">{t('nodeForm.k240')}</p>
+                )}
                 <p className="text-[11px] text-secondary">
                   {t('nodeForm.k103')} <code className="font-mono">finalmask</code> {t('nodeForm.k102')}
                 </p>
@@ -2794,7 +4263,7 @@ export function NodeFormDrawer({
             <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
               <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
                 <Switch
-                  checked={form.watch('show')}
+                  checked={showNode}
                   onCheckedChange={(v) => form.setValue('show', v)}
                 />
                 <span>{t('nodeForm.k095')}</span>
@@ -2802,22 +4271,30 @@ export function NodeFormDrawer({
 
               <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
                 <Switch
-                  checked={form.watch('enabled')}
+                  checked={enabledNode}
                   onCheckedChange={(v) => form.setValue('enabled', v)}
                 />
                 <span>{t('nodeForm.k096')}</span>
               </label>
             </div>
 
+            {Object.keys(form.formState.errors).length > 0 && (
+              <div role="alert" className="rounded-xl border border-danger/40 bg-danger/10 p-3 text-sm font-medium text-danger">
+                {Object.entries(form.formState.errors)
+                  .map(([field, err]) => `${field}: ${String((err as { message?: unknown })?.message ?? '')}`)
+                  .join('；')}
+              </div>
+            )}
             <div className="flex items-center gap-2">
-              <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+              <Button type="button" variant="outline" disabled={saveMutation.isPending || generationPending} onClick={() => { if (!saveMutation.isPending && !generationPending) onOpenChange(false); }}>
                 {t('users.k091')}
               </Button>
-              <Button type="submit" disabled={saveMutation.isPending}>
+              <Button type="submit" disabled={saveMutation.isPending || generationPending}>
                 {saveMutation.isPending ? t('nodeForm.k097') : t('nodeForm.k098')}
               </Button>
             </div>
           </div>
+          </fieldset>
         </form>
 
         {/* Advanced protocol settings dialog (original "高级协议配置"). */}
@@ -2840,6 +4317,13 @@ export function NodeFormDrawer({
                   <div className="space-y-1.5">
                     <Label>{t('nodeForm.k137')}</Label>
                     <Select {...form.register('certMode')}>
+                      {!['none', 'http', 'dns', 'self', 'file', 'content'].includes(
+                        certMode,
+                      ) && (
+                        <option value={certMode}>
+                          {t('nodeForm.k238', { v0: certMode })}
+                        </option>
+                      )}
                       <option value="none">{t('nodeForm.k138')}</option>
                       <option value="http">{t('nodeForm.k140')}</option>
                       <option value="dns">{t('nodeForm.k141')}</option>
@@ -2875,6 +4359,17 @@ export function NodeFormDrawer({
                       <div className="space-y-1.5">
                         <Label>{t('nodeForm.k146')}</Label>
                         <Select {...form.register('certDnsProvider')}>
+                          {/* Round-20 C20-P2-1: unknown stored
+                              provider shown verbatim, never
+                              silently rewritten. */}
+                          {!(DNS_PROVIDERS as readonly string[]).includes(
+                            certDnsProvider,
+                          ) &&
+                            certDnsProvider && (
+                              <option value={certDnsProvider}>
+                                {t('nodeForm.k238', { v0: certDnsProvider })}
+                              </option>
+                            )}
                           {DNS_PROVIDERS.map((p) => (
                             <option key={p} value={p}>
                               {p}
@@ -2994,18 +4489,40 @@ export function NodeFormDrawer({
                     <div className="flex items-center justify-between gap-3">
                       <div>
                         <h4 className="text-sm font-semibold">{t('nodeForm.k133')}</h4>
-                        <p className="text-xs text-secondary">{t('nodeForm.k156')}</p>
+                        <p className="text-xs text-secondary">{serverType === 'anytls' ? t('nodeForm.k226') : t('nodeForm.k156')}</p>
+                        {visionFlow ? (
+                          <p className="text-xs text-secondary">{t('nodeForm.k228')}</p>
+                        ) : null}
                       </div>
                       <Switch
                         checked={muxEnabled}
+                        disabled={visionFlow && !muxEnabled}
                         onCheckedChange={(v) => form.setValue('muxEnabled', v)}
                       />
                     </div>
+                    {muxUnknownKeys.length > 0 ? (
+                      <div className="flex items-center justify-between gap-3">
+                        <p className="text-xs text-danger">
+                          {t('nodeForm.k244', { v0: muxUnknownKeys.join(', ') })}
+                        </p>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => form.setValue('muxDropUnknownKeys', true)}
+                        >
+                          {t('nodeForm.k245')}
+                        </Button>
+                      </div>
+                    ) : null}
                     {muxEnabled ? (
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        {serverType !== 'anytls' ? (
+                        <>
                         <div className="space-y-1.5">
                           <Label>{t('nodeForm.k157')}</Label>
                           <Select {...form.register('muxProtocol')}>
+                      {storedOption('muxProtocol', ['yamux', 'smux', 'h2mux'])}
                             <option value="yamux">yamux</option>
                             <option value="smux">smux</option>
                             <option value="h2mux">h2mux</option>
@@ -3016,8 +4533,12 @@ export function NodeFormDrawer({
                           <Input
                             type="number"
                             className="tabular-nums"
+                            disabled={muxStreamsSet}
                             {...form.register('muxMaxConnections')}
                           />
+                          {muxStreamsSet && muxMaxConnections > 0 ? (
+                            <p className="text-xs text-secondary">{t('nodeForm.k229')}</p>
+                          ) : null}
                         </div>
                         <div className="space-y-1.5">
                           <Label>{t('nodeForm.k186')}</Label>
@@ -3027,55 +4548,34 @@ export function NodeFormDrawer({
                             {...form.register('muxMinStreams')}
                           />
                         </div>
+                        </>
+                        ) : null}
                         <div className="space-y-1.5">
                           <Label>{t('nodeForm.k187')}</Label>
                           <Input
                             type="number"
                             className="tabular-nums"
+                            max={serverType === 'anytls' ? 1024 : undefined}
                             {...form.register('muxMaxStreams')}
                           />
+                          {form.formState.errors.muxMaxStreams ? (
+                            <p className="text-xs text-danger">{t('nodeForm.k230')}</p>
+                          ) : null}
+                          {form.formState.errors.muxMinStreams ? (
+                            <p className="text-xs text-danger">{t('nodeForm.k231')}</p>
+                          ) : null}
                         </div>
+                        {serverType !== 'anytls' ? (
                         <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
                           <Switch
-                            checked={form.watch('muxPadding')}
+                            checked={muxPadding}
                             onCheckedChange={(v) => form.setValue('muxPadding', v)}
                           />
                           <span>{t('nodeForm.k159')}</span>
                         </label>
+                        ) : null}
                       </div>
                     ) : null}
-                    <div className="space-y-3 rounded-lg border border-border bg-subtle/25 p-3">
-                      <div className="flex items-center justify-between gap-3">
-                        <div>
-                          <h4 className="text-sm font-semibold">{t('nodeForm.k160')}</h4>
-                          <p className="text-xs text-secondary">{t('nodeForm.k163')}</p>
-                        </div>
-                        <Switch
-                          checked={brutalEnabled}
-                          onCheckedChange={(v) => form.setValue('brutalEnabled', v)}
-                        />
-                      </div>
-                      {brutalEnabled ? (
-                        <div className="grid grid-cols-2 gap-3">
-                          <div className="min-w-0 space-y-1.5">
-                            <Label>{t('nodeForm.k161')}</Label>
-                            <Input
-                              type="number"
-                              className="tabular-nums"
-                              {...form.register('brutalUpMbps')}
-                            />
-                          </div>
-                          <div className="min-w-0 space-y-1.5">
-                            <Label>{t('nodeForm.k162')}</Label>
-                            <Input
-                              type="number"
-                              className="tabular-nums"
-                              {...form.register('brutalDownMbps')}
-                            />
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
                   </>
                 ) : (
                   <p className="text-sm text-secondary">{t('nodeForm.k164')}</p>
@@ -3152,7 +4652,7 @@ export function NodeFormDrawer({
                 disabled={vlessencMutation.isPending}
                 onClick={() => {
                   setVlessencConfirmOpen(false);
-                  vlessencMutation.mutate(vlessencPendingAuth);
+                  vlessencMutation.mutate({ auth: vlessencPendingAuth, forKey: drawerIdentity() });
                 }}
               >
                 {t('settings.k108')}

@@ -77,14 +77,23 @@ impl ApiRateLimiter {
             || path.ends_with("/config/nodeAuthRequireMachineToken")
             || path.ends_with("/twoFactor/global");
 
-        if is_sensitive && self.auth_limiter.check_key(&ip_key.to_string()).is_err() {
-            return Err(5);
+        // M34: aggregate IPv6 by /64 (and fold v4-mapped) exactly
+        // like the ban keys — privacy-address rotation inside one
+        // /64 must not mint a fresh budget per address.
+        let key = ip_ban::normalize_ip_for_ban(ip_key);
+        // L15: sensitive paths charge ONLY the auth tier (the
+        // stricter one); charging general too double-counted every
+        // login against the shared budget and burned auth budget on
+        // requests the general tier then rejected.
+        if is_sensitive {
+            if self.auth_limiter.check_key(&key).is_err() {
+                return Err(5);
+            }
+            return Ok(());
         }
-
-        if self.general_limiter.check_key(&ip_key.to_string()).is_err() {
+        if self.general_limiter.check_key(&key).is_err() {
             return Err(2);
         }
-
         Ok(())
     }
 
@@ -152,15 +161,24 @@ pub async fn api_rate_limit_middleware(
         && !is_static_asset
         && !ip_ban::is_exempt_path(&path)
         && !ip_ban::is_exempt_ip(&ip_key, &ip_ban_cfg.whitelist);
-    if ip_ban_active
-        && let Some(core) = &state.core
-        && matches!(
-            pg_kv_get(&core.db, &ip_ban::ban_key(&ip_key)).await,
-            Ok(Some(_))
-        )
-    {
-        return ApiError(AppError::Forbidden(
-            "Your IP has been temporarily blocked due to suspicious activity.".to_string(),
+    // L15: ban lookups fail open on DB error (availability), but
+    // never silently — a broken ban store must be visible in logs.
+    let panel_banned = if ip_ban_active && let Some(core) = &state.core {
+        match pg_kv_get(&core.db, &ip_ban::ban_key(&ip_key)).await {
+            Ok(v) => v.is_some(),
+            Err(e) => {
+                tracing::warn!(ip = %ip_key, error = %e, "IP ban lookup failed; failing open");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if panel_banned {
+        return ApiError(AppError::business(
+            403,
+            403001,
+            "Your IP has been temporarily blocked due to suspicious activity.",
         ))
         .into_response();
     }
@@ -171,15 +189,22 @@ pub async fn api_rate_limit_middleware(
     let node_key_active = ip_ban_cfg.enabled
         && ip_ban::is_node_path(&path)
         && !ip_ban::is_exempt_ip(&ip_key, &ip_ban_cfg.whitelist);
-    if node_key_active
-        && let Some(core) = &state.core
-        && matches!(
-            pg_kv_get(&core.db, &ip_ban::node_key_ban_key(&ip_key)).await,
-            Ok(Some(_))
-        )
-    {
-        return ApiError(AppError::Forbidden(
-            "Your IP has been temporarily blocked due to suspicious activity.".to_string(),
+    let node_key_banned = if node_key_active && let Some(core) = &state.core {
+        match pg_kv_get(&core.db, &ip_ban::node_key_ban_key(&ip_key)).await {
+            Ok(v) => v.is_some(),
+            Err(e) => {
+                tracing::warn!(ip = %ip_key, error = %e, "Node-key ban lookup failed; failing open");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if node_key_banned {
+        return ApiError(AppError::business(
+            403,
+            403001,
+            "Your IP has been temporarily blocked due to suspicious activity.",
         ))
         .into_response();
     }
@@ -195,7 +220,37 @@ pub async fn api_rate_limit_middleware(
         return resp;
     }
 
-    let response = next.run(req).await;
+    let mut response = next.run(req).await;
+    // Round-7 B7-P2-6: a post-auth validation 422 (traffic report
+    // shape etc.) is not wrong-key guessing. Only the legacy auth
+    // 422 messages count; buffer the small error body to check.
+    let mut node_auth_422 = true;
+    // Round-8 B8-P2-2: correct credentials against a DISABLED
+    // machine return 403/403004 -- that is not wrong-key guessing
+    // and must not ban the node's IP (it would stay banned after
+    // re-enable). Buffer 403 node-path bodies to tell them apart.
+    let mut node_disabled_403 = false;
+    if matches!(response.status().as_u16(), 403 | 422) && ip_ban::is_node_path(&path) {
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, 64 * 1024)
+            .await
+            .unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        node_auth_422 = [
+            "Invalid token",
+            "token is required",
+            "node_id is required",
+            "node_id must be an integer",
+            "machine_id is required",
+            "Invalid server query parameters",
+        ]
+        .iter()
+        .any(|m| text.contains(m));
+        node_disabled_403 = text.contains("403004")
+            || text.contains("Machine is disabled")
+            || text.contains("Node is disabled");
+        response = Response::from_parts(parts, axum::body::Body::from(bytes));
+    }
 
     // Probe accounting: wrong-admin-secure-path guesses
     // (`/api/v2/{wrong}/...` 404) and scanner signatures accumulate
@@ -211,7 +266,10 @@ pub async fn api_rate_limit_middleware(
     // counter so a node with one stale endpoint but otherwise
     // correct reporting never bans itself.
     if node_key_active && let Some(core) = &state.core {
-        if ip_ban::is_node_key_failure(&path, status) {
+        if ip_ban::is_node_key_failure(&path, status)
+            && (status != 422 || node_auth_422)
+            && !node_disabled_403
+        {
             if let Ok(count) = pg_kv_incr_with_ttl(
                 &core.db,
                 &ip_ban::node_key_fail_count_key(&ip_key),
@@ -239,15 +297,17 @@ pub async fn api_rate_limit_middleware(
             let _ = pg_kv_del(&core.db, &ip_ban::node_key_fail_count_key(&ip_key)).await;
         }
     }
-    // Cheap pre-check with an empty secure path: legit segments and
-    // ordinary API 404s return false here, so resolving the secure
-    // path / app_url / subscribe path (settings reads) only happens
-    // for plausible probes. The real check below re-runs with the
-    // resolved values, which can only turn a candidate back off
-    // (correct secure path, theme entry, subscribe path).
+    // Cheap pre-check with a sentinel secure path that no real
+    // segment can equal: legit segments and ordinary API 404s
+    // return false here, so resolving the secure path / app_url /
+    // subscribe path (settings reads) only happens for plausible
+    // probes. The real check below re-runs with the resolved
+    // values, which can only turn a candidate back off (correct
+    // secure path, theme entry, subscribe path). M40: an empty
+    // resolved secure path (settings failure) counts nothing.
     let probe_candidate = ip_ban_active
         && (status == 200 || status == 404)
-        && ip_ban::is_probe(&path, status, "", &[]);
+        && ip_ban::is_probe(&path, status, "\u{0}unresolved", &[]);
     let secure_path = if probe_candidate {
         match &state.admin {
             Some(admin) => admin.resolve_secure_path().await.unwrap_or_default(),
@@ -266,15 +326,10 @@ pub async fn api_rate_limit_middleware(
                 .split("://")
                 .nth(1)
                 .and_then(|rest| rest.split_once('/'))
-                .map(|(_, p)| {
-                    p.trim_matches('/')
-                        .split('/')
-                        .next()
-                        .unwrap_or("")
-                        .to_string()
-                })
+                .map(|(_, p)| p.trim_matches('/').to_string())
             && !seg.is_empty()
         {
+            // M40: full (possibly multi-segment) entry path.
             extra_exempt.push(seg);
         }
         if let Some(client) = &state.client
@@ -348,7 +403,9 @@ mod tests {
     }
 
     #[test]
-    fn sensitive_and_general_tiers_still_apply() {
+    fn sensitive_paths_charge_only_auth_tier() {
+        // L15: no double charge — a login must not burn the general
+        // budget, and the auth tier still caps logins.
         let limiter = ApiRateLimiter::new(1, 1, 1, 1);
         assert!(
             limiter
@@ -363,7 +420,34 @@ mod tests {
         assert!(
             limiter
                 .check_path("10.0.0.9", "/api/v1/client/subscribe")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn ipv6_addresses_aggregate_by_slash64() {
+        // M34: rotating privacy addresses in one /64 share a budget.
+        let limiter = ApiRateLimiter::new(30, 60, 2, 2);
+        assert!(
+            limiter
+                .check_path("2001:4860:1:2::1", "/api/v1/client/subscribe")
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_path("2001:4860:1:2:ffff::9", "/api/v1/client/subscribe")
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_path("2001:4860:1:2::3", "/api/v1/client/subscribe")
                 .is_err()
+        );
+        // A different /64 is a different budget.
+        assert!(
+            limiter
+                .check_path("2001:4860:1:3::1", "/api/v1/client/subscribe")
+                .is_ok()
         );
     }
 

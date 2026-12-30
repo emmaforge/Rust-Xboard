@@ -203,6 +203,17 @@ pub trait AuthRepository: Send + Sync {
         node_type: Option<ServerType>,
     ) -> BoxFuture<'_, AppResult<Option<Server>>>;
     fn find_machine(&self, machine_id: i64) -> BoxFuture<'_, AppResult<Option<ServerMachine>>>;
+    /// Round-9 B9-P2-3: like find_server but including disabled
+    /// nodes, ONLY to distinguish "correct credential, node
+    /// disabled" (not wrong-key guessing) after the enabled lookup
+    /// missed. Default: unknown (legacy behaviour).
+    fn find_server_including_disabled(
+        &self,
+        _node_id_or_code: &str,
+        _node_type: Option<ServerType>,
+    ) -> BoxFuture<'_, AppResult<Option<Server>>> {
+        Box::pin(async { Ok(None) })
+    }
     fn find_machine_node(
         &self,
         machine_id: i64,
@@ -330,6 +341,30 @@ impl PgAuthRepository {
         repo
     }
 
+    /// M07: admin idle timeout (`admin_session_idle_minutes`,
+    /// default 120, clamped 5..=1440). `last_activity` is the
+    /// session's `last_used_at` (or creation time before first use).
+    async fn admin_idle_exceeded(
+        &self,
+        is_admin: bool,
+        last_activity: Option<chrono::DateTime<Utc>>,
+    ) -> bool {
+        if !is_admin {
+            return false;
+        }
+        // E7-P2-18: no activity timestamp = fail closed for admins.
+        let Some(last) = last_activity else {
+            return true;
+        };
+        let idle_minutes = self
+            .settings
+            .get_i64("admin_session_idle_minutes", 120)
+            .await
+            .unwrap_or(120)
+            .clamp(5, 1440);
+        Utc::now() - last > chrono::Duration::minutes(idle_minutes)
+    }
+
     pub async fn invalidate_user_cache(&self, user_id: i64) {
         self.user_cache.invalidate(&user_id).await;
         if let Some(pool) = self.redis.pubsub_pool() {
@@ -361,7 +396,23 @@ impl PgAuthRepository {
 impl AuthRepository for PgAuthRepository {
     fn find_user_by_id(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<AuthenticatedUser>>> {
         Box::pin(async move {
-            if let Some(cached) = self.user_cache.get(&user_id).await {
+            if let Some(mut cached) = self.user_cache.get(&user_id).await {
+                // L13: sensitive fields (admin/staff/banned) are never
+                // served from cache — a ban/demotion takes effect on
+                // the next request, not after the 10s TTL. Only the
+                // identity fields ride the cache.
+                let sensitive: Option<(bool, bool, bool)> =
+                    sqlx::query_as("SELECT is_admin, is_staff, banned FROM v2_user WHERE id = $1")
+                        .bind(user_id)
+                        .fetch_optional(&self.db)
+                        .await?;
+                let Some((is_admin, is_staff, banned)) = sensitive else {
+                    self.user_cache.invalidate(&user_id).await;
+                    return Ok(None);
+                };
+                cached.is_admin = is_admin;
+                cached.is_staff = is_staff;
+                cached.banned = banned;
                 return Ok(Some(cached));
             }
 
@@ -400,21 +451,27 @@ impl AuthRepository for PgAuthRepository {
         let hash = token_sha256_hex.to_string();
         Box::pin(async move {
             // Read-first lookup to avoid hot-row write locks & WAL churn on every API request.
-            let pat_row: Option<(i64, i64, Option<chrono::DateTime<Utc>>)> = sqlx::query_as(
+            type PatRow = (
+                i64,
+                i64,
+                Option<chrono::DateTime<Utc>>,
+                Option<chrono::DateTime<Utc>>,
+            );
+            let pat_row: Option<PatRow> = sqlx::query_as(
                 r#"
-                SELECT id, tokenable_id, last_used_at
+                SELECT id, tokenable_id, last_used_at, created_at
                 FROM personal_access_tokens
                 WHERE token = $1
                   AND tokenable_type = 'App\Models\User'
                   AND abilities @> '["*"]'::jsonb
-                  AND (expires_at IS NULL OR expires_at > NOW())
+                  AND (expires_at > NOW() OR (expires_at IS NULL AND created_at > NOW() - INTERVAL '7 days'))
                 "#,
             )
             .bind(&hash)
             .fetch_optional(&self.db)
             .await?;
 
-            let Some((session_id, user_id, last_used_at)) = pat_row else {
+            let Some((session_id, user_id, last_used_at, created_at)) = pat_row else {
                 return Ok(None);
             };
 
@@ -438,6 +495,17 @@ impl AuthRepository for PgAuthRepository {
             let Some(mut principal) = self.find_user_by_id(user_id).await? else {
                 return Ok(None);
             };
+            if self
+                .admin_idle_exceeded(principal.is_admin, last_used_at.or(created_at))
+                .await
+            {
+                // Idle admin session: revoke the row so it stays dead.
+                let _ = sqlx::query("DELETE FROM personal_access_tokens WHERE id = $1")
+                    .bind(session_id)
+                    .execute(&self.db)
+                    .await;
+                return Ok(None);
+            }
             principal.session_id = Some(session_id);
             Ok(Some(principal))
         })
@@ -452,23 +520,51 @@ impl AuthRepository for PgAuthRepository {
             let Some(sid) = session_id else {
                 return Ok(false);
             };
-            let active: bool = sqlx::query_scalar(
+            type JwtSessionRow = (
+                Option<chrono::DateTime<Utc>>,
+                Option<chrono::DateTime<Utc>>,
+                bool,
+            );
+            let row: Option<JwtSessionRow> = sqlx::query_as(
                 r#"
-                SELECT EXISTS(
-                    SELECT 1 FROM personal_access_tokens
-                    WHERE id = $1
-                      AND tokenable_id = $2
-                      AND tokenable_type = 'App\Models\User'
-                      AND abilities @> '["*"]'::jsonb
-                      AND (expires_at IS NULL OR expires_at > NOW())
-                )
+                SELECT pat.last_used_at, pat.created_at, u.is_admin
+                FROM personal_access_tokens pat
+                JOIN v2_user u ON u.id = pat.tokenable_id
+                WHERE pat.id = $1
+                  AND pat.tokenable_id = $2
+                  AND pat.tokenable_type = 'App\Models\User'
+                  AND pat.abilities @> '["*"]'::jsonb
+                  AND (pat.expires_at > NOW() OR (pat.expires_at IS NULL AND pat.created_at > NOW() - INTERVAL '7 days'))
                 "#,
             )
             .bind(sid)
             .bind(user_id)
-            .fetch_one(&self.db)
+            .fetch_optional(&self.db)
             .await?;
-            Ok(active)
+            let Some((last_used_at, created_at, is_admin)) = row else {
+                return Ok(false);
+            };
+            if self
+                .admin_idle_exceeded(is_admin, last_used_at.or(created_at))
+                .await
+            {
+                let _ = sqlx::query("DELETE FROM personal_access_tokens WHERE id = $1")
+                    .bind(sid)
+                    .execute(&self.db)
+                    .await;
+                return Ok(false);
+            }
+            // Keep last_used_at fresh (throttled) so idle is measured
+            // from real activity on the JWT path too.
+            if last_used_at.is_none_or(|ts| (Utc::now() - ts) >= chrono::Duration::seconds(60)) {
+                let _ = sqlx::query(
+                    "UPDATE personal_access_tokens SET last_used_at = NOW(), updated_at = NOW()                      WHERE id = $1 AND (last_used_at IS NULL OR last_used_at < NOW() - INTERVAL '60 seconds')",
+                )
+                .bind(sid)
+                .execute(&self.db)
+                .await;
+            }
+            Ok(true)
         })
     }
 
@@ -497,25 +593,84 @@ impl AuthRepository for PgAuthRepository {
     ) -> BoxFuture<'_, AppResult<Option<Server>>> {
         let identifier = node_id_or_code.trim().to_string();
         let parsed_id = identifier.parse::<i64>().ok();
-        let type_str = node_type.map(|t| t.as_str().to_string());
+        // Round-14 D14-P2-2: consumption recognizes legacy
+        // alias rows (hysteria2/v2ray stored before importer
+        // canonicalization) until an admin re-saves them.
+        let canonical_type: Option<String> = node_type.map(|t| t.as_str().to_string());
+        let type_aliases: Option<Vec<String>> = node_type.map(|t| {
+            t.alias_storage_types_round14()
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        });
 
         Box::pin(async move {
             // Mirrors `ServerService::getServer`: prioritize matching `code` first, then `id`.
             let server: Option<Server> = sqlx::query_as(
                 r#"
                 SELECT * FROM v2_server
-                WHERE ($1::varchar IS NULL OR "type" = $1)
+                WHERE ($1::text[] IS NULL OR lower(btrim("type", E' \t\n\r\f\x0B' || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194) || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201) || chr(8202) || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288))) = ANY($1))
+                  AND COALESCE(enabled, TRUE) = TRUE
                   AND (code = $2 OR ($3::bigint IS NOT NULL AND id = $3))
-                ORDER BY CASE WHEN code = $2 THEN 0 ELSE 1 END ASC
+                -- D15-P2-1 (`round15_alias_deterministic_order`):
+                -- same-code canonical+alias pair: canonical row
+                -- first, then id -- never unordered LIMIT 1.
+                ORDER BY CASE WHEN code = $2 THEN 0 ELSE 1 END ASC,
+                         CASE WHEN $4::text IS NOT NULL
+                                   AND lower(btrim("type", E' \t\n\r\f\x0B' || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194) || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201) || chr(8202) || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288))) = $4
+                              THEN 0 ELSE 1 END ASC,
+                         id ASC
                 LIMIT 1
                 "#,
             )
-            .bind(type_str.as_deref())
+            .bind(type_aliases.as_deref())
             .bind(&identifier)
             .bind(parsed_id)
+            .bind(canonical_type.as_deref())
             .fetch_optional(&self.db)
             .await?;
 
+            Ok(server)
+        })
+    }
+
+    fn find_server_including_disabled(
+        &self,
+        node_id_or_code: &str,
+        node_type: Option<ServerType>,
+    ) -> BoxFuture<'_, AppResult<Option<Server>>> {
+        let identifier = node_id_or_code.trim().to_string();
+        let parsed_id = identifier.parse::<i64>().ok();
+        // Round-14 D14-P2-2: consumption recognizes legacy
+        // alias rows (hysteria2/v2ray stored before importer
+        // canonicalization) until an admin re-saves them.
+        let canonical_type: Option<String> = node_type.map(|t| t.as_str().to_string());
+        let type_aliases: Option<Vec<String>> = node_type.map(|t| {
+            t.alias_storage_types_round14()
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        });
+        Box::pin(async move {
+            let server: Option<Server> = sqlx::query_as(
+                r#"
+                SELECT * FROM v2_server
+                WHERE ($1::text[] IS NULL OR lower(btrim("type", E' \t\n\r\f\x0B' || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194) || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201) || chr(8202) || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288))) = ANY($1))
+                  AND (code = $2 OR ($3::bigint IS NOT NULL AND id = $3))
+                ORDER BY CASE WHEN code = $2 THEN 0 ELSE 1 END ASC,
+                         CASE WHEN $4::text IS NOT NULL
+                                   AND lower(btrim("type", E' \t\n\r\f\x0B' || chr(133) || chr(160) || chr(5760) || chr(8192) || chr(8193) || chr(8194) || chr(8195) || chr(8196) || chr(8197) || chr(8198) || chr(8199) || chr(8200) || chr(8201) || chr(8202) || chr(8232) || chr(8233) || chr(8239) || chr(8287) || chr(12288))) = $4
+                              THEN 0 ELSE 1 END ASC,
+                         id ASC
+                LIMIT 1
+                "#,
+            )
+            .bind(type_aliases.as_deref())
+            .bind(&identifier)
+            .bind(parsed_id)
+            .bind(canonical_type.as_deref())
+            .fetch_optional(&self.db)
+            .await?;
             Ok(server)
         })
     }
@@ -707,19 +862,40 @@ impl AuthService {
             found
         } else {
             // Branch 2: Laravel Sanctum personal access token (`<id>|<plain>` or `<plain>`)
-            let plain_part = token
-                .split_once('|')
-                .map(|(_, right)| right)
-                .unwrap_or(token);
+            // Sanctum form is `<numeric id>|<plain>`; a non-numeric
+            // prefix is not a Sanctum token, reject instead of
+            // silently hashing whatever follows the bar.
+            let (claimed_id, plain_part) = match token.split_once('|') {
+                Some((id, right))
+                    if !id.is_empty()
+                        && id.bytes().all(|b| b.is_ascii_digit())
+                        && !right.is_empty()
+                        && !right.contains('|') =>
+                {
+                    (id.parse::<i64>().ok(), right)
+                }
+                Some(_) => {
+                    return Err(AppError::Forbidden("未登录或登陆已过期".to_string()));
+                }
+                None => (None, token),
+            };
             let digest = sha256_hex(plain_part);
-            self.repo
+            let found = self
+                .repo
                 .find_user_by_sanctum_hash(&digest)
                 .await?
-                .ok_or_else(|| AppError::Forbidden("未登录或登陆已过期".to_string()))?
+                .ok_or_else(|| AppError::Forbidden("未登录或登陆已过期".to_string()))?;
+            // Round-5 U7: the `<id>|` prefix must match the token row.
+            if let (Some(claimed), Some(actual)) = (claimed_id, found.session_id)
+                && claimed != actual
+            {
+                return Err(AppError::Forbidden("未登录或登陆已过期".to_string()));
+            }
+            found
         };
 
         if user.banned {
-            return Err(AppError::Forbidden("账号已被封禁".to_string()));
+            return Err(AppError::business(403, 403002, "账号已被封禁"));
         }
 
         Ok(user)
@@ -737,6 +913,51 @@ impl AuthService {
         }
 
         Ok(AdminPrincipal(user))
+    }
+
+    /// Round-9 B9-P2-3: enabled lookup missed. Distinguish correct
+    /// credential against a disabled/missing node (403/403004 or
+    /// 400 -- neither counts as wrong-key guessing) from a wrong
+    /// token (422 Invalid token, counted). No oracle for callers
+    /// without a valid credential.
+    async fn missing_or_disabled_node_error(
+        &self,
+        provided_token: &str,
+        identifier: &str,
+        node_type: Option<ServerType>,
+    ) -> AppError {
+        if let Ok(Some(server)) = self
+            .repo
+            .find_server_including_disabled(identifier, node_type)
+            .await
+            && server.enabled == Some(false)
+        {
+            if let Some(machine_id) = server.machine_id {
+                if let Ok(Some(machine)) = self.repo.find_machine(machine_id).await
+                    && constant_time_eq_str(provided_token, &machine.token)
+                {
+                    return AppError::business(
+                        403,
+                        403004,
+                        if machine.is_active {
+                            "Node is disabled"
+                        } else {
+                            "Machine is disabled"
+                        },
+                    );
+                }
+            } else if self
+                .verify_global_server_token(provided_token)
+                .await
+                .is_ok()
+            {
+                return AppError::business(403, 403004, "Node is disabled");
+            }
+        }
+        match self.verify_global_server_token(provided_token).await {
+            Ok(()) => AppError::business(400, 400202, "Server does not exist"),
+            Err(err) => err,
+        }
     }
 
     /// Verifies V1 node request (`App\Http\Middleware\Server`).
@@ -778,9 +999,9 @@ impl AuthService {
             // unauthenticated caller probe node existence — a bad token still fails
             // as a token error, a good token as "Server does not exist".
             None => {
-                // Propagate a bad-token error; only a valid token sees "does not exist".
-                self.verify_global_server_token(provided_token).await?;
-                return Err(AppError::business(400, 400202, "Server does not exist"));
+                return Err(self
+                    .missing_or_disabled_node_error(provided_token, node_id, resolved_type)
+                    .await);
             }
         };
 
@@ -796,8 +1017,14 @@ impl AuthService {
         }
 
         if self.repo.node_auth_require_machine_token().await? {
-            return Err(AppError::Unauthorized(
-                "Node is not bound to a machine; global server_token auth is disabled".to_string(),
+            // Round-11 B11-P2-3: verify first -- a correct global
+            // token is a policy rejection (403/403004 exempt),
+            // a wrong one stays counted. No oracle either way.
+            self.verify_global_server_token(provided_token).await?;
+            return Err(AppError::business(
+                403,
+                403004,
+                "Node is not bound to a machine; global server_token auth is disabled",
             ));
         }
 
@@ -855,16 +1082,20 @@ impl AuthService {
                 .await
                 .is_ok()
             {
-                return Err(AppError::Unauthorized(
-                    "global server_token is not accepted for machine-bound nodes; use the machine token"
-                        .to_string(),
+                // Round-11 B11-P2-3: credential verified real,
+                // just not applicable here -- policy rejection
+                // (403/403004, ip_ban-exempt), not wrong-key 401.
+                return Err(AppError::business(
+                    403,
+                    403004,
+                    "global server_token is not accepted for machine-bound nodes; use the machine token",
                 ));
             }
             return Err(AppError::validation("Invalid token"));
         }
 
         if !machine.is_active {
-            return Err(AppError::Forbidden("Machine is disabled".to_string()));
+            return Err(AppError::business(403, 403004, "Machine is disabled"));
         }
 
         let _ = self.repo.touch_machine_seen(machine.id).await;
@@ -920,7 +1151,7 @@ impl AuthService {
             }
 
             if !machine.is_active {
-                return Err(AppError::Forbidden("Machine is disabled".to_string()));
+                return Err(AppError::business(403, 403004, "Machine is disabled"));
             }
 
             if requested_node_id.is_some() && node.is_none() {
@@ -961,8 +1192,9 @@ impl AuthService {
                     Some(server) => server,
                     // Same node-existence oracle guard as V1 (see above).
                     None => {
-                        self.verify_global_server_token(provided_token).await?;
-                        return Err(AppError::business(400, 400202, "Server does not exist"));
+                        return Err(self
+                            .missing_or_disabled_node_error(provided_token, node_id, None)
+                            .await);
                     }
                 };
                 Some(srv)
@@ -983,9 +1215,11 @@ impl AuthService {
                     .await;
             }
             if self.repo.node_auth_require_machine_token().await? {
-                return Err(AppError::Unauthorized(
-                    "Node is not bound to a machine; global server_token auth is disabled"
-                        .to_string(),
+                self.verify_global_server_token(provided_token).await?;
+                return Err(AppError::business(
+                    403,
+                    403004,
+                    "Node is not bound to a machine; global server_token auth is disabled",
                 ));
             }
             log_unbound_node_global_token_once(server.id);
@@ -997,6 +1231,17 @@ impl AuthService {
             });
         }
 
+        // Kill-switch applies to the node-less handshake too: with
+        // machine tokens required, the global token authorizes
+        // nothing, handshake included.
+        if self.repo.node_auth_require_machine_token().await? {
+            self.verify_global_server_token(provided_token).await?;
+            return Err(AppError::business(
+                403,
+                403004,
+                "global server_token auth is disabled; use a machine token",
+            ));
+        }
         self.verify_global_server_token(provided_token).await?;
 
         Ok(AuthenticatedNode {
@@ -1082,6 +1327,10 @@ mod tests {
             servers.insert("3".to_string(), test_server(3, None));
             // Node 4 is bound to a DISABLED machine (audit pass 1 L7 test).
             servers.insert("4".to_string(), test_server(4, Some(30)));
+            // Node 5 is disabled (H04): must not authenticate.
+            let mut disabled = test_server(5, None);
+            disabled.enabled = Some(false);
+            servers.insert("5".to_string(), disabled);
             let mut machines = HashMap::new();
             machines.insert(10, test_machine(10, "machine-token-A", true));
             machines.insert(20, test_machine(20, "machine-token-B", true));
@@ -1125,7 +1374,12 @@ mod tests {
             node_id_or_code: &str,
             _node_type: Option<ServerType>,
         ) -> BoxFuture<'_, AppResult<Option<Server>>> {
-            let found = self.servers.get(node_id_or_code.trim()).cloned();
+            // Mirror Pg find_server: disabled nodes are invisible (H04).
+            let found = self
+                .servers
+                .get(node_id_or_code.trim())
+                .filter(|srv| srv.enabled != Some(false))
+                .cloned();
             Box::pin(async move { Ok(found) })
         }
 
@@ -1198,7 +1452,9 @@ mod tests {
         assert_eq!(node.machine.as_ref().unwrap().id, 10);
     }
 
-    /// F-05: the global token is rejected for a machine-bound node.
+    /// F-05 + round-11 B11-P2-3: the global token is rejected
+    /// for a machine-bound node -- as Forbidden (policy), not
+    /// counted Unauthorized, since the token itself is correct.
     #[tokio::test]
     async fn v1_global_token_rejected_for_machine_bound_node() {
         let auth = test_auth_service(false);
@@ -1206,7 +1462,17 @@ mod tests {
             .verify_node_v1(&v1_query("global-server-token", "1"), None)
             .await
             .expect_err("global token must not authenticate machine-bound node 1");
-        assert!(matches!(err, AppError::Unauthorized(_)));
+        assert!(
+            matches!(
+                err,
+                AppError::Business {
+                    http_status: 403,
+                    code: 403004,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     /// F-05 legacy compat: the global token still works for a machine-less node,
@@ -1225,7 +1491,18 @@ mod tests {
             .verify_node_v1(&v1_query("global-server-token", "3"), None)
             .await
             .expect_err("kill-switch must reject global-token auth for machine-less node");
-        assert!(matches!(err, AppError::Unauthorized(_)));
+        // B11-P2-3: correct token, policy rejection -> Forbidden.
+        assert!(
+            matches!(
+                err,
+                AppError::Business {
+                    http_status: 403,
+                    code: 403004,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 
     /// Audit pass 1 L7: token is verified BEFORE the machine-disabled check,
@@ -1248,7 +1525,7 @@ mod tests {
             .verify_node_v1(&v1_query("machine-token-C", "4"), None)
             .await
             .expect_err("correct token on a disabled machine must still fail");
-        assert!(matches!(err, AppError::Forbidden(_)));
+        assert_eq!(err.code(), 403004);
     }
 
     /// F-05: the same machine binding applies to the V2 global-token branch.
@@ -1266,6 +1543,16 @@ mod tests {
             .await
             .expect("machine-B token must authenticate node 2");
         assert_eq!(node.auth_mode, NodeAuthMode::MachineTokenV2);
+    }
+
+    #[tokio::test]
+    async fn disabled_node_cannot_authenticate() {
+        let auth = test_auth_service(false);
+        let err = auth
+            .verify_node_v1(&v1_query("global-server-token", "5"), None)
+            .await
+            .expect_err("disabled node must not authenticate even with the global token");
+        assert!(matches!(err, AppError::Business { .. }), "{err:?}");
     }
 
     #[test]

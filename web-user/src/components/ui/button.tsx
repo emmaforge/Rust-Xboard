@@ -42,12 +42,19 @@ export function Button({
   variant,
   size,
   asChild = false,
+  disabled,
   ...props
 }: ButtonProps) {
   const Comp = asChild ? Slot : 'button';
   return (
     <Comp
-      className={cn(buttonVariants({ variant, size, className }))}
+      className={cn(
+        buttonVariants({ variant, size, className }),
+        asChild && disabled && 'pointer-events-none opacity-50',
+      )}
+      {...(asChild
+        ? { 'aria-disabled': disabled || undefined, tabIndex: disabled ? -1 : undefined }
+        : { disabled })}
       {...props}
     />
   );

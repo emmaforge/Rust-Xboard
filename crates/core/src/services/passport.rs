@@ -15,7 +15,10 @@ use crate::crypto::password::{
     is_legacy_password_algo, validate_login_password, validate_new_password, verify_password_async,
 };
 use crate::crypto::{constant_time_eq_str, sha256_hex};
-use crate::db::{pg_kv_del, pg_kv_get, pg_kv_incr_with_ttl, pg_kv_set, pg_kv_set_nx, pg_kv_take};
+use crate::db::{
+    pg_kv_decr_floor_zero, pg_kv_del, pg_kv_get, pg_kv_incr_with_ttl, pg_kv_set, pg_kv_set_nx,
+    pg_kv_take,
+};
 use crate::error::{AppError, AppResult};
 use crate::models::{Plan, User};
 use crate::security::{frontend_page_url, frontend_url, sanitize_relative_redirect};
@@ -61,6 +64,10 @@ pub struct AuthDataResponse {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct SendEmailVerifyRequest {
     pub email: String,
+    /// L04: code purpose (`register` | `reset`); omitted = `general`
+    /// (legacy senders), which both flows still accept as fallback.
+    #[serde(default)]
+    pub purpose: Option<String>,
     pub turnstile_token: Option<String>,
     pub recaptcha_data: Option<String>,
     pub recaptcha_v3_token: Option<String>,
@@ -169,6 +176,11 @@ pub struct Token2LoginQuery {
 pub enum Token2LoginOutcome {
     Redirect(String),
     Authenticated(AuthDataResponse),
+    /// H01: an admin magic link completes only after the same 2FA
+    /// challenge as password login — never a direct session.
+    RequiresTwoFactor {
+        challenge_token: String,
+    },
 }
 
 // =============================================================================
@@ -247,6 +259,23 @@ pub trait PassportStore: Send + Sync {
         })
     }
 
+    /// Releases one incr-first claim (M06), floored at 0 (L03).
+    fn cache_decr_floor_zero(&self, key: &str) -> BoxFuture<'_, AppResult<i64>> {
+        let k = key.to_string();
+        Box::pin(async move {
+            let current = self
+                .cache_get(&k)
+                .await?
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0);
+            let next = (current - 1).max(0);
+            if current > 0 {
+                self.cache_set(&k, &next.to_string(), 900).await?;
+            }
+            Ok(next)
+        })
+    }
+
     fn user_exists_by_email(&self, email: &str) -> BoxFuture<'_, AppResult<bool>>;
     fn find_user_by_email(&self, email: &str) -> BoxFuture<'_, AppResult<Option<User>>>;
     fn find_user_by_id(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<User>>>;
@@ -310,6 +339,18 @@ pub trait PassportStore: Send + Sync {
         ip_address: Option<&'a str>,
         user_agent: Option<&'a str>,
     ) -> BoxFuture<'a, AppResult<i64>>;
+
+    /// M07: revokes one session row (logout). Returns whether a row
+    /// was actually deleted.
+    fn revoke_session(&self, _user_id: i64, _session_id: i64) -> BoxFuture<'_, AppResult<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
+    /// Round-7 E7-P1-3: quick-login tokens bind the issuing
+    /// session; logout (row deleted) voids outstanding tokens.
+    fn session_exists(&self, _user_id: i64, _session_id: i64) -> BoxFuture<'_, AppResult<bool>> {
+        Box::pin(async { Ok(true) })
+    }
 }
 
 /// Production PostgreSQL implementation of `PassportStore`.
@@ -362,6 +403,11 @@ impl PassportStore for PgRedisPassportStore {
     fn cache_incr_with_ttl(&self, key: &str, ttl_secs: u64) -> BoxFuture<'_, AppResult<i64>> {
         let k = key.to_string();
         Box::pin(async move { pg_kv_incr_with_ttl(&self.db, &k, ttl_secs).await })
+    }
+
+    fn cache_decr_floor_zero(&self, key: &str) -> BoxFuture<'_, AppResult<i64>> {
+        let k = key.to_string();
+        Box::pin(async move { pg_kv_decr_floor_zero(&self.db, &k).await })
     }
 
     fn user_exists_by_email(&self, email: &str) -> BoxFuture<'_, AppResult<bool>> {
@@ -423,6 +469,10 @@ impl PassportStore for PgRedisPassportStore {
     fn create_user_transactional(&self, spec: CreateUserSpec) -> BoxFuture<'_, AppResult<User>> {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
+            // Round-23 A23-P2-1 (`round23_money_graph_all_write_paths`):
+            // invite_code lock + INSERT FK KEY SHARE on inviter/group/
+            // plan is multi-class; join the money-graph advisory lock.
+            crate::services::money_graph_lock_round22(&mut tx).await?;
 
             // Resolve & lock invite code inside transaction (`SELECT ... FOR UPDATE`)
             let mut invite_user_id: Option<i64> = None;
@@ -670,6 +720,34 @@ impl PassportStore for PgRedisPassportStore {
             Ok(id)
         })
     }
+
+    fn revoke_session(&self, user_id: i64, session_id: i64) -> BoxFuture<'_, AppResult<bool>> {
+        Box::pin(async move {
+            let res = sqlx::query(
+                "DELETE FROM personal_access_tokens WHERE tokenable_id = $1 AND id = $2",
+            )
+            .bind(user_id)
+            .bind(session_id)
+            .execute(&self.db)
+            .await?;
+            Ok(res.rows_affected() > 0)
+        })
+    }
+
+    fn session_exists(&self, user_id: i64, session_id: i64) -> BoxFuture<'_, AppResult<bool>> {
+        Box::pin(async move {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM personal_access_tokens \
+                 WHERE tokenable_id = $1 AND id = $2 \
+                   AND (expires_at > NOW() OR (expires_at IS NULL AND created_at > NOW() - INTERVAL '7 days')))",
+            )
+            .bind(user_id)
+            .bind(session_id)
+            .fetch_one(&self.db)
+            .await?;
+            Ok(exists)
+        })
+    }
 }
 
 // =============================================================================
@@ -707,7 +785,26 @@ impl PassportService {
         }
     }
 
+    /// L05: short fingerprint of the current password hash. One-time
+    /// tokens / 2FA challenges carry it; a password reset changes the
+    /// hash, so every outstanding token/challenge dies with it.
+    pub(crate) fn password_fingerprint(password_hash: &str) -> String {
+        sha256_hex(password_hash).chars().take(16).collect()
+    }
+
+    /// L04: normalises an email-code purpose; unknown/absent = general.
+    pub(crate) fn email_code_purpose(raw: Option<&str>) -> &'static str {
+        match raw.map(str::trim) {
+            Some("register") => "register",
+            Some("reset") => "reset",
+            _ => "general",
+        }
+    }
+
     /// Issues a Sanctum-compatible stateful session token (`AuthService::generateAuthData`).
+    /// M07: admin sessions are short-lived (`admin_session_ttl_hours`,
+    /// default 24h, clamped 1..=168) instead of the user 7 days; the
+    /// idle timeout is enforced in `auth.rs` on every verify.
     async fn issue_auth_data(
         &self,
         user: &User,
@@ -717,7 +814,17 @@ impl PassportService {
         let plain_secret = format!("{}{}", random_hex_32(), random_hex_32());
         let token_hash = sha256_hex(&plain_secret);
         let device_name = &random_hex_32()[..20];
-        let expires_at = Utc::now() + Duration::seconds(SESSION_TTL_SECONDS);
+        let ttl_seconds = if user.is_admin {
+            self.settings
+                .get_i64("admin_session_ttl_hours", 24)
+                .await
+                .unwrap_or(24)
+                .clamp(1, 168)
+                .saturating_mul(3600)
+        } else {
+            SESSION_TTL_SECONDS
+        };
+        let expires_at = Utc::now() + Duration::seconds(ttl_seconds);
 
         let _session_id = self
             .store
@@ -738,6 +845,26 @@ impl PassportService {
         })
     }
 
+    /// M07: backend logout — revokes the caller's current session row
+    /// so a copied token dies immediately instead of living out its
+    /// TTL. Idempotent once the bearer itself verified.
+    pub async fn logout(&self, raw_authorization: Option<&str>) -> AppResult<bool> {
+        let raw_auth = raw_authorization
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AppError::Unauthorized("授权失败，请先登录".to_string()))?;
+        let principal = self
+            .auth
+            .verify_user_bearer(raw_auth)
+            .await
+            .map_err(|_| AppError::Unauthorized("账号信息已过期，请重新登录".to_string()))?;
+        if let Some(session_id) = principal.session_id {
+            self.store.revoke_session(principal.id, session_id).await?;
+        }
+        self.auth.invalidate_user(principal.id).await;
+        Ok(true)
+    }
+
     fn validate_email_input(raw: &str) -> AppResult<String> {
         if raw.trim().is_empty() {
             return Err(AppError::validation("Email can not be empty"));
@@ -753,6 +880,7 @@ impl PassportService {
         client_ip: Option<&str>,
     ) -> AppResult<bool> {
         let email = Self::validate_email_input(&req.email)?;
+        let purpose = Self::email_code_purpose(req.purpose.as_deref());
 
         // Risk-control 1: Human captcha verification FIRST (R3-L4, same
         // order as `send_login_mail_link`): no IP quota is consumed
@@ -806,7 +934,7 @@ impl PassportService {
         }
 
         // Risk-control 3: atomic 60-second per-email send cooldown (`SET NX EX 60`)
-        let cooldown_key = cache_keys::last_send_email_verify_timestamp(&email);
+        let cooldown_key = cache_keys::last_send_email_verify_purpose(purpose, &email);
         let acquired = self
             .store
             .cache_set_nx(&cooldown_key, &Utc::now().timestamp().to_string(), 60)
@@ -829,12 +957,18 @@ impl PassportService {
         vars.insert("code".to_string(), code.clone());
         vars.insert("url".to_string(), frontend_url(&app_url));
 
-        self.store
-            .cache_set(&cache_keys::email_verify_code(&email), &code, 300)
-            .await?;
+        let code_key = cache_keys::email_verify_code_purpose(purpose, &email);
+        // Round-14 E14-P2-3: store only the code's hash (bound
+        // to the email), never the plaintext code.
+        let code_hash = sha256_hex(&format!("{email}:{code}"));
+        // E7-P2-16: failure after claiming cooldown releases it.
+        if let Err(err) = self.store.cache_set(&code_key, &code_hash, 300).await {
+            let _ = self.store.cache_del(&cooldown_key).await;
+            return Err(err);
+        }
         let _ = self
             .store
-            .cache_del(&cache_keys::email_verify_attempts(&email))
+            .cache_del(&cache_keys::email_verify_attempts_purpose(purpose, &email))
             .await;
 
         // `MailService::send_email` returns `Ok(Some(err_msg))` when the SMTP
@@ -854,12 +988,23 @@ impl PassportService {
         {
             Ok(None) => {}
             Ok(Some(msg)) => {
+                // L04: a code that never reached the mailbox must not
+                // stay valid for whoever might guess/know it.
+                let _ = self.store.cache_del(&code_key).await;
                 let _ = self.store.cache_del(&cooldown_key).await;
-                return Err(AppError::business(500, 500, format!("发送失败: {msg}")));
+                // Round-19 E19-P2-2 (`round19_send_failure_fuzzy`):
+                // the raw SMTP transport error is server-log
+                // material only; the unauthenticated caller gets
+                // the same vague message as every other public
+                // failure (全模糊 red line).
+                tracing::warn!(error = %msg, "email verify send failed");
+                return Err(AppError::business(500, 500, "服务暂时不可用，请稍后重试"));
             }
             Err(err) => {
+                let _ = self.store.cache_del(&code_key).await;
                 let _ = self.store.cache_del(&cooldown_key).await;
-                return Err(err);
+                tracing::warn!(error = %err.log_detail(), "email verify send errored");
+                return Err(AppError::business(500, 500, "服务暂时不可用，请稍后重试"));
             }
         }
 
@@ -875,6 +1020,88 @@ impl PassportService {
             }
         }
         Ok(true)
+    }
+
+    /// M06/L04: incr-first email-code verification for one purpose.
+    /// The attempt slot is claimed atomically BEFORE the code is
+    /// compared, so a concurrent burst cannot read the same pre-burst
+    /// count and guess in parallel. A purpose-bound code is preferred;
+    /// a legacy `general` code (sender named no purpose) is accepted as
+    /// fallback. On success returns the cache key holding the code so
+    /// the caller can atomically consume exactly that key.
+    /// Round-14 E14-P2-3: stored value is sha256(email:code);
+    /// legacy plaintext (6 digits, pre-round-14, TTL <=300s)
+    /// still matches. Used by claim AND atomic consume -- the
+    /// consume sites compared plaintext and rejected every
+    /// hashed code.
+    fn email_code_matches(expected: &str, email: &str, code: &str) -> bool {
+        constant_time_eq_str(expected, &sha256_hex(&format!("{email}:{code}")))
+            || (expected.len() == 6
+                && expected.bytes().all(|b| b.is_ascii_digit())
+                && constant_time_eq_str(expected, code))
+    }
+
+    async fn claim_and_verify_email_code(
+        &self,
+        email: &str,
+        purpose: &str,
+        code: &str,
+        max_attempts: i64,
+    ) -> AppResult<String> {
+        let attempts_key = cache_keys::email_verify_attempts_purpose(purpose, email);
+        let attempts = self.store.cache_incr_with_ttl(&attempts_key, 300).await?;
+        // Round-9 E9-P2-6: the legacy general code gets ONE shared
+        // attempt budget across purposes (was 5 register + 3 reset).
+        let general_attempts = if purpose == "general" {
+            attempts
+        } else {
+            self.store
+                .cache_incr_with_ttl(
+                    &cache_keys::email_verify_attempts_purpose("general", email),
+                    300,
+                )
+                .await?
+        };
+        if attempts > max_attempts {
+            let _ = self
+                .store
+                .cache_del(&cache_keys::email_verify_code_purpose(purpose, email))
+                .await;
+            let _ = self
+                .store
+                .cache_del(&cache_keys::email_verify_code_purpose("general", email))
+                .await;
+            return Err(AppError::TooManyRequests(
+                "Too many incorrect email verification attempts, please request a new code"
+                    .to_string(),
+            ));
+        }
+        for candidate_purpose in [purpose, "general"] {
+            let key = cache_keys::email_verify_code_purpose(candidate_purpose, email);
+            if let Some(expected) = self.store.cache_get(&key).await?
+                && Self::email_code_matches(&expected, email, code)
+            {
+                if candidate_purpose == "general"
+                    && purpose != "general"
+                    && general_attempts > MAX_EMAIL_CODE_ATTEMPTS
+                {
+                    let _ = self.store.cache_del(&key).await;
+                    return Err(AppError::TooManyRequests(
+                        "Too many incorrect email verification attempts, please request a new code"
+                            .to_string(),
+                    ));
+                }
+                return Ok(key);
+            }
+            if candidate_purpose == "general" {
+                break;
+            }
+        }
+        Err(AppError::business(
+            400,
+            400001,
+            "Incorrect email verification code",
+        ))
     }
 
     /// 3. `POST /passport/auth/register` (`AuthController@register` + `RegisterService`).
@@ -938,14 +1165,20 @@ impl PassportService {
             }
         }
 
-        // Branch 4: Gmail alias dot/plus restriction
+        // Branch 4: Gmail alias dot/plus restriction (L09: only
+        // gmail.com/googlemail.com — dots/plus are significant in
+        // other providers' local parts and must not be rejected).
         if self
             .settings
             .get_bool("email_gmail_limit_enable", false)
             .await?
         {
-            let prefix = req.email.split('@').next().unwrap_or("");
-            if prefix.contains('.') || prefix.contains('+') {
+            let mut parts = req.email.rsplitn(2, '@');
+            let domain = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+            let prefix = parts.next().unwrap_or("");
+            if matches!(domain.as_str(), "gmail.com" | "googlemail.com")
+                && (prefix.contains('.') || prefix.contains('+'))
+            {
                 return Err(AppError::business(
                     400,
                     400001,
@@ -973,10 +1206,49 @@ impl PassportService {
             ));
         }
 
-        // Branch 7: Email verification code check (with brute-force attempt cap `L15` + atomic consume `M13`)
+        // Empty/malformed code is rejected before the duplicate
+        // pre-check (error precedence), still before any claim.
+        let email_verify_enabled_early = self.settings.get_bool("email_verify", false).await?;
+        if email_verify_enabled_early
+            && !req
+                .email_code
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err(AppError::validation(
+                "Email verification code cannot be empty",
+            ));
+        }
+
+        // Round-8 E8-P2-9: duplicate-email and IP-limit pre-checks
+        // run BEFORE the code claim, so a doomed registration does
+        // not burn code attempts / the one-time code. (The atomic
+        // IP increment still happens before creation; this peek
+        // only rejects already-exhausted IPs early.)
+        if self.store.user_exists_by_email(&email).await? {
+            return Err(AppError::business(400, 400201, "Email already exists"));
+        }
+        if ip_limit_enabled && let Some(ref key) = ip_key {
+            let max_count = self.settings.get_i64("register_limit_count", 3).await?;
+            let current = self
+                .store
+                .cache_get(key)
+                .await?
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(0);
+            if current >= max_count {
+                let minutes = self.settings.get_i64("register_limit_expire", 60).await?;
+                return Err(AppError::TooManyRequests(format!(
+                    "Register frequently, please try again after {minutes} minute"
+                )));
+            }
+        }
+
+        // Branch 7: Email verification code check (M06 incr-first
+        // claim + L04 purpose isolation + atomic consume `M13`)
         let email_verify_enabled = self.settings.get_bool("email_verify", false).await?;
-        let verify_key = cache_keys::email_verify_code(&email);
-        let attempts_key = cache_keys::email_verify_attempts(&email);
+        let mut verify_key: Option<String> = None;
         if email_verify_enabled {
             let code = req
                 .email_code
@@ -984,54 +1256,19 @@ impl PassportService {
                 .map(str::trim)
                 .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit()))
                 .ok_or_else(|| AppError::validation("Email verification code cannot be empty"))?;
-
-            let attempts = self
-                .store
-                .cache_get(&attempts_key)
-                .await?
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(0);
-            if attempts >= MAX_EMAIL_CODE_ATTEMPTS {
-                let _ = self.store.cache_del(&verify_key).await;
-                return Err(AppError::TooManyRequests(
-                    "Too many incorrect email verification attempts, please request a new code"
-                        .to_string(),
-                ));
-            }
-
-            let cached_code = self.store.cache_get(&verify_key).await?;
-            match cached_code {
-                Some(ref expected) if constant_time_eq_str(expected, code) => {}
-                _ => {
-                    let next_attempts = self
-                        .store
-                        .cache_incr_with_ttl(&attempts_key, 300)
-                        .await
-                        .unwrap_or(attempts + 1);
-                    if next_attempts >= MAX_EMAIL_CODE_ATTEMPTS {
-                        let _ = self.store.cache_del(&verify_key).await;
-                    }
-                    return Err(AppError::business(
-                        400,
-                        400001,
-                        "Incorrect email verification code",
-                    ));
-                }
-            }
-        }
-
-        // Branch 8: Pre-check duplicate email
-        if self.store.user_exists_by_email(&email).await? {
-            return Err(AppError::business(400, 400201, "Email already exists"));
+            verify_key = Some(
+                self.claim_and_verify_email_code(&email, "register", code, MAX_EMAIL_CODE_ATTEMPTS)
+                    .await?,
+            );
         }
 
         // Atomically consume the one-time email verification code right before user creation (`M13`)
-        if email_verify_enabled {
+        if let Some(verify_key) = &verify_key {
             let code = req.email_code.as_deref().map(str::trim).unwrap_or_default();
-            let taken = self.store.cache_take(&verify_key).await?;
+            let taken = self.store.cache_take(verify_key).await?;
             if !taken
                 .as_deref()
-                .is_some_and(|expected| constant_time_eq_str(expected, code))
+                .is_some_and(|expected| Self::email_code_matches(expected, &email, code))
             {
                 return Err(AppError::business(
                     400,
@@ -1039,7 +1276,12 @@ impl PassportService {
                     "Incorrect email verification code",
                 ));
             }
-            let _ = self.store.cache_del(&attempts_key).await;
+            let _ = self
+                .store
+                .cache_del(&cache_keys::email_verify_attempts_purpose(
+                    "register", &email,
+                ))
+                .await;
         }
 
         // Resolve trial / registration gift plan (`UserService::setTryOutPlan`)
@@ -1168,6 +1410,24 @@ impl PassportService {
         }
     }
 
+    /// M06/L03: releases exactly this attempt's incr-first claims
+    /// after the password verified — shared counters keep everyone
+    /// else's failures (and the IP-ban counter is never cleared by a
+    /// success).
+    async fn release_login_claims(
+        &self,
+        ip_err_key: &Option<String>,
+        err_key: &str,
+        pwd_limit_enabled: bool,
+    ) {
+        if pwd_limit_enabled {
+            let _ = self.store.cache_decr_floor_zero(err_key).await;
+        }
+        if let Some(ikey) = ip_err_key {
+            let _ = self.store.cache_decr_floor_zero(ikey).await;
+        }
+    }
+
     /// 4. `POST /passport/auth/login` (`AuthController@login` + `LoginService::login`).
     pub async fn login(
         &self,
@@ -1208,16 +1468,15 @@ impl PassportService {
             .verify_if_enabled(user_captcha, &captcha_payload)
             .await?;
 
-        // Per-IP login failure rate limit (`H1`)
-        let mut ip_errors: i64 = 0;
+        // M06 incr-first claims: both failure budgets are claimed
+        // atomically BEFORE any credential check, so a concurrent
+        // burst cannot read the same pre-burst count and guess in
+        // parallel. A failed attempt keeps its claim; a successful
+        // one releases exactly its own claim (L03: other people's
+        // failures sharing the IP/account counters are never cleared).
         if let Some(ref ikey) = ip_err_key {
-            ip_errors = self
-                .store
-                .cache_get(ikey)
-                .await?
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(0);
-            if ip_errors >= MAX_LOGIN_ERRORS_PER_IP {
+            let ip_errors = self.store.cache_incr_with_ttl(ikey, 900).await?;
+            if ip_errors > MAX_LOGIN_ERRORS_PER_IP {
                 self.log_login_attempt(NewLoginAttempt {
                     user_id: None,
                     email: email.clone(),
@@ -1239,18 +1498,17 @@ impl PassportService {
             .get_bool("password_limit_enable", true)
             .await?;
         let err_key = cache_keys::password_error_limit(&email);
-        let mut current_errors: i64 = 0;
 
         if pwd_limit_enabled {
-            current_errors = self
-                .store
-                .cache_get(&err_key)
+            let expire_mins = self
+                .settings
+                .get_i64("password_limit_expire", 60)
                 .await?
-                .and_then(|v| v.parse::<i64>().ok())
-                .unwrap_or(0);
+                .max(1);
+            let ttl = u64::try_from(expire_mins.saturating_mul(60)).unwrap_or(3600);
+            let current_errors = self.store.cache_incr_with_ttl(&err_key, ttl).await?;
             let max_errors = self.settings.get_i64("password_limit_count", 5).await?;
-            if current_errors >= max_errors {
-                let minutes = self.settings.get_i64("password_limit_expire", 60).await?;
+            if current_errors > max_errors {
                 self.log_login_attempt(NewLoginAttempt {
                     user_id: None,
                     email: email.clone(),
@@ -1261,7 +1519,7 @@ impl PassportService {
                 })
                 .await;
                 return Err(AppError::TooManyRequests(format!(
-                    "密码错误次数过多，请 {minutes} 分钟后再试。"
+                    "密码错误次数过多，请 {expire_mins} 分钟后再试。"
                 )));
             }
         }
@@ -1272,37 +1530,9 @@ impl PassportService {
         // user gate is on) or within the per-IP budget (when it is off).
         let user_opt = self.store.find_user_by_email(&email).await?;
 
-        // Admin-only captcha layer: applies only when the user gate did
-        // not already require a token. Admin accounts need a token when
-        // the effective admin switch is on (it defaults to following the
-        // user switch when never explicitly saved). A failed admin-gate
-        // captcha counts toward the per-IP failure budget, so probing
-        // admin status through this gate is bounded by the same cap as
-        // password guessing.
-        if !user_captcha
-            && let Some(user) = &user_opt
-            && user.is_admin
-        {
-            let admin_captcha = self.settings.admin_captcha_enabled().await?;
-            if let Err(e) = self
-                .captcha
-                .verify_if_enabled(admin_captcha, &captcha_payload)
-                .await
-            {
-                if let Some(ref ikey) = ip_err_key {
-                    let _ = self.store.cache_incr_with_ttl(ikey, 900).await;
-                }
-                self.record_login_failure_for_ip_ban(client_ip).await;
-                return Err(e);
-            }
-        }
-
         let Some(user) = user_opt else {
             // L14: Run dummy Argon2id verification so non-existent email takes identical CPU time!
             dummy_verify_password_async(&req.password).await;
-            if let Some(ref ikey) = ip_err_key {
-                let _ = self.store.cache_incr_with_ttl(ikey, 900).await;
-            }
             self.record_login_failure_for_ip_ban(client_ip).await;
             self.log_login_attempt(NewLoginAttempt {
                 user_id: None,
@@ -1348,18 +1578,6 @@ impl PassportService {
             };
 
         if !verify_outcome.valid {
-            if pwd_limit_enabled {
-                let expire_mins = self
-                    .settings
-                    .get_i64("password_limit_expire", 60)
-                    .await?
-                    .max(1);
-                let ttl = u64::try_from(expire_mins.saturating_mul(60)).unwrap_or(3600);
-                let _ = self.store.cache_incr_with_ttl(&err_key, ttl).await;
-            }
-            if let Some(ref ikey) = ip_err_key {
-                let _ = self.store.cache_incr_with_ttl(ikey, 900).await;
-            }
             self.record_login_failure_for_ip_ban(client_ip).await;
             self.log_login_attempt(NewLoginAttempt {
                 user_id: Some(user.id),
@@ -1378,6 +1596,9 @@ impl PassportService {
         }
 
         if user.banned {
+            // Password verified: not a guessing failure, release claims.
+            self.release_login_claims(&ip_err_key, &err_key, pwd_limit_enabled)
+                .await;
             self.log_login_attempt(NewLoginAttempt {
                 user_id: Some(user.id),
                 email: email.clone(),
@@ -1392,6 +1613,21 @@ impl PassportService {
                 400001,
                 "Your account has been suspended",
             ));
+        }
+
+        // L02: admin-only captcha layer AFTER password verification —
+        // checking it pre-password was an admin-enumeration oracle
+        // (captcha error for admin emails, password error for others).
+        if !user_captcha && user.is_admin {
+            let admin_captcha = self.settings.admin_captcha_enabled().await?;
+            if let Err(e) = self
+                .captcha
+                .verify_if_enabled(admin_captcha, &captcha_payload)
+                .await
+            {
+                self.record_login_failure_for_ip_ban(client_ip).await;
+                return Err(e);
+            }
         }
 
         // Transparently rehash legacy MD5 / SHA256 passwords to Argon2id on successful login
@@ -1418,13 +1654,18 @@ impl PassportService {
                 self.store.update_password_hash(user.id, hash).await?;
             }
             let challenge_token = random_hex_32();
+            // L05: challenge binds the password fingerprint (post-rehash
+            // hash when upgraded) so a reset voids it.
+            let fp_source = upgraded_hash.as_deref().unwrap_or(&user.password);
             self.store
                 .cache_set(
                     &cache_keys::two_factor_challenge(&challenge_token),
-                    &user.id.to_string(),
+                    &format!("{}:{}", user.id, Self::password_fingerprint(fp_source)),
                     TWO_FACTOR_CHALLENGE_TTL_SECONDS,
                 )
                 .await?;
+            self.release_login_claims(&ip_err_key, &err_key, pwd_limit_enabled)
+                .await;
             return Ok(LoginOutcome::RequiresTwoFactor { challenge_token });
         }
 
@@ -1432,22 +1673,10 @@ impl PassportService {
             .record_login(user.id, upgraded_hash.as_deref(), client_ip)
             .await?;
 
-        if pwd_limit_enabled && current_errors > 0 {
-            let _ = self.store.cache_del(&err_key).await;
-        }
-        if let Some(ref ikey) = ip_err_key
-            && ip_errors > 0
-        {
-            let _ = self.store.cache_del(ikey).await;
-        }
-        // Successful login clears the IP-ban failure counter so a
-        // legitimate user who finally typed it right starts fresh.
-        if let Some(ip) = client_ip.map(str::trim).filter(|s| !s.is_empty()) {
-            let _ = self
-                .store
-                .cache_del(&ip_ban::login_fail_count_key(ip))
-                .await;
-        }
+        // L03: release only this attempt's claims; never clear the
+        // shared IP / IP-ban failure counters on success.
+        self.release_login_claims(&ip_err_key, &err_key, pwd_limit_enabled)
+            .await;
 
         let auth_data = self.issue_auth_data(&user, client_ip, user_agent).await?;
         self.log_login_attempt(NewLoginAttempt {
@@ -1484,15 +1713,39 @@ impl PassportService {
                 "双因素认证已过期，请重新登录",
             ));
         };
-        let user_id: i64 = user_id_str
-            .parse()
-            .map_err(|_| AppError::business(400, 400004, "双因素认证已过期，请重新登录"))?;
+        // L05: value is `user_id:password_fingerprint`; a password
+        // reset since issue voids the challenge. Legacy bare-id
+        // values (pre-deploy, <=5min old) are rejected.
+        let (user_id, challenge_fp) = match user_id_str.split_once(':') {
+            Some((id, fp)) => (
+                id.parse::<i64>()
+                    .map_err(|_| AppError::business(400, 400004, "双因素认证已过期，请重新登录"))?,
+                fp.to_string(),
+            ),
+            None => {
+                let _ = self.store.cache_del(&challenge_key).await;
+                return Err(AppError::business(
+                    400,
+                    400004,
+                    "双因素认证已过期，请重新登录",
+                ));
+            }
+        };
 
         let attempts = self
             .store
             .cache_incr_with_ttl(&attempts_key, TWO_FACTOR_CHALLENGE_TTL_SECONDS)
             .await?;
-        if attempts > MAX_TWO_FACTOR_ATTEMPTS {
+        // E7-P2-17: per-user budget too (parallel challenges each
+        // had their own 5 guesses, incl. recovery codes).
+        let user_attempts = self
+            .store
+            .cache_incr_with_ttl(
+                &cache_keys::two_factor_user_attempts(user_id),
+                TWO_FACTOR_CHALLENGE_TTL_SECONDS,
+            )
+            .await?;
+        if attempts > MAX_TWO_FACTOR_ATTEMPTS || user_attempts > MAX_TWO_FACTOR_ATTEMPTS * 2 {
             let _ = self.store.cache_del(&challenge_key).await;
             let _ = self.store.cache_del(&attempts_key).await;
             return Err(AppError::TooManyRequests(
@@ -1505,8 +1758,38 @@ impl PassportService {
                 "two-factor service is not configured"
             )));
         };
-        let ok = two_factor.verify_login_code(user_id, &req.code).await?;
+        // Round-5 U7: fingerprint/banned checks BEFORE consuming
+        // the TOTP/recovery code.
         let user = self.store.find_user_by_id(user_id).await?;
+        if let Some(ref u) = user
+            && !constant_time_eq_str(&Self::password_fingerprint(&u.password), &challenge_fp)
+        {
+            let _ = self.store.cache_del(&challenge_key).await;
+            let _ = self.store.cache_del(&attempts_key).await;
+            return Err(AppError::business(
+                400,
+                400004,
+                "双因素认证已过期，请重新登录",
+            ));
+        }
+        if user.as_ref().is_some_and(|u| u.banned) {
+            let u = user.as_ref().expect("checked above");
+            self.log_login_attempt(NewLoginAttempt {
+                user_id: Some(u.id),
+                email: u.email.clone(),
+                ip: client_ip.map(str::to_string),
+                user_agent: user_agent.map(str::to_string),
+                success: false,
+                failure_reason: Some("账号已被停用".to_string()),
+            })
+            .await;
+            return Err(AppError::business(
+                400,
+                400001,
+                "Your account has been suspended",
+            ));
+        }
+        let ok = two_factor.verify_login_code(user_id, &req.code).await?;
         if !ok {
             self.record_login_failure_for_ip_ban(client_ip).await;
             self.log_login_attempt(NewLoginAttempt {
@@ -1528,6 +1811,15 @@ impl PassportService {
                 "双因素认证已过期，请重新登录",
             ));
         };
+        if !constant_time_eq_str(&Self::password_fingerprint(&user.password), &challenge_fp) {
+            let _ = self.store.cache_del(&challenge_key).await;
+            let _ = self.store.cache_del(&attempts_key).await;
+            return Err(AppError::business(
+                400,
+                400004,
+                "双因素认证已过期，请重新登录",
+            ));
+        }
         if user.banned {
             self.log_login_attempt(NewLoginAttempt {
                 user_id: Some(user.id),
@@ -1545,8 +1837,23 @@ impl PassportService {
             ));
         }
 
-        let _ = self.store.cache_del(&challenge_key).await;
+        // E7-P2-17: atomic claim -- concurrent correct-code
+        // submits: only the one that takes the challenge proceeds.
+        match self.store.cache_take(&challenge_key).await? {
+            Some(v) if v == user_id_str => {}
+            _ => {
+                return Err(AppError::business(
+                    400,
+                    400004,
+                    "双因素认证已过期，请重新登录",
+                ));
+            }
+        }
         let _ = self.store.cache_del(&attempts_key).await;
+        let _ = self
+            .store
+            .cache_del(&cache_keys::two_factor_user_attempts(user.id))
+            .await;
         self.store.record_login(user.id, None, client_ip).await?;
         let auth_data = self.issue_auth_data(&user, client_ip, user_agent).await?;
         self.log_login_attempt(NewLoginAttempt {
@@ -1576,43 +1883,16 @@ impl PassportService {
             return Err(AppError::validation("Incorrect email verification code"));
         }
 
-        let forget_key = cache_keys::forget_request_limit(&email);
-        let attempts = self
-            .store
-            .cache_get(&forget_key)
-            .await?
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0);
-        if attempts >= 3 {
-            let _ = self
-                .store
-                .cache_del(&cache_keys::email_verify_code(&email))
-                .await;
-            return Err(AppError::TooManyRequests(
-                "Reset failed, Please try again later".to_string(),
-            ));
-        }
-
-        let verify_key = cache_keys::email_verify_code(&email);
-        let cached_code = self.store.cache_get(&verify_key).await?;
-        match cached_code {
-            Some(ref expected) if constant_time_eq_str(expected, code) => {}
-            _ => {
-                let next_attempts = self
-                    .store
-                    .cache_incr_with_ttl(&forget_key, 300)
-                    .await
-                    .unwrap_or(attempts + 1);
-                if next_attempts >= 3 {
-                    let _ = self.store.cache_del(&verify_key).await;
+        // M06 incr-first + L04 purpose-bound ("reset", general fallback)
+        let verify_key = self
+            .claim_and_verify_email_code(&email, "reset", code, 3)
+            .await
+            .map_err(|err| match err {
+                AppError::TooManyRequests(_) => {
+                    AppError::TooManyRequests("Reset failed, Please try again later".to_string())
                 }
-                return Err(AppError::business(
-                    400,
-                    400001,
-                    "Incorrect email verification code",
-                ));
-            }
-        }
+                other => other,
+            })?;
 
         // L-6: do not oracle account existence here. The code was already verified
         // above, so this branch is only reachable if the account was deleted between
@@ -1630,7 +1910,7 @@ impl PassportService {
         let taken = self.store.cache_take(&verify_key).await?;
         if !taken
             .as_deref()
-            .is_some_and(|expected| constant_time_eq_str(expected, code))
+            .is_some_and(|expected| Self::email_code_matches(expected, &email, code))
         {
             return Err(AppError::business(
                 400,
@@ -1642,7 +1922,19 @@ impl PassportService {
         let new_hash = hash_password_argon2_async(&req.password).await?;
         self.store.reset_user_password(user.id, &new_hash).await?;
         self.auth.invalidate_user(user.id).await;
-        let _ = self.store.cache_del(&forget_key).await;
+        // L05: outstanding magic/quick tokens and 2FA challenges bind
+        // the old password fingerprint and are now void; also drop
+        // every purpose's email code + attempt counters.
+        for purpose in ["register", "reset", "general"] {
+            let _ = self
+                .store
+                .cache_del(&cache_keys::email_verify_code_purpose(purpose, &email))
+                .await;
+            let _ = self
+                .store
+                .cache_del(&cache_keys::email_verify_attempts_purpose(purpose, &email))
+                .await;
+        }
 
         Ok(true)
     }
@@ -1707,6 +1999,11 @@ impl PassportService {
             })
             .await?;
 
+        // Round-5 U7: resolve app_url BEFORE user lookup/cooldown —
+        // otherwise known email 400s and unknown returns true
+        // (enumeration oracle) when app_url is unset.
+        let base_url = self.resolve_base_url().await?;
+
         // Per-IP send rate limit, on the magic-link's own counter (H1).
         if let Some(ip) = client_ip.filter(|s| !s.trim().is_empty()) {
             let ip_key = cache_keys::mail_link_ip_limit(ip);
@@ -1738,11 +2035,24 @@ impl PassportService {
             return Ok(true);
         };
 
-        let base_url = self.resolve_base_url().await?;
         let code = random_hex_32();
-        self.store
-            .cache_set(&cache_keys::temp_token(&code), &user.id.to_string(), 300)
-            .await?;
+        let temp_key = cache_keys::temp_token_purpose("magic", &code);
+        if let Err(err) = self
+            .store
+            .cache_set(
+                &temp_key,
+                &format!("{}:{}", user.id, Self::password_fingerprint(&user.password)),
+                300,
+            )
+            .await
+        {
+            // Round-19 E19-P2-2: post-lookup failures answer
+            // exactly like the unknown-email path (Ok(true),
+            // cooldown retained) -- any other shape is an
+            // enumeration oracle.
+            tracing::warn!(error = %err.log_detail(), "magic link token store failed");
+            return Ok(true);
+        }
 
         let target_redirect = sanitize_relative_redirect(req.redirect.as_deref());
         let encoded_redirect: String =
@@ -1750,15 +2060,32 @@ impl PassportService {
         let route = format!("login?verify={code}&redirect={encoded_redirect}");
         let link = frontend_page_url(&base_url, &route, &route);
 
-        let app_name = self.settings.get_string("app_name", "XBoard").await?;
+        // Round-19 E19-P2-2: a settings read failure here is
+        // post-lookup; fall back instead of erroring in a
+        // shape the unknown-email path never produces.
+        let app_name = self
+            .settings
+            .get_string("app_name", "XBoard")
+            .await
+            .unwrap_or_else(|_| "XBoard".to_string());
         let mut vars = HashMap::with_capacity(3);
         vars.insert("name".to_string(), app_name.clone());
         vars.insert("link".to_string(), link);
         vars.insert("url".to_string(), base_url);
 
-        // Same as `send_email_verify`: `Ok(Some(msg))` means the SMTP transport
-        // failed — only `Ok(None)` is a real send. Returning `Ok(true)` on a
-        // failed send used to show "magic link sent" while nothing arrived.
+        // `Ok(Some(msg))` means the SMTP transport failed --
+        // only `Ok(None)` is a real send. Round-19 E19-P2-2
+        // (`round19_magic_send_failure_oracle`): the failure
+        // answer must be indistinguishable from the
+        // unknown-email path above (Ok(true), cooldown
+        // retained for the full 60 s), or one unauthenticated
+        // request during an SMTP outage enumerates registered
+        // emails and leaks the raw transport error. The
+        // undelivered token is still deleted; the raw error
+        // goes to the server log only. Trade-off accepted:
+        // a real user sees the same "sent" answer as for an
+        // unknown email instead of a failure notice --
+        // anti-enumeration wins on this unauthenticated face.
         match self
             .mail
             .send_email(SendMailRequest {
@@ -1771,18 +2098,17 @@ impl PassportService {
         {
             Ok(None) => {}
             Ok(Some(msg)) => {
-                // The cooldown was claimed up front: release it so a mail
-                // failure does not block the next attempt for 60 s (same
-                // posture as `send_email_verify`).
-                let _ = self.store.cache_del(&cooldown_key).await;
-                return Err(AppError::business(500, 500, format!("发送失败: {msg}")));
+                // L04: delete the undelivered magic token too — a link
+                // nobody received must not stay redeemable. The
+                // cooldown is deliberately RETAINED (unknown
+                // emails keep theirs), so a second request is
+                // refused identically for both shapes.
+                let _ = self.store.cache_del(&temp_key).await;
+                tracing::warn!(error = %msg, "magic link send failed");
             }
             Err(err) => {
-                // The cooldown was claimed up front: release it so a mail
-                // failure does not block the next attempt for 60 s (same
-                // posture as `send_email_verify`).
-                let _ = self.store.cache_del(&cooldown_key).await;
-                return Err(err);
+                let _ = self.store.cache_del(&temp_key).await;
+                tracing::warn!(error = %err.log_detail(), "magic link send errored");
             }
         }
 
@@ -1800,13 +2126,18 @@ impl PassportService {
             let trimmed = tok.trim();
             if !trimmed.is_empty() {
                 // H5: Verify `token` exists in Redis BEFORE redirecting to block open-redirect abuse!
-                if !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-                    || self
+                let exists = trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+                    && (self
                         .store
-                        .cache_get(&cache_keys::temp_token(trimmed))
+                        .cache_get(&cache_keys::temp_token_purpose("magic", trimmed))
                         .await?
-                        .is_none()
-                {
+                        .is_some()
+                        || self
+                            .store
+                            .cache_get(&cache_keys::temp_token_purpose("quick", trimmed))
+                            .await?
+                            .is_some());
+                if !exists {
                     return Err(AppError::business(400, 400001, "Token error"));
                 }
                 let target_redirect = sanitize_relative_redirect(query.redirect.as_deref());
@@ -1824,23 +2155,89 @@ impl PassportService {
         if let Some(ref verify_code) = query.verify {
             let trimmed = verify_code.trim();
             if !trimmed.is_empty() {
-                let temp_key = cache_keys::temp_token(trimmed);
-                // M13: Atomically consume one-time `TEMP_TOKEN_*` so concurrent requests cannot replay it!
-                let Some(uid_str) = self.store.cache_take(&temp_key).await? else {
+                // H01: purpose-bound namespaces. Magic tokens are void
+                // the moment the magic-link switch is off; quick tokens
+                // (issued from an already-authenticated session) are
+                // unaffected by that switch.
+                let mut taken: Option<(&str, String)> = None;
+                for purpose in ["magic", "quick"] {
+                    if let Some(value) = self
+                        .store
+                        .cache_take(&cache_keys::temp_token_purpose(purpose, trimmed))
+                        .await?
+                    {
+                        taken = Some((purpose, value));
+                        break;
+                    }
+                }
+                let Some((purpose, uid_str)) = taken else {
                     return Err(AppError::business(400, 400001, "Token error"));
                 };
-                let Ok(user_id) = uid_str.parse::<i64>() else {
+                if purpose == "magic"
+                    && !self
+                        .settings
+                        .get_bool("login_with_mail_link_enable", false)
+                        .await?
+                {
+                    return Err(AppError::business(400, 400001, "Token error"));
+                }
+                // L05: value binds the password fingerprint.
+                // E7-P1-3: quick tokens also bind issuing session
+                // (third field; 0/absent = legacy unbound).
+                let mut parts = uid_str.splitn(3, ':');
+                let (Some(uid_part), Some(fp)) = (parts.next(), parts.next()) else {
                     return Err(AppError::business(400, 400001, "Token error"));
                 };
-
+                let bound_session: i64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let Ok(user_id) = uid_part.parse::<i64>() else {
+                    return Err(AppError::business(400, 400001, "Token error"));
+                };
                 let Some(user) = self.store.find_user_by_id(user_id).await? else {
                     return Err(AppError::business(400, 400001, "User not found"));
                 };
-                if user.banned {
+                if user.banned
+                    || !constant_time_eq_str(&Self::password_fingerprint(&user.password), fp)
+                {
                     return Err(AppError::business(400, 400001, "User not found"));
                 }
-
+                // Round-14 E14-P2-2: both quick issuers bind the
+                // session now; an unbound (legacy, <=60s TTL)
+                // quick token is rejected, and a bound one dies
+                // with its session (logout/kick).
+                if purpose == "quick"
+                    && (bound_session <= 0
+                        || !self.store.session_exists(user.id, bound_session).await?)
+                {
+                    return Err(AppError::business(400, 400001, "Token error"));
+                }
+                // H01 + E7-P1-3: admin magic AND quick links go
+                // through the same 2FA challenge as password login.
+                if user.is_admin
+                    && let Some(two_factor) = self.two_factor.as_ref()
+                    && two_factor.login_requires_code(user.id).await?
+                {
+                    let challenge_token = random_hex_32();
+                    self.store
+                        .cache_set(
+                            &cache_keys::two_factor_challenge(&challenge_token),
+                            &format!("{}:{}", user.id, Self::password_fingerprint(&user.password)),
+                            TWO_FACTOR_CHALLENGE_TTL_SECONDS,
+                        )
+                        .await?;
+                    return Ok(Token2LoginOutcome::RequiresTwoFactor { challenge_token });
+                }
+                // E7-P2-15: magic/quick logins record like password.
+                let _ = self.store.record_login(user.id, None, client_ip).await;
                 let auth_data = self.issue_auth_data(&user, client_ip, user_agent).await?;
+                self.log_login_attempt(NewLoginAttempt {
+                    user_id: Some(user.id),
+                    email: user.email.clone(),
+                    ip: client_ip.map(str::to_string),
+                    user_agent: user_agent.map(str::to_string),
+                    success: true,
+                    failure_reason: None,
+                })
+                .await;
                 return Ok(Token2LoginOutcome::Authenticated(auth_data));
             }
         }
@@ -1865,11 +2262,26 @@ impl PassportService {
             .await
             .map_err(|_| AppError::Unauthorized("账号信息已过期，请重新登录".to_string()))?;
 
+        let user = self
+            .store
+            .find_user_by_id(principal.id)
+            .await?
+            .ok_or_else(|| AppError::Unauthorized("账号信息已过期，请重新登录".to_string()))?;
+        // Round-14 E14-P2-2: no issuing session, no quick link.
+        let bound_session = principal
+            .session_id
+            .filter(|sid| *sid > 0)
+            .ok_or_else(|| AppError::Unauthorized("账号信息已过期，请重新登录".to_string()))?;
         let code = random_hex_32();
         self.store
             .cache_set(
-                &cache_keys::temp_token(&code),
-                &principal.id.to_string(),
+                &cache_keys::temp_token_purpose("quick", &code),
+                &format!(
+                    "{}:{}:{}",
+                    user.id,
+                    Self::password_fingerprint(&user.password),
+                    bound_session
+                ),
                 60,
             )
             .await?;
@@ -2256,6 +2668,8 @@ mod tests {
             commission_rate: None,
             commission_auto_check: false,
             commission_balance: 0,
+            commission_debt: 0,
+            balance_debt: 0,
             t: None,
             u: 0,
             d: 0,

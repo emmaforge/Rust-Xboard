@@ -18,14 +18,14 @@ use crate::services::admin::dto::{
     GiftCardTemplateUpdateRequest, GiftCardUpdateCodeRequest, GiftCardUsageQuery, JobRunLogItemDto,
     JobRunLogQuery, KnowledgeSaveRequest, MachineHistoryQuery, MachineLoadHistoryItemDto,
     MailLogItemDto, MailLogQuery, NewAuditLog, NormalizedPlanSave, NormalizedServerSave,
-    NormalizedUserUpdate, NoticeSaveRequest, PaymentReconciliationDto, QueueStatsDto,
-    QueueWorkloadItemDto, ServerGroupDto, ServerGroupSaveRequest, ServerMachineDto,
-    ServerMachineNodeDto, ServerMachineSaveRequest, ServerRouteSaveRequest, SortClause, SortItem,
-    SubscribeAbuseItemDto, SubscribeAbuseQuery, SubscribeGuardDashboardDto, SubscribeLogItemDto,
-    SubscribeLogQuery, SubscribeRiskBurnItemDto, SubscribeRiskBurnQuery, SubscribeRiskDashboardDto,
-    SubscribeRiskEventItemDto, SubscribeRiskEventQuery, SubscribeUserIpDetailDto,
-    SubscribeUserStatDto, SubscribeUserStatsQuery, SystemStatusDto, UserLoginLogItemDto,
-    UserLoginLogQuery,
+    NormalizedUserUpdate, NoticeSaveRequest, OrderClawbackRequest, OrderClawbackResultDto,
+    PaymentReconciliationDto, QueueStatsDto, QueueWorkloadItemDto, ServerGroupDto,
+    ServerGroupSaveRequest, ServerMachineDto, ServerMachineNodeDto, ServerMachineSaveRequest,
+    ServerRouteSaveRequest, SortClause, SortItem, SubscribeAbuseItemDto, SubscribeAbuseQuery,
+    SubscribeGuardDashboardDto, SubscribeLogItemDto, SubscribeLogQuery, SubscribeRiskBurnItemDto,
+    SubscribeRiskBurnQuery, SubscribeRiskDashboardDto, SubscribeRiskEventItemDto,
+    SubscribeRiskEventQuery, SubscribeUserIpDetailDto, SubscribeUserStatDto,
+    SubscribeUserStatsQuery, SystemStatusDto, UserLoginLogItemDto, UserLoginLogQuery,
 };
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -263,6 +263,24 @@ pub struct NormalizedPaymentSave {
     pub notify_domain: Option<String>,
     pub handling_fee_fixed: Option<i64>,
     pub handling_fee_percent_bps: Option<i32>,
+    /// Round-26 A26-P2-1 (`round26_carry_equal_in_tx`):
+    /// out-of-range stored fee / non-object stored config
+    /// carried verbatim. The write transaction re-verifies
+    /// equality against the CURRENT row under its lock; a
+    /// stale form is loud-rejected instead of resurrecting
+    /// a value another admin already corrected.
+    pub carry_fee_fixed: Option<i64>,
+    pub carry_fee_percent_bps: Option<i32>,
+    pub carry_config: Option<Value>,
+    /// Round-27 A27-P2-1 (`round27_payment_config_merge_in_tx`):
+    /// the RAW submitted object config for an existing row.
+    /// Unknown-key preservation + masked-secret restore are
+    /// recomputed inside the write transaction from the
+    /// CURRENT row, so a stale form cannot resurrect a
+    /// rotated secret or a corrected unknown key. `None`
+    /// (new row / non-object carry / direct constructions)
+    /// keeps `config` as the final value.
+    pub submitted_config: Option<Value>,
 }
 
 /// Core persistence abstraction for all V2 Admin endpoints.
@@ -287,6 +305,34 @@ pub trait AdminStore: Send + Sync {
     fn upsert_plugin(&self, plugin: PluginUpsert<'_>) -> BoxFuture<'_, AppResult<()>>;
     fn set_plugin_enabled(&self, code: &str, enabled: bool) -> BoxFuture<'_, AppResult<bool>>;
     fn update_plugin_config(&self, code: &str, config: Value) -> BoxFuture<'_, AppResult<bool>>;
+    /// Round-27 A27-P2-1 (`round27_payment_config_merge_in_tx`):
+    /// merge + masked-restore against the CURRENT stored
+    /// config inside the write transaction (PG override).
+    /// Default (test stores): read-merge-write.
+    fn update_plugin_config_merged_round27(
+        &self,
+        code: &str,
+        submitted: Value,
+        payment_method: Option<String>,
+    ) -> BoxFuture<'_, AppResult<bool>> {
+        let code = code.to_string();
+        Box::pin(async move {
+            let stored = self
+                .find_plugin(&code)
+                .await?
+                .and_then(|r| r.config.map(|j| j.0));
+            let merged = crate::plugins::info::merge_plugin_config(stored.as_ref(), &submitted);
+            let config = match payment_method.as_deref() {
+                Some(method) => crate::plugins::forms::restore_masked_payment_config(
+                    method,
+                    merged,
+                    stored.as_ref(),
+                ),
+                None => merged,
+            };
+            self.update_plugin_config(&code, config).await
+        })
+    }
     fn delete_plugin(&self, code: &str) -> BoxFuture<'_, AppResult<bool>>;
 
     fn insert_audit_log(&self, log: &NewAuditLog) -> BoxFuture<'_, AppResult<()>>;
@@ -520,6 +566,37 @@ pub trait AdminStore: Send + Sync {
         let _ = (id, status);
         Box::pin(async { Ok(false) })
     }
+
+    /// M03: registration update with operator metadata (who/when,
+    /// gateway refund number/amount). Default delegates to the plain
+    /// status update for test stores.
+    fn update_payment_reconciliation_registration(
+        &self,
+        id: i64,
+        status: &str,
+        _admin_id: Option<i64>,
+        _gateway_refund_no: Option<String>,
+        _refund_amount: Option<i64>,
+    ) -> BoxFuture<'_, AppResult<bool>> {
+        self.update_payment_reconciliation_status(id, status)
+    }
+
+    /// M03: one-click clawback of entitlements + commission for an
+    /// order whose money was returned at the gateway. Idempotent per
+    /// order. Default declines (test stores).
+    fn clawback_order(
+        &self,
+        _req: OrderClawbackRequest,
+        _admin_id: Option<i64>,
+    ) -> BoxFuture<'_, AppResult<OrderClawbackResultDto>> {
+        Box::pin(async {
+            Err(crate::error::AppError::business(
+                501,
+                501,
+                "clawback is not supported by this store",
+            ))
+        })
+    }
     fn update_order_commission_status(
         &self,
         trade_no: &str,
@@ -617,6 +694,7 @@ pub trait AdminStore: Send + Sync {
     ) -> BoxFuture<'_, AppResult<(Vec<Coupon>, i64)>>;
     fn save_coupon(&self, id: Option<i64>, spec: &NewCouponSpec) -> BoxFuture<'_, AppResult<bool>>;
     fn insert_coupons_batch(&self, specs: &[NewCouponSpec]) -> BoxFuture<'_, AppResult<()>>;
+    fn find_coupon(&self, id: i64) -> BoxFuture<'_, AppResult<Option<Coupon>>>;
     fn toggle_coupon_show(&self, id: i64) -> BoxFuture<'_, AppResult<bool>>;
     fn update_coupon_show(&self, id: i64, show: bool) -> BoxFuture<'_, AppResult<bool>>;
     fn drop_coupon(&self, id: i64) -> BoxFuture<'_, AppResult<bool>>;
@@ -636,6 +714,18 @@ pub trait AdminStore: Send + Sync {
         &self,
         req: &GiftCardTemplateUpdateRequest,
     ) -> BoxFuture<'_, AppResult<GiftCardTemplate>>;
+    /// Round-27 A27-P2-3 (`round27_gift_carry_equal`): carry
+    /// containers (submitted exactly equal to the stored
+    /// value, possibly dirty/non-object) are re-verified
+    /// against the CURRENT row inside the write transaction.
+    /// Default (test stores) delegates to the plain update.
+    fn update_gift_template_carry_round27(
+        &self,
+        req: &GiftCardTemplateUpdateRequest,
+        _carry: &[String],
+    ) -> BoxFuture<'_, AppResult<GiftCardTemplate>> {
+        self.update_gift_template(req)
+    }
     fn delete_gift_template(&self, id: i64) -> BoxFuture<'_, AppResult<bool>>;
     fn insert_gift_codes_batch(
         &self,

@@ -1,0 +1,6 @@
+# M55: pinned toolchain -- CI, release and local builds use the same
+# rustc. Bump deliberately (with a full test run), never float stable.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

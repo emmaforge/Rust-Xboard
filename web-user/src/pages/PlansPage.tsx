@@ -1,9 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { Check, Tag } from 'lucide-react';
-import { useMemo, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { useMemo, useRef, useState } from 'react';
+import { Markdown } from '@/components/Markdown';
 import { ApiRequestError, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { SegmentedControl } from '@/components/ui/controls';
@@ -17,12 +16,12 @@ import {
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
-  formatBytes,
   formatCents,
   PLAN_PERIOD_KEYS,
   type PlanPeriodKey,
 } from '@/lib/format';
 import { cn } from '@/lib/utils';
+import { QueryError } from '@/components/ui/query-state';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
 
@@ -43,9 +42,10 @@ function getAvailablePeriods(plan: Schemas['PublicPlanDto']): AvailablePeriod[] 
 }
 
 function formatPlanQuota(transferEnable: number): string {
-  if (transferEnable >= 1_048_576) {
-    return formatBytes(transferEnable);
-  }
+  // Round-5 U5: PublicPlanDto.transfer_enable is a GB integer
+  // (guest.rs display_gb), NOT bytes. Dashboard sub.transfer_enable
+  // is bytes — do not unify. 0 means unlimited.
+  if (transferEnable <= 0) return '∞';
   return `${transferEnable} GB`;
 }
 
@@ -55,7 +55,7 @@ export function PlansPage() {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
-  const [selectedTag, setSelectedTag] = useState<string>('ALL');
+  const [selectedTag, setSelectedTag] = useState<string>('__ALL__');
   const [checkoutPlan, setCheckoutPlan] = useState<Schemas['PublicPlanDto'] | null>(null);
   const [selectedPeriod, setSelectedPeriod] = useState<PlanPeriodKey>('month_price');
   const [couponInput, setCouponInput] = useState('');
@@ -91,14 +91,14 @@ export function PlansPage() {
     const tags = Array.from(set);
     if (tags.length === 0) return [];
     return [
-      { value: 'ALL', label: t('common.all') },
+      { value: '__ALL__', label: t('common.all') },
       ...tags.map((tag) => ({ value: tag, label: tag })),
     ];
   }, [plans, t]);
 
   const filteredPlans = useMemo(() => {
-    if (selectedTag === 'ALL') return plans;
-    return plans.filter((p) => p.tags.includes(selectedTag));
+    if (selectedTag === '__ALL__') return plans;
+    return plans.filter((p) => p.tags.some((tag) => tag.trim() === selectedTag));
   }, [plans, selectedTag]);
 
   const openPlanCheckout = (plan: Schemas['PublicPlanDto']) => {
@@ -110,26 +110,35 @@ export function PlansPage() {
     setAppliedCoupon(null);
   };
 
+  // Round-5 U5: coupon check carries its initiating selection;
+  // a result landing after the user changed code/period/plan is
+  // dropped instead of attaching the old coupon to the new choice.
+  const couponSelectionRef = useRef({ code: '', period: selectedPeriod, planId: 0 });
+  couponSelectionRef.current = {
+    code: couponInput.trim(),
+    period: selectedPeriod,
+    planId: checkoutPlan?.id ?? 0,
+  };
   const couponMutation = useMutation({
-    mutationFn: async () => {
-      if (!checkoutPlan || !couponInput.trim()) {
-        throw new ApiRequestError('Invalid coupon');
-      }
-      return unwrapEnvelope(
+    mutationFn: async (vars: { code: string; period: PlanPeriodKey; planId: number }) =>
+      unwrapEnvelope(
         await apiClient.POST('/api/v1/user/coupon/check', {
-          body: {
-            code: couponInput.trim(),
-            plan_id: checkoutPlan.id,
-            period: selectedPeriod,
-          },
+          body: { code: vars.code, plan_id: vars.planId, period: vars.period },
         }),
-      );
-    },
-    onSuccess: (coupon) => {
+      ),
+    onSuccess: (coupon, vars) => {
+      const cur = couponSelectionRef.current;
+      if (cur.code !== vars.code || cur.period !== vars.period || cur.planId !== vars.planId) {
+        return;
+      }
       setAppliedCoupon(coupon);
       toast.success(t('plan.couponApplied', { name: coupon.name }));
     },
-    onError: (err) => {
+    onError: (err, vars) => {
+      const cur = couponSelectionRef.current;
+      if (cur.code !== vars.code || cur.period !== vars.period || cur.planId !== vars.planId) {
+        return;
+      }
       setAppliedCoupon(null);
       toast.error(err instanceof ApiRequestError ? t(err.message) : t('Invalid coupon'));
     },
@@ -144,8 +153,11 @@ export function PlansPage() {
         await apiClient.POST('/api/v1/user/order/save', {
           body: {
             plan_id: checkoutPlan.id,
-            period: selectedPeriod,
-            coupon_code: appliedCoupon?.code ?? (couponInput.trim() || null),
+            // Round-5 U5: send the period the estimate actually
+            // shows (activePeriodObj), not a stale selectedPeriod
+            // whose price was deleted under the open dialog.
+            period: activePeriodObj?.key ?? selectedPeriod,
+            coupon_code: appliedCoupon?.code ?? null,
           },
         }),
       );
@@ -163,18 +175,27 @@ export function PlansPage() {
     },
   });
 
-  const modalPeriods = checkoutPlan ? getAvailablePeriods(checkoutPlan) : [];
+  const freshCheckoutPlan = checkoutPlan
+    ? (plans.find((p) => p.id === checkoutPlan.id) ?? checkoutPlan)
+    : null;
+  const modalPeriods = freshCheckoutPlan ? getAvailablePeriods(freshCheckoutPlan) : [];
   const activePeriodObj =
     modalPeriods.find((p) => p.key === selectedPeriod) ?? modalPeriods[0] ?? null;
   const basePriceCents = activePeriodObj?.priceCents ?? 0;
+  couponSelectionRef.current = {
+    code: couponInput.trim(),
+    period: activePeriodObj?.key ?? selectedPeriod,
+    planId: checkoutPlan?.id ?? 0,
+  };
 
   const discountCents = useMemo(() => {
     if (!appliedCoupon || basePriceCents <= 0) return 0;
     if (appliedCoupon.type === 1) {
-      return Math.min(basePriceCents, appliedCoupon.value);
+      return Math.min(basePriceCents, Math.max(0, appliedCoupon.value));
     }
     if (appliedCoupon.type === 2) {
-      return Math.min(basePriceCents, Math.round((basePriceCents * appliedCoupon.value) / 100));
+      const pct = Math.min(100, Math.max(0, appliedCoupon.value));
+      return Math.min(basePriceCents, Math.round((basePriceCents * pct) / 100));
     }
     return 0;
   }, [appliedCoupon, basePriceCents]);
@@ -198,7 +219,9 @@ export function PlansPage() {
         )}
       </div>
 
-      {plansQuery.isLoading ? (
+      {plansQuery.isError && !plansQuery.data ? (
+        <QueryError onRetry={() => void plansQuery.refetch()} />
+      ) : plansQuery.isLoading ? (
         <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
         </div>
@@ -215,6 +238,9 @@ export function PlansPage() {
               !plan.sell ||
               plan.capacity_limit === 'Sold out' ||
               plan.capacity_limit === 0 ||
+              (plan.capacity_remaining !== null &&
+                plan.capacity_remaining !== undefined &&
+                plan.capacity_remaining <= 0) ||
               periods.length === 0;
 
             return (
@@ -227,7 +253,7 @@ export function PlansPage() {
                     <h2 className="text-xl font-bold text-foreground">{plan.name}</h2>
                     {plan.tags.length > 0 && (
                       <p className="mt-1 text-xs font-medium text-brand">
-                        {plan.tags.join(' · ')}
+                        {plan.tags.map((tag) => tag.trim()).filter(Boolean).join(' · ')}
                       </p>
                     )}
                   </div>
@@ -255,7 +281,7 @@ export function PlansPage() {
                     <div>
                       <span className="text-secondary">{t('dash.speedLimit')}</span>
                       <p className="mt-0.5 text-sm font-semibold text-foreground tabular-nums">
-                        {plan.speed_limit ? (
+                        {plan.speed_limit && plan.speed_limit > 0 ? (
                           <span dir="ltr" className="inline-block">
                             {`${plan.speed_limit} Mbps`}
                           </span>
@@ -268,7 +294,7 @@ export function PlansPage() {
 
                   {plan.content && (
                     <div className="xb-markdown mt-5 text-sm">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{plan.content}</ReactMarkdown>
+                      <Markdown>{plan.content}</Markdown>
                     </div>
                   )}
                 </div>
@@ -278,7 +304,7 @@ export function PlansPage() {
                     type="button"
                     className="w-full"
                     variant={isSoldOut ? 'secondary' : 'default'}
-                    disabled={isSoldOut}
+                    disabled={isSoldOut || createOrderMutation.isPending}
                     onClick={() => openPlanCheckout(plan)}
                   >
                     {isSoldOut ? t('plan.soldOut') : t('plan.selectPlan')}
@@ -294,7 +320,7 @@ export function PlansPage() {
       <Dialog
         open={checkoutPlan !== null}
         onOpenChange={(open) => {
-          if (!open) setCheckoutPlan(null);
+          if (!open && !createOrderMutation.isPending) setCheckoutPlan(null);
         }}
       >
         <DialogContent className="max-w-lg">
@@ -315,6 +341,7 @@ export function PlansPage() {
                         <button
                           key={period.key}
                           type="button"
+                          disabled={createOrderMutation.isPending}
                           onClick={() => {
                             setSelectedPeriod(period.key);
                             if (
@@ -347,6 +374,12 @@ export function PlansPage() {
                   <div className="flex items-center gap-2">
                     <Input
                       id="coupon-input"
+                      // Round-18 C18-P2-1: freeze coupon editing
+                      // while the order is being created -- the
+                      // payload already snapshotted the coupon,
+                      // so a late verify would show a discount
+                      // the created order does not have.
+                      disabled={createOrderMutation.isPending}
                       value={couponInput}
                       onChange={(e) => {
                         setCouponInput(e.target.value);
@@ -359,8 +392,15 @@ export function PlansPage() {
                     <Button
                       type="button"
                       variant="outline"
-                      disabled={!couponInput.trim() || couponMutation.isPending}
-                      onClick={() => couponMutation.mutate()}
+                      disabled={!couponInput.trim() || couponMutation.isPending || createOrderMutation.isPending}
+                      onClick={() =>
+                        checkoutPlan &&
+                        couponMutation.mutate({
+                          code: couponInput.trim(),
+                          period: activePeriodObj?.key ?? selectedPeriod,
+                          planId: checkoutPlan.id,
+                        })
+                      }
                     >
                       <Tag className="h-4 w-4" />
                       <span>{t('plan.verifyCoupon')}</span>
@@ -394,7 +434,16 @@ export function PlansPage() {
                 <Button
                   type="button"
                   className="w-full"
-                  disabled={createOrderMutation.isPending}
+                  disabled={
+                    createOrderMutation.isPending ||
+                    couponMutation.isPending ||
+                    !activePeriodObj ||
+                    (freshCheckoutPlan !== null &&
+                      (!freshCheckoutPlan.sell ||
+                        (freshCheckoutPlan.capacity_remaining !== null &&
+                          freshCheckoutPlan.capacity_remaining !== undefined &&
+                          freshCheckoutPlan.capacity_remaining <= 0)))
+                  }
                   onClick={() => createOrderMutation.mutate()}
                 >
                   {t('plan.createOrderBtn')}

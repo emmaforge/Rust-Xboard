@@ -64,6 +64,14 @@ pub fn canonical_device_ip(raw: &str) -> Option<String> {
     fn countable_v4(ip: Ipv4Addr) -> Option<String> {
         let o = ip.octets();
         let cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+        // L30: benchmarking / reserved ranges are never a real
+        // device. Documentation ranges (TEST-NET, 2001:db8) stay
+        // countable for now: node-side counting and the whole test
+        // fixture corpus use them as stand-in public addresses, and
+        // they never arrive from real traffic.
+        let reserved = (o[0] == 192 && o[1] == 0 && o[2] == 0)
+            || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+            || o[0] >= 240;
         if ip.is_loopback()
             || ip.is_private()
             || ip.is_link_local()
@@ -71,6 +79,7 @@ pub fn canonical_device_ip(raw: &str) -> Option<String> {
             || ip.is_multicast()
             || ip.is_broadcast()
             || cgnat
+            || reserved
         {
             None
         } else {
@@ -95,11 +104,16 @@ pub fn canonical_device_ip(raw: &str) -> Option<String> {
                 );
                 return countable_v4(v4);
             }
+            // L30: benchmarking 2001:2::/48 and discard-only
+            // 100::/64 never count (documentation stays, see v4).
+            let non_device = (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0);
             if ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
                 || ip.is_unique_local()
                 || ip.is_unicast_link_local()
+                || non_device
             {
                 return None;
             }
@@ -259,6 +273,28 @@ pub trait DeviceStore: Send + Sync {
             Ok(())
         })
     }
+
+    /// Round-26 B26-P2-4 (`round26_online_version_snapshot`):
+    /// allocate the online_count write version BEFORE the
+    /// caller loads its device-entry snapshot. Version order
+    /// must be snapshot order, not write-call order: with
+    /// concurrent drain, a stale snapshot whose write landed
+    /// second used to receive the larger version and overwrite
+    /// the fresher count (and the throttled pending entry,
+    /// landing stale up to 60s later via the flusher).
+    fn next_online_version_round26(&self) -> i64 {
+        0
+    }
+
+    /// Batch sync carrying a version allocated before the
+    /// snapshot load (see above). Default ignores it.
+    fn sync_users_online_count_batch_versioned_round26(
+        &self,
+        counts: &[(i64, u32)],
+        _version: i64,
+    ) -> BoxFuture<'_, AppResult<()>> {
+        self.sync_users_online_count_batch(counts)
+    }
 }
 
 /// Production PostgreSQL-first + optional Redis read-cache implementation of `DeviceStore`.
@@ -267,11 +303,51 @@ pub trait DeviceStore: Send + Sync {
 ///   statements per node report, never per-user SQL loops), then invalidate affected cache keys.
 /// - **Reads** use Redis `MGET` when Redis caching is enabled (falling back automatically to PG
 ///   on miss or disconnect), or a short 3s process-local `moka` cache when Redis is disabled.
+// (count, version, queued_at) for a coalesced online_count write.
+type OnlineCountPending = (u32, i64, std::time::Instant);
+
 pub struct PgRedisDeviceStore {
     db: PgPool,
     redis: RuntimeRedisCache,
     local_cache: Cache<i64, HashMap<String, i64>>,
     db_sync_throttle: Cache<i64, u32>,
+    /// M19: per-user cache generation, bumped on invalidate; a load
+    /// that started before invalidation must not write stale entries
+    /// back into local/Redis cache.
+    cache_generations: Arc<DashMap<i64, u64>>,
+    /// R6 E-M16: generation values come from this global sequence
+    /// and are never reused. Clearing the map (size bound) resets a
+    /// user to 0, which can never equal an in-flight load's captured
+    /// non-zero generation — the old per-user counters reset to the
+    /// same small values and let stale loads write back.
+    cache_generation_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// R6 E-M15: per-process random low bits for online_count
+    /// versions so two replicas starting in the same millisecond do
+    /// not mint identical versions for different counts.
+    online_version_offset: i64,
+    /// M18: latest online_count awaiting DB write per user
+    /// (count, version, queued_at). Throttled increases coalesce here
+    /// and a background flusher writes them once the throttle window
+    /// passes, instead of being dropped until some later report.
+    online_pending: Arc<std::sync::Mutex<HashMap<i64, OnlineCountPending>>>,
+    online_flusher_running: Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic version source seeded from wall-clock millis so
+    /// versions stay comparable across restarts/replicas (clock skew
+    /// between replicas remains a bounded residual).
+    online_version_seq: Arc<std::sync::atomic::AtomicI64>,
+}
+
+/// Round-22 staging merge (`round22_online_count_zero_flush`):
+/// a zero count is terminal truth (unbind/disconnect cleanup)
+/// and always flushes immediately. Before, zero compared
+/// against the throttle cache: when an earlier increase was
+/// still throttled (cache still 0), the cleanup zero was
+/// `0 < 0` = false and itself throttled, so online_count
+/// residual 1 survived >=70s after device rows cleared
+/// (staging round-20 evidence). Decreases and first writes
+/// also flush now; only increases throttle.
+fn online_count_flush_now_round22(cnt: u32, prev: Option<u32>) -> bool {
+    cnt == 0 || prev.is_none_or(|prev| cnt < prev)
 }
 
 impl PgRedisDeviceStore {
@@ -289,7 +365,38 @@ impl PgRedisDeviceStore {
             redis,
             local_cache,
             db_sync_throttle,
+            cache_generations: Arc::new(DashMap::new()),
+            cache_generation_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            online_version_offset: {
+                use std::collections::hash_map::RandomState;
+                use std::hash::{BuildHasher, Hasher};
+                (RandomState::new().build_hasher().finish() % 1024) as i64
+            },
+            online_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            online_flusher_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            online_version_seq: Arc::new(std::sync::atomic::AtomicI64::new(
+                Utc::now().timestamp_millis().saturating_mul(1024),
+            )),
         }
+    }
+
+    fn cache_generation(&self, user_id: i64) -> u64 {
+        self.cache_generations
+            .get(&user_id)
+            .map(|g| *g)
+            .unwrap_or(0)
+    }
+
+    fn next_online_version(&self) -> i64 {
+        let now_based = Utc::now()
+            .timestamp_millis()
+            .saturating_mul(1024)
+            .saturating_add(self.online_version_offset);
+        self.online_version_seq
+            .fetch_max(now_based, std::sync::atomic::Ordering::AcqRel);
+        self.online_version_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
     }
 
     fn cache_key(user_id: i64) -> String {
@@ -299,6 +406,24 @@ impl PgRedisDeviceStore {
     async fn invalidate_user_caches(&self, user_ids: &[i64]) {
         if user_ids.is_empty() {
             return;
+        }
+        // M19: bump generations BEFORE deleting so in-flight loads
+        // holding pre-invalidation data discard instead of rewriting.
+        for &uid in user_ids {
+            let generation = self
+                .cache_generation_seq
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            self.cache_generations.insert(uid, generation);
+        }
+        if self.cache_generations.len() > 262_144 {
+            // T5/B-M3: evict only old generations, never wholesale
+            // clear (which reset in-flight loads to generation 0).
+            let cutoff = self
+                .cache_generation_seq
+                .load(std::sync::atomic::Ordering::Acquire)
+                .saturating_sub(100_000);
+            self.cache_generations.retain(|_, g| *g > cutoff);
         }
         for &uid in user_ids {
             self.local_cache.invalidate(&uid).await;
@@ -379,11 +504,17 @@ impl DeviceStore for PgRedisDeviceStore {
                         miss_ids.push(uid);
                     }
                     if !miss_ids.is_empty() {
+                        let gens: HashMap<i64, u64> = miss_ids
+                            .iter()
+                            .map(|&uid| (uid, self.cache_generation(uid)))
+                            .collect();
                         let pg_map = self.fetch_users_entries_from_pg(&miss_ids).await?;
                         let mut to_cache = Vec::with_capacity(miss_ids.len());
                         for &uid in &miss_ids {
                             let entries = pg_map.get(&uid).cloned().unwrap_or_default();
-                            if let Ok(encoded) = serde_json::to_string(&entries) {
+                            if self.cache_generation(uid) == gens[&uid]
+                                && let Ok(encoded) = serde_json::to_string(&entries)
+                            {
                                 to_cache.push((
                                     Self::cache_key(uid),
                                     encoded,
@@ -414,10 +545,16 @@ impl DeviceStore for PgRedisDeviceStore {
                 }
             }
             if !miss_ids.is_empty() {
+                let gens: HashMap<i64, u64> = miss_ids
+                    .iter()
+                    .map(|&uid| (uid, self.cache_generation(uid)))
+                    .collect();
                 let pg_map = self.fetch_users_entries_from_pg(&miss_ids).await?;
                 for &uid in &miss_ids {
                     let entries = pg_map.get(&uid).cloned().unwrap_or_default();
-                    self.local_cache.insert(uid, entries.clone()).await;
+                    if self.cache_generation(uid) == gens[&uid] {
+                        self.local_cache.insert(uid, entries.clone()).await;
+                    }
                     if !entries.is_empty() {
                         out.insert(uid, entries);
                     }
@@ -450,9 +587,15 @@ impl DeviceStore for PgRedisDeviceStore {
         // Coalesce duplicate user_ids and deduplicate IPs so ON CONFLICT DO UPDATE never collides
         let mut coalesced: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
         for (uid, ips) in batch {
+            // R6 E-M14: duplicate uid entries (e.g. "10" and "010"
+            // aliases) UNION instead of last-wins discarding the
+            // earlier entry's devices.
             let set = coalesced.entry(*uid).or_default();
-            set.clear();
             for ip in ips {
+                // T5/E4: cap AFTER alias union.
+                if set.len() >= 64 && !set.contains(ip) {
+                    continue;
+                }
                 set.insert(ip.clone());
             }
         }
@@ -557,7 +700,6 @@ impl DeviceStore for PgRedisDeviceStore {
         let mut coalesced: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
         for (uid, ips) in reported {
             let set = coalesced.entry(*uid).or_default();
-            set.clear();
             for ip in ips {
                 set.insert(ip.clone());
             }
@@ -709,50 +851,234 @@ impl DeviceStore for PgRedisDeviceStore {
         })
     }
 
+    fn next_online_version_round26(&self) -> i64 {
+        self.next_online_version()
+    }
+
+    fn sync_users_online_count_batch_versioned_round26(
+        &self,
+        counts: &[(i64, u32)],
+        version: i64,
+    ) -> BoxFuture<'_, AppResult<()>> {
+        self.sync_users_online_count_batch_inner_round26(counts, Some(version))
+    }
+
     fn sync_users_online_count_batch(&self, counts: &[(i64, u32)]) -> BoxFuture<'_, AppResult<()>> {
+        self.sync_users_online_count_batch_inner_round26(counts, None)
+    }
+}
+
+impl PgRedisDeviceStore {
+    fn sync_users_online_count_batch_inner_round26(
+        &self,
+        counts: &[(i64, u32)],
+        snapshot_version: Option<i64>,
+    ) -> BoxFuture<'_, AppResult<()>> {
         let list = counts.to_vec();
         Box::pin(async move {
             if list.is_empty() {
                 return Ok(());
             }
-            // Deduplicate and apply 10s per-user write throttle in process memory (zero Redis RTT)
             let mut deduped: BTreeMap<i64, u32> = BTreeMap::new();
             for (uid, cnt) in list {
                 deduped.insert(uid, cnt);
             }
-
-            let mut allowed_uids = Vec::with_capacity(deduped.len());
-            let mut allowed_cnts = Vec::with_capacity(deduped.len());
+            // M18: record latest value per user first (coalescing),
+            // then flush what the throttle allows now; the rest stays
+            // pending for the background flusher instead of being
+            // dropped. Decreases always flush immediately.
+            let mut flush_now: Vec<(i64, u32, i64)> = Vec::new();
+            let mut has_throttled = false;
             for (uid, cnt) in deduped {
-                // Throttle repeat/increasing syncs, but a DECREASE (device
-                // disconnect, empty-alive clear, IP switch) must land
-                // immediately: otherwise `online_count` keeps showing the
-                // old peak until some later report, and over-limit alerts
-                // fire for users who already disconnected.
+                let version = snapshot_version
+                    .filter(|v| *v > 0)
+                    .unwrap_or_else(|| self.next_online_version());
+                if let Ok(mut pending) = self.online_pending.lock() {
+                    // Round-26 B26-P2-4: a stale snapshot must
+                    // not overwrite a newer pending entry (the
+                    // flusher would land it up to 60s later).
+                    let newer_pending = pending
+                        .get(&uid)
+                        .is_some_and(|(_, pending_version, _)| *pending_version > version);
+                    if !newer_pending {
+                        pending.insert(uid, (cnt, version, std::time::Instant::now()));
+                    }
+                }
                 let prev = self.db_sync_throttle.get(&uid).await;
-                if prev.is_none_or(|prev| cnt < prev) {
-                    self.db_sync_throttle.insert(uid, cnt).await;
-                    allowed_uids.push(uid);
-                    allowed_cnts.push(i32::try_from(cnt).unwrap_or(i32::MAX));
+                if online_count_flush_now_round22(cnt, prev) {
+                    flush_now.push((uid, cnt, version));
+                } else {
+                    has_throttled = true;
                 }
             }
-
-            if !allowed_uids.is_empty() {
-                sqlx::query(
-                    r#"
-                    UPDATE v2_user AS u
-                    SET online_count = batch.cnt, last_online_at = NOW()
-                    FROM UNNEST($1::bigint[], $2::int4[]) AS batch(uid, cnt)
-                    WHERE u.id = batch.uid
-                    "#,
-                )
-                .bind(&allowed_uids)
-                .bind(&allowed_cnts)
-                .execute(&self.db)
-                .await?;
+            if !flush_now.is_empty()
+                && let Err(err) = self.flush_online_counts(&flush_now).await
+            {
+                // R6 E-M15: pending entries must not strand until
+                // some later sync — hand them to the flusher even
+                // when nothing was throttled, then report the error.
+                self.ensure_online_flusher();
+                return Err(err);
+            }
+            if has_throttled {
+                self.ensure_online_flusher();
             }
             Ok(())
         })
+    }
+}
+
+impl PgRedisDeviceStore {
+    /// Writes online counts with a version guard (M18): an older
+    /// coalesced write can never overwrite a newer one, in-process or
+    /// cross-replica. Throttle state is recorded only AFTER the DB
+    /// write succeeds, and pending entries are cleared only when
+    /// their version is the one just written.
+    async fn flush_online_counts(&self, rows: &[(i64, u32, i64)]) -> AppResult<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let uids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+        let cnts: Vec<i32> = rows
+            .iter()
+            .map(|r| i32::try_from(r.1).unwrap_or(i32::MAX))
+            .collect();
+        let vers: Vec<i64> = rows.iter().map(|r| r.2).collect();
+        // R6 E-M15: RETURNING tells us which rows the version guard
+        // actually applied. Throttle state is recorded only for
+        // those; a rejected row means a newer write already landed
+        // (its count wins), so the pending entry is obsolete and
+        // dropped — but never silently recorded as if we wrote it.
+        let applied: Vec<i64> = sqlx::query_scalar(
+            r#"
+            UPDATE v2_user AS u
+            SET online_count = batch.cnt,
+                online_count_version = batch.ver,
+                last_online_at = CASE WHEN batch.cnt > 0 THEN NOW() ELSE u.last_online_at END
+            FROM UNNEST($1::bigint[], $2::int4[], $3::bigint[]) AS batch(uid, cnt, ver)
+            WHERE u.id = batch.uid
+              AND u.online_count_version < batch.ver
+            RETURNING u.id
+            "#,
+        )
+        .bind(&uids)
+        .bind(&cnts)
+        .bind(&vers)
+        .fetch_all(&self.db)
+        .await?;
+        let applied_set: std::collections::HashSet<i64> = applied.into_iter().collect();
+        for &(uid, cnt, version) in rows {
+            if applied_set.contains(&uid) {
+                self.db_sync_throttle.insert(uid, cnt).await;
+            }
+            if let Ok(mut pending) = self.online_pending.lock()
+                && pending.get(&uid).is_some_and(|(_, v, _)| *v == version)
+            {
+                pending.remove(&uid);
+            }
+        }
+        Ok(())
+    }
+
+    /// Background flusher for throttled online_count increases (M18):
+    /// wakes every second, writes pending entries whose throttle
+    /// window has passed (or that decreased), and exits when the
+    /// pending map drains.
+    fn ensure_online_flusher(&self) {
+        use std::sync::atomic::Ordering;
+        if self
+            .online_flusher_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let db = self.db.clone();
+        let throttle = self.db_sync_throttle.clone();
+        let pending = Arc::clone(&self.online_pending);
+        let running = Arc::clone(&self.online_flusher_running);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let snapshot: Vec<(i64, u32, i64, std::time::Instant)> = match pending.lock() {
+                    Ok(map) => map
+                        .iter()
+                        .map(|(&uid, &(cnt, ver, queued_at))| (uid, cnt, ver, queued_at))
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                if snapshot.is_empty() {
+                    running.store(false, Ordering::Release);
+                    // Re-check after clearing the flag: an insert that
+                    // raced us must not be stranded.
+                    let stranded = pending.lock().map(|m| !m.is_empty()).unwrap_or(false);
+                    if stranded
+                        && running
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                let mut due = Vec::new();
+                for (uid, cnt, ver, queued_at) in snapshot {
+                    // R6 E-M15: queued over a minute => due regardless
+                    // of the throttle cache state.
+                    let long_queued = queued_at.elapsed() > Duration::from_secs(60);
+                    let prev = throttle.get(&uid).await;
+                    if long_queued || online_count_flush_now_round22(cnt, prev) {
+                        due.push((uid, cnt, ver));
+                    }
+                }
+                if due.is_empty() {
+                    continue;
+                }
+                let uids: Vec<i64> = due.iter().map(|r| r.0).collect();
+                let cnts: Vec<i32> = due
+                    .iter()
+                    .map(|r| i32::try_from(r.1).unwrap_or(i32::MAX))
+                    .collect();
+                let vers: Vec<i64> = due.iter().map(|r| r.2).collect();
+                let res: Result<Vec<i64>, sqlx::Error> = sqlx::query_scalar(
+                    r#"
+                    UPDATE v2_user AS u
+                    SET online_count = batch.cnt,
+                        online_count_version = batch.ver,
+                        last_online_at = CASE WHEN batch.cnt > 0 THEN NOW() ELSE u.last_online_at END
+                    FROM UNNEST($1::bigint[], $2::int4[], $3::bigint[]) AS batch(uid, cnt, ver)
+                    WHERE u.id = batch.uid
+                      AND u.online_count_version < batch.ver
+                    RETURNING u.id
+                    "#,
+                )
+                .bind(&uids)
+                .bind(&cnts)
+                .bind(&vers)
+                .fetch_all(&db)
+                .await;
+                match res {
+                    Ok(applied) => {
+                        let applied_set: std::collections::HashSet<i64> =
+                            applied.into_iter().collect();
+                        for &(uid, cnt, version) in &due {
+                            if applied_set.contains(&uid) {
+                                throttle.insert(uid, cnt).await;
+                            }
+                            if let Ok(mut map) = pending.lock()
+                                && map.get(&uid).is_some_and(|(_, v, _)| *v == version)
+                            {
+                                map.remove(&uid);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "online_count background flush failed; retrying");
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -826,15 +1152,72 @@ impl DeviceStore for InMemoryDeviceStore {
     }
 }
 
+/// Round-21 B21-P2-1 (`round21_clear_partial_affected`):
+/// clear outcome distinguishing "rows deleted, follow-up
+/// failed" (affected set known, caller must broadcast +
+/// re-record with it) from a clean failure (nothing deleted,
+/// plain retry is correct).
+pub enum ClearOutcomeRound21 {
+    Done(Vec<i64>),
+    /// Round-28 B28-P2-1 (`round28_clear_skipped`):
+    /// still_valid was false inside the node lock --
+    /// NOTHING was cleared. Callers must not consume the
+    /// obligation (drain/retry/prepare used to read this
+    /// as Done(empty) and drop the true birth/kind).
+    Skipped,
+    Partial {
+        affected: Vec<i64>,
+        error: crate::error::AppError,
+    },
+    Failed(crate::error::AppError),
+}
+
+/// Round-29 B29-P2-2 (`round29_snapshot_partial_outcome`):
+/// snapshot/batch write outcome. `Partial` = rows already
+/// replaced, count sync failed -- caller must record a
+/// ResyncOnly obligation with the affected set, NEVER a
+/// ClearNeeded (that cleared the current snapshot rows).
+/// `Failed` = replace itself failed, nothing landed.
+/// `Stale` = still_valid false inside the node lock.
+pub enum SnapshotOutcomeRound29 {
+    Done,
+    Stale,
+    Partial {
+        affected: Vec<i64>,
+        error: crate::error::AppError,
+    },
+    Failed(crate::error::AppError),
+}
+
 /// Cross-node online device state manager (`App\Services\DeviceStateService`).
 #[derive(Clone)]
 pub struct DeviceStateService {
     store: Arc<dyn DeviceStore>,
+    /// T5/B-M3: per-node serialisation of clear vs snapshot/report
+    /// (in-process; cross-replica remains last-writer by TTL).
+    node_locks: Arc<DashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl DeviceStateService {
     pub fn new(store: Arc<dyn DeviceStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            node_locks: Arc::new(DashMap::new()),
+        }
+    }
+
+    fn node_lock(&self, node_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        // Round-8 B8-P2-6: opportunistic prune so the map does not
+        // grow unboundedly across node churn (locks nobody holds
+        // besides the map itself are dropped).
+        if self.node_locks.len() > 4096 {
+            self.node_locks
+                .retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        self.node_locks
+            .entry(node_id)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn from_pg_redis(db: PgPool, redis: RuntimeRedisCache) -> Self {
@@ -859,30 +1242,116 @@ impl DeviceStateService {
 
     pub async fn remove_node_devices(&self, node_id: i64, user_id: i64) -> AppResult<()> {
         self.store.remove_user_node_ips(node_id, user_id).await?;
+        // Round-26 B26-P2-4: version before the snapshot load.
+        let version = self.store.next_online_version_round26();
         let total = self.get_device_count(user_id).await?;
-        self.store.sync_user_online_count(user_id, total).await
+        self.store
+            .sync_users_online_count_batch_versioned_round26(&[(user_id, total)], version)
+            .await
     }
 
     /// Clears all device records reported by `node_id` in one batch (invoked on WS connect/disconnect).
     pub async fn clear_all_node_devices(&self, node_id: i64) -> AppResult<Vec<i64>> {
-        let affected = self.store.clear_node_devices_batch(node_id).await?;
-        if affected.is_empty() {
-            return Ok(affected);
+        self.clear_all_node_devices_if(node_id, || true).await
+    }
+
+    /// Round-5 U3: clear only if `still_valid` holds INSIDE the
+    /// per-node lock. The old shape checked ownership/online in
+    /// ws.rs, then awaited the lock; a reconnect could register and
+    /// report fresh devices in between and the stale clear then
+    /// deleted them. Callers pass e.g. "still owned by my conn" or
+    /// "node still offline".
+    pub async fn clear_all_node_devices_if(
+        &self,
+        node_id: i64,
+        still_valid: impl FnOnce() -> bool,
+    ) -> AppResult<Vec<i64>> {
+        match self
+            .clear_all_node_devices_if_round21(node_id, still_valid)
+            .await
+        {
+            ClearOutcomeRound21::Done(affected) => Ok(affected),
+            ClearOutcomeRound21::Skipped => Ok(Vec::new()),
+            ClearOutcomeRound21::Partial { error, .. } => Err(error),
+            ClearOutcomeRound21::Failed(error) => Err(error),
         }
-        let entries_map = self.store.load_users_entries_batch(&affected).await?;
-        let now_ts = Utc::now().timestamp();
-        let counts: Vec<(i64, u32)> = affected
-            .iter()
-            .map(|&uid| {
-                let cnt = entries_map
-                    .get(&uid)
-                    .map(|m| Self::count_active_ips(m, now_ts))
-                    .unwrap_or(0);
-                (uid, cnt)
-            })
-            .collect();
-        self.store.sync_users_online_count_batch(&counts).await?;
-        Ok(affected)
+    }
+
+    /// Round-21 B21-P2-1 (`round21_clear_partial_affected`):
+    /// the delete commits before load/sync run, so a failure
+    /// there used to surface as a plain Err and the caller's
+    /// retry read an empty affected set as success -- the
+    /// peer broadcast and online_count sync were silently
+    /// lost and the pending obligation already consumed.
+    /// Load/sync now retry bounded INSIDE the clear (affected
+    /// retained across steps), and a still-failing partial
+    /// carries the affected user set back to the caller so it
+    /// can broadcast and re-record the obligation WITH the
+    /// affected set (a bare re-run would clear nothing and
+    /// never resync counts).
+    pub async fn clear_all_node_devices_if_round21(
+        &self,
+        node_id: i64,
+        still_valid: impl FnOnce() -> bool,
+    ) -> ClearOutcomeRound21 {
+        let lock = self.node_lock(node_id);
+        let _guard = lock.lock().await;
+        if !still_valid() {
+            return ClearOutcomeRound21::Skipped;
+        }
+        let affected = match self.store.clear_node_devices_batch(node_id).await {
+            Ok(affected) => affected,
+            Err(error) => return ClearOutcomeRound21::Failed(error),
+        };
+        if affected.is_empty() {
+            return ClearOutcomeRound21::Done(affected);
+        }
+        match self.sync_online_counts_for_users_round21(&affected).await {
+            Ok(()) => ClearOutcomeRound21::Done(affected),
+            Err(error) => ClearOutcomeRound21::Partial { affected, error },
+        }
+    }
+
+    /// Round-21 B21-P2-1 (`round21_clear_partial_affected`):
+    /// recompute + sync online_count for a known affected set,
+    /// bounded retry. Used by the clear above and by pending
+    /// obligations re-recorded with their affected set.
+    pub async fn sync_online_counts_for_users_round21(&self, user_ids: &[i64]) -> AppResult<()> {
+        if user_ids.is_empty() {
+            return Ok(());
+        }
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let result = async {
+                // Round-26 B26-P2-4: version BEFORE snapshot.
+                let version = self.store.next_online_version_round26();
+                let entries_map = self.store.load_users_entries_batch(user_ids).await?;
+                let now_ts = Utc::now().timestamp();
+                let counts: Vec<(i64, u32)> = user_ids
+                    .iter()
+                    .map(|&uid| {
+                        let cnt = entries_map
+                            .get(&uid)
+                            .map(|m| Self::count_active_ips(m, now_ts))
+                            .unwrap_or(0);
+                        (uid, cnt)
+                    })
+                    .collect();
+                self.store
+                    .sync_users_online_count_batch_versioned_round26(&counts, version)
+                    .await
+            }
+            .await;
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) if attempt < 3 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * attempt)).await;
+                    let _ = error;
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Applies a full per-node device snapshot diff (`NodeEventHandlers::handleDeviceReport`)
@@ -892,17 +1361,74 @@ impl DeviceStateService {
         node_id: i64,
         reported: &BTreeMap<i64, Vec<String>>,
     ) -> AppResult<()> {
+        self.apply_node_device_snapshot_if_round28(node_id, reported, || true)
+            .await
+            .map(|_| ())
+    }
+
+    /// Round-28 B28-P2-3 (`round28_report_receive_order`):
+    /// still_valid is re-checked INSIDE the node lock, so a
+    /// stale report that queued behind a newer snapshot /
+    /// clear is dropped (Ok(false)) instead of landing last
+    /// and resurrecting removed rows.
+    pub async fn apply_node_device_snapshot_if_round28(
+        &self,
+        node_id: i64,
+        reported: &BTreeMap<i64, Vec<String>>,
+        still_valid: impl FnOnce() -> bool,
+    ) -> AppResult<bool> {
+        match self
+            .apply_node_device_snapshot_if_round29(node_id, reported, still_valid)
+            .await
+        {
+            SnapshotOutcomeRound29::Done => Ok(true),
+            SnapshotOutcomeRound29::Stale => Ok(false),
+            SnapshotOutcomeRound29::Partial { error, .. } => Err(error),
+            SnapshotOutcomeRound29::Failed(error) => Err(error),
+        }
+    }
+
+    /// Round-29 B29-P2-2: three-state snapshot apply.
+    pub async fn apply_node_device_snapshot_if_round29(
+        &self,
+        node_id: i64,
+        reported: &BTreeMap<i64, Vec<String>>,
+        still_valid: impl FnOnce() -> bool,
+    ) -> SnapshotOutcomeRound29 {
+        let lock = self.node_lock(node_id);
+        let _guard = lock.lock().await;
+        if !still_valid() {
+            return SnapshotOutcomeRound29::Stale;
+        }
         let now_ts = Utc::now().timestamp();
         let normalized_batch: Vec<(i64, Vec<String>)> = reported
             .iter()
             .map(|(&uid, raw_ips)| (uid, Self::normalize_ip_slice(raw_ips)))
             .collect();
-        let uid_list = self
+        let affected = match self
             .store
             .replace_node_device_snapshot_batch(node_id, &normalized_batch, now_ts)
-            .await?;
+            .await
+        {
+            Ok(affected) => affected,
+            Err(error) => return SnapshotOutcomeRound29::Failed(error),
+        };
+        // R6 E-M14: sync reported + affected.
+        let mut uid_list: Vec<i64> = reported.keys().copied().collect();
+        uid_list.extend(affected);
+        uid_list.sort_unstable();
+        uid_list.dedup();
         if !uid_list.is_empty() {
-            let entries_map = self.store.load_users_entries_batch(&uid_list).await?;
+            let version = self.store.next_online_version_round26();
+            let entries_map = match self.store.load_users_entries_batch(&uid_list).await {
+                Ok(map) => map,
+                Err(error) => {
+                    return SnapshotOutcomeRound29::Partial {
+                        affected: uid_list,
+                        error,
+                    };
+                }
+            };
             let counts: Vec<(i64, u32)> = uid_list
                 .iter()
                 .map(|&uid| {
@@ -913,9 +1439,18 @@ impl DeviceStateService {
                     (uid, cnt)
                 })
                 .collect();
-            self.store.sync_users_online_count_batch(&counts).await?;
+            if let Err(error) = self
+                .store
+                .sync_users_online_count_batch_versioned_round26(&counts, version)
+                .await
+            {
+                return SnapshotOutcomeRound29::Partial {
+                    affected: uid_list,
+                    error,
+                };
+            }
         }
-        Ok(())
+        SnapshotOutcomeRound29::Done
     }
 
     /// Batch-updates active IPs for multiple users reported by HTTP `POST /UniProxy/alive`
@@ -925,8 +1460,43 @@ impl DeviceStateService {
         node_id: i64,
         reported: &[(i64, Vec<String>)],
     ) -> AppResult<()> {
+        self.set_devices_batch_if_round28(node_id, reported, || true)
+            .await
+            .map(|_| ())
+    }
+
+    /// Round-28 B28-P2-3: see snapshot variant.
+    pub async fn set_devices_batch_if_round28(
+        &self,
+        node_id: i64,
+        reported: &[(i64, Vec<String>)],
+        still_valid: impl FnOnce() -> bool,
+    ) -> AppResult<bool> {
+        match self
+            .set_devices_batch_if_round29(node_id, reported, still_valid)
+            .await
+        {
+            SnapshotOutcomeRound29::Done => Ok(true),
+            SnapshotOutcomeRound29::Stale => Ok(false),
+            SnapshotOutcomeRound29::Partial { error, .. } => Err(error),
+            SnapshotOutcomeRound29::Failed(error) => Err(error),
+        }
+    }
+
+    /// Round-29 B29-P2-2: three-state batch upsert.
+    pub async fn set_devices_batch_if_round29(
+        &self,
+        node_id: i64,
+        reported: &[(i64, Vec<String>)],
+        still_valid: impl FnOnce() -> bool,
+    ) -> SnapshotOutcomeRound29 {
         if reported.is_empty() {
-            return Ok(());
+            return SnapshotOutcomeRound29::Done;
+        }
+        let lock = self.node_lock(node_id);
+        let _guard = lock.lock().await;
+        if !still_valid() {
+            return SnapshotOutcomeRound29::Stale;
         }
         let now_ts = Utc::now().timestamp();
         let normalized_batch: Vec<(i64, Vec<String>)> = reported
@@ -934,10 +1504,23 @@ impl DeviceStateService {
             .map(|(uid, raw_ips)| (*uid, Self::normalize_ip_slice(raw_ips)))
             .collect();
         let uids: Vec<i64> = normalized_batch.iter().map(|(uid, _)| *uid).collect();
-        self.store
+        if let Err(error) = self
+            .store
             .replace_users_node_ips_batch(node_id, &normalized_batch, now_ts)
-            .await?;
-        let entries_map = self.store.load_users_entries_batch(&uids).await?;
+            .await
+        {
+            return SnapshotOutcomeRound29::Failed(error);
+        }
+        let version = self.store.next_online_version_round26();
+        let entries_map = match self.store.load_users_entries_batch(&uids).await {
+            Ok(map) => map,
+            Err(error) => {
+                return SnapshotOutcomeRound29::Partial {
+                    affected: uids,
+                    error,
+                };
+            }
+        };
         let counts: Vec<(i64, u32)> = uids
             .iter()
             .map(|&uid| {
@@ -948,7 +1531,17 @@ impl DeviceStateService {
                 (uid, cnt)
             })
             .collect();
-        self.store.sync_users_online_count_batch(&counts).await
+        if let Err(error) = self
+            .store
+            .sync_users_online_count_batch_versioned_round26(&counts, version)
+            .await
+        {
+            return SnapshotOutcomeRound29::Partial {
+                affected: uids,
+                error,
+            };
+        }
+        SnapshotOutcomeRound29::Done
     }
 
     fn normalize_ip_slice(raw_ips: &[String]) -> Vec<String> {
@@ -1048,6 +1641,19 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn round22_online_count_zero_flushes_immediately() {
+        // Staging shape: increase throttled (cache 0), cleanup
+        // zero must not throttle behind it.
+        assert!(online_count_flush_now_round22(0, Some(0)));
+        assert!(online_count_flush_now_round22(0, Some(1)));
+        assert!(online_count_flush_now_round22(0, None));
+        assert!(online_count_flush_now_round22(1, Some(2)));
+        assert!(online_count_flush_now_round22(1, None));
+        assert!(!online_count_flush_now_round22(2, Some(1)));
+        assert!(!online_count_flush_now_round22(1, Some(1)));
+    }
 
     #[derive(Default)]
     struct CountingDeviceStore {
@@ -1304,6 +1910,129 @@ mod tests {
         );
     }
 
+    /// Round-21 B21-P2-1 fault seam: load/sync fail a bounded
+    /// number of times AFTER the delete has committed.
+    #[derive(Default)]
+    struct FaultyDeviceStore {
+        inner: InMemoryDeviceStore,
+        fail_loads: AtomicUsize,
+        fail_syncs: AtomicUsize,
+    }
+
+    impl DeviceStore for FaultyDeviceStore {
+        fn load_user_entries(
+            &self,
+            user_id: i64,
+        ) -> BoxFuture<'_, AppResult<HashMap<String, i64>>> {
+            self.inner.load_user_entries(user_id)
+        }
+        fn load_users_entries_batch(
+            &self,
+            user_ids: &[i64],
+        ) -> BoxFuture<'_, AppResult<HashMap<i64, HashMap<String, i64>>>> {
+            if self
+                .fail_loads
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Box::pin(async {
+                    Err(crate::error::AppError::Internal(anyhow::anyhow!(
+                        "injected load failure"
+                    )))
+                });
+            }
+            self.inner.load_users_entries_batch(user_ids)
+        }
+        fn replace_user_node_ips<'a>(
+            &'a self,
+            user_id: i64,
+            node_id: i64,
+            ips: &'a [String],
+            now_ts: i64,
+        ) -> BoxFuture<'a, AppResult<()>> {
+            self.inner
+                .replace_user_node_ips(user_id, node_id, ips, now_ts)
+        }
+        fn load_node_devices(
+            &self,
+            node_id: i64,
+        ) -> BoxFuture<'_, AppResult<BTreeMap<i64, Vec<String>>>> {
+            self.inner.load_node_devices(node_id)
+        }
+        fn remove_user_node_ips(&self, node_id: i64, user_id: i64) -> BoxFuture<'_, AppResult<()>> {
+            self.inner.remove_user_node_ips(node_id, user_id)
+        }
+        fn sync_user_online_count(&self, user_id: i64, count: u32) -> BoxFuture<'_, AppResult<()>> {
+            self.inner.sync_user_online_count(user_id, count)
+        }
+        fn sync_users_online_count_batch(
+            &self,
+            counts: &[(i64, u32)],
+        ) -> BoxFuture<'_, AppResult<()>> {
+            if self
+                .fail_syncs
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Box::pin(async {
+                    Err(crate::error::AppError::Internal(anyhow::anyhow!(
+                        "injected sync failure"
+                    )))
+                });
+            }
+            self.inner.sync_users_online_count_batch(counts)
+        }
+    }
+
+    #[tokio::test]
+    async fn round21_clear_partial_failure_carries_affected() {
+        // Form 1: load fails twice after delete, third attempt
+        // inside the clear succeeds -- affected retained, count
+        // synced, no caller retry needed.
+        let store = Arc::new(FaultyDeviceStore::default());
+        let svc = DeviceStateService::new(store.clone());
+        svc.set_devices_batch(10, &[(1, vec!["198.51.100.7".to_string()])])
+            .await
+            .unwrap();
+        store.fail_loads.store(2, Ordering::SeqCst);
+        match svc.clear_all_node_devices_if_round21(10, || true).await {
+            ClearOutcomeRound21::Done(affected) => assert_eq!(affected, vec![1]),
+            _ => panic!("expected Done after in-clear retry"),
+        }
+        assert_eq!(store.inner.online_counts.get(&1).map(|v| *v), Some(0));
+        // Form 2: sync keeps failing past the bounded retry --
+        // Partial carries the affected set (rows already gone),
+        // never an empty-set success.
+        svc.set_devices_batch(10, &[(1, vec!["198.51.100.7".to_string()])])
+            .await
+            .unwrap();
+        store.fail_syncs.store(99, Ordering::SeqCst);
+        let carried = match svc.clear_all_node_devices_if_round21(10, || true).await {
+            ClearOutcomeRound21::Partial { affected, .. } => affected,
+            _ => panic!("expected Partial with affected set"),
+        };
+        assert_eq!(carried, vec![1]);
+        assert!(svc.get_node_devices(10).await.unwrap().is_empty());
+        // Form 3: carried set resyncs counts on the retry even
+        // though a re-clear would delete nothing.
+        store.fail_syncs.store(0, Ordering::SeqCst);
+        svc.sync_online_counts_for_users_round21(&carried)
+            .await
+            .unwrap();
+        assert_eq!(store.inner.online_counts.get(&1).map(|v| *v), Some(0));
+        // Form 4: load keeps failing -- same Partial shape.
+        svc.set_devices_batch(10, &[(2, vec!["198.51.100.8".to_string()])])
+            .await
+            .unwrap();
+        store.fail_loads.store(99, Ordering::SeqCst);
+        match svc.clear_all_node_devices_if_round21(10, || true).await {
+            ClearOutcomeRound21::Partial { affected, .. } => {
+                assert_eq!(affected, vec![2])
+            }
+            _ => panic!("expected Partial on load failure"),
+        }
+    }
+
     #[tokio::test]
     async fn dual_stack_device_across_nodes_counts_once() {
         // Same device: IPv4 on one node, IPv6 on another (the prod
@@ -1323,5 +2052,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(svc.get_device_count(1).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn round29_snapshot_batch_partial_outcome() {
+        // B29-P2-2 (`round29_snapshot_partial_outcome`):
+        // replace succeeds, count sync injected-fails ->
+        // Partial with affected, current rows STAND (the
+        // caller records ResyncOnly, never ClearNeeded).
+        let store = Arc::new(FaultyDeviceStore::default());
+        let svc = DeviceStateService::new(store.clone());
+        let reported: BTreeMap<i64, Vec<String>> = [(1, vec!["198.51.100.7".to_string()])]
+            .into_iter()
+            .collect();
+        store.fail_syncs.store(1, Ordering::SeqCst);
+        match svc
+            .apply_node_device_snapshot_if_round29(10, &reported, || true)
+            .await
+        {
+            SnapshotOutcomeRound29::Partial { affected, .. } => {
+                assert_eq!(affected, vec![1])
+            }
+            _ => panic!("expected snapshot Partial"),
+        }
+        assert_eq!(
+            svc.get_node_devices(10)
+                .await
+                .unwrap()
+                .get(&1)
+                .map(|v| v.len()),
+            Some(1),
+            "current snapshot rows must stand after Partial"
+        );
+        // Batch shape, same classification.
+        store.fail_syncs.store(1, Ordering::SeqCst);
+        match svc
+            .set_devices_batch_if_round29(10, &[(2, vec!["198.51.100.8".to_string()])], || true)
+            .await
+        {
+            SnapshotOutcomeRound29::Partial { affected, .. } => {
+                assert_eq!(affected, vec![2])
+            }
+            _ => panic!("expected batch Partial"),
+        }
+        assert!(svc.get_node_devices(10).await.unwrap().contains_key(&2));
+        // Stale still_valid: nothing lands.
+        match svc
+            .apply_node_device_snapshot_if_round29(10, &reported, || false)
+            .await
+        {
+            SnapshotOutcomeRound29::Stale => {}
+            _ => panic!("expected Stale"),
+        }
     }
 }

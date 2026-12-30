@@ -1,6 +1,7 @@
+import { pollingInterval } from '@/lib/polling';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Lock, Search, Send, X } from 'lucide-react';
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import {
   ApiRequestError,
   adminPathParams,
@@ -9,12 +10,16 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
+import { PageHero } from '@/components/layout/PageHero';
 import { Input, Select, Textarea } from '@/components/ui/input';
 import { TicketImageUploader } from '@/components/ticket/TicketImages';
 import { formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
+import { QueryError } from '@/components/ui/query-state';
+import { isSafeImageUrl } from '@/lib/safeUrl';
 import { t } from '@/i18n';
+import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
 
 interface AdminTicketMessage {
   id: number;
@@ -119,6 +124,7 @@ export function TicketsPage() {
   const [replyText, setReplyText] = useState('');
   const [replyImages, setReplyImages] = useState<string[]>([]);
   const [uploaderKey, setUploaderKey] = useState(0);
+  const [replyUploading, setReplyUploading] = useState(false);
   const [lightbox, setLightbox] = useState<{ urls: string[]; index: number } | null>(null);
   const [failedImages, setFailedImages] = useState<Set<string>>(new Set());
 
@@ -157,19 +163,38 @@ export function TicketsPage() {
       );
       return parseTicketPage(raw);
     },
-    refetchInterval: 10_000,
+    refetchInterval: pollingInterval(10_000),
   });
 
-  const tickets = listQuery.data?.data ?? [];
+  const tickets = useMemo(() => [...(listQuery.data?.data ?? [])].sort((a, b) => {
+    const rank = (x: AdminTicketItem) => (x.status === 0 && x.reply_status === 0 ? 0 : x.status === 0 ? 1 : 2);
+    const ts = (x: AdminTicketItem) => { const n = Number(x.updated_at); return Number.isFinite(n) ? n : Date.parse(String(x.updated_at)) || 0; };
+    return rank(a) - rank(b) || ts(a) - ts(b);
+  }), [listQuery.data]);
+
+  // C7-P1-2: switching tickets (manual or auto) clears the reply
+  // draft so it can never be sent to the wrong user.
+  const switchTicket = (id: number | null) => {
+    setActiveId((prev) => {
+      if (prev !== id) {
+        setReplyText('');
+        setReplyImages([]);
+        setUploaderKey((k) => k + 1);
+        setLightbox(null);
+      }
+      return id;
+    });
+  };
 
   useEffect(() => {
     if (tickets.length === 0) {
-      setActiveId(null);
+      switchTicket(null);
       return;
     }
     if (activeId === null || !tickets.some((t) => t.id === activeId)) {
-      setActiveId(tickets[0]?.id ?? null);
+      switchTicket(tickets[0]?.id ?? null);
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeId, tickets]);
 
   const detailQuery = useQuery({
@@ -187,24 +212,29 @@ export function TicketsPage() {
       return parseTicketDetail(raw);
     },
     enabled: activeId !== null,
-    refetchInterval: 5000,
+    refetchInterval: pollingInterval(5000),
   });
 
   const replyMutation = useMutation({
-    mutationFn: async () => {
-      if (activeId === null) throw new ApiRequestError('No ticket');
-      return unwrapEnvelope(
+    mutationFn: async (vars: { id: number; message: string; images: string[] }) =>
+      unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/ticket/reply', {
           params: { path: adminPathParams() },
-          body: { id: activeId, message: replyText.trim(), images: replyImages },
+          body: { id: vars.id, message: vars.message, images: vars.images },
         }),
-      );
-    },
-    onSuccess: (data) => {
-      setReplyText('');
-      setReplyImages([]);
-      setUploaderKey((k) => k + 1);
-      void queryClient.invalidateQueries({ queryKey: ['admin', 'ticket-detail', activeId] });
+      ),
+    onSuccess: (data, vars) => {
+      // Round-14 C14-P2-7: clear only if still on the replied
+      // ticket AND the draft still equals the sent snapshot
+      // (switch away/back + new draft must survive).
+      if (activeId === vars.id) {
+        setReplyText((cur) => (cur.trim() === vars.message ? '' : cur));
+        setReplyImages((cur) =>
+          JSON.stringify(cur) === JSON.stringify(vars.images) ? [] : cur,
+        );
+        setUploaderKey((k) => k + 1);
+      }
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'ticket-detail', vars.id] });
       void queryClient.invalidateQueries({ queryKey: ['admin', 'tickets'] });
       // The reply is saved either way; only the notification mail can
       // fail — surface that instead of a plain success. `mail_sent` is
@@ -237,10 +267,20 @@ export function TicketsPage() {
     },
   });
 
+  // Round-14 C14-P2-7: reply/close share one mutex.
+  const ticketMutex = useActionMutex();
+  const ticketPending = useMutexPendingList(ticketMutex, 'admin-tickets', [
+    replyMutation.isPending,
+    closeMutation.isPending,
+  ]);
+
+  const submitReply = () => {
+    if (activeId === null || !replyText.trim() || replyUploading || ticketPending) return;
+    replyMutation.mutate({ id: activeId, message: replyText.trim(), images: replyImages });
+  };
   const handleReplySubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!replyText.trim()) return;
-    replyMutation.mutate();
+    submitReply();
   };
 
   useEffect(() => {
@@ -253,44 +293,57 @@ export function TicketsPage() {
   }, [lightbox]);
 
   const detail = detailQuery.data;
+  const waitingCount = tickets.filter((ticket) => ticket.status === 0 && ticket.reply_status === 0).length;
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-semibold text-foreground">{t('tickets.k004')}</h1>
-          <p className="text-xs text-secondary">
-            {t('tickets.k017')}
-          </p>
-        </div>
+    <div className="space-y-6">
+      <PageHero
+        title={t('tickets.k004')}
+        description={t('tickets.k017')}
+        statValue={waitingCount}
+        statLabel={t('tickets.k010')}
+      />
 
-        <div className="flex items-center gap-2">
-          <div className="relative w-56">
-            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
-            <Input
-              placeholder={t('tickets.k005')}
-              value={emailSearch}
-              onChange={(e) => setEmailSearch(e.target.value)}
-              className="pl-9"
-            />
-          </div>
-          <Select
-            className="w-32"
-            value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value)}
-          >
-            <option value="0">{t('tickets.k006')}</option>
-            <option value="1">{t('tickets.k007')}</option>
-            <option value="ALL">{t('tickets.k008')}</option>
-          </Select>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+      <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[380px_minmax(0,1fr)] xl:grid-cols-[420px_minmax(0,1fr)]">
         {/* Left Ticket Queue */}
-        <aside className="rounded-xl border border-border bg-surface overflow-hidden lg:col-span-4">
-          {tickets.length === 0 ? (
-            <div className="p-8 text-center text-sm text-secondary">{t('tickets.k009')}</div>
+        <aside className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
+          <header className="space-y-4 border-b border-border px-5 py-5">
+            <div className="flex items-baseline justify-between gap-3">
+              <h2 className="text-xl font-[750] tracking-[-0.02em] text-foreground">
+                {t('tickets.k004')}
+              </h2>
+              <p className="text-sm font-semibold text-secondary tabular-nums">
+                <span className="text-lg font-[750] text-brand">{waitingCount}</span> {t('tickets.k010')}
+                {' · '}
+                {tickets.length} {t('tickets.k008')}
+              </p>
+            </div>
+            <div className="flex gap-2.5">
+              <div className="relative min-w-0 flex-1">
+                <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4.5 w-4.5 -translate-y-1/2 text-secondary" />
+                <Input
+                  placeholder={t('tickets.k005')}
+                  value={emailSearch}
+                  onChange={(e) => setEmailSearch(e.target.value)}
+                  className="min-h-11 pl-10 text-sm"
+                />
+              </div>
+              <Select
+                className="min-h-11 w-32 shrink-0"
+                value={statusFilter}
+                onChange={(e) => setStatusFilter(e.target.value)}
+              >
+                <option value="0">{t('tickets.k006')}</option>
+                <option value="1">{t('tickets.k007')}</option>
+                <option value="ALL">{t('tickets.k008')}</option>
+              </Select>
+            </div>
+          <p className="text-xs font-medium text-secondary">{t('operator.waitingFirst')}</p>
+          </header>
+          {listQuery.isError && !listQuery.data ? (
+            <div className="px-6 py-10"><QueryError onRetry={() => void listQuery.refetch()} /></div>
+          ) : tickets.length === 0 ? (
+            <div className="px-6 py-16 text-center text-base font-medium text-secondary">{t('tickets.k009')}</div>
           ) : (
             <div className="max-h-[70dvh] divide-y divide-border overflow-y-auto">
               {tickets.map((ticket) => {
@@ -299,21 +352,23 @@ export function TicketsPage() {
                   <button
                     key={ticket.id}
                     type="button"
-                    onClick={() => setActiveId(ticket.id)}
+                    onClick={() => switchTicket(ticket.id)}
                     className={cn(
-                      'flex w-full flex-col gap-1 p-3.5 text-left transition-colors duration-150 cursor-pointer',
-                      selected ? 'bg-brand-soft' : 'hover:bg-subtle/40',
+                      'flex min-h-[84px] w-full flex-col justify-center gap-1.5 border-l-4 px-5 py-4 text-left transition-colors duration-150 cursor-pointer',
+                      selected
+                        ? 'border-brand bg-brand-soft'
+                        : 'border-transparent hover:bg-subtle/40',
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-sm font-medium text-foreground">
+                      <span className="truncate text-[15px] font-[700] text-foreground">
                         {ticket.subject}
                       </span>
                       <span
                         className={cn(
-                          'shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium',
+                          'inline-flex min-h-7 shrink-0 items-center rounded-full px-2.5 text-[13px] font-semibold',
                           ticket.status === 1
-                            ? 'bg-subtle text-muted'
+                            ? 'bg-subtle text-secondary'
                             : ticket.reply_status === 0
                               ? 'bg-warning/15 text-warning'
                               : 'bg-success/15 text-success',
@@ -322,7 +377,7 @@ export function TicketsPage() {
                         {ticket.status === 1 ? t('tickets.k007') : ticket.reply_status === 0 ? t('tickets.k010') : t('tickets.k011')}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between text-xs text-secondary tabular-nums">
+                    <div className="flex items-center justify-between gap-3 text-sm font-medium text-secondary tabular-nums">
                       <span className="truncate">{ticket.user?.email ?? `User #${ticket.user_id}`}</span>
                       <span>{formatDateTime(ticket.updated_at).slice(5)}</span>
                     </div>
@@ -334,17 +389,21 @@ export function TicketsPage() {
         </aside>
 
         {/* Right Conversation Workbench */}
-        <section className="flex flex-col rounded-xl border border-border bg-surface overflow-hidden lg:col-span-8 min-h-112">
+        <section className="flex min-h-[640px] flex-col overflow-hidden rounded-[1.75rem] border border-border bg-surface">
           {!detail ? (
-            <div className="flex flex-1 items-center justify-center p-8 text-sm text-secondary">
-              {t('tickets.k016')}
+            <div className="flex flex-1 items-center justify-center p-8 text-base font-medium text-secondary">
+              {detailQuery.isError ? (
+                <QueryError onRetry={() => void detailQuery.refetch()} />
+              ) : (
+                t('tickets.k016')
+              )}
             </div>
           ) : (
             <>
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border px-6 py-5 sm:px-7">
                 <div>
-                  <h2 className="text-base font-semibold text-foreground">{detail.subject}</h2>
-                  <p className="text-xs text-secondary tabular-nums">
+                  <h2 className="text-[1.375rem] leading-tight font-[750] tracking-[-0.02em] text-foreground">{detail.subject}</h2>
+                  <p className="mt-1 text-sm font-semibold text-secondary tabular-nums">
                     #{detail.id} · {t('tickets.k018')}: {detail.user?.email ?? `#${detail.user_id}`}
                   </p>
                 </div>
@@ -353,41 +412,41 @@ export function TicketsPage() {
                   <Button
                     type="button"
                     variant="outline"
-                    size="sm"
-                    disabled={closeMutation.isPending}
-                    onClick={() => closeMutation.mutate(detail.id)}
+                    className="h-11 px-4"
+                    disabled={ticketPending}
+                    onClick={() => { if (!ticketPending) closeMutation.mutate(detail.id); }}
                   >
-                    <Lock className="h-3.5 w-3.5" />
+                    <Lock className="h-4 w-4" />
                     <span>{t('tickets.k012')}</span>
                   </Button>
                 )}
               </div>
 
-              <div className="flex-1 max-h-[50dvh] space-y-4 overflow-y-auto p-5">
+              <div className="max-h-[58dvh] flex-1 space-y-6 overflow-y-auto bg-subtle/25 px-6 py-6 sm:px-8">
                 {detail.messages.map((msg) => {
                   const isAdminReply =
                     typeof msg.is_admin === 'boolean'
                       ? msg.is_admin
                       : msg.user_id !== detail.user_id;
-                  const imageUrls = [...new Set([...(msg.images ?? []), ...(msg.linked_images ?? []), ...legacyTicketImages(msg.message)])];
+                  const imageUrls = [...new Set([...(msg.images ?? []), ...(msg.linked_images ?? []), ...legacyTicketImages(msg.message)])].filter(isSafeImageUrl);
                   return (
                     <div
                       key={msg.id}
                       className={cn(
-                        'flex flex-col max-w-[80%]',
+                        'flex max-w-[78%] flex-col sm:max-w-[72%]',
                         isAdminReply ? 'ml-auto items-end' : 'mr-auto items-start',
                       )}
                     >
-                      <div className="mb-1 flex items-center gap-2 text-xs text-muted tabular-nums">
+                      <div className="mb-1.5 flex items-center gap-2 text-[13px] font-semibold text-secondary tabular-nums">
                         <span>{isAdminReply ? t('tickets.k013') : t('system.k001')}</span>
                         <span>{formatDateTime(msg.created_at)}</span>
                       </div>
                       <div
                         className={cn(
-                          'rounded-xl px-4 py-2.5 text-sm whitespace-pre-wrap break-words leading-relaxed',
+                          'rounded-[1.25rem] px-5 py-3.5 text-[15px] whitespace-pre-wrap break-words leading-relaxed',
                           isAdminReply
                             ? 'bg-brand text-brand-fg'
-                            : 'border border-border bg-subtle/60 text-foreground',
+                            : 'border border-border bg-surface text-foreground',
                         )}
                       >
                         {stripLegacyTicketImages(msg.message)}
@@ -397,7 +456,7 @@ export function TicketsPage() {
                               failedImages.has(url) ? (
                                 <div
                                   key={url}
-                                  className="flex h-20 w-20 items-center justify-center rounded-lg border border-border bg-subtle px-2 text-center text-[11px] text-muted"
+                                  className="flex h-24 w-24 items-center justify-center rounded-xl border border-border bg-subtle px-2 text-center text-[13px] font-semibold text-secondary"
                                 >
                                   {t('tickets.k019')}
                                 </div>
@@ -406,7 +465,7 @@ export function TicketsPage() {
                                   key={url}
                                   type="button"
                                   onClick={() => setLightbox({ urls: imageUrls, index: idx })}
-                                  className="h-20 w-20 cursor-pointer overflow-hidden rounded-lg border border-border bg-subtle transition-opacity hover:opacity-85"
+                                  className="h-24 w-24 cursor-pointer overflow-hidden rounded-xl border border-border bg-subtle transition-opacity hover:opacity-85"
                                 >
                                   <img
                                     src={url}
@@ -431,7 +490,7 @@ export function TicketsPage() {
               {detail.status === 0 && (
                 <form
                   onSubmit={handleReplySubmit}
-                  className="border-t border-border bg-subtle/25 p-4 flex flex-col gap-3"
+                  className="flex flex-col gap-3 border-t border-border bg-surface px-6 py-5 sm:px-7"
                 >
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
                     <Textarea
@@ -439,22 +498,25 @@ export function TicketsPage() {
                       placeholder={t('tickets.k014')}
                       value={replyText}
                       onChange={(e) => setReplyText(e.target.value)}
-                      className="flex-1"
+                      onKeyDown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') submitReply(); }}
+                      className="min-h-24 flex-1 text-[15px]"
                     />
                     <Button
                       type="submit"
-                      disabled={!replyText.trim() || replyMutation.isPending}
+                      className="h-11 px-6"
+                      disabled={!replyText.trim() || ticketPending || replyUploading}
                     >
                       <Send className="h-4 w-4" />
-                      <span>{t('tickets.k015')}</span>
+                      <span>{t('tickets.k015')} · {t('operator.ctrlEnter')}</span>
                     </Button>
                   </div>
                   {imageUploadEnabled && (
                     <TicketImageUploader
                       key={uploaderKey}
+                      onUploadingChange={setReplyUploading}
                       value={replyImages}
                       onChange={setReplyImages}
-                      disabled={replyMutation.isPending}
+                      disabled={ticketPending}
                     />
                   )}
                 </form>
@@ -471,7 +533,7 @@ export function TicketsPage() {
           aria-label={t('tickets.k020')}
         >
           <div className="flex w-full max-w-3xl items-center justify-between text-white">
-            <span className="text-xs tabular-nums">
+            <span className="text-sm font-semibold tabular-nums">
               {lightbox.index + 1} / {lightbox.urls.length}
             </span>
             <Button
@@ -499,7 +561,7 @@ export function TicketsPage() {
             target="_blank"
             rel="noreferrer"
             onClick={(e) => e.stopPropagation()}
-            className="mt-2 max-w-full truncate text-xs text-white/70 underline hover:text-white"
+            className="mt-2 max-w-full truncate text-sm font-medium text-white/80 underline hover:text-white"
           >
             {lightbox.urls[lightbox.index]}
           </a>

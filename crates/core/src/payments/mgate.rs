@@ -121,7 +121,13 @@ impl PaymentGateway for MgateGateway {
         config: &'a Value,
     ) -> BoxFuture<'a, AppResult<PaymentPayResult>> {
         Box::pin(async move {
-            let api_base = require_config_str(config, "mgate_url")?.trim_end_matches('/');
+            // Round-5 U2: same base-URL hygiene as EPay.
+            let api_base_owned = require_config_str(config, "mgate_url")?
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let api_base = api_base_owned.trim_end_matches('/');
             let app_id = require_config_str(config, "mgate_app_id")?;
             let app_secret = require_config_str(config, "mgate_app_secret")?;
             ensure_safe_outbound_url(api_base, false, self.enforce_ssrf).await?;
@@ -198,6 +204,7 @@ impl PaymentGateway for MgateGateway {
                 (true, Some(url)) => Ok(PaymentPayResult {
                     pay_type: 1,
                     data: json!(url),
+                    payable_cents: None,
                 }),
                 _ => Err(AppError::business(400, 400, "接口请求失败")),
             }

@@ -105,7 +105,8 @@ impl PaymentGateway for EpayGateway {
                     field_type: "string".to_string(),
                     label: "支付网关地址".to_string(),
                     placeholder: "https://pay.example.com".to_string(),
-                    description: "请填写完整的支付网关地址，包括协议（http或https）".to_string(),
+                    description: "请填写完整的支付网关地址，必须为 https 且不带 query/fragment"
+                        .to_string(),
                     required: true,
                     value: None,
                     options: Vec::new(),
@@ -156,7 +157,14 @@ impl PaymentGateway for EpayGateway {
         config: &'a Value,
     ) -> BoxFuture<'a, AppResult<PaymentPayResult>> {
         Box::pin(async move {
-            let gateway_url = require_config_str(config, "url")?.trim_end_matches('/');
+            // Round-5 U2: strip query/fragment from a stored base
+            // before appending /submit.php (save now rejects them).
+            let gateway_owned = require_config_str(config, "url")?
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            let gateway_url = gateway_owned.trim_end_matches('/');
             let _ = ensure_safe_outbound_url(gateway_url, true, self.enforce_ssrf).await?;
             let pid = config_string_or_int(config, "pid").ok_or_else(|| {
                 AppError::business(400, 400, "Missing required payment config: pid")
@@ -187,6 +195,7 @@ impl PaymentGateway for EpayGateway {
             Ok(PaymentPayResult {
                 pay_type: 1,
                 data: json!(redirect_url),
+                payable_cents: None,
             })
         })
     }

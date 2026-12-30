@@ -99,9 +99,8 @@ pub fn validate_plan_purchase(
         // requires remaining > 0 and rejected every depleted user with
         // 400). Require only: not banned, a real quota, not expired, and
         // the reset pack belongs to the user's current plan.
-        let reset_eligible = !user.banned
-            && user.transfer_enable > 0
-            && user.expired_at.is_none_or(|exp| exp > now);
+        let reset_eligible =
+            !user.banned && user.transfer_enable > 0 && user.expired_at.is_none_or(|exp| exp > now);
         if !reset_eligible || user.plan_id != Some(plan.id) {
             return Err(AppError::business(
                 400,
@@ -387,6 +386,8 @@ mod tests {
             commission_rate: None,
             commission_auto_check: false,
             commission_balance: 0,
+            commission_debt: 0,
+            balance_debt: 0,
             t: None,
             u: 0,
             d: 0,

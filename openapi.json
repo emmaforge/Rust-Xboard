@@ -552,6 +552,30 @@
         }
       }
     },
+    "/api/v1/passport/auth/logout": {
+      "post": {
+        "tags": [
+          "Passport"
+        ],
+        "summary": "`POST /api/v1/passport/auth/logout` — Revoke the current session\nserver-side (M07); idempotent for an already-dead session.",
+        "operationId": "logout",
+        "responses": {
+          "200": {
+            "description": "Session revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_bool"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or expired authorization token"
+          }
+        }
+      }
+    },
     "/api/v1/passport/auth/register": {
       "post": {
         "tags": [
@@ -2247,7 +2271,7 @@
       }
     },
     "/api/v2/{secure_path}/config/serverToken/reveal": {
-      "get": {
+      "post": {
         "tags": [
           "AdminConfig"
         ],
@@ -2264,6 +2288,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StepUpRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Current node communication key (admin only)",
@@ -2301,6 +2335,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StepUpRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Newly generated node communication key (old key invalid immediately)",
@@ -4588,6 +4632,53 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiEnvelope_bool"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
+      }
+    },
+    "/api/v2/{secure_path}/order/reconciliation/clawback": {
+      "post": {
+        "tags": [
+          "AdminOrder"
+        ],
+        "summary": "M03: one-click clawback of entitlements + commission after the\noperator refunded / confirmed a chargeback at the gateway. The\npanel itself never calls a gateway refund API. Idempotent per order;\nthe admin audit middleware records the POST.",
+        "operationId": "reconciliation_clawback",
+        "parameters": [
+          {
+            "name": "secure_path",
+            "in": "path",
+            "description": "Dynamic admin secure path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OrderClawbackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Clawback result (already_done=true on repeat)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiEnvelope_OrderClawbackResultDto"
                 }
               }
             }
@@ -11988,6 +12079,9 @@
               }
             }
           },
+          "403": {
+            "description": "Step-up re-authentication failed (password, plus 2FA code when enabled)"
+          },
           "422": {
             "description": "Channel not configured, update already in progress, or target not newer"
           }
@@ -12016,6 +12110,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RollbackUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Detached rollback step started; poll /update/status for progress",
@@ -12026,6 +12130,9 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "Step-up re-authentication failed (password, plus 2FA code when enabled)"
           },
           "422": {
             "description": "Rollback already in progress, or no previous version/backup exists"
@@ -12141,7 +12248,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/IdsRequest"
+                "$ref": "#/components/schemas/BatchDestroyUsersRequest"
               }
             }
           },
@@ -12325,7 +12432,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/IdRequest"
+                "$ref": "#/components/schemas/DestroyUserRequest"
               }
             }
           },
@@ -13269,25 +13376,31 @@
           },
           "uuid": {
             "type": "string"
+          },
+          "handling_fee_percent_bps": {
+            "type": "integer",
+            "format": "int32",
+            "nullable": true
           }
         }
       },
       "AdminPlanDto": {
         "type": "object",
         "required": [
-          "id",
-          "transfer_enable",
-          "transfer_enable_bytes",
-          "name",
-          "prices",
-          "sell",
-          "show",
-          "renew",
-          "tags",
-          "users_count",
           "active_users_count",
           "created_at",
-          "updated_at"
+          "id",
+          "name",
+          "prices",
+          "renew",
+          "sell",
+          "show",
+          "tags",
+          "transfer_enable",
+          "transfer_enable_bytes",
+          "transfer_enable_raw",
+          "updated_at",
+          "users_count"
         ],
         "properties": {
           "active_users_count": {
@@ -13385,6 +13498,11 @@
           "transfer_enable_bytes": {
             "type": "integer",
             "format": "int64"
+          },
+          "transfer_enable_raw": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Round-26 C26-P2-1 form2 (`round26_plan_small_bytes`):\nstored `transfer_enable` verbatim. Values in\n(0, 1MiB) are ambiguous (legacy GiB count vs exact\nbytes); the DTO heuristic reads them as GiB, so the\nadmin UI must warn and require re-entering the quota\ninstead of silently exploding a 512KiB plan on rename."
           },
           "updated_at": {
             "type": "string",
@@ -14033,6 +14151,17 @@
             "type": "string",
             "nullable": true
           },
+          "expected_balance_cents": {
+            "type": "integer",
+            "format": "int64",
+            "description": "R3 P1-14 field-level optimistic lock: when the admin edits\nbalance/commission, the opened cents value rides along and\nthe update 409s if a concurrent credit landed meanwhile,\ninstead of silently overwriting it. Whole-row updated_at\ncannot serve here (traffic reports bump it constantly).",
+            "nullable": true
+          },
+          "expected_commission_balance_cents": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
           "expired_at": {
             "type": "integer",
             "format": "int64",
@@ -14082,7 +14211,8 @@
             "format": "int64",
             "nullable": true
           }
-        }
+        },
+        "additionalProperties": false
       },
       "ApiEnvelope_AdminOrderDetailDto": {
         "type": "object",
@@ -14092,6 +14222,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "allOf": [
               {
@@ -14132,6 +14269,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -14356,6 +14500,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -14392,6 +14543,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Authentication payload returned on successful register, login, or magic-link verify\n(`App\\Services\\AuthService::generateAuthData`).",
@@ -14432,6 +14590,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "additionalProperties": {
@@ -14485,6 +14650,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "additionalProperties": {
@@ -14512,6 +14684,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Aggregate result of a batch user operation.",
@@ -14554,6 +14733,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -14586,6 +14772,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "oneOf": [
               {
@@ -14613,6 +14806,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Response DTO aligned 1:1 with `App\\Http\\Resources\\CouponResource`.",
@@ -14709,6 +14909,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "PEM-encoded ECH (Encrypted Client Hello) key pair returned by `GET /server/manage/generateEchKey`.",
@@ -14742,6 +14949,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -14788,6 +15002,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -14833,6 +15054,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -14868,6 +15096,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -14910,6 +15145,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -14945,6 +15187,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -15014,6 +15263,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Public site configuration returned by `GET /api/v1/guest/comm/config`.",
@@ -15025,7 +15281,6 @@
               "is_captcha",
               "is_admin_captcha",
               "captcha_type",
-              "recaptcha_v3_score_threshold",
               "app_name",
               "is_recaptcha"
             ],
@@ -15037,10 +15292,6 @@
               "app_name": {
                 "type": "string",
                 "description": "Site name from the admin \"站点基础\" `app_name` setting (default\n\"XBoard\"). The login page brand + footer read this; without it the\nfrontend had no way to follow a renamed site."
-              },
-              "app_url": {
-                "type": "string",
-                "nullable": true
               },
               "captcha_type": {
                 "type": "string"
@@ -15099,7 +15350,6 @@
                 "type": "string",
                 "nullable": true
               },
-              "recaptcha_v3_score_threshold": {},
               "recaptcha_v3_site_key": {
                 "type": "string",
                 "nullable": true
@@ -15131,12 +15381,20 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
               "service",
               "status",
-              "database"
+              "database",
+              "version"
             ],
             "properties": {
               "database": {
@@ -15148,6 +15406,10 @@
               },
               "status": {
                 "type": "string"
+              },
+              "version": {
+                "type": "string",
+                "description": "Running release version (M50: the self-update health gate\nrequires the NEW version to answer, so an old process still\nserving 200 cannot pass the gate)."
               }
             }
           },
@@ -15168,6 +15430,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -15208,6 +15477,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -15244,6 +15520,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "oneOf": [
               {
@@ -15280,6 +15563,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Outcome of a manual log cleanup: `matched` rows are in the chosen range\n(what the preview shows); `deleted` rows were actually removed (0 on a\ndry run).",
@@ -15317,6 +15607,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Response body for `POST /passport/auth/login`. `token`/`auth_data` are\nempty while a second factor is pending (kept as required strings so\nexisting login consumers keep compiling); `requires_two_factor` tells\nthe client to show the code step.",
@@ -15362,6 +15659,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -15390,6 +15694,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -15418,6 +15729,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -15454,6 +15772,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -15512,6 +15837,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -15555,6 +15887,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "nullable": true,
             "type": "object",
@@ -15624,6 +15963,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "nullable": true,
             "type": "object",
@@ -15684,6 +16030,90 @@
           }
         }
       },
+      "ApiEnvelope_OrderClawbackResultDto": {
+        "type": "object",
+        "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "clawback_id",
+              "order_id",
+              "trade_no",
+              "user_id",
+              "already_done",
+              "entitlement_action",
+              "commission_clawed",
+              "commission_debt",
+              "balance_clawed",
+              "balance_debt",
+              "balance_restored"
+            ],
+            "properties": {
+              "already_done": {
+                "type": "boolean",
+                "description": "True when this order was already clawed back earlier; nothing\nwas changed again (idempotent repeat click)."
+              },
+              "balance_clawed": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "balance_debt": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "balance_restored": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "clawback_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "commission_clawed": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "commission_debt": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "entitlement_action": {
+                "type": "string"
+              },
+              "order_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "trade_no": {
+                "type": "string"
+              },
+              "user_id": {
+                "type": "integer",
+                "format": "int64"
+              }
+            }
+          },
+          "error": {},
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
       "ApiEnvelope_OrderDto": {
         "type": "object",
         "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
@@ -15692,6 +16122,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Order response DTO aligned 1:1 with `App\\Http\\Resources\\OrderResource`.",
@@ -15869,6 +16306,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -15947,6 +16391,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -16045,6 +16496,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -16123,6 +16581,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -16217,6 +16682,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -16299,6 +16771,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -16371,6 +16850,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -16498,6 +16984,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -16688,6 +17181,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -16943,6 +17443,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -17063,6 +17570,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -17191,6 +17705,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -17280,6 +17801,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -17304,7 +17832,6 @@
                     "order_id",
                     "trade_no",
                     "user_id",
-                    "payment_id",
                     "callback_no",
                     "paid_amount",
                     "order_status",
@@ -17320,6 +17847,20 @@
                     "created_at": {
                       "type": "string",
                       "format": "date-time"
+                    },
+                    "gateway_refund_no": {
+                      "type": "string",
+                      "nullable": true
+                    },
+                    "handled_at": {
+                      "type": "string",
+                      "format": "date-time",
+                      "nullable": true
+                    },
+                    "handled_by": {
+                      "type": "integer",
+                      "format": "int64",
+                      "nullable": true
                     },
                     "id": {
                       "type": "integer",
@@ -17343,10 +17884,16 @@
                     },
                     "payment_id": {
                       "type": "integer",
-                      "format": "int64"
+                      "format": "int64",
+                      "nullable": true
                     },
                     "reason": {
                       "type": "string"
+                    },
+                    "refund_amount": {
+                      "type": "integer",
+                      "format": "int64",
+                      "nullable": true
                     },
                     "status": {
                       "type": "string"
@@ -17396,6 +17943,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -17464,6 +18018,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Admin-facing runtime status for optional Redis caching (`GET/POST /system/redisCache`).",
@@ -17534,6 +18095,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -17575,6 +18143,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -17701,6 +18276,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -17734,6 +18316,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -17825,6 +18414,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -17861,6 +18457,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "string"
           },
@@ -17881,6 +18484,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -17917,6 +18527,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Guard configuration as shown on the admin page. `ip_whitelist` is the\nraw textarea content (one IP or CIDR per line).",
@@ -17986,6 +18603,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Dashboard statistics (mirrors the original plugin's `dashboard` endpoint).",
@@ -18041,6 +18665,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18077,6 +18708,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18113,6 +18751,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Risk-control configuration as shown on the admin page — the 16\nkeys of the original plugin's `config.json`, in the same order and\nwith the same defaults (see `SubscribeRiskConfig`). `ua_blacklist` is\nthe raw textarea content (one UA substring per line, `#` comments).\nAll durations are in SECONDS, exactly as in the original.",
@@ -18209,6 +18854,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Original `RiskAdminController::dashboard`: today's allows/blocks,\npending burn countdowns, total events.",
@@ -18254,6 +18906,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18290,6 +18949,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18346,6 +19012,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18382,6 +19055,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18419,6 +19099,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18447,6 +19134,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18482,6 +19176,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18517,6 +19218,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18582,6 +19290,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18625,6 +19340,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18660,6 +19382,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18688,6 +19417,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18753,6 +19489,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18788,6 +19531,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "oneOf": [
               {
@@ -18818,6 +19568,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Response of `POST /api/v1/user/ticket/upload`.",
@@ -18854,6 +19611,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Outcome of an admin ticket reply. The reply itself is always saved;\n`mail_sent` reports the owner notification mail only: `Some(true)`\nsent, `Some(false)` attempted but failed (the failure is in\n`v2_mail_log` and the server log), `None` no mail was attempted\n(throttled — a reply mail was already sent for this ticket recently —\nor the owner could not be loaded). The UI warns on `Some(false)` so\na failed notification is never silently reported as sent.",
@@ -18881,6 +19645,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18916,6 +19687,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18951,6 +19729,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -18995,6 +19780,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Response body for `POST .../twoFactor/confirm` — the 10 recovery codes,\nshown exactly once; the server never returns them again.",
@@ -19027,6 +19819,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Setup response: QR code (SVG) + manual-entry secret + otpauth URL.\nThe secret is shown exactly here — the server never returns it again.",
@@ -19064,6 +19863,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Two-factor status for one admin (admin settings page).",
@@ -19115,6 +19921,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Immediate response to `execute` / `rollback`: the detached step runs on.",
@@ -19152,6 +19965,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "API projection of the engine's `UpdateInfo`: the engine's fields plus\nthe channel/configured diagnostics the admin UI needs.",
@@ -19243,12 +20063,23 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "Live update status: on-disk CLI state overlaid on the `update.*` settings.",
             "required": [
               "state",
-              "current_version"
+              "current_version",
+              "migration_unknown_accepted",
+              "migration_unknown_legacy_dropin",
+              "multi_instance_detected",
+              "multi_instance_status"
             ],
             "properties": {
               "backup_path": {
@@ -19261,6 +20092,27 @@
               "error": {
                 "type": "string",
                 "description": "Last failure message, verbatim, when `state == failed`.",
+                "nullable": true
+              },
+              "migration_unknown_accepted": {
+                "type": "boolean",
+                "description": "Round-7 F7-P2-2: true while the rollback acceptance marker\n(data/migrate-allow-unknown.env) is in effect -- the panel\nis running an old binary against newer applied migrations\nand the operator still owes the restore-or-forward choice."
+              },
+              "migration_unknown_legacy_dropin": {
+                "type": "boolean",
+                "description": "Round-8 F8-P2-1: the legacy systemd drop-in (second\nacceptance source, root-only removal) is still present.\n`migration_unknown_accepted` already includes it; this field\ndistinguishes the source so the operator knows a marker\ndelete alone will not restore fail-closed."
+              },
+              "multi_instance_detected": {
+                "type": "boolean",
+                "description": "Round-8 B8-P1-2: another API instance holds the\nsingle-instance advisory lock against this database."
+              },
+              "multi_instance_status": {
+                "type": "string",
+                "description": "Round-9 B9-P2-8: \"single\" | \"detected\" | \"unknown\"\n(guard could not verify -- distinct from proven single)."
+              },
+              "polkit_rule_stale": {
+                "type": "string",
+                "description": "Round-9 F9-P1-2: polkit rule missing/unreadable/stale\nreason; None when both units' grants verified.",
                 "nullable": true
               },
               "progress": {
@@ -19298,6 +20150,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -19381,6 +20240,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -19480,6 +20346,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -19516,6 +20389,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "oneOf": [
               {
@@ -19547,6 +20427,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -19641,6 +20528,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "required": [
@@ -19676,6 +20570,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {},
           "error": {},
           "message": {
@@ -19694,6 +20595,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -19767,6 +20675,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -19837,6 +20752,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -19924,24 +20846,32 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
               "type": "object",
               "required": [
-                "id",
-                "transfer_enable",
-                "transfer_enable_bytes",
-                "name",
-                "prices",
-                "sell",
-                "show",
-                "renew",
-                "tags",
-                "users_count",
                 "active_users_count",
                 "created_at",
-                "updated_at"
+                "id",
+                "name",
+                "prices",
+                "renew",
+                "sell",
+                "show",
+                "tags",
+                "transfer_enable",
+                "transfer_enable_bytes",
+                "transfer_enable_raw",
+                "updated_at",
+                "users_count"
               ],
               "properties": {
                 "active_users_count": {
@@ -20040,6 +20970,11 @@
                   "type": "integer",
                   "format": "int64"
                 },
+                "transfer_enable_raw": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "Round-26 C26-P2-1 form2 (`round26_plan_small_bytes`):\nstored `transfer_enable` verbatim. Values in\n(0, 1MiB) are ambiguous (legacy GiB count vs exact\nbytes); the DTO heuristic reads them as GiB, so the\nadmin UI must warn and require re-entering the quota\ninstead of silently exploding a 512KiB plan on rename."
+                },
                 "updated_at": {
                   "type": "string",
                   "format": "date-time"
@@ -20068,6 +21003,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -20254,6 +21196,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -20321,6 +21270,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -20369,6 +21325,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -20549,6 +21512,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -20599,6 +21569,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -20676,6 +21653,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -20719,6 +21703,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -20744,6 +21735,12 @@
                       "$ref": "#/components/schemas/CapacityLimitDisplay"
                     }
                   ]
+                },
+                "capacity_remaining": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "L20: remaining slots (limit − active subscribers) when known;\n`capacity_limit` above is the TOTAL limit (legacy shape).",
+                  "nullable": true
                 },
                 "content": {
                   "type": "string"
@@ -20832,7 +21829,7 @@
                 "transfer_enable": {
                   "type": "integer",
                   "format": "int64",
-                  "description": "Traffic quota displayed in GB (converted from DB bytes if stored in bytes >= 1 GiB)"
+                  "description": "Traffic quota in GB integer (NOT bytes; round-5 U5 — the\nfrontend rendered this as bytes and showed \"100 B\" for a\n100 GB plan). Dashboard subscription transfer_enable IS\nbytes; the two must not be unified."
                 },
                 "two_year_price": {
                   "type": "integer",
@@ -20868,6 +21865,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -20914,6 +21918,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -20970,6 +21981,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -21035,6 +22053,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -21096,6 +22121,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -21151,6 +22183,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -21212,6 +22251,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -21235,6 +22281,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -21284,6 +22337,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "array",
             "items": {
@@ -21308,6 +22368,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "object",
             "description": "A matching VLESS Encryption keypair, byte-for-byte the same shape\n`xray vlessenc` prints: the server `decryption` string and the client\n`encryption` string for one node.",
@@ -21348,6 +22415,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "boolean"
           },
@@ -21368,6 +22442,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "integer",
             "format": "int32"
@@ -21389,6 +22470,13 @@
           "message"
         ],
         "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
           "data": {
             "type": "integer",
             "format": "int64",
@@ -21573,6 +22661,25 @@
           "token": {
             "type": "string",
             "description": "32-char subscription token (`user.token`)"
+          }
+        }
+      },
+      "BatchDestroyUsersRequest": {
+        "type": "object",
+        "description": "Batch form of [`DestroyUserRequest`] (same confirmation bar).",
+        "required": [
+          "ids"
+        ],
+        "properties": {
+          "confirm_destroy": {
+            "type": "boolean"
+          },
+          "ids": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int64"
+            }
           }
         }
       },
@@ -22061,6 +23168,22 @@
           }
         }
       },
+      "DestroyUserRequest": {
+        "type": "object",
+        "description": "M22: destroying a user is irreversible (no soft delete, by\ndecision) and now also refuses users with balances/financial\nhistory. The request must carry an explicit second confirmation\n(`confirm_destroy: true`, set by the admin UI's confirm dialog)\nso a stray/scripted POST cannot delete an account; the POST is\nrecorded in `v2_admin_audit_log` by the audit middleware.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "confirm_destroy": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "EchKeyPair": {
         "type": "object",
         "description": "PEM-encoded ECH (Encrypted Client Hello) key pair returned by `GET /server/manage/generateEchKey`.",
@@ -22096,6 +23219,16 @@
       "ExecuteUpdateRequest": {
         "type": "object",
         "properties": {
+          "code": {
+            "type": "string",
+            "description": "H12 step-up: TOTP/recovery code, required when the admin has\n2FA enabled. Never logged/audited.",
+            "nullable": true
+          },
+          "password": {
+            "type": "string",
+            "description": "H12 step-up: admin password re-entry is REQUIRED to execute or\nroll back an update (a stolen session alone must not be able\nto trigger code replacement). Never logged/audited.",
+            "nullable": true
+          },
           "tag": {
             "type": "string",
             "description": "Release tag to install (e.g. `v0.3.0`); omitted => latest from check.",
@@ -22826,7 +23959,8 @@
             "format": "int32",
             "nullable": true
           }
-        }
+        },
+        "additionalProperties": false
       },
       "GiftCardToggleCodeRequest": {
         "type": "object",
@@ -22939,7 +24073,8 @@
             "format": "int32",
             "nullable": true
           }
-        }
+        },
+        "additionalProperties": false
       },
       "GiftCardUsageDetailDto": {
         "type": "object",
@@ -23070,7 +24205,6 @@
           "is_captcha",
           "is_admin_captcha",
           "captcha_type",
-          "recaptcha_v3_score_threshold",
           "app_name",
           "is_recaptcha"
         ],
@@ -23082,10 +24216,6 @@
           "app_name": {
             "type": "string",
             "description": "Site name from the admin \"站点基础\" `app_name` setting (default\n\"XBoard\"). The login page brand + footer read this; without it the\nfrontend had no way to follow a renamed site."
-          },
-          "app_url": {
-            "type": "string",
-            "nullable": true
           },
           "captcha_type": {
             "type": "string"
@@ -23144,7 +24274,6 @@
             "type": "string",
             "nullable": true
           },
-          "recaptcha_v3_score_threshold": {},
           "recaptcha_v3_site_key": {
             "type": "string",
             "nullable": true
@@ -23164,7 +24293,8 @@
         "required": [
           "service",
           "status",
-          "database"
+          "database",
+          "version"
         ],
         "properties": {
           "database": {
@@ -23176,6 +24306,10 @@
           },
           "status": {
             "type": "string"
+          },
+          "version": {
+            "type": "string",
+            "description": "Running release version (M50: the self-update health gate\nrequires the NEW version to answer, so an old process still\nserving 200 cannot pass the gate)."
           }
         }
       },
@@ -24050,6 +25184,11 @@
           "password"
         ],
         "properties": {
+          "code": {
+            "type": "string",
+            "description": "TOTP/recovery code when 2FA is enabled (R3 P1-19: this\nendpoint previously checked the password only).",
+            "nullable": true
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -24180,6 +25319,11 @@
           "trade_no"
         ],
         "properties": {
+          "idempotency_key": {
+            "type": "string",
+            "description": "M05: client-generated idempotency key (one per checkout click\nintent). Re-sending the same key reuses the recorded attempt\ninstead of inserting a new one / creating a second gateway\nsession for the same intent.",
+            "nullable": true
+          },
           "method": {
             "type": "integer",
             "format": "int64",
@@ -24187,6 +25331,96 @@
           },
           "trade_no": {
             "type": "string"
+          }
+        }
+      },
+      "OrderClawbackRequest": {
+        "type": "object",
+        "description": "M03 one-click clawback request (admin only). The operator must have\nalready refunded / confirmed the chargeback at the gateway and pass\nits refund number plus an explicit confirmation.",
+        "required": [
+          "gateway_refund_no",
+          "confirm_refund_returned"
+        ],
+        "properties": {
+          "confirm_refund_returned": {
+            "type": "boolean"
+          },
+          "gateway_refund_no": {
+            "type": "string"
+          },
+          "reconciliation_id": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "refund_amount": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "trade_no": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "OrderClawbackResultDto": {
+        "type": "object",
+        "required": [
+          "clawback_id",
+          "order_id",
+          "trade_no",
+          "user_id",
+          "already_done",
+          "entitlement_action",
+          "commission_clawed",
+          "commission_debt",
+          "balance_clawed",
+          "balance_debt",
+          "balance_restored"
+        ],
+        "properties": {
+          "already_done": {
+            "type": "boolean",
+            "description": "True when this order was already clawed back earlier; nothing\nwas changed again (idempotent repeat click)."
+          },
+          "balance_clawed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "balance_debt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "balance_restored": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "clawback_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "commission_clawed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "commission_debt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "entitlement_action": {
+            "type": "string"
+          },
+          "order_id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "trade_no": {
+            "type": "string"
+          },
+          "user_id": {
+            "type": "integer",
+            "format": "int64"
           }
         }
       },
@@ -24518,6 +25752,12 @@
         ],
         "properties": {
           "data": {},
+          "payable_cents": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Round-7 A7-P2-7: payable snapshot (incl. handling fee) for\nTHIS attempt/session, set by checkout. Display surfaces\n(TG) must use it, not the order's current handling_amount,\nwhich a later web checkout on another channel rewrites.\nSerialized so the idempotency cache keeps it on cache hits.",
+            "nullable": true
+          },
           "type": {
             "type": "integer",
             "format": "int32"
@@ -24532,7 +25772,6 @@
           "order_id",
           "trade_no",
           "user_id",
-          "payment_id",
           "callback_no",
           "paid_amount",
           "order_status",
@@ -24548,6 +25787,20 @@
           "created_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "gateway_refund_no": {
+            "type": "string",
+            "nullable": true
+          },
+          "handled_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "handled_by": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
           },
           "id": {
             "type": "integer",
@@ -24571,10 +25824,16 @@
           },
           "payment_id": {
             "type": "integer",
-            "format": "int64"
+            "format": "int64",
+            "nullable": true
           },
           "reason": {
             "type": "string"
+          },
+          "refund_amount": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
           },
           "status": {
             "type": "string"
@@ -24618,9 +25877,19 @@
           "status"
         ],
         "properties": {
+          "gateway_refund_no": {
+            "type": "string",
+            "description": "M03 registration metadata: the gateway refund number the\noperator obtained OUTSIDE the panel. Marking `refunded` only\nregisters that fact locally; it never calls a gateway refund API.",
+            "nullable": true
+          },
           "id": {
             "type": "integer",
             "format": "int64"
+          },
+          "refund_amount": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
           },
           "status": {
             "type": "string"
@@ -24663,7 +25932,8 @@
           "payment": {
             "type": "string"
           }
-        }
+        },
+        "additionalProperties": false
       },
       "PlanBriefDto": {
         "type": "object",
@@ -24770,6 +26040,18 @@
             "type": "integer",
             "format": "int64",
             "description": "Quota in GB (`>= 1`), multiplied by `1_073_741_824` into exact `BIGINT` bytes."
+          },
+          "transfer_enable_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "prices_verbatim_cents": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64"
+            }
           }
         }
       },
@@ -24901,6 +26183,12 @@
               }
             ]
           },
+          "capacity_remaining": {
+            "type": "integer",
+            "format": "int64",
+            "description": "L20: remaining slots (limit − active subscribers) when known;\n`capacity_limit` above is the TOTAL limit (legacy shape).",
+            "nullable": true
+          },
           "content": {
             "type": "string"
           },
@@ -24988,7 +26276,7 @@
           "transfer_enable": {
             "type": "integer",
             "format": "int64",
-            "description": "Traffic quota displayed in GB (converted from DB bytes if stored in bytes >= 1 GiB)"
+            "description": "Traffic quota in GB integer (NOT bytes; round-5 U5 — the\nfrontend rendered this as bytes and showed \"100 B\" for a\n100 GB plan). Dashboard subscription transfer_enable IS\nbytes; the two must not be unified."
           },
           "two_year_price": {
             "type": "integer",
@@ -25226,6 +26514,20 @@
           }
         }
       },
+      "RollbackUpdateRequest": {
+        "type": "object",
+        "description": "Step-up body for rollback (same H12 rule as execute).",
+        "properties": {
+          "code": {
+            "type": "string",
+            "nullable": true
+          },
+          "password": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
       "SaveThemeConfigRequest": {
         "type": "object",
         "required": [
@@ -25248,6 +26550,11 @@
         "properties": {
           "email": {
             "type": "string"
+          },
+          "purpose": {
+            "type": "string",
+            "description": "L04: code purpose (`register` | `reset`); omitted = `general`\n(legacy senders), which both flows still accept as fallback.",
+            "nullable": true
           },
           "recaptcha_data": {
             "type": "string",
@@ -25286,7 +26593,8 @@
             "nullable": true
           },
           "show": {}
-        }
+        },
+        "additionalProperties": false
       },
       "ServerGroupBrief": {
         "type": "object",
@@ -25486,7 +26794,8 @@
             "nullable": true
           },
           "show": {}
-        }
+        },
+        "additionalProperties": false
       },
       "ServerRankItemDto": {
         "type": "object",
@@ -25703,6 +27012,14 @@
       "SetTelegramWebhookRequest": {
         "type": "object",
         "properties": {
+          "code": {
+            "type": "string",
+            "nullable": true
+          },
+          "password": {
+            "type": "string",
+            "nullable": true
+          },
           "telegram_bot_token": {
             "type": "string",
             "nullable": true
@@ -26117,6 +27434,20 @@
           "user_id": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "StepUpRequest": {
+        "type": "object",
+        "description": "Step-up re-authentication fields for sensitive admin actions\n(R3 P1-19): password always, plus TOTP/recovery code when the\nadmin has 2FA enabled. Verified by `TwoFactorService::verify_step_up`\nin the route layer, bound to the session admin.",
+        "properties": {
+          "code": {
+            "type": "string",
+            "nullable": true
+          },
+          "password": {
+            "type": "string",
+            "nullable": true
           }
         }
       },
@@ -28103,6 +29434,11 @@
           "verification_token"
         ],
         "properties": {
+          "password": {
+            "type": "string",
+            "description": "L06: confirm re-checks the login password (pending setups\nalso expire after 10 minutes).",
+            "nullable": true
+          },
           "verification_token": {
             "type": "string"
           }
@@ -28359,7 +29695,11 @@
         "description": "Live update status: on-disk CLI state overlaid on the `update.*` settings.",
         "required": [
           "state",
-          "current_version"
+          "current_version",
+          "migration_unknown_accepted",
+          "migration_unknown_legacy_dropin",
+          "multi_instance_detected",
+          "multi_instance_status"
         ],
         "properties": {
           "backup_path": {
@@ -28372,6 +29712,27 @@
           "error": {
             "type": "string",
             "description": "Last failure message, verbatim, when `state == failed`.",
+            "nullable": true
+          },
+          "migration_unknown_accepted": {
+            "type": "boolean",
+            "description": "Round-7 F7-P2-2: true while the rollback acceptance marker\n(data/migrate-allow-unknown.env) is in effect -- the panel\nis running an old binary against newer applied migrations\nand the operator still owes the restore-or-forward choice."
+          },
+          "migration_unknown_legacy_dropin": {
+            "type": "boolean",
+            "description": "Round-8 F8-P2-1: the legacy systemd drop-in (second\nacceptance source, root-only removal) is still present.\n`migration_unknown_accepted` already includes it; this field\ndistinguishes the source so the operator knows a marker\ndelete alone will not restore fail-closed."
+          },
+          "multi_instance_detected": {
+            "type": "boolean",
+            "description": "Round-8 B8-P1-2: another API instance holds the\nsingle-instance advisory lock against this database."
+          },
+          "multi_instance_status": {
+            "type": "string",
+            "description": "Round-9 B9-P2-8: \"single\" | \"detected\" | \"unknown\"\n(guard could not verify -- distinct from proven single)."
+          },
+          "polkit_rule_stale": {
+            "type": "string",
+            "description": "Round-9 F9-P1-2: polkit rule missing/unreadable/stale\nreason; None when both units' grants verified.",
             "nullable": true
           },
           "progress": {

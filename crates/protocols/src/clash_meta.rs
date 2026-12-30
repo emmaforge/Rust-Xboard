@@ -3,10 +3,11 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value, json};
 
 use crate::helpers::{
-    build_clash_xhttp_opts, extract_alpn, quic_alpn, extract_reality_support_x25519mlkem768,
+    build_clash_xhttp_opts, extract_alpn, extract_reality_support_x25519mlkem768,
     extract_vless_encryption, get_reality_fingerprint, get_tls_fingerprint, json_bool, json_i64,
-    json_str, normalize_ech, normalize_vless_flow_standard, parse_plugin_opts, raw_urlencode,
-    render_clash_family_yaml, string_vec, subscription_userinfo_value, to_mihomo_ech_config,
+    json_str, normalize_ech, normalize_vless_flow_standard, parse_plugin_opts, quic_alpn,
+    raw_urlencode, render_clash_family_yaml, string_vec, subscription_userinfo_value,
+    to_mihomo_ech_config,
 };
 use crate::templates::DEFAULT_CLASH_YAML;
 use crate::{
@@ -495,6 +496,13 @@ pub fn build_anytls(password: &str, node: &NodeConfig) -> Value {
     }
     append_utls(&mut obj, s);
     append_ech(&mut obj, s.pointer("/tls/ech"));
+    // Round-4 T2 (E4-M1): NO `smux` block for AnyTLS. Mihomo `smux`
+    // is a sing-mux wrapper layer inside the AnyTLS stream, not
+    // native session-pool tuning; emitting it changes the wire
+    // protocol and the node stops working against a native AnyTLS
+    // server. The panel switch only caps server-side streams on
+    // RsNode nodes; native tuning fields (idle-session-*) do not map
+    // to it and are not emitted.
 
     Value::Object(obj)
 }
@@ -602,27 +610,62 @@ fn append_multiplex(obj: &mut Map<String, Value>, s: &Value) {
     if !json_bool(s, "/multiplex/enabled") {
         return;
     }
+    // Round-6 V4 (E6-M3): stored Vision+mux must not render mux.
+    if json_str(s, "/flow").is_some_and(|f| {
+        f.trim()
+            .to_ascii_lowercase()
+            .starts_with("xtls-rprx-vision")
+    }) {
+        return;
+    }
     let mut smux = Map::new();
     smux.insert("enabled".to_string(), json!(true));
-    let protocol = json_str(s, "/multiplex/protocol").unwrap_or("yamux");
-    smux.insert("protocol".to_string(), json!(protocol));
-    if let Some(max_conn) = json_i64(s, "/multiplex/max_connections") {
-        smux.insert("max-connections".to_string(), json!(max_conn));
+    // Round-4 T2 defensive render (see sing_box::append_multiplex).
+    match json_str(s, "/multiplex/protocol")
+        .map(|p| p.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some(p @ ("yamux" | "smux" | "h2mux")) => {
+            smux.insert("protocol".to_string(), json!(p));
+        }
+        Some(_) => {}
+        None => {
+            smux.insert("protocol".to_string(), json!("yamux"));
+        }
+    }
+    // Round-7 B7-P2-1: stored XOR/min>max/zero shapes cleaned
+    // at render (save validation rejects new ones; legacy rows
+    // must not break clients). max_connections wins the XOR.
+    let mc = json_i64(s, "/multiplex/max_connections").filter(|v| *v > 0);
+    let mut min_s = json_i64(s, "/multiplex/min_streams").filter(|v| *v > 0);
+    let max_s = json_i64(s, "/multiplex/max_streams").filter(|v| *v > 0);
+    if mc.is_some() {
+        min_s = None;
+    }
+    if let (Some(a), Some(b)) = (min_s, max_s)
+        && a > b
+    {
+        min_s = Some(b);
+    }
+    let counts = [
+        ("max-connections", mc),
+        ("min-streams", if mc.is_some() { None } else { min_s }),
+        ("max-streams", if mc.is_some() { None } else { max_s }),
+    ];
+    for (key, count) in counts {
+        if let Some(v) = count {
+            let cap = if key == "max-connections" {
+                1024
+            } else {
+                65535
+            };
+            smux.insert(key.to_string(), json!(v.min(cap)));
+        }
     }
     if json_bool(s, "/multiplex/padding") {
         smux.insert("padding".to_string(), json!(true));
     }
-    if json_bool(s, "/multiplex/brutal/enabled") {
-        let mut brutal = Map::new();
-        brutal.insert("enabled".to_string(), json!(true));
-        if let Some(up) = json_i64(s, "/multiplex/brutal/up_mbps") {
-            brutal.insert("up".to_string(), json!(up));
-        }
-        if let Some(down) = json_i64(s, "/multiplex/brutal/down_mbps") {
-            brutal.insert("down".to_string(), json!(down));
-        }
-        smux.insert("brutal-opts".to_string(), Value::Object(brutal));
-    }
+    // Brutal never renders (宝宝拍板全协议拒绝, round-6 V4).
     obj.insert("smux".to_string(), Value::Object(smux));
 }
 

@@ -25,7 +25,7 @@ use crate::models::{
 };
 use crate::plugins::forms::canonical_payment_method;
 use crate::plugins::info::{
-    PluginUpgradeDecision, build_unknown_plugin_info, effective_plugin_config, merge_plugin_config,
+    PluginUpgradeDecision, build_unknown_plugin_info, effective_plugin_config,
     plugin_upgrade_decision,
 };
 use crate::plugins::{PluginRegistry, can_uninstall_plugin, validate_plugin_config};
@@ -173,6 +173,19 @@ fn mask_email(email: &str) -> String {
     format!("{prefix}***@***")
 }
 
+/// L40: admin-facing timestamps are Beijing time (storage stays
+/// UTC). Every naive `"%Y-%m-%d %H:%M:%S"` display string in this
+/// module goes through here so the panel never shows UTC wall time.
+fn fmt_beijing(t: DateTime<Utc>) -> String {
+    t.with_timezone(&CST)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
+}
+
+fn fmt_beijing_minute(t: DateTime<Utc>) -> String {
+    t.with_timezone(&CST).format("%Y-%m-%d %H:%M").to_string()
+}
+
 fn csv_escape(field: &str) -> String {
     csv_escape_safe(field)
 }
@@ -225,22 +238,116 @@ pub fn sanitize_audit_payload(value: &Value) -> Value {
             let mut out = Map::new();
             for (k, v) in map {
                 let lower = k.to_ascii_lowercase();
+                // M56: broadened denylist -- step-up codes, auth
+                // headers, cookies, private keys, recovery material
+                // must never land in the audit table.
                 let is_sensitive = lower == "key"
                     || lower.ends_with("_key")
                     || lower.contains("password")
                     || lower.contains("token")
                     || lower.contains("secret")
-                    || lower.contains("api_key");
-                if is_sensitive {
+                    || lower.contains("api_key")
+                    || lower == "code"
+                    || lower.ends_with("_code")
+                    || lower.contains("authorization")
+                    || lower.contains("cookie")
+                    || lower.contains("private")
+                    || lower.contains("credential")
+                    || lower.contains("otp")
+                    || lower.contains("totp")
+                    || lower.contains("recovery")
+                    || lower.contains("signature")
+                    // M08: entry paths are secrets too.
+                    || lower == "secure_path"
+                    || lower == "frontend_admin_path"
+                    // Round-3 P0-2: node cert material saved via
+                    // server/manage/save leaked into the audit table —
+                    // `key_content` matched none of the rules above.
+                    // `dns_env` carries DNS provider credentials,
+                    // `psk`/`auth` are protocol secrets.
+                    || lower == "key_content"
+                    || lower == "cert_content"
+                    || lower == "dns_env"
+                    || lower == "psk"
+                    || lower.ends_with("_psk")
+                    // Round-5 U1: VLESS encryption server private key
+                    // (protocol_settings.encryption.decryption). Exact
+                    // match only: the paired client-side `encryption`
+                    // value is a public key and stays visible.
+                    || lower == "decryption"
+                    || lower == "passwd"
+                    || lower == "pwd"
+                    || lower == "dsn"
+                    || lower == "passphrase"
+                    || lower == "salt"
+                    || lower == "database_url"
+                    || lower == "signing_key"
+                    || lower == "auth"
+                    || lower.ends_with("_auth")
+                    || lower.starts_with("auth_");
+                // Value-based backstop (round-3 P0-2): a PEM private key
+                // must never land in the audit table whatever field name
+                // carried it.
+                let pem_private_key = matches!(v, Value::String(text)
+                    if (text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY BLOCK")));
+                if is_sensitive || pem_private_key {
                     continue;
                 }
                 out.insert(k.clone(), sanitize_audit_payload(v));
             }
             Value::Object(out)
         }
-        Value::Array(items) => Value::Array(items.iter().map(sanitize_audit_payload).collect()),
+        // Round-4 T3 (D4-M2): a bare PEM string inside an array (at any
+        // nesting depth) is dropped, same as an object value. The old
+        // array branch recursed into scalars and returned them verbatim.
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .filter(|item| {
+                    !matches!(item, Value::String(text) if (text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY BLOCK")))
+                })
+                .map(sanitize_audit_payload)
+                .collect(),
+        ),
+        Value::String(text) if (text.contains("PRIVATE KEY-----") || text.contains("PRIVATE KEY BLOCK")) => Value::Null,
         other => other.clone(),
     }
+}
+
+/// Round-4 T3 (D4-L10): redact an audit-log URI before it is stored
+/// (import path; live writes already store the redacted shape).
+/// Drops the query string and fragment wholesale (subscription /
+/// reset tokens live there), replaces the `{secure_path}` segment
+/// after `/api/v1/` or `/api/v2/` with the same placeholder live
+/// writes use, and masks any remaining long token-shaped path
+/// segment (>= 24 chars of hex/base64url material).
+pub fn sanitize_audit_uri(uri: &str) -> String {
+    let path = uri.split(['?', '#']).next().unwrap_or("").trim();
+    let mut segments: Vec<String> = path.split('/').map(str::to_string).collect();
+    // segments[0] is "" for a leading slash.
+    let api_idx = segments
+        .iter()
+        .position(|s| s == "api")
+        .filter(|&i| segments.get(i + 1).is_some_and(|v| v == "v1" || v == "v2"));
+    if let Some(i) = api_idx
+        && let Some(seg) = segments.get_mut(i + 2)
+        && !seg.is_empty()
+        && *seg != "{secure_path}"
+    {
+        *seg = "{secure_path}".to_string();
+    }
+    for seg in segments.iter_mut() {
+        if seg.len() >= 24
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && seg.chars().any(|c| c.is_ascii_digit())
+            && seg.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            *seg = "***".to_string();
+        }
+    }
+    segments.join("/")
 }
 
 /// Placeholder returned in place of a configured secret in admin read responses
@@ -334,6 +441,8 @@ pub fn is_protected_config_key(key: &str) -> bool {
 const KNOWN_CONFIG_KEYS: &[&str] = &[
     // --- a ---
     "admin_captcha_enable",
+    "admin_session_idle_minutes",
+    "admin_session_ttl_hours",
     "android_download_url",
     "android_version",
     "app_accent_color",
@@ -586,6 +695,273 @@ fn validate_config_url_value(key: &str, value: &str) -> AppResult<()> {
     }
 }
 
+/// R3/P1-44 (F-M19): type/range validation for the generic save_config
+/// default arm. Previously most keys persisted any JSON type/range
+/// (invite_commission -5 or 500, register/password limit 0, try_out_hour
+/// huge, server_pull_interval 0, email_port an object...), letting an
+/// admin typo silently weaken security switches or break features.
+/// Values the admin UI legitimately sends are accepted in their existing
+/// shapes: booleans as bool/0/1/"1"/"true", integers as number or numeric
+/// string (email_port is a text field), strings as string or null
+/// (unset). Anything else is a validation error naming the key.
+fn validate_config_value(key: &str, v: &Value) -> AppResult<()> {
+    fn as_int(v: &Value) -> Option<i64> {
+        v.as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    }
+    fn int_range(key: &str, v: &Value, lo: i64, hi: i64) -> AppResult<()> {
+        match as_int(v) {
+            Some(n) if (lo..=hi).contains(&n) => Ok(()),
+            _ => Err(AppError::validation(format!(
+                "{key} 必须是 {lo}-{hi} 的整数"
+            ))),
+        }
+    }
+    // Array-of-strings settings (also accept a plain string: legacy rows).
+    if matches!(
+        key,
+        "commission_withdraw_method"
+            | "email_whitelist_suffix"
+            | "app_withdraw_methods"
+            | "app_fallback_servers"
+    ) {
+        return match v {
+            Value::Array(items) if items.iter().all(Value::is_string) => Ok(()),
+            Value::String(_) | Value::Null => Ok(()),
+            _ => Err(AppError::validation(format!("{key} 必须是字符串数组"))),
+        };
+    }
+    // Boolean switches.
+    let is_bool_key = key.ends_with("_enable")
+        || key.ends_with("_enabled")
+        || key.starts_with("app_enable_")
+        || key.starts_with("app_show_")
+        || key.starts_with("app_notification_")
+        || matches!(
+            key,
+            "force_https"
+                | "stop_register"
+                | "invite_force"
+                | "invite_never_expire"
+                | "email_verify"
+                | "ticket_must_wait_reply"
+                | "default_remind_expire"
+                | "default_remind_traffic"
+                | "app_auto_select_fastest"
+                | "app_group_by_country"
+                | "subscribe_guard_exclude_admin"
+                | "subscribe_risk_exclude_admin"
+        );
+    if is_bool_key {
+        let ok = match v {
+            Value::Bool(_) => true,
+            Value::Number(n) => matches!(n.as_i64(), Some(0 | 1)),
+            Value::String(s) => matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "0" | "1" | "true" | "false" | "yes" | "no" | "on" | "off"
+            ),
+            _ => false,
+        };
+        return if ok {
+            Ok(())
+        } else {
+            Err(AppError::validation(format!("{key} 必须是布尔值")))
+        };
+    }
+    // Integer settings with ranges. Bounds are generous (admin intent),
+    // they exist to reject 0/negative/huge values that disable or break
+    // the feature, not to second-guess legitimate tuning.
+    let range: Option<(i64, i64)> = match key {
+        "invite_commission"
+        | "commission_distribution_l1"
+        | "commission_distribution_l2"
+        | "commission_distribution_l3" => Some((0, 100)),
+        "invite_gen_limit" => Some((0, 10_000)),
+        "commission_withdraw_limit" => Some((0, 100_000_000)),
+        "try_out_hour" => Some((0, 24 * 365)),
+        "try_out_plan_id"
+        | "new_order_event_id"
+        | "renew_order_event_id"
+        | "change_order_event_id" => Some((0, i64::MAX)),
+        "register_limit_count" | "password_limit_count" => Some((1, 10_000)),
+        "register_limit_expire" | "password_limit_expire" => Some((1, 43_200)),
+        "server_pull_interval" | "server_push_interval" => Some((5, 86_400)),
+        "email_port" => Some((1, 65_535)),
+        // Round-29 C29-P2-3 (`round29_reset_method_range`):
+        // consumer constants are 0-5 (4 yearly, 5 daily);
+        // validation capped at 3 made the UI's yearly
+        // option unsavable and blocked the whole tab when
+        // 4 was stored. device_limit_mode stays 0-3.
+        "reset_traffic_method" => Some((0, 5)),
+        "device_limit_mode" => Some((0, 3)),
+        "ticket_image_retention_days" => Some((0, 3_650)),
+        "subscribe_guard_max_unique_ips"
+        | "subscribe_guard_rate_limit_seconds"
+        | "subscribe_guard_time_window_hours"
+        | "subscribe_guard_log_retention_days"
+        | "subscribe_risk_max_pulls"
+        | "subscribe_risk_max_unique_ips"
+        | "subscribe_risk_ip_window_seconds"
+        | "subscribe_risk_ip_block_seconds"
+        | "subscribe_risk_rate_window_seconds"
+        | "subscribe_risk_rate_block_seconds"
+        | "subscribe_risk_burn_delay_seconds" => Some((0, 31_536_000)),
+        "app_auto_disconnect_after_minutes"
+        | "app_config_cache_duration"
+        | "app_connection_timeout_seconds"
+        | "app_health_check_interval_seconds"
+        | "app_max_concurrent_connections"
+        | "app_max_login_attempts"
+        | "app_min_password_length"
+        | "app_min_withdraw_amount"
+        | "app_server_list_cache_duration"
+        | "app_session_timeout_minutes"
+        | "app_subscription_reminder_days"
+        | "app_switch_threshold_ms"
+        | "app_user_info_cache_duration" => Some((0, 31_536_000)),
+        _ => None,
+    };
+    if let Some((lo, hi)) = range {
+        // email_port may be unset (null / empty text field).
+        if key == "email_port" && (v.is_null() || v.as_str().is_some_and(|s| s.trim().is_empty())) {
+            return Ok(());
+        }
+        return int_range(key, v, lo, hi);
+    }
+    // Float settings.
+    if matches!(
+        key,
+        "recaptcha_v3_score_threshold" | "app_traffic_warning_threshold" | "app_withdraw_fee_rate"
+    ) {
+        let n = v
+            .as_f64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
+        let hi = if key == "recaptcha_v3_score_threshold" {
+            1.0
+        } else {
+            100.0
+        };
+        return match n {
+            Some(n) if (0.0..=hi).contains(&n) => Ok(()),
+            _ => Err(AppError::validation(format!("{key} 必须是 0-{hi} 的数字"))),
+        };
+    }
+    // Everything else known is a string setting (names, URLs already
+    // handled by their own arms, secrets, templates, whitelists...).
+    match v {
+        Value::String(_) | Value::Null => Ok(()),
+        _ => Err(AppError::validation(format!("{key} 必须是字符串"))),
+    }
+}
+
+/// Round-27 A27-P2-2 + cross-face (`round27_settings_merge_in_tx`):
+/// merged cross-key validation against the CURRENT raw rows,
+/// run inside the settings write transaction. The service-side
+/// pre-checks read through caches outside any lock, so two
+/// concurrent partial saves could each pass against a stale
+/// snapshot (commission l1=60 + l2=60 -> sum 120; secure_path
+/// vs subscribe_path collision). Carry keys (guard/risk
+/// numerics carried verbatim) must still equal the current
+/// stored raw value, or the stale form is loud-rejected
+/// instead of resurrecting a corrected value.
+fn validate_settings_merge_round27(
+    batch: &HashMap<String, Value>,
+    carry_keys: &HashSet<String>,
+    current: &HashMap<String, Option<String>>,
+) -> AppResult<()> {
+    fn raw_i64(current: &HashMap<String, Option<String>>, key: &str) -> Option<i64> {
+        let raw = current.get(key)?.as_deref()?;
+        let parsed = SettingService::parse_raw_setting(Some(raw));
+        match parsed {
+            Value::Number(n) => n.as_i64(),
+            Value::String(v) => v.trim().parse::<i64>().ok(),
+            Value::Bool(b) => Some(i64::from(b)),
+            _ => None,
+        }
+    }
+    fn batch_i64(v: &Value) -> Option<i64> {
+        match v {
+            Value::Number(n) => n.as_i64(),
+            Value::String(v) => v.trim().parse::<i64>().ok(),
+            Value::Bool(b) => Some(i64::from(*b)),
+            _ => None,
+        }
+    }
+    for key in carry_keys {
+        let Some(submitted) = batch.get(key).and_then(batch_i64) else {
+            return Err(AppError::validation(format!("{key} 必须是整数")));
+        };
+        if raw_i64(current, key) != Some(submitted) {
+            return Err(AppError::validation(format!(
+                "{key} 存量保全与现有配置不一致（可能已被其他管理员修改，请刷新后重试）"
+            )));
+        }
+    }
+    let commission_keys = [
+        "commission_distribution_l1",
+        "commission_distribution_l2",
+        "commission_distribution_l3",
+    ];
+    if commission_keys.iter().any(|k| batch.contains_key(*k)) {
+        let mut levels = [0i64; 3];
+        for (i, key) in commission_keys.iter().enumerate() {
+            levels[i] = match batch.get(*key) {
+                Some(v) => {
+                    batch_i64(v).ok_or_else(|| AppError::validation(format!("{key} 必须是整数")))?
+                }
+                None => raw_i64(current, key).unwrap_or(0),
+            };
+        }
+        if levels.iter().any(|l| *l < 0) {
+            return Err(AppError::validation("三级佣金分成不能为负数"));
+        }
+        if levels.iter().sum::<i64>() > 100 {
+            return Err(AppError::validation(
+                "三级佣金分成之和不能超过 100（可能已被其他管理员修改，请刷新后重试）",
+            ));
+        }
+    }
+    let path_keys = ["secure_path", "frontend_admin_path", "subscribe_path"];
+    if path_keys.iter().any(|k| batch.contains_key(*k)) {
+        let mut finals: Vec<String> = Vec::new();
+        for key in path_keys {
+            let v = match batch.get(key) {
+                Some(v) => v.as_str().unwrap_or_default().to_string(),
+                None => current.get(key).cloned().flatten().unwrap_or_else(|| {
+                    if key == "subscribe_path" {
+                        "s".to_string()
+                    } else {
+                        String::new()
+                    }
+                }),
+            };
+            finals.push(v.trim().trim_matches('/').to_ascii_lowercase());
+        }
+        for i in 0..finals.len() {
+            for j in (i + 1)..finals.len() {
+                if !finals[i].is_empty() && finals[i] == finals[j] {
+                    return Err(AppError::validation(format!(
+                        "{} 不能与 {} 相同（可能已被其他管理员修改，请刷新后重试）",
+                        path_keys[i], path_keys[j]
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Raw stored i64 for a setting key (no clamping), for
+/// guard/risk carry-equal checks and raw DTO display.
+async fn raw_setting_i64_round27(settings: &SettingService, key: &str) -> Option<i64> {
+    match settings.get(key).await.ok().flatten()? {
+        Value::Number(n) => n.as_i64(),
+        Value::String(v) => v.trim().parse::<i64>().ok(),
+        Value::Bool(b) => Some(i64::from(b)),
+        _ => None,
+    }
+}
+
 /// Recursively replaces non-empty string values under secret settings keys with
 /// `MASKED_SECRET` (F-25). `null`/empty values stay as-is so the UI can tell
 /// "unset" apart from "configured but hidden".
@@ -643,6 +1019,248 @@ pub fn node_available_status(
             Some(_) => 2,
         },
     }
+}
+
+/// M08: first-segment words the user portal / API already own — a
+/// secure_path equal to one would hijack that route.
+pub const RESERVED_PATH_SEGMENTS: &[&str] = &[
+    "api",
+    "theme",
+    "uploads",
+    "assets",
+    "static",
+    "login",
+    "register",
+    "dashboard",
+    "plans",
+    "plan",
+    "orders",
+    "order",
+    "tickets",
+    "ticket",
+    "invites",
+    "invite",
+    "profile",
+    "docs",
+    "doc",
+    "topup",
+    "gift-cards",
+    "giftcards",
+    "forgot-password",
+    "reset-password",
+    "user",
+    "passport",
+    "guest",
+    "client",
+    "server",
+    "health",
+    "admin",
+    "s",
+    "favicon.ico",
+    "robots.txt",
+    "index.html",
+];
+
+/// Shared validation for `secure_path` / `frontend_admin_path` (M08):
+/// string, 8–64 chars, `[A-Za-z0-9_-]`, not a reserved segment.
+/// Empty is allowed only when `allow_empty` (frontend_admin_path unset).
+pub fn validate_admin_path_value(key: &str, v: &Value, allow_empty: bool) -> AppResult<String> {
+    let Some(s) = v.as_str() else {
+        return Err(AppError::validation(format!("{key} 必须是字符串")));
+    };
+    let s = s.trim().trim_matches('/');
+    if s.is_empty() {
+        if allow_empty {
+            return Ok(String::new());
+        }
+        return Err(AppError::validation(format!("{key} 不能为空")));
+    }
+    if s.len() < 8
+        || s.len() > 64
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(AppError::validation(
+            "后台路径长度为8-64位，且只能包含字母、数字、下划线或中划线",
+        ));
+    }
+    if RESERVED_PATH_SEGMENTS
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(s))
+    {
+        return Err(AppError::validation(format!(
+            "后台路径不能使用保留词 {s}（会与用户端/API 路由冲突）"
+        )));
+    }
+    Ok(s.to_string())
+}
+
+/// T4/A4-M6: required config keys per canonical driver (mirrors
+/// each driver's `config_form` required flags). Validated when a
+/// channel is enabled (save of an enabled row, or toggle-on);
+/// a disabled draft may stay incomplete.
+/// Round-7 A7-P2-3 / staging F5: currency rules apply even to a
+/// DISABLED draft -- saving Stripe JPY disabled then enabling was
+/// the only barrier, contradicting the save-time rejection口径.
+/// Required-field completeness stays enable-time (drafts may be
+/// incomplete); zero/three-decimal Stripe currency may not save.
+pub fn validate_payment_currency_draft(canonical: &str, config: &Value) -> AppResult<()> {
+    if canonical == "Stripe"
+        && let Some(s) = config
+            .as_object()
+            .and_then(|o| o.get("currency"))
+            .and_then(Value::as_str)
+        && !s.trim().is_empty()
+        && !crate::payments::stripe::stripe_currency_supported(s)
+    {
+        return Err(AppError::validation(
+            "Stripe 仅支持两位小数币种，JPY/KRW/KWD 等零/三小数币种不可用",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_payment_config(canonical: &str, config: &Value) -> AppResult<()> {
+    let Some(obj) = config.as_object() else {
+        return Err(AppError::validation("支付配置必须是对象"));
+    };
+    let required: &[&str] = match canonical {
+        "AlipayF2F" => &["app_id", "private_key", "public_key"],
+        "EPay" => &["url", "pid", "key"],
+        "Stripe" => &["stripe_sk_live", "stripe_webhook_key"],
+        "BTCPay" => &[
+            "btcpay_url",
+            "btcpay_storeId",
+            "btcpay_api_key",
+            "btcpay_webhook_key",
+        ],
+        "Coinbase" => &["coinbase_url", "coinbase_api_key", "coinbase_webhook_key"],
+        "CoinPayments" => &[
+            "coinpayments_merchant_id",
+            "coinpayments_ipn_secret",
+            "coinpayments_currency",
+        ],
+        "MGate" => &["mgate_url", "mgate_app_id", "mgate_app_secret"],
+        _ => &[],
+    };
+    for key in required {
+        // Round-5 U2: only `pid` may be numeric (EPay merchant id);
+        // a numeric secret/url used to pass here and then read as
+        // None at runtime -- an enabled-but-unusable channel.
+        let ok = match obj.get(*key) {
+            Some(Value::String(s)) => !s.trim().is_empty(),
+            Some(Value::Number(_)) => *key == "pid",
+            _ => false,
+        };
+        if !ok {
+            return Err(AppError::validation(format!("支付配置缺少必填项：{key}")));
+        }
+    }
+    // URL-shaped fields must be https (redirect/outbound checks
+    // downstream reject http anyway; fail at save with a reason).
+    // Round-5 U2: non-string values and query/fragment are rejected
+    // here too -- drivers append paths to these bases, so
+    // `https://host/path?x=1` produced `...?x=1/submit.php`.
+    for key in [
+        "url",
+        "btcpay_url",
+        "coinbase_url",
+        "mgate_url",
+        "gateway_url",
+        "stripe_api_base",
+    ] {
+        match obj.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => {
+                let s = s.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if !s.to_ascii_lowercase().starts_with("https://")
+                    || s.contains('?')
+                    || s.contains('#')
+                    || s.chars().any(char::is_whitespace)
+                    || s[8..].split('/').next().is_none_or(|h| h.is_empty())
+                {
+                    return Err(AppError::validation(format!(
+                        "{key} 必须为不带 query/fragment 的 https 地址"
+                    )));
+                }
+            }
+            Some(_) => {
+                return Err(AppError::validation(format!("{key} 必须为 https 地址")));
+            }
+        }
+    }
+    // Round-5 U2: currency fields feed attempt snapshots and callback
+    // comparison; constrain shape (3-8 alphanumerics, e.g. CNY, USDT,
+    // LTCT) instead of persisting arbitrary strings.
+    for key in [
+        "currency",
+        "mgate_source_currency",
+        "coinpayments_currency",
+        "coinbase_currency",
+        "btcpay_currency",
+    ] {
+        match obj.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) => {
+                let s = s.trim();
+                if !s.is_empty()
+                    && (!(3..=8).contains(&s.len())
+                        || !s.chars().all(|c| c.is_ascii_alphanumeric()))
+                {
+                    return Err(AppError::validation(format!(
+                        "{key} 须为 3-8 位字母数字币种代码"
+                    )));
+                }
+            }
+            Some(_) => {
+                return Err(AppError::validation(format!(
+                    "{key} 须为 3-8 位字母数字币种代码"
+                )));
+            }
+        }
+    }
+    // Round-6 V3 (A6-M2 拍板拒绝): Stripe zero/three-decimal
+    // currencies would charge 100x/0.1x of the cent amount.
+    if canonical == "Stripe"
+        && let Some(Value::String(s)) = obj.get("currency")
+        && !s.trim().is_empty()
+        && !crate::payments::stripe::stripe_currency_supported(s)
+    {
+        return Err(AppError::validation(
+            "Stripe 仅支持两位小数币种，JPY/KRW/KWD 等零/三小数币种不可用",
+        ));
+    }
+    if let Some(v) = obj.get("payment_method_types") {
+        let ok = matches!(v, Value::String(s) if s.split(',').all(|m| {
+            let m = m.trim();
+            m.is_empty() || m.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })) || v.is_null();
+        if !ok {
+            return Err(AppError::validation(
+                "payment_method_types 须为逗号分隔的支付方式列表",
+            ));
+        }
+    }
+    if let Some(v) = obj.get("webhook_tolerance_secs") {
+        let n = v
+            .as_i64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+        if !v.is_null() && !(matches!(v, Value::String(s) if s.trim().is_empty())) {
+            match n {
+                Some(n) if (0..=3600).contains(&n) => {}
+                _ => {
+                    return Err(AppError::validation(
+                        "webhook_tolerance_secs 须为 0-3600 的整数",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 impl AdminService {
@@ -730,15 +1348,30 @@ impl AdminService {
 
     /// Resolves configured dynamic admin path (`secure_path` -> `frontend_admin_path` -> `"admin"`).
     pub async fn resolve_secure_path(&self) -> AppResult<String> {
+        // E7-P2-24: re-validate stored value on every resolve (a
+        // hand-written settings row must not become a multi-segment
+        // / script-breaking path).
+        fn valid(raw: &str) -> Option<String> {
+            let v = raw.trim().trim_matches('/');
+            if !v.is_empty()
+                && v.len() <= 64
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                Some(v.to_string())
+            } else {
+                None
+            }
+        }
         if let Some(sp) = self.settings.get_opt_string("secure_path").await?
-            && !sp.trim().is_empty()
+            && let Some(v) = valid(&sp)
         {
-            return Ok(sp.trim().trim_matches('/').to_string());
+            return Ok(v);
         }
         if let Some(fp) = self.settings.get_opt_string("frontend_admin_path").await?
-            && !fp.trim().is_empty()
+            && let Some(v) = valid(&fp)
         {
-            return Ok(fp.trim().trim_matches('/').to_string());
+            return Ok(v);
         }
         Ok("admin".to_string())
     }
@@ -747,8 +1380,8 @@ impl AdminService {
     /// boots without one, so a fresh install no longer exposes the admin API under
     /// the guessable default `admin`. Only generates when NEITHER `secure_path` NOR
     /// `frontend_admin_path` is set, and never rotates an existing value. The
-    /// generated path is logged (WARN) once so the operator can find it; it is also
-    /// visible in the admin config afterwards. Best-effort: a persistence failure is
+    /// generated path is NOT logged in plaintext (M08) — it surfaces via the
+    /// install result / settings table. Best-effort: a persistence failure is
     /// logged and startup continues with the default.
     pub async fn ensure_secure_path_generated(&self) {
         let has_custom = match (
@@ -770,10 +1403,10 @@ impl AdminService {
             .await
         {
             Ok(()) => {
+                // M08: never log the generated entry path in plaintext.
                 tracing::warn!(
-                    secure_path = %generated,
                     "no admin secure_path was configured — generated a random one and saved it; \
-                     the admin API is now at /api/v2/{generated}/ (update your bookmarks)"
+                     retrieve it from the install result or the settings table (key: secure_path)"
                 );
             }
             Err(err) => {
@@ -785,13 +1418,95 @@ impl AdminService {
         }
     }
 
-    pub async fn record_audit_log(&self, log: NewAuditLog) -> AppResult<()> {
+    pub async fn record_audit_log(&self, mut log: NewAuditLog) -> AppResult<()> {
+        // Round-5 U1 defence in depth: scrub at the single write
+        // funnel, not only at call sites that remember to.
+        log.uri = sanitize_audit_uri(&log.uri);
+        log.request_data = log.request_data.as_ref().map(sanitize_audit_payload);
         self.store.insert_audit_log(&log).await
     }
 
     // =========================================================================
     // 1. Config & Mail Templates & Theme & Plugin & System
     // =========================================================================
+
+    /// Round-28 C28-P2-1: stored raw shapes the normalized
+    /// fetch display cannot represent. Bool keys: raw not
+    /// parseable by get_bool rules. Numeric keys: raw not
+    /// parseable by get_i64 rules. String keys: raw
+    /// object/array (rendered as JSON text). Raw-passthrough
+    /// keys (email_port, commission levels, whitelist /
+    /// withdraw arrays) are skipped -- the frontend sees
+    /// them verbatim already.
+    async fn dirty_raw_config_keys_round28(&self, mappings: &Value) -> AppResult<Vec<String>> {
+        const RAW_PASSTHROUGH: &[&str] = &[
+            "email_port",
+            "commission_distribution_l1",
+            "commission_distribution_l2",
+            "commission_distribution_l3",
+            "email_whitelist_suffix",
+            "commission_withdraw_method",
+            "admin_captcha_enable_explicit",
+        ];
+        fn bool_parseable(v: &Value) -> bool {
+            match v {
+                Value::Bool(_) => true,
+                Value::Number(n) => n.as_i64().is_some(),
+                Value::String(s) => matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on" | "0" | "false" | "no" | "off" | ""
+                ),
+                _ => false,
+            }
+        }
+        fn i64_parseable(v: &Value) -> bool {
+            match v {
+                Value::Number(n) => n.as_i64().is_some(),
+                Value::String(s) => s.trim().parse::<i64>().is_ok(),
+                Value::Bool(_) => true,
+                _ => false,
+            }
+        }
+        let mut dirty = Vec::new();
+        if let Some(sections) = mappings.as_object() {
+            for (section, values) in sections {
+                if section == "subscribe_template" {
+                    continue;
+                }
+                let Some(values) = values.as_object() else {
+                    continue;
+                };
+                for (k, displayed) in values {
+                    if RAW_PASSTHROUGH.contains(&k.as_str()) {
+                        continue;
+                    }
+                    // Round-29 C29-P2-2: recaptcha_enable is a
+                    // mirror of captcha_enable -- listing both
+                    // double-reported one stored value.
+                    if k == "recaptcha_enable" {
+                        continue;
+                    }
+                    let raw_key = k.as_str();
+                    let Some(raw) = self.settings.get(raw_key).await? else {
+                        continue;
+                    };
+                    let is_dirty = match displayed {
+                        Value::Bool(_) => !bool_parseable(&raw),
+                        Value::Number(_) => !i64_parseable(&raw),
+                        Value::String(_) => {
+                            matches!(raw, Value::Object(_) | Value::Array(_))
+                        }
+                        _ => false,
+                    };
+                    if is_dirty && !dirty.contains(k) {
+                        dirty.push(k.clone());
+                    }
+                }
+            }
+        }
+        dirty.sort();
+        Ok(dirty)
+    }
 
     pub async fn fetch_config(&self, key: Option<&str>) -> AppResult<Value> {
         let templates = self.store.load_subscribe_templates().await?;
@@ -854,7 +1569,11 @@ impl AdminService {
             },
             "subscribe": {
                 "plan_change_enable": self.settings.get_bool("plan_change_enable", true).await?,
-                "reset_traffic_method": self.settings.get_i64("reset_traffic_method", 0).await?,
+                // Round-30 C30-P2-4 (`round30_reset_daily`):
+                // fetch default = consumer default (1), else
+                // an untouched subscribe-tab save pinned 0
+                // and silently changed the effective method.
+                "reset_traffic_method": self.settings.get_i64("reset_traffic_method", 1).await?,
                 "surplus_enable": self.settings.get_bool("surplus_enable", true).await?,
                 "new_order_event_id": self.settings.get_i64("new_order_event_id", 0).await?,
                 "renew_order_event_id": self.settings.get_i64("renew_order_event_id", 0).await?,
@@ -918,6 +1637,8 @@ impl AdminService {
                 "email_verify": self.settings.get_bool("email_verify", false).await?,
                 "login_with_mail_link_enable": self.settings.get_bool("login_with_mail_link_enable", false).await?,
                 "safe_mode_enable": self.settings.get_bool("safe_mode_enable", false).await?,
+                "admin_session_ttl_hours": self.settings.get_i64("admin_session_ttl_hours", 24).await?,
+                "admin_session_idle_minutes": self.settings.get_i64("admin_session_idle_minutes", 120).await?,
                 "secure_path": secure_path,
                 "email_whitelist_enable": self.settings.get_bool("email_whitelist_enable", false).await?,
                 "email_whitelist_suffix": self.settings.get("email_whitelist_suffix").await?.unwrap_or_else(|| json!(email_whitelist_default)),
@@ -966,18 +1687,167 @@ impl AdminService {
             }
         });
 
+        // Round-28 C28-P2-1 (`round28_settings_dirty_raw_keys`):
+        // normalized display hides dirty stored shapes (bool
+        // 'maybe' -> default, try_out 'abc' -> 0, currency
+        // object -> JSON string). Pass the dirty KEY names
+        // (never values -- secrets stay masked) so the admin
+        // dirty list can name them; raw-passthrough keys are
+        // already visible to the frontend list as-is.
+        let dirty_raw_keys = self.dirty_raw_config_keys_round28(&mappings).await?;
+        if let Some(obj) = mappings.as_object_mut() {
+            obj.insert("_dirty_raw_keys".to_string(), json!(dirty_raw_keys));
+        }
         // F-25: never return a stored secret in full to any admin session.
         mask_secret_settings(&mut mappings);
 
         if let Some(k) = key.map(str::trim).filter(|s| !s.is_empty())
             && let Some(section) = mappings.get(k)
         {
-            return Ok(json!({ k: section }));
+            return Ok(json!({
+                k: section,
+                "_dirty_raw_keys": mappings.get("_dirty_raw_keys").cloned().unwrap_or_else(|| json!([])),
+            }));
         }
         Ok(mappings)
     }
 
+    /// R3 P1-19: does this generic config payload actually CHANGE a
+    /// sensitive value (node key, entry/subscribe paths, Telegram
+    /// bot token/webhook, stored secrets, safe-mode switch)? The
+    /// route layer requires step-up re-authentication only then, so
+    /// ordinary tab saves — which always echo masked secrets and
+    /// unchanged paths — are not prompted. Masked secret = keep
+    /// stored value = no change. A non-string sensitive value counts
+    /// as a change (step-up first, then save_config validation
+    /// rejects it) so type confusion cannot skip the gate.
+    pub async fn sensitive_config_change(
+        &self,
+        payload: &HashMap<String, Value>,
+    ) -> AppResult<bool> {
+        const STRING_KEYS: &[(&str, &str)] = &[
+            ("server_token", ""),
+            ("secure_path", "admin"),
+            ("frontend_admin_path", ""),
+            ("subscribe_path", "s"),
+            ("telegram_bot_token", ""),
+            ("telegram_webhook_url", ""),
+            ("telegram_webhook_secret", ""),
+            ("email_password", ""),
+            ("recaptcha_key", ""),
+            ("recaptcha_v3_secret_key", ""),
+            ("turnstile_secret_key", ""),
+            // Round-30 E30-P2-2 (`round30_stepup_redirect_keys`):
+            // redirect keys exfiltrate the credential they
+            // point at -- telegram_api_base carries the bot
+            // token in the request URL, email_* carries the
+            // stored SMTP password to the configured host,
+            // app_url carries magic-link tokens to its host.
+            ("telegram_api_base", ""),
+            ("email_host", ""),
+            ("email_encryption", ""),
+            ("email_username", ""),
+            ("email_from_address", ""),
+            ("app_url", ""),
+        ];
+        fn normalize(key: &str, raw: &str) -> String {
+            match key {
+                "secure_path" | "frontend_admin_path" | "subscribe_path" => {
+                    raw.trim().trim_matches('/').to_string()
+                }
+                "telegram_webhook_url" | "telegram_api_base" | "app_url" => {
+                    raw.trim().trim_end_matches('/').to_string()
+                }
+                _ => raw.to_string(),
+            }
+        }
+        for (key, default) in STRING_KEYS {
+            let Some(value) = payload.get(*key) else {
+                continue;
+            };
+            if is_secret_setting_key(key) && value.as_str().is_some_and(|v| v == MASKED_SECRET) {
+                continue;
+            }
+            let Some(submitted) = value.as_str() else {
+                return Ok(true);
+            };
+            let stored = if *key == "secure_path" {
+                self.resolve_secure_path().await?
+            } else {
+                self.settings
+                    .get_opt_string(key)
+                    .await?
+                    .unwrap_or_else(|| (*default).to_string())
+            };
+            if normalize(key, submitted) != normalize(key, &stored) {
+                return Ok(true);
+            }
+        }
+        // Round-30 E30-P2-2 (`round30_stepup_redirect_keys`):
+        // email_port is numeric/text dual-shape; compare
+        // canonically so an unchanged echo never prompts.
+        if let Some(value) = payload.get("email_port") {
+            fn canon_port(v: &Value) -> Option<String> {
+                match v {
+                    Value::Null => Some(String::new()),
+                    Value::Number(n) => n.as_i64().map(|n| n.to_string()),
+                    Value::String(text) => {
+                        let t = text.trim();
+                        if t.is_empty() {
+                            Some(String::new())
+                        } else {
+                            t.parse::<i64>().ok().map(|n| n.to_string())
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            let stored = self.settings.get("email_port").await?;
+            let stored_canon = stored.as_ref().and_then(canon_port).unwrap_or_default();
+            match canon_port(value) {
+                Some(submitted) if submitted == stored_canon => {}
+                _ => return Ok(true),
+            }
+        }
+        // telegram_api_base_allow_private widens where the
+        // bot token may be sent; same gate as safe_mode.
+        for bool_key in ["safe_mode_enable", "telegram_api_base_allow_private"] {
+            if let Some(value) = payload.get(bool_key) {
+                let submitted = match value {
+                    Value::Bool(b) => Some(*b),
+                    Value::Number(n) => n.as_i64().map(|n| n != 0),
+                    Value::String(v) => match v.trim().to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" | "on" => Some(true),
+                        "0" | "false" | "no" | "off" | "" => Some(false),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match submitted {
+                    Some(v) if v == self.settings.get_bool(bool_key, false).await? => {}
+                    _ => return Ok(true),
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub async fn save_config(&self, payload: HashMap<String, Value>) -> AppResult<bool> {
+        self.save_config_carry_round27(payload, HashSet::new())
+            .await
+    }
+
+    /// Round-27 (`round27_settings_merge_in_tx` +
+    /// `round27_guard_risk_carry_equal`): `carry_keys` are
+    /// numeric settings carried verbatim from the stored raw
+    /// value (possibly out of the new-value range); they skip
+    /// the per-key range check and are re-verified equal to
+    /// the current row inside the write transaction.
+    async fn save_config_carry_round27(
+        &self,
+        payload: HashMap<String, Value>,
+        carry_keys: HashSet<String>,
+    ) -> AppResult<bool> {
         // G-L7: reject unknown keys with a clear error naming them.
         // Collect every unknown key first so the admin sees all bad keys
         // at once (the payload iterates a HashMap, so reporting only the
@@ -999,6 +1869,16 @@ impl AdminService {
             )));
         }
 
+        // Round-14 C14/E14: saving frontend_theme through the
+        // generic config endpoint is a theme switch; hold the
+        // theme mutation lock for the whole save so delete /
+        // re-upload cannot interleave between the existence
+        // check and the batch write.
+        let _theme_guard = if payload.contains_key("frontend_theme") {
+            Some(crate::services::theme::theme_mutation_guard_round14().await)
+        } else {
+            None
+        };
         let mut settings_batch = HashMap::new();
         let mut templates_to_save: Vec<(&'static str, String)> = Vec::new();
         let mut redis_toggle_req: Option<bool> = None;
@@ -1072,27 +1952,114 @@ impl AdminService {
                     };
                     settings_batch.insert(k, json!(canonical));
                 }
-                "secure_path" => {
-                    if let Some(s) = v.as_str()
-                        && (s.len() < 8
-                            || !s
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
-                    {
-                        return Err(AppError::validation(
-                            "后台路径长度最小为8位，且只能包含字母、数字、下划线或中划线",
-                        ));
+                "admin_session_ttl_hours" | "admin_session_idle_minutes" => {
+                    let (lo, hi) = if k.as_str() == "admin_session_ttl_hours" {
+                        (1, 168)
+                    } else {
+                        (5, 1440)
+                    };
+                    let n = v
+                        .as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()));
+                    match n {
+                        Some(n) if (lo..=hi).contains(&n) => {
+                            settings_batch.insert(k, json!(n));
+                        }
+                        _ => {
+                            return Err(AppError::validation(format!(
+                                "{k} 必须是 {lo}-{hi} 的整数"
+                            )));
+                        }
                     }
-                    settings_batch.insert(k, v);
+                }
+                "secure_path" | "frontend_admin_path" => {
+                    let cleaned = validate_admin_path_value(
+                        k.as_str(),
+                        &v,
+                        k.as_str() == "frontend_admin_path",
+                    )?;
+                    // Must not collide with the short-subscribe segment.
+                    if !cleaned.is_empty() {
+                        let sub = self
+                            .settings
+                            .get_opt_string("subscribe_path")
+                            .await?
+                            .unwrap_or_else(|| "s".to_string());
+                        if cleaned.eq_ignore_ascii_case(sub.trim().trim_matches('/')) {
+                            return Err(AppError::validation("后台路径不能与订阅短链路径相同"));
+                        }
+                    }
+                    settings_batch.insert(k, json!(cleaned));
                 }
                 "server_token" => {
-                    if let Some(s) = v.as_str()
-                        && !s.is_empty()
-                        && s.len() < 16
-                    {
-                        return Err(AppError::validation("通讯密钥长度必须大于16位"));
+                    // R3/P1-44 (F-M19): an empty/non-string server_token
+                    // silently disables node authentication. Reject
+                    // non-strings and short values; an empty value is
+                    // only a no-op when nothing is stored yet (fresh
+                    // install UI sends ""), never a way to clear a
+                    // configured token.
+                    match v.as_str() {
+                        Some(s) if s.trim().is_empty() => {
+                            let existing = self
+                                .settings
+                                .get_opt_string("server_token")
+                                .await?
+                                .unwrap_or_default();
+                            if !existing.trim().is_empty() {
+                                return Err(AppError::validation(
+                                    "通讯密钥不能为空（清空会关闭节点鉴权）",
+                                ));
+                            }
+                        }
+                        Some(s) if s.len() < 16 => {
+                            return Err(AppError::validation("通讯密钥长度必须大于16位"));
+                        }
+                        Some(_) => {
+                            settings_batch.insert(k, v);
+                        }
+                        None => {
+                            return Err(AppError::validation("通讯密钥必须是字符串"));
+                        }
                     }
-                    settings_batch.insert(k, v);
+                }
+                "subscribe_path" => {
+                    // R3/P1-44: forward collision check (the secure_path
+                    // arm already checks against subscribe_path; changing
+                    // subscribe_path itself was unchecked).
+                    let Some(s) = v.as_str().map(str::trim) else {
+                        return Err(AppError::validation("subscribe_path 必须是字符串"));
+                    };
+                    let cleaned = s.trim_matches('/');
+                    if cleaned.is_empty()
+                        || cleaned.len() > 64
+                        || cleaned.contains('/')
+                        || !cleaned
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    {
+                        return Err(AppError::validation(
+                            "订阅短链路径只能包含字母、数字、-、_，长度 1-64，且不能为空",
+                        ));
+                    }
+                    // Round-3 P1-16: reserved first segments belong to
+                    // the portal/API ("s" is the subscribe default
+                    // itself, so it stays allowed here).
+                    if RESERVED_PATH_SEGMENTS
+                        .iter()
+                        .any(|r| *r != "s" && r.eq_ignore_ascii_case(cleaned))
+                    {
+                        return Err(AppError::validation(format!(
+                            "订阅短链路径不能使用保留词 {cleaned}（会与用户端/API 路由冲突）"
+                        )));
+                    }
+                    for other_key in ["secure_path", "frontend_admin_path"] {
+                        if let Some(other) = self.settings.get_opt_string(other_key).await?
+                            && cleaned.eq_ignore_ascii_case(other.trim().trim_matches('/'))
+                        {
+                            return Err(AppError::validation("订阅短链路径不能与后台路径相同"));
+                        }
+                    }
+                    settings_batch.insert(k, json!(cleaned));
                 }
                 "captcha_type" => {
                     if let Some(s) = v.as_str()
@@ -1242,6 +2209,9 @@ impl AdminService {
                     }
                 }
                 _ => {
+                    if !carry_keys.contains(&k) {
+                        validate_config_value(&k, &v)?;
+                    }
                     settings_batch.insert(k, v);
                 }
             }
@@ -1287,6 +2257,113 @@ impl AdminService {
             }
         }
 
+        // Round-3 P1-16: the per-key arms above only compare against
+        // the STORED values, so one payload setting secure_path and
+        // subscribe_path (or frontend_admin_path) to the same new
+        // value passed both checks and the admin segment swallowed
+        // every subscribe short link. Validate the FINAL triple
+        // (batch override else stored) for pairwise collision.
+        {
+            let keys = ["secure_path", "frontend_admin_path", "subscribe_path"];
+            if keys.iter().any(|k| settings_batch.contains_key(*k)) {
+                let mut finals: Vec<String> = Vec::new();
+                for key in keys {
+                    let v = match settings_batch.get(key) {
+                        Some(v) => v.as_str().unwrap_or_default().to_string(),
+                        None => self.settings.get_opt_string(key).await?.unwrap_or_else(|| {
+                            if key == "subscribe_path" {
+                                "s".to_string()
+                            } else {
+                                String::new()
+                            }
+                        }),
+                    };
+                    finals.push(v.trim().trim_matches('/').to_ascii_lowercase());
+                }
+                for i in 0..finals.len() {
+                    for j in (i + 1)..finals.len() {
+                        if !finals[i].is_empty() && finals[i] == finals[j] {
+                            return Err(AppError::validation(format!(
+                                "{} 不能与 {} 相同",
+                                keys[i], keys[j]
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        let node_interval_changed = settings_batch.contains_key("server_push_interval")
+            || settings_batch.contains_key("server_pull_interval");
+        if !settings_batch.is_empty() {
+            // Round-27 (`round27_settings_merge_in_tx`): merged
+            // cross-key checks + carry-equal re-verification
+            // run inside the write transaction against the
+            // current rows; the pre-checks above are only an
+            // early error, never the authority.
+            let needs_checked = !carry_keys.is_empty()
+                || [
+                    "commission_distribution_l1",
+                    "commission_distribution_l2",
+                    "commission_distribution_l3",
+                    "secure_path",
+                    "frontend_admin_path",
+                    "subscribe_path",
+                ]
+                .iter()
+                .any(|k| settings_batch.contains_key(*k));
+            if needs_checked {
+                let batch_for_check = settings_batch.clone();
+                let carry_for_check = carry_keys.clone();
+                let mut check_keys: Vec<&str> = vec![
+                    "commission_distribution_l1",
+                    "commission_distribution_l2",
+                    "commission_distribution_l3",
+                    "secure_path",
+                    "frontend_admin_path",
+                    "subscribe_path",
+                ];
+                check_keys.extend(carry_keys.iter().map(String::as_str));
+                self.settings
+                    .save_batch_checked_round27(
+                        &settings_batch,
+                        &check_keys,
+                        Arc::new(move |current| {
+                            validate_settings_merge_round27(
+                                &batch_for_check,
+                                &carry_for_check,
+                                current,
+                            )
+                        }),
+                    )
+                    .await?;
+            } else {
+                self.settings.save_batch(&settings_batch).await?;
+            }
+        }
+        // Round-29 A29-P2-1 (`round29_settings_hooks_after_batch`):
+        // token eviction + interval resync depend only on the
+        // committed batch, so they run immediately after it,
+        // BEFORE redis/templates side effects -- a side-effect
+        // failure used to skip them while the new token /
+        // intervals were already live (old sessions survived
+        // rotation, nodes kept old intervals).
+        if settings_batch.contains_key("server_token") {
+            // Round-9 B9-P2-4: live single-node sessions authenticated
+            // with the old global token; close them now.
+            self.node_registry.evict_all_single_node_sessions();
+        }
+        if node_interval_changed {
+            // Round-8 B8-P2-8: WS nodes only learn base_config
+            // (push/pull interval) from a full sync; flag every
+            // connected node instead of waiting for reconnect.
+            self.node_registry.bump_config_cache_epoch();
+            self.mark_all_connected_needs_resync();
+        }
+        // Round-28 A28-P2-3 (`round28_settings_side_effects_last`):
+        // checked batch first; redis toggle / subscribe
+        // templates only after validation passes, so a
+        // concurrent-merge rejection leaves zero side effects.
         if let Some(enable_redis) = redis_toggle_req {
             self.set_redis_cache_enabled(enable_redis, redis_cluster_req)
                 .await?;
@@ -1309,24 +2386,22 @@ impl AdminService {
                 .upsert_subscribe_template(tpl_name, &content)
                 .await?;
         }
-        if !settings_batch.is_empty() {
-            self.settings.save_batch(&settings_batch).await?;
-        }
         Ok(true)
     }
 
     /// Returns the stored `server_token` in full to an admin session.
     ///
     /// `fetch_config` deliberately masks it (F-25), so provisioning a node
-    /// needs this dedicated reveal. The admin audit middleware only logs
-    /// POSTs, so the reveal is recorded here explicitly; the value itself is
+    /// needs this dedicated reveal. The reveal is recorded here explicitly
+    /// (the audit middleware excludes this path to avoid double-counting);
+    /// the value itself is
     /// never logged (no request data is attached).
     pub async fn reveal_server_token(&self, admin_id: i64) -> AppResult<Option<String>> {
         let token = self.settings.get_opt_string("server_token").await?;
         self.record_audit_log(NewAuditLog {
             admin_id,
             action: "config.reveal_server_token".to_string(),
-            method: "GET".to_string(),
+            method: "POST".to_string(),
             uri: "config/serverToken/reveal".to_string(),
             request_data: None,
             ip: None,
@@ -1348,6 +2423,9 @@ impl AdminService {
         self.settings
             .set("server_token", Value::String(new_token.clone()))
             .await?;
+        // Round-9 B9-P2-4: "old value stops immediately" must include
+        // already-connected single-node WS sessions.
+        self.node_registry.evict_all_single_node_sessions();
         Ok(new_token)
     }
 
@@ -1389,6 +2467,11 @@ impl AdminService {
         self.settings
             .set("node_auth_require_machine_token", Value::Bool(enabled))
             .await?;
+        if enabled {
+            // Round-9 B9-P2-4: existing global-token sessions no
+            // longer satisfy node auth once machine tokens are required.
+            self.node_registry.evict_all_single_node_sessions();
+        }
         Ok(enabled)
     }
 
@@ -1771,26 +2854,21 @@ impl AdminService {
         // keys and wrong-typed values are rejected) instead of accepting
         // arbitrary JSON.
         validate_plugin_config(spec, &config)?;
-        let stored = self
-            .store
-            .find_plugin(spec.code)
-            .await?
-            .and_then(|r| r.config.map(|j| j.0));
-        if stored.is_none() {
+        if self.store.find_plugin(spec.code).await?.is_none() {
             self.install_plugin(spec.code).await?;
         }
-        // R-L18: a partial save is a MERGE over the stored config — keys
-        // absent from the submission are preserved, not dropped. (The old
-        // code stored the submission as-is, so a one-field API save
-        // silently wiped every other stored key.)
-        let merged = merge_plugin_config(stored.as_ref(), &config);
-        // F-25: a masked placeholder in the submission means "keep the
-        // stored secret" — restore it before persisting.
-        let config = match spec.payment_method {
-            Some(method) => restore_masked_payment_config(method, merged, stored.as_ref()),
-            None => merged,
-        };
-        self.store.update_plugin_config(spec.code, config).await
+        // R-L18 + F-25 + Round-27 A27-P2-1
+        // (`round27_payment_config_merge_in_tx`): partial-save
+        // merge and masked-secret restore happen inside the
+        // store write transaction against the CURRENT row,
+        // not from a snapshot read here.
+        self.store
+            .update_plugin_config_merged_round27(
+                spec.code,
+                config,
+                spec.payment_method.map(str::to_string),
+            )
+            .await
     }
 
     pub async fn get_system_status(&self) -> SystemStatusDto {
@@ -2074,7 +3152,7 @@ impl AdminService {
             .ok_or_else(|| AppError::business(404, 400202, "用户不存在"))?;
         let line = format!(
             "[{}] 管理员手动封禁 - 订阅共享",
-            Utc::now().format("%Y-%m-%d %H:%M")
+            fmt_beijing_minute(Utc::now())
         );
         let remarks = append_remarks_line(existing.user.remarks.as_deref(), &line);
         self.update_user(&AdminUserUpdateRequest {
@@ -2098,7 +3176,7 @@ impl AdminService {
             .find_user_by_id(user_id)
             .await?
             .ok_or_else(|| AppError::business(404, 400202, "用户不存在"))?;
-        let line = format!("[{}] 管理员解封", Utc::now().format("%Y-%m-%d %H:%M"));
+        let line = format!("[{}] 管理员解封", fmt_beijing_minute(Utc::now()));
         let remarks = append_remarks_line(existing.user.remarks.as_deref(), &line);
         self.update_user(&AdminUserUpdateRequest {
             id: user_id,
@@ -2113,20 +3191,50 @@ impl AdminService {
 
     /// Deletes subscription log rows older than `days` (default 30).
     pub async fn clean_subscribe_logs(&self, days: i64) -> AppResult<u64> {
-        self.store.clean_subscribe_logs(days.max(0)).await
+        // Round-3 P1-17: days <= 0 used to delete EVERY subscribe log
+        // (anti-sharing evidence) in one unbounded DELETE.
+        if days < 1 {
+            return Err(AppError::validation("清理天数必须至少为 1 天"));
+        }
+        self.store.clean_subscribe_logs(days).await
     }
 
     pub async fn get_subscribe_guard_config(&self) -> AppResult<SubscribeGuardConfigDto> {
         let cfg = load_subscribe_guard_config(&self.settings).await;
+        // Round-27 cross-face (`round27_guard_risk_carry_equal`):
+        // DTO shows the RAW stored numerics (runtime loader
+        // still clamps), so an out-of-range stored value is
+        // visible and carries verbatim instead of being
+        // silently rewritten to the clamp bound on save.
         Ok(SubscribeGuardConfigDto {
-            max_unique_ips: cfg.max_unique_ips,
-            time_window_hours: cfg.time_window_hours,
+            max_unique_ips: raw_setting_i64_round27(
+                &self.settings,
+                "subscribe_guard_max_unique_ips",
+            )
+            .await
+            .unwrap_or(cfg.max_unique_ips),
+            time_window_hours: raw_setting_i64_round27(
+                &self.settings,
+                "subscribe_guard_time_window_hours",
+            )
+            .await
+            .unwrap_or(cfg.time_window_hours),
             action_mode: cfg.action_mode,
             enable_subnet_grouping: cfg.enable_subnet_grouping,
             ip_whitelist: cfg.ip_whitelist.join("\n"),
             enable_telegram_notify: cfg.enable_telegram_notify,
-            rate_limit_seconds: cfg.rate_limit_seconds,
-            log_retention_days: cfg.log_retention_days,
+            rate_limit_seconds: raw_setting_i64_round27(
+                &self.settings,
+                "subscribe_guard_rate_limit_seconds",
+            )
+            .await
+            .unwrap_or(cfg.rate_limit_seconds),
+            log_retention_days: raw_setting_i64_round27(
+                &self.settings,
+                "subscribe_guard_log_retention_days",
+            )
+            .await
+            .unwrap_or(cfg.log_retention_days),
             exclude_admin: cfg.exclude_admin,
             ban_reason: cfg.ban_reason,
         })
@@ -2137,13 +3245,79 @@ impl AdminService {
         req: &SubscribeGuardConfigDto,
     ) -> AppResult<bool> {
         let mut payload: HashMap<String, Value> = HashMap::new();
+        // L34: reject out-of-range at save time (read side still clamps).
+        // Round-27 cross-face (`round27_guard_risk_carry_equal`):
+        // a value equal to the RAW stored value carries
+        // verbatim (untouched out-of-range stored numeric must
+        // not block an adjacent toggle); a NEW out-of-range
+        // value still rejects. Carry keys are re-verified in
+        // the write transaction.
+        let mut carry_keys: HashSet<String> = HashSet::new();
+        for (name, key, val, lo, hi) in [
+            (
+                "max_unique_ips",
+                "subscribe_guard_max_unique_ips",
+                req.max_unique_ips,
+                1,
+                1000,
+            ),
+            (
+                "time_window_hours",
+                "subscribe_guard_time_window_hours",
+                req.time_window_hours,
+                1,
+                720,
+            ),
+            (
+                "rate_limit_seconds",
+                "subscribe_guard_rate_limit_seconds",
+                req.rate_limit_seconds,
+                0,
+                86400,
+            ),
+            (
+                "log_retention_days",
+                "subscribe_guard_log_retention_days",
+                req.log_retention_days,
+                0,
+                3650,
+            ),
+        ] {
+            if raw_setting_i64_round27(&self.settings, key).await == Some(val) {
+                carry_keys.insert(key.to_string());
+            } else if !(lo..=hi).contains(&val) {
+                return Err(AppError::validation(format!(
+                    "{name} 必须是 {lo}-{hi} 的整数"
+                )));
+            }
+        }
+        let whitelist_entries: Vec<&str> = req
+            .ip_whitelist
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if whitelist_entries.len() > 1000 {
+            return Err(AppError::validation("IP 白名单最多 1000 条"));
+        }
+        for entry in &whitelist_entries {
+            let addr = entry.split('/').next().unwrap_or("");
+            let prefix_ok = entry
+                .split_once('/')
+                .is_none_or(|(_, p)| p.parse::<u32>().is_ok_and(|n| n <= 128));
+            if addr.parse::<std::net::IpAddr>().is_err() || !prefix_ok {
+                return Err(AppError::validation(format!(
+                    "IP 白名单条目不合法: {entry}"
+                )));
+            }
+        }
         payload.insert(
             "subscribe_guard_max_unique_ips".to_string(),
-            json!(req.max_unique_ips.max(1)),
+            json!(req.max_unique_ips),
         );
         payload.insert(
             "subscribe_guard_time_window_hours".to_string(),
-            json!(req.time_window_hours.max(1)),
+            json!(req.time_window_hours),
         );
         let mode = req.action_mode.trim().to_ascii_lowercase();
         if !matches!(mode.as_str(), "auto_ban" | "reset_only" | "alert_only") {
@@ -2166,22 +3340,22 @@ impl AdminService {
         );
         payload.insert(
             "subscribe_guard_rate_limit_seconds".to_string(),
-            json!(req.rate_limit_seconds.max(0)),
+            json!(req.rate_limit_seconds),
         );
         payload.insert(
             "subscribe_guard_log_retention_days".to_string(),
-            json!(req.log_retention_days.max(0)),
+            json!(req.log_retention_days),
         );
         payload.insert(
             "subscribe_guard_exclude_admin".to_string(),
             json!(req.exclude_admin),
         );
         let reason = req.ban_reason.trim().to_string();
-        if reason.is_empty() {
-            return Err(AppError::validation("封禁原因不能为空"));
+        if reason.is_empty() || reason.chars().count() > 500 {
+            return Err(AppError::validation("封禁原因不能为空且不超过 500 字"));
         }
         payload.insert("subscribe_guard_ban_reason".to_string(), json!(reason));
-        self.save_config(payload).await
+        self.save_config_carry_round27(payload, carry_keys).await
     }
 
     // =========================================================================
@@ -2228,22 +3402,40 @@ impl AdminService {
 
     pub async fn get_subscribe_risk_config(&self) -> AppResult<SubscribeRiskConfigDto> {
         let cfg = load_subscribe_risk_config(&self.settings).await;
+        // Round-27 (`round27_guard_risk_carry_equal`): raw
+        // stored numerics in the DTO (runtime still clamps).
+        macro_rules! raw_or {
+            ($key:expr, $fallback:expr) => {
+                raw_setting_i64_round27(&self.settings, $key)
+                    .await
+                    .unwrap_or($fallback)
+            };
+        }
         Ok(SubscribeRiskConfigDto {
             ip_limit_enabled: cfg.ip_limit_enabled,
-            max_unique_ips: cfg.max_unique_ips,
-            ip_window_seconds: cfg.ip_window_seconds,
-            ip_block_seconds: cfg.ip_block_seconds,
+            max_unique_ips: raw_or!("subscribe_risk_max_unique_ips", cfg.max_unique_ips),
+            ip_window_seconds: raw_or!("subscribe_risk_ip_window_seconds", cfg.ip_window_seconds),
+            ip_block_seconds: raw_or!("subscribe_risk_ip_block_seconds", cfg.ip_block_seconds),
             ip_action: cfg.ip_action,
             rate_enabled: cfg.rate_enabled,
-            max_pulls: cfg.max_pulls,
-            rate_window_seconds: cfg.rate_window_seconds,
-            rate_block_seconds: cfg.rate_block_seconds,
+            max_pulls: raw_or!("subscribe_risk_max_pulls", cfg.max_pulls),
+            rate_window_seconds: raw_or!(
+                "subscribe_risk_rate_window_seconds",
+                cfg.rate_window_seconds
+            ),
+            rate_block_seconds: raw_or!(
+                "subscribe_risk_rate_block_seconds",
+                cfg.rate_block_seconds
+            ),
             rate_action: cfg.rate_action,
             ua_blacklist_enabled: cfg.ua_blacklist_enabled,
             ua_blacklist: cfg.ua_blacklist.clone(),
             ua_action: cfg.ua_action,
             burn_enabled: cfg.burn_enabled,
-            burn_delay_seconds: cfg.burn_delay_seconds,
+            burn_delay_seconds: raw_or!(
+                "subscribe_risk_burn_delay_seconds",
+                cfg.burn_delay_seconds
+            ),
             exclude_admin: cfg.exclude_admin,
         })
     }
@@ -2268,7 +3460,54 @@ impl AdminService {
         let ip_action = action(req.ip_action.trim())?;
         let rate_action = action(req.rate_action.trim())?;
         let ua_action = action(req.ua_action.trim())?;
-        let clamp = |v: i64, lo: i64, hi: i64| v.clamp(lo, hi);
+        // Round-27 (`round27_guard_risk_carry_equal`): a
+        // numeric equal to the RAW stored value carries
+        // verbatim (no silent clamp rewrite, re-verified in
+        // the write transaction); a NEW value clamps to the
+        // original range as before.
+        let mut carry_keys: HashSet<String> = HashSet::new();
+        let mut numerics: HashMap<&str, i64> = HashMap::new();
+        for (key, val, lo, hi) in [
+            ("subscribe_risk_max_unique_ips", req.max_unique_ips, 1, 100),
+            (
+                "subscribe_risk_ip_window_seconds",
+                req.ip_window_seconds,
+                60,
+                604800,
+            ),
+            (
+                "subscribe_risk_ip_block_seconds",
+                req.ip_block_seconds,
+                0,
+                2592000,
+            ),
+            ("subscribe_risk_max_pulls", req.max_pulls, 1, 10000),
+            (
+                "subscribe_risk_rate_window_seconds",
+                req.rate_window_seconds,
+                60,
+                2592000,
+            ),
+            (
+                "subscribe_risk_rate_block_seconds",
+                req.rate_block_seconds,
+                0,
+                2592000,
+            ),
+            (
+                "subscribe_risk_burn_delay_seconds",
+                req.burn_delay_seconds,
+                1,
+                2592000,
+            ),
+        ] {
+            if raw_setting_i64_round27(&self.settings, key).await == Some(val) {
+                carry_keys.insert(key.to_string());
+                numerics.insert(key, val);
+            } else {
+                numerics.insert(key, val.clamp(lo, hi));
+            }
+        }
         let mut payload: HashMap<String, Value> = HashMap::new();
         payload.insert(
             "subscribe_risk_ip_limit_enabled".to_string(),
@@ -2276,15 +3515,15 @@ impl AdminService {
         );
         payload.insert(
             "subscribe_risk_max_unique_ips".to_string(),
-            json!(clamp(req.max_unique_ips, 1, 100)),
+            json!(numerics["subscribe_risk_max_unique_ips"]),
         );
         payload.insert(
             "subscribe_risk_ip_window_seconds".to_string(),
-            json!(clamp(req.ip_window_seconds, 60, 604800)),
+            json!(numerics["subscribe_risk_ip_window_seconds"]),
         );
         payload.insert(
             "subscribe_risk_ip_block_seconds".to_string(),
-            json!(clamp(req.ip_block_seconds, 0, 2592000)),
+            json!(numerics["subscribe_risk_ip_block_seconds"]),
         );
         payload.insert("subscribe_risk_ip_action".to_string(), json!(ip_action));
         payload.insert(
@@ -2293,15 +3532,15 @@ impl AdminService {
         );
         payload.insert(
             "subscribe_risk_max_pulls".to_string(),
-            json!(clamp(req.max_pulls, 1, 10000)),
+            json!(numerics["subscribe_risk_max_pulls"]),
         );
         payload.insert(
             "subscribe_risk_rate_window_seconds".to_string(),
-            json!(clamp(req.rate_window_seconds, 60, 2592000)),
+            json!(numerics["subscribe_risk_rate_window_seconds"]),
         );
         payload.insert(
             "subscribe_risk_rate_block_seconds".to_string(),
-            json!(clamp(req.rate_block_seconds, 0, 2592000)),
+            json!(numerics["subscribe_risk_rate_block_seconds"]),
         );
         payload.insert("subscribe_risk_rate_action".to_string(), json!(rate_action));
         payload.insert(
@@ -2330,13 +3569,13 @@ impl AdminService {
         );
         payload.insert(
             "subscribe_risk_burn_delay_seconds".to_string(),
-            json!(clamp(req.burn_delay_seconds, 1, 2592000)),
+            json!(numerics["subscribe_risk_burn_delay_seconds"]),
         );
         payload.insert(
             "subscribe_risk_exclude_admin".to_string(),
             json!(req.exclude_admin),
         );
-        self.save_config(payload).await
+        self.save_config_carry_round27(payload, carry_keys).await
     }
 
     // =========================================================================
@@ -2347,15 +3586,70 @@ impl AdminService {
         self.store.list_server_groups().await
     }
 
+    /// B7-P2-7: group/route changes affect every connected node's
+    /// user set / config; flag full resync (bounded by connected
+    /// nodes, snapshot supersedes).
+    fn mark_all_connected_needs_resync(&self) {
+        for nid in self.node_registry.connected_node_ids() {
+            self.node_registry.mark_node_needs_resync(nid);
+        }
+    }
+
+    /// Round-9 B9-P1-3/4, B9-P2-9: mark every enabled node serving
+    /// any of `groups` for full resync (snapshot carries users +
+    /// devices, so peer device counts refresh too).
+    async fn mark_group_nodes_resync(&self, groups: &[i64]) {
+        if groups.is_empty() {
+            return;
+        }
+        if let Ok(servers) = self.store.list_servers().await {
+            for s in servers.iter().filter(|s| s.enabled.unwrap_or(true)) {
+                let gids = crate::services::server::extract_server_group_ids(s);
+                if gids.iter().any(|g| groups.contains(g)) {
+                    self.node_registry.mark_node_needs_resync(s.id);
+                }
+            }
+        }
+    }
+
+    /// Round-9 B9-P1-3: removal delta for the OLD uuid + resync of
+    /// the serving group, shared by reset/destroy.
+    async fn push_user_cutoff(&self, id: i64, uuid: uuid::Uuid, group_id: Option<i64>) {
+        self.node_registry.bump_users_cache_epoch();
+        let Some(group_id) = group_id else { return };
+        let Ok(servers) = self.store.list_servers().await else {
+            return;
+        };
+        let server_ids: Vec<i64> = servers
+            .iter()
+            .filter(|s| s.enabled.unwrap_or(true))
+            .filter(|s| crate::services::server::extract_server_group_ids(s).contains(&group_id))
+            .map(|s| s.id)
+            .collect();
+        if server_ids.is_empty() {
+            return;
+        }
+        let cutoff = vec![crate::services::server::CutoffUser { id, uuid, group_id }];
+        crate::services::server::push_user_removal_delta(&self.node_registry, &server_ids, &cutoff)
+            .await;
+        for sid in &server_ids {
+            self.node_registry.mark_node_needs_resync(*sid);
+        }
+    }
+
     pub async fn save_server_group(&self, req: &ServerGroupSaveRequest) -> AppResult<bool> {
         if req.name.trim().is_empty() {
             return Err(AppError::validation("组名不能为空"));
         }
-        self.store.save_server_group(req).await
+        let ok = self.store.save_server_group(req).await?;
+        self.mark_all_connected_needs_resync();
+        Ok(ok)
     }
 
     pub async fn drop_server_group(&self, id: i64) -> AppResult<bool> {
-        self.store.drop_server_group(id).await
+        let ok = self.store.drop_server_group(id).await?;
+        self.mark_all_connected_needs_resync();
+        Ok(ok)
     }
 
     pub async fn list_server_routes(&self) -> AppResult<Vec<ServerRouteDto>> {
@@ -2382,16 +3676,36 @@ impl AdminService {
             return Err(AppError::validation("匹配值不能为空"));
         }
         if !matches!(req.action.as_str(), "block" | "direct" | "dns" | "proxy") {
-            return Err(AppError::validation("动作类型参数有误"));
+            // Round-21 C21-P2-1 (`round21_stock_enum_preserve`):
+            // an unknown action already stored on THIS row may
+            // be re-saved unchanged (unrelated edit must not
+            // silently rewrite it to block, nor be blocked);
+            // creating a row with, or changing a row to, an
+            // unknown action stays rejected. Preservation is
+            // not new support for the value.
+            let preserved = match req.id {
+                Some(id) => self
+                    .store
+                    .list_server_routes()
+                    .await?
+                    .iter()
+                    .any(|r| r.id == id && r.action == req.action),
+                None => false,
+            };
+            if !preserved {
+                return Err(AppError::validation("动作类型参数有误"));
+            }
         }
         let ok = self.store.save_server_route(req).await?;
         self.node_registry.bump_config_cache_epoch();
+        self.mark_all_connected_needs_resync();
         Ok(ok)
     }
 
     pub async fn drop_server_route(&self, id: i64) -> AppResult<bool> {
         let ok = self.store.drop_server_route(id).await?;
         self.node_registry.bump_config_cache_epoch();
+        self.mark_all_connected_needs_resync();
         Ok(ok)
     }
 
@@ -2403,21 +3717,55 @@ impl AdminService {
     /// machine simply gets nothing — its next connect/rediscover reads the
     /// fresh DB state, and the registry refresh is a no-op when offline.
     async fn notify_machine_nodes_changed(&self, machine_id: i64) {
+        // B15-P2-1: claim generation before snapshot.
+        let brief_gen = self.node_registry.begin_machine_brief_round15(machine_id);
         let nodes = match self.store.list_machine_nodes(machine_id).await {
             Ok(nodes) => nodes,
             Err(err) => {
                 tracing::warn!(machine_id, error = %err, "failed to load machine nodes for sync.nodes push");
+                // Round-17 B17-P2-1: a change happened but the
+                // fresh set could not be read -- advance the
+                // observed watermark (older snapshots are
+                // known-stale) and mark brief pending for the
+                // tick to re-read.
+                self.node_registry
+                    .mark_machine_snapshot_failed_round17(machine_id, brief_gen);
                 return;
             }
         };
+        // Round-7 B7-P1-1: disabled nodes must not bind / appear in
+        // sync.nodes (node-side list is enabled-only; binding a
+        // disabled node served its users). Disabling a bound node
+        // unbinds it here immediately.
+        let nodes: Vec<_> = nodes.into_iter().filter(|n| n.enabled).collect();
         let ids: Vec<i64> = nodes.iter().map(|n| n.id).collect();
         let briefs: Vec<Value> = nodes
             .iter()
-            .map(|n| json!({"id": n.id, "type": n.server_type, "name": n.name}))
+            .map(|n| {
+                json!({"id": n.id, "type": crate::models::ServerType::canonical_storage_type_round14(&n.server_type), "name": n.name})
+            })
             .collect();
-        self.node_registry.refresh_machine_nodes(machine_id, ids);
-        self.node_registry
-            .send_to_machine(machine_id, "sync.nodes", json!({ "nodes": briefs }));
+        // Round-16 B16-P2-1: refresh carries the snapshot
+        // generation; a stale snapshot neither rebinds the
+        // registry nor sends its brief.
+        let (_bound, newly_bound, applied) = self
+            .node_registry
+            .refresh_machine_nodes_gen_round16(machine_id, ids, brief_gen);
+        if !applied {
+            return;
+        }
+        // Round-5 U3: newly bound nodes start gated; flag them so
+        // the owning session's tick full-syncs and opens the gate
+        // even if its DB-set refresh path does not see a change.
+        for nid in &newly_bound {
+            self.node_registry.mark_node_needs_resync(*nid);
+        }
+        self.node_registry.send_machine_brief_round15(
+            machine_id,
+            json!({ "nodes": briefs }),
+            &newly_bound,
+            brief_gen,
+        );
     }
 
     pub async fn get_nodes(&self, sorts: &[SortClause]) -> AppResult<Vec<AdminServerDto>> {
@@ -2456,11 +3804,20 @@ impl AdminService {
                         })
                     })
                     .collect();
-                let rate_str = format!(
-                    "{}.{:02}",
-                    s.rate_bps / 10_000,
-                    (s.rate_bps.abs() % 10_000) / 100
-                );
+                // Round-23 C23-P2-1 (`round23_nodeform_top_exact`):
+                // exact four-decimal rate with sign (was 2dp,
+                // sign dropped for -1<rate<0).
+                let rate_str = {
+                    let sign = if s.rate_bps < 0 { "-" } else { "" };
+                    let abs = s.rate_bps.unsigned_abs();
+                    let frac = format!("{:04}", abs % 10_000);
+                    let frac = frac.trim_end_matches('0');
+                    if frac.is_empty() {
+                        format!("{sign}{}", abs / 10_000)
+                    } else {
+                        format!("{sign}{}.{frac}", abs / 10_000)
+                    }
+                };
                 let runtime = runtime_map.get(&s.id);
                 let available_status = node_available_status(
                     runtime.and_then(|r| r.last_check_at),
@@ -2485,7 +3842,10 @@ impl AdminService {
                     last_push_at: runtime.and_then(|r| r.last_push_at),
                     available_status,
                     id: s.id,
-                    server_type: s.server_type,
+                    // B15-P2-3: admin DTO canonical type.
+                    server_type: crate::models::ServerType::canonical_storage_type_round14(
+                        &s.server_type,
+                    ),
                     code: s.code,
                     parent_id: s.parent_id,
                     machine_id: s.machine_id,
@@ -2541,22 +3901,62 @@ impl AdminService {
         if port_str.is_empty() {
             return Err(AppError::validation("连接端口不能为空"));
         }
+        // E7-P2-25: field bounds.
+        if req.name.trim().chars().count() > 255 || req.host.trim().len() > 255 {
+            return Err(AppError::validation("节点名称或地址过长"));
+        }
+        if req.code.as_deref().is_some_and(|c| c.len() > 64) {
+            return Err(AppError::validation("节点代码过长"));
+        }
+        if !(1..=65535).contains(&req.server_port) {
+            return Err(AppError::validation("服务端口必须在 1-65535 之间"));
+        }
+        // Round-24 C24-P2-1 form5 (`round24_legacy_rate_transfer_rename`):
+        // a legacy out-of-range rate/transfer value carried
+        // VERBATIM from the stored row must not block a
+        // rename; only a NEW out-of-range value is rejected.
+        let existing_for_bounds = match req.id {
+            Some(id) => self
+                .store
+                .list_servers()
+                .await?
+                .into_iter()
+                .find(|sv| sv.id == id),
+            None => None,
+        };
+        if req.transfer_enable.is_some_and(|t| t < 0)
+            && req.transfer_enable
+                != existing_for_bounds
+                    .as_ref()
+                    .and_then(|sv| sv.transfer_enable)
+        {
+            return Err(AppError::validation("流量上限不能为负数"));
+        }
+        if req.tags.len() > 64 || req.tags.iter().any(|t| t.len() > 64) {
+            return Err(AppError::validation("节点标签过多或过长"));
+        }
         let rate_raw = match &req.rate {
             Value::Number(n) => n.to_string(),
             Value::String(s) => s.trim().to_string(),
             _ => return Err(AppError::validation("倍率格式不正确")),
         };
         let rate_bps = parse_decimal_str_scaled(&rate_raw, 4)
-            .filter(|&v| v >= 0)
+            .filter(|&v| {
+                (0..=1_000_000).contains(&v)
+                    || existing_for_bounds
+                        .as_ref()
+                        .is_some_and(|sv| sv.rate_bps == v)
+            })
             .ok_or_else(|| AppError::validation("倍率格式不正确"))?;
 
-        let protocol_settings = if req.protocol_settings.is_object() {
+        let mut protocol_settings = if req.protocol_settings.is_object() {
             req.protocol_settings.clone()
         } else {
             json!({})
         };
         validate_server_json_shapes(
-            &protocol_settings,
+            server_type.as_str(),
+            &mut protocol_settings,
             req.custom_outbounds.as_ref(),
             req.custom_routes.as_ref(),
         )?;
@@ -2574,6 +3974,10 @@ impl AdminService {
         };
         let old_machine_id = existing_server.as_ref().and_then(|s| s.machine_id);
         let old_enabled = existing_server.as_ref().and_then(|s| s.enabled);
+        let old_group_ids: Vec<i64> = existing_server
+            .as_ref()
+            .map(crate::services::server::extract_server_group_ids)
+            .unwrap_or_default();
 
         // A legacy mask placeholder saved back (stale masked-UI tab) keeps
         // the stored secret instead of overwriting it. Only applies to
@@ -2614,8 +4018,26 @@ impl AdminService {
             custom_outbounds: req.custom_outbounds.clone(),
             custom_routes: req.custom_routes.clone(),
             cert_config,
-            show: req.show.as_ref().is_some_and(value_to_bool),
-            enabled: req.enabled.unwrap_or(true),
+            // E7-P2-25: absent show/enabled preserve existing.
+            show: match &req.show {
+                Some(v) => value_to_bool(v),
+                None => existing_server.as_ref().map(|s| s.show).unwrap_or(true),
+            },
+            enabled: req.enabled.or(old_enabled).unwrap_or(true),
+            // Round-27 cross-face (`round27_node_route_carry_in_tx`).
+            carry_rate_bps: if (0..=1_000_000).contains(&rate_bps) {
+                None
+            } else {
+                Some(rate_bps)
+            },
+            carry_transfer_enable: req.transfer_enable.filter(|t| *t < 0),
+            cert_incoming: if req.id.is_some() {
+                req.cert_config.clone()
+            } else {
+                None
+            },
+            preserve_show: req.id.is_some() && req.show.is_none(),
+            preserve_enabled: req.id.is_some() && req.enabled.is_none(),
         };
         let new_machine_id = spec.machine_id;
         let ok = self.store.save_server(&spec).await?;
@@ -2623,9 +4045,67 @@ impl AdminService {
         // Original `ServerObserver`: a machine-id or enabled change pushes
         // `sync.nodes` to the affected machine(s) so xbnode picks the new
         // node set up immediately.
-        let membership_changed =
-            old_machine_id != new_machine_id || old_enabled.is_some_and(|old| old != spec.enabled);
-        if membership_changed {
+        // Round-24 B24-P2-4 (`round24_admin_cleanup_symmetry`):
+        // enabled NULL means enabled (legacy rows); the old
+        // `old_enabled.is_some()` gate missed NULL->disabled.
+        let old_enabled_eff = old_enabled.unwrap_or(true);
+        let membership_changed = old_machine_id != new_machine_id
+            || (existing_server.is_some() && old_enabled_eff != spec.enabled);
+        // Round-7 B7-P2-7: config/group edits also push sync.nodes
+        // (rediscover re-pulls config) and mark the node for full
+        // user resync; previously only membership changes pushed
+        // and config waited for the node's own pull tick.
+        if let Some(id) = req.id {
+            self.node_registry.mark_node_needs_resync(id);
+            if !spec.enabled {
+                // Round-8 B8-P2-1: disabled single-node session
+                // closes now, not at the 30s tick.
+                self.node_registry.evict_node_session(id);
+            }
+        }
+        // Round-9 B9-P2-9: group change leaves stale device counts
+        // on old-group peers until TTL; resync old+new group nodes
+        // (full sync carries sync.devices).
+        {
+            let mut new_group_ids: Vec<i64> = req
+                .group_ids
+                .iter()
+                .filter_map(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+                .collect();
+            new_group_ids.sort_unstable();
+            new_group_ids.dedup();
+            let mut old_sorted = old_group_ids.clone();
+            old_sorted.sort_unstable();
+            old_sorted.dedup();
+            if req.id.is_some() && old_sorted != new_group_ids {
+                let mut groups = old_sorted;
+                for g in new_group_ids {
+                    if !groups.contains(&g) {
+                        groups.push(g);
+                    }
+                }
+                self.mark_group_nodes_resync(&groups).await;
+            }
+        }
+        // Round-23 staging merge (`round23_unbind_cleanup_obligation`):
+        // unbind/disable records a clear-needed obligation
+        // directly -- when the machine is offline or connected
+        // as a single-node session, refresh records nothing
+        // and device rows/online_count residual survived.
+        // Record ONLY on actual unbind (machine -> none) or
+        // actual disable (enabled -> disabled). Bind/switch
+        // alone must not record: the 5s drain cleared a
+        // legitimately bound HTTP node's fresh rows.
+        if let Some(id) = req.id
+            && ((old_machine_id.is_some() && new_machine_id.is_none())
+                || (existing_server.is_some() && old_enabled_eff && !spec.enabled))
+        {
+            self.node_registry.record_pending_cleanup_round20(id, &[]);
+        }
+        if membership_changed || new_machine_id.is_some() {
             if let Some(old) = old_machine_id
                 && old != new_machine_id.unwrap_or(-1)
             {
@@ -2654,20 +4134,42 @@ impl AdminService {
             .quick_update_server(req.id, show, machine_id, req.enabled)
             .await?;
         self.node_registry.bump_config_cache_epoch();
-        if let Some(new_machine) = machine_id {
-            if old_machine_id != new_machine {
-                if let Some(old) = old_machine_id {
-                    self.notify_machine_nodes_changed(old).await;
-                }
-                if let Some(new) = new_machine {
-                    self.notify_machine_nodes_changed(new).await;
-                }
-            }
-        } else if let Some(enabled) = req.enabled
-            && old_enabled.is_some_and(|old| old != enabled)
-            && let Some(machine) = old_machine_id
+        // Round-7 B7-P2-4: machine_id and enabled judged
+        // independently (else-if skipped the enabled notify when
+        // both changed in one request).
+        let mut notify: Vec<i64> = Vec::new();
+        if let Some(new_machine) = machine_id
+            && old_machine_id != new_machine
         {
+            if let Some(old) = old_machine_id {
+                notify.push(old);
+            }
+            if let Some(new) = new_machine {
+                notify.push(new);
+            }
+        }
+        if let Some(enabled) = req.enabled
+            && old.is_some()
+            && old_enabled.unwrap_or(true) != enabled
+            && let Some(machine) = machine_id.flatten().or(old_machine_id)
+            && !notify.contains(&machine)
+        {
+            notify.push(machine);
+        }
+        // Round-24 B24-P2-4: same rule as save/batch --
+        // actual unbind or actual disable only (bind,
+        // switch, already-disabled no-change record nothing).
+        if (machine_id == Some(None) && old_machine_id.is_some())
+            || (req.enabled == Some(false) && old.is_some() && old_enabled.unwrap_or(true))
+        {
+            self.node_registry
+                .record_pending_cleanup_round20(req.id, &[]);
+        }
+        for machine in notify {
             self.notify_machine_nodes_changed(machine).await;
+        }
+        if req.enabled == Some(false) {
+            self.node_registry.evict_node_session(req.id);
         }
         Ok(ok)
     }
@@ -2682,9 +4184,13 @@ impl AdminService {
             .and_then(|s| s.machine_id);
         let ok = self.store.drop_server(id).await?;
         self.node_registry.bump_config_cache_epoch();
+        // Round-9 B9-P2-1: unbind (notify) BEFORE pruning ack
+        // watermarks, so claimed rows stay supersede-protected.
+        self.node_registry.record_pending_cleanup_round20(id, &[]);
         if let Some(machine) = old_machine_id {
             self.notify_machine_nodes_changed(machine).await;
         }
+        self.node_registry.evict_node_session_and_prune(id);
         Ok(ok)
     }
 
@@ -2709,6 +4215,11 @@ impl AdminService {
     /// Returns the number of nodes whose sort order was actually saved, so
     /// the UI can report a real count instead of a blanket success.
     pub async fn sort_servers(&self, items: &[SortItem]) -> AppResult<u64> {
+        // R3 P1-18: bounded batch/sort payloads (the store loops
+        // per item; an unbounded list is an O(n) write amplifier).
+        if items.len() > 2000 {
+            return Err(AppError::validation("排序节点数超过上限 2000"));
+        }
         let affected = self.store.sort_servers(items).await?;
         self.node_registry.bump_config_cache_epoch();
         Ok(affected)
@@ -2718,12 +4229,16 @@ impl AdminService {
         if ids.is_empty() {
             return Err(AppError::business(400, 400, "请选择要删除的节点"));
         }
+        if ids.len() > 1000 {
+            return Err(AppError::validation("批量操作节点数超过上限 1000"));
+        }
+        let ids_set: HashSet<i64> = ids.iter().copied().collect();
         let machines: Vec<i64> = self
             .store
             .list_servers()
             .await?
             .into_iter()
-            .filter(|s| ids.contains(&s.id))
+            .filter(|s| ids_set.contains(&s.id))
             .filter_map(|s| s.machine_id)
             .collect::<std::collections::HashSet<_>>()
             .into_iter()
@@ -2733,10 +4248,17 @@ impl AdminService {
         for machine in machines {
             self.notify_machine_nodes_changed(machine).await;
         }
+        for id in ids {
+            self.node_registry.record_pending_cleanup_round20(*id, &[]);
+            self.node_registry.evict_node_session_and_prune(*id);
+        }
         Ok(affected)
     }
 
     pub async fn batch_update_servers(&self, req: &ServerBatchUpdateRequest) -> AppResult<u64> {
+        if req.ids.len() > 1000 {
+            return Err(AppError::validation("批量操作节点数超过上限 1000"));
+        }
         if req.ids.is_empty() {
             return Err(AppError::business(400, 400, "请选择要更新的节点"));
         }
@@ -2745,14 +4267,16 @@ impl AdminService {
         if show.is_none() && req.enabled.is_none() && machine_id.is_none() {
             return Err(AppError::business(400, 400, "没有可更新的字段"));
         }
-        let mut machines: std::collections::HashSet<i64> = self
+        let req_ids_set: HashSet<i64> = req.ids.iter().copied().collect();
+        let old_servers: Vec<_> = self
             .store
             .list_servers()
             .await?
             .into_iter()
-            .filter(|s| req.ids.contains(&s.id))
-            .filter_map(|s| s.machine_id)
+            .filter(|s| req_ids_set.contains(&s.id))
             .collect();
+        let mut machines: std::collections::HashSet<i64> =
+            old_servers.iter().filter_map(|s| s.machine_id).collect();
         if let Some(Some(m)) = machine_id {
             // `Some(Some(id))` binds to a new machine; `Some(None)` unbinds
             // (the old machines are already in the set above).
@@ -2763,10 +4287,27 @@ impl AdminService {
             .batch_update_servers(&req.ids, show, req.enabled, machine_id)
             .await?;
         self.node_registry.bump_config_cache_epoch();
+        // Round-24 B24-P2-4: per-node actual-change rule,
+        // identical to save/quick (batch bind recorded
+        // nothing while quick/save recorded -- and batch
+        // unbind of an already-unbound node recorded).
+        for old in &old_servers {
+            if (machine_id == Some(None) && old.machine_id.is_some())
+                || (req.enabled == Some(false) && old.enabled.unwrap_or(true))
+            {
+                self.node_registry
+                    .record_pending_cleanup_round20(old.id, &[]);
+            }
+        }
         // Only a machine-id or enabled change affects machine membership.
         if machine_id.is_some() || req.enabled.is_some() {
             for machine in machines {
                 self.notify_machine_nodes_changed(machine).await;
+            }
+        }
+        if req.enabled == Some(false) {
+            for id in &req.ids {
+                self.node_registry.evict_node_session(*id);
             }
         }
         Ok(affected)
@@ -2784,6 +4325,9 @@ impl AdminService {
     pub async fn batch_reset_server_traffic(&self, ids: &[i64]) -> AppResult<u64> {
         if ids.is_empty() {
             return Err(AppError::business(400, 400, "请选择要重置的节点"));
+        }
+        if ids.len() > 1000 {
+            return Err(AppError::validation("批量操作节点数超过上限 1000"));
         }
         self.store.reset_server_traffic(ids).await
     }
@@ -2818,8 +4362,34 @@ impl AdminService {
         if req.name.trim().is_empty() {
             return Err(AppError::validation("机器名称不能为空"));
         }
-        if req.id.is_some() {
+        if let Some(machine_id) = req.id {
+            // Round-25 B25-P2-3 (`round25_save_machine_actual_change`):
+            // read the OLD is_active first -- only an actual
+            // true -> false deactivation records obligations.
+            // Re-saving an already-deactivated machine (rename /
+            // notes edit, form carries is_active=false back) used
+            // to re-record whole-machine clear obligations and
+            // drain deleted still-HTTP-reporting nodes' rows.
+            let was_active = self
+                .store
+                .find_machine(machine_id)
+                .await?
+                .is_some_and(|m| m.is_active);
             self.store.save_machine(req, None).await?;
+            if was_active && req.is_active == Some(false) {
+                // Round-24 B24-P2-4: deactivation is a
+                // whole-machine disable -- record per-node
+                // obligations like drop_machine.
+                for sv in self.store.list_servers().await? {
+                    if sv.machine_id == Some(machine_id) {
+                        self.node_registry
+                            .record_pending_cleanup_round20(sv.id, &[]);
+                    }
+                }
+                // Round-8 B8-P2-1: deactivated machine's live
+                // session closes now, not at the tick.
+                self.node_registry.evict_machine_session(machine_id);
+            }
             return Ok(json!(true));
         }
         let token = format!("{}{}", random_hex_32(), random_hex_32());
@@ -2839,6 +4409,9 @@ impl AdminService {
         if !self.store.update_machine_token(id, &token).await? {
             return Err(AppError::NotFound("机器不存在".to_string()));
         }
+        // Round-8 B8-P2-1: the old token's live session must not
+        // keep receiving deltas/device sync until the tick.
+        self.node_registry.evict_machine_session(id);
         Ok(MachineTokenDto { token })
     }
 
@@ -2895,14 +4468,31 @@ impl AdminService {
     }
 
     pub async fn drop_machine(&self, id: i64) -> AppResult<bool> {
+        // Round-24 B24-P2-4 (`round24_drop_machine_cleanup`):
+        // capture the machine's nodes BEFORE detaching; an
+        // offline machine's refresh never runs, so without
+        // per-node obligations the whole machine's device
+        // rows/online_count survived to TTL.
+        let node_ids: Vec<i64> = self
+            .store
+            .list_servers()
+            .await?
+            .into_iter()
+            .filter(|sv| sv.machine_id == Some(id))
+            .map(|sv| sv.id)
+            .collect();
         if !self.store.drop_machine(id).await? {
             return Err(AppError::NotFound("机器不存在".to_string()));
+        }
+        for nid in &node_ids {
+            self.node_registry.record_pending_cleanup_round20(*nid, &[]);
         }
         // Nodes were detached in the store; push an (now empty) `sync.nodes`
         // so a still-connected machine stops its nodes at once instead of
         // waiting for its next pull tick (original `MachineController::drop`
         // → `notifyMachineNodesChanged`).
         self.notify_machine_nodes_changed(id).await;
+        self.node_registry.evict_machine_session(id);
         Ok(true)
     }
 
@@ -2937,7 +4527,10 @@ impl AdminService {
                         r.group_name.map(|name| ServerGroupBrief { id: gid, name })
                     }),
                     transfer_enable: p.transfer_enable / GIB,
-                    transfer_enable_bytes: p.transfer_enable,
+                    transfer_enable_bytes: crate::services::guest::plan_transfer_to_bytes(
+                        p.transfer_enable,
+                    ),
+                    transfer_enable_raw: p.transfer_enable,
                     name: p.name,
                     prices: p.prices.0,
                     sell: p.sell,
@@ -2964,13 +4557,62 @@ impl AdminService {
         if req.name.trim().is_empty() || req.name.chars().count() > 255 {
             return Err(AppError::validation("套餐名称不能为空且不能超过255字符"));
         }
-        if req.transfer_enable < 1 {
+        if req.transfer_enable_bytes.is_none() && req.transfer_enable < 1 {
             return Err(AppError::validation("流量配额必须大于 0"));
         }
-        let transfer_enable_bytes = req
-            .transfer_enable
-            .checked_mul(GIB)
-            .ok_or_else(|| AppError::validation("流量配额超出最大允许范围"))?;
+        if req.transfer_enable_bytes.is_some_and(|b| b <= 0) {
+            return Err(AppError::validation("流量配额必须大于 0"));
+        }
+        // Round-10 C10-P1-2: limit fields are Option (null =
+        // unlimited; 0 = unlimited for speed/device, sold-out for
+        // capacity). Negatives have no meaning and must not save
+        // (frontend NaN->null is the other half; DB CHECK in
+        // migration 00005 is the third).
+        for (label, v) in [
+            ("限速", req.speed_limit),
+            ("设备数上限", req.device_limit),
+            ("容量上限", req.capacity_limit),
+        ] {
+            if v.is_some_and(|n| n < 0) {
+                return Err(AppError::validation(format!("{label}不能为负数")));
+            }
+        }
+        let mut carry_transfer_bytes: Option<i64> = None;
+        let transfer_enable_bytes = match req.transfer_enable_bytes {
+            Some(bytes) => {
+                // Round-27 C27-P2-2
+                // (`round27_plan_small_bytes_block`): chosen
+                // side = block. A new/changed exact quota in
+                // (0, 1MiB) is read user-side as a legacy GiB
+                // count (~10^9x amplification); only carrying
+                // the stored raw value unchanged is allowed.
+                if bytes > 0 && bytes < 1_048_576 {
+                    let carry_ok = match req.id {
+                        Some(pid) => self
+                            .store
+                            .find_plan(pid)
+                            .await?
+                            .is_some_and(|plan| plan.transfer_enable == bytes),
+                        None => false,
+                    };
+                    if !carry_ok {
+                        return Err(AppError::validation(
+                            "流量配额精确字节小于 1MiB 会被用户面按旧版 GiB 数解读放大，已阻止保存；请改到至少 1MiB",
+                        ));
+                    }
+                    // Round-28 A28-P2-1
+                    // (`round28_plan_carry_transfer_in_tx`):
+                    // snapshot compare above is only an early
+                    // error; the write tx re-verifies.
+                    carry_transfer_bytes = Some(bytes);
+                }
+                bytes
+            }
+            None => req
+                .transfer_enable
+                .checked_mul(GIB)
+                .ok_or_else(|| AppError::validation("流量配额超出最大允许范围"))?,
+        };
 
         let mut prices_cents = BTreeMap::new();
         for (raw_period, raw_price) in &req.prices {
@@ -2991,7 +4633,38 @@ impl AdminService {
                 prices_cents.insert(period.as_key().to_string(), cents);
             }
         }
+        // Round-25 (`round25_plan_exact_transfer`): verbatim
+        // stored price entries (unknown period keys /
+        // negative cents) carry back only when they match
+        // the existing plan exactly -- an unknown key can
+        // no longer deadlock a rename, and no new unknown
+        // key can be invented through this path.
+        if !req.prices_verbatim_cents.is_empty() {
+            let existing = match req.id {
+                Some(pid) => self.store.find_plan(pid).await?,
+                None => None,
+            };
+            let stored = existing
+                .as_ref()
+                .map(|plan| &plan.prices.0)
+                .ok_or_else(|| AppError::validation("存量价格保全仅适用于已有套餐"))?;
+            for (key, cents) in &req.prices_verbatim_cents {
+                if stored.get(key) != Some(cents) {
+                    return Err(AppError::validation(format!(
+                        "存量价格保全与现有套餐不一致: {key}"
+                    )));
+                }
+                prices_cents.insert(key.clone(), *cents);
+            }
+        }
 
+        // Round-9 B9-P1-4 + round-10 B10-P2-3: force_update
+        // rewrites every holder's group/limits in bulk. Holders'
+        // actual groups can diverge from the plan's old group
+        // (earlier non-force group change, imported users), so
+        // marking only old+new plan groups漏s the nodes actually
+        // serving migrated holders. Force-update is a rare admin
+        // action: resync every connected node.
         let spec = NormalizedPlanSave {
             id: req.id,
             name: req.name.trim().to_string(),
@@ -3005,8 +4678,15 @@ impl AdminService {
             capacity_limit: req.capacity_limit,
             tags: req.tags.clone(),
             force_update: req.force_update,
+            carry_prices_cents: req.prices_verbatim_cents.clone(),
+            carry_transfer_bytes,
         };
-        self.store.save_plan(&spec).await
+        let ok = self.store.save_plan(&spec).await?;
+        if req.force_update {
+            self.node_registry.bump_users_cache_epoch();
+            self.mark_all_connected_needs_resync();
+        }
+        Ok(ok)
     }
 
     pub async fn quick_update_plan(&self, req: &PlanQuickUpdateRequest) -> AppResult<bool> {
@@ -3109,18 +4789,54 @@ impl AdminService {
         &self,
         req: &PaymentReconciliationUpdateRequest,
     ) -> AppResult<bool> {
+        self.update_payment_reconciliation_as(req, None).await
+    }
+
+    /// M03: registration only — marking `refunded` records that the
+    /// operator refunded at the gateway (with its refund number); the
+    /// panel never calls a gateway refund API.
+    pub async fn update_payment_reconciliation_as(
+        &self,
+        req: &PaymentReconciliationUpdateRequest,
+        admin_id: Option<i64>,
+    ) -> AppResult<bool> {
         let target = req.status.trim();
         if !matches!(target, "refunded" | "confirmed") {
             return Err(AppError::validation("status must be refunded or confirmed"));
         }
+        if target == "refunded"
+            && req
+                .gateway_refund_no
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+        {
+            return Err(AppError::validation(
+                "登记退款必须填写支付平台退款单号（此处仅登记，不会向网关发起退款）",
+            ));
+        }
         if !self
             .store
-            .update_payment_reconciliation_status(req.id, target)
+            .update_payment_reconciliation_registration(
+                req.id,
+                target,
+                admin_id,
+                req.gateway_refund_no.clone(),
+                req.refund_amount,
+            )
             .await?
         {
             return Err(AppError::business(400, 400, "对账记录不存在或已处理"));
         }
         Ok(true)
+    }
+
+    /// M03: one-click clawback after gateway refund/chargeback.
+    pub async fn clawback_order(
+        &self,
+        req: &OrderClawbackRequest,
+        admin_id: Option<i64>,
+    ) -> AppResult<OrderClawbackResultDto> {
+        self.store.clawback_order(req.clone(), admin_id).await
     }
 
     pub async fn order_detail(&self, id: i64) -> AppResult<AdminOrderDetailDto> {
@@ -3278,17 +4994,30 @@ impl AdminService {
     }
 
     pub fn resolve_bulk_scope(req: &AdminUserBulkScopeRequest) -> AppResult<BulkScope> {
+        // R1/P0-18 (B-M9/F-M16): an unknown or missing scope must never
+        // degrade to All — this scope drives ban_users, send_mass_mail
+        // and dump_users_csv (all subscription tokens), so one typo
+        // ("selecetd") used to mean "every user". All requires the
+        // explicit string "all"; a missing scope is only inferred from
+        // a non-empty user_ids/filter (legacy callers), never guessed.
         let scope = match req.scope.as_deref() {
             Some("selected") => BulkScope::Selected,
             Some("filtered") => BulkScope::Filtered,
             Some("all") => BulkScope::All,
-            _ => {
+            Some(other) => {
+                return Err(AppError::validation(format!(
+                    "未知 scope: {other}（须为 selected/filtered/all）"
+                )));
+            }
+            None => {
                 if !req.user_ids.is_empty() {
                     BulkScope::Selected
                 } else if !req.filter.is_empty() {
                     BulkScope::Filtered
                 } else {
-                    BulkScope::All
+                    return Err(AppError::validation(
+                        "缺少 scope：全站操作须显式传 scope=all",
+                    ));
                 }
             }
         };
@@ -3335,6 +5064,30 @@ impl AdminService {
             .find_user_by_id(req.id)
             .await?
             .ok_or_else(|| AppError::business(404, 400202, "用户不存在"))?;
+
+        // R3/P1-45 (F-M17): reject values that used to be silently
+        // reinterpreted — an out-of-range expired_at became "lifetime",
+        // negative quotas/limits persisted as-is.
+        if let Some(Some(ts)) = req.expired_at
+            && DateTime::from_timestamp(ts, 0).is_none()
+        {
+            return Err(AppError::validation("过期时间超出有效范围"));
+        }
+        for (name, val) in [
+            ("总流量", req.transfer_enable),
+            ("已用上行流量", req.u),
+            ("已用下行流量", req.d),
+        ] {
+            if val.is_some_and(|v| v < 0) {
+                return Err(AppError::validation(format!("{name}不能为负数")));
+            }
+        }
+        if req.speed_limit.flatten().is_some_and(|v| v < 0) {
+            return Err(AppError::validation("限速不能为负数"));
+        }
+        if req.device_limit.flatten().is_some_and(|v| v < 0) {
+            return Err(AppError::validation("设备数上限不能为负数"));
+        }
 
         let mut spec = NormalizedUserUpdate {
             id: req.id,
@@ -3398,17 +5151,48 @@ impl AdminService {
                 }
                 spec.invite_user_id = Some(Some(inviter.id));
             } else {
-                spec.invite_user_id = Some(None);
+                // R3/P1-45 (F-M17): an invite email that matches nobody
+                // used to silently CLEAR the invite relation (a typo
+                // erased commission attribution). Clearing is the
+                // explicit empty-string path above; unknown = error.
+                return Err(AppError::validation("邀请人不存在"));
             }
         }
 
         if let Some(ref bal) = req.balance {
+            // T8: optimistic lock is mandatory with a balance edit.
+            let Some(expected) = req.expected_balance_cents else {
+                return Err(AppError::validation(
+                    "修改余额须携带 expected_balance_cents",
+                ));
+            };
+            if expected != existing.user.balance {
+                return Err(AppError::business(
+                    409,
+                    400409,
+                    "余额已被其他操作更新，请刷新后重试",
+                ));
+            }
+            spec.expected_balance_cents = Some(expected);
             spec.balance_cents = Some(
                 parse_yuan_value_to_cents(bal)
                     .ok_or_else(|| AppError::validation("余额格式不正确"))?,
             );
         }
         if let Some(ref cbal) = req.commission_balance {
+            let Some(expected) = req.expected_commission_balance_cents else {
+                return Err(AppError::validation(
+                    "修改佣金余额须携带 expected_commission_balance_cents",
+                ));
+            };
+            if expected != existing.user.commission_balance {
+                return Err(AppError::business(
+                    409,
+                    400409,
+                    "佣金余额已被其他操作更新，请刷新后重试",
+                ));
+            }
+            spec.expected_commission_balance_cents = Some(expected);
             spec.commission_balance_cents = Some(
                 parse_yuan_value_to_cents(cbal)
                     .ok_or_else(|| AppError::validation("佣金格式不正确"))?,
@@ -3448,6 +5232,25 @@ impl AdminService {
         {
             self.push_fast_cutoff_removal(&[spec.id]).await;
         }
+        // Round-8 B8-P1-3: plan/group change (and speed/device
+        // limit edits) must reach nodes now -- old-group nodes kept
+        // serving and new-group nodes never learned the user until
+        // pull (up to 86400s). Full resync of connected nodes in
+        // the old OR new group; snapshot is the truth either way.
+        if req.plan_id.is_some() || req.speed_limit.is_some() || req.device_limit.is_some() {
+            let old_group = existing.user.group_id;
+            let new_group = spec.group_id.flatten().or(old_group);
+            if let Ok(servers) = self.store.list_servers().await {
+                for srv in servers.iter().filter(|s| s.enabled.unwrap_or(true)) {
+                    let groups = crate::services::server::extract_server_group_ids(srv);
+                    if old_group.is_some_and(|g| groups.contains(&g))
+                        || new_group.is_some_and(|g| groups.contains(&g))
+                    {
+                        self.node_registry.mark_node_needs_resync(srv.id);
+                    }
+                }
+            }
+        }
         Ok(updated)
     }
 
@@ -3483,9 +5286,15 @@ impl AdminService {
             .settings
             .get_bool("default_remind_traffic", true)
             .await?;
-        let expired_at = req
-            .expired_at
-            .and_then(|ts| DateTime::from_timestamp(ts, 0));
+        // R3/P1-45 (F-M18): out-of-range expired_at must not silently
+        // become lifetime.
+        let expired_at = match req.expired_at {
+            Some(ts) => Some(
+                DateTime::from_timestamp(ts, 0)
+                    .ok_or_else(|| AppError::validation("过期时间超出有效范围"))?,
+            ),
+            None => None,
+        };
 
         let prefix_opt = req
             .email_prefix
@@ -3529,26 +5338,58 @@ impl AdminService {
                     "请提供 email_prefix 或 generate_count",
                 ));
             }
-            let mut list = Vec::with_capacity(count as usize);
+            // R3/P1-45 (F-M18): random prefixes were not deduplicated
+            // and not checked against existing users, so one collision
+            // failed the whole batch insert. Regenerate colliding
+            // prefixes (bounded attempts) instead.
+            let mut list: Vec<String> = Vec::with_capacity(count as usize);
+            let mut seen: HashSet<String> = HashSet::with_capacity(count as usize);
             for _ in 0..count {
-                let email =
-                    validate_and_normalize_email(&format!("{}@{suffix}", random_alphanum(6)))
-                        .ok_or_else(|| {
+                let mut email = None;
+                for _attempt in 0..32 {
+                    let candidate =
+                        validate_and_normalize_email(&format!("{}@{suffix}", random_alphanum(8)))
+                            .ok_or_else(|| {
                             AppError::validation("生成邮箱格式无效或规范化后长度超过64个字符")
                         })?;
+                    if seen.contains(&candidate) {
+                        continue;
+                    }
+                    let existing = self
+                        .store
+                        .find_existing_emails(std::slice::from_ref(&candidate))
+                        .await?;
+                    if existing.contains(&candidate) {
+                        continue;
+                    }
+                    email = Some(candidate);
+                    break;
+                }
+                let email = email.ok_or_else(|| {
+                    AppError::validation("随机邮箱多次碰撞，请换一个邮箱后缀重试")
+                })?;
+                seen.insert(email.clone());
                 list.push(email);
             }
             list
         };
 
+        // R3/P1-45 (F-M18): the default password used to BE the email
+        // address (a known credential for every generated account).
+        // Batch generation now assigns a random password per account
+        // (returned in the JSON/CSV outcome); single generation returns
+        // no password, so it requires an explicit one.
+        if is_single && req.password.as_deref().filter(|s| !s.is_empty()).is_none() {
+            return Err(AppError::validation(
+                "单个生成用户须设置密码（不再默认使用邮箱作为密码）",
+            ));
+        }
         let mut plain_pairs = Vec::with_capacity(emails.len());
         for email in emails {
-            let plain_pw = req
-                .password
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&email)
-                .to_string();
+            let plain_pw = match req.password.as_deref().filter(|s| !s.is_empty()) {
+                Some(pw) => pw.to_string(),
+                None => random_alphanum(16),
+            };
             validate_new_password(&plain_pw)?;
             plain_pairs.push((email, plain_pw));
         }
@@ -3597,10 +5438,10 @@ impl AdminService {
                 password: spec.plain_password.clone(),
                 expired_at: user
                     .expired_at
-                    .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .map(fmt_beijing)
                     .unwrap_or_else(|| "长期有效".to_string()),
                 uuid: user.uuid,
-                created_at: user.created_at.format("%Y-%m-%d %H:%M:%S").to_string(),
+                created_at: fmt_beijing(user.created_at),
                 subscribe_url,
             });
         }
@@ -3631,6 +5472,12 @@ impl AdminService {
         );
 
         const CHUNK_SIZE: i64 = 1000;
+        // R3 P1-18: bounded export. The CSV is built in memory
+        // inside a 30s request timeout; an unbounded all-users
+        // export used to die mid-build with nothing. Fail loudly
+        // past the cap so the admin narrows the filter instead.
+        const MAX_EXPORT_ROWS: usize = 50_000;
+        let mut exported_rows = 0usize;
         let mut last_id: i64 = 0;
         loop {
             let users = self
@@ -3644,6 +5491,12 @@ impl AdminService {
                 }
                 last_id = last.user.id;
             }
+            exported_rows += users.len();
+            if exported_rows > MAX_EXPORT_ROWS {
+                return Err(AppError::validation(format!(
+                    "导出用户数超过上限 {MAX_EXPORT_ROWS}，请缩小筛选范围后分批导出"
+                )));
+            }
             for rel in users {
                 let u = &rel.user;
                 let sub_url = self.build_subscribe_url(&u.token).await;
@@ -3653,7 +5506,7 @@ impl AdminService {
                 let rem_tf = format_traffic_bytes(u.remaining_traffic());
                 let exp = u
                     .expired_at
-                    .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .map(fmt_beijing)
                     .unwrap_or_else(|| "长期有效".to_string());
                 let plan_name = rel.plan_name.as_deref().unwrap_or("无订阅");
 
@@ -3676,10 +5529,28 @@ impl AdminService {
         Ok(csv)
     }
 
+    /// R3 P1-18 (F3-19): mass mail is single-flight and, past a
+    /// small inline threshold, runs in the background. The old
+    /// shape sent synchronously inside the 30s HTTP timeout: a
+    /// large scope timed out part-way with no record of who got
+    /// mail, and the natural retry re-sent to everyone. Now:
+    /// a second concurrent mass mail is refused, recipients are
+    /// collected up front (bounded), small sends stay inline and
+    /// return the true sent count, large sends return the
+    /// recipient count as "accepted" and log the final
+    /// sent/failed tally when the background task finishes.
     pub async fn send_mass_mail(&self, req: &AdminUserSendMailRequest) -> AppResult<usize> {
         if req.subject.trim().is_empty() || req.content.trim().is_empty() {
             return Err(AppError::validation("主题和内容不能为空"));
         }
+        static MASS_MAIL_PERMIT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+            std::sync::OnceLock::new();
+        let semaphore = MASS_MAIL_PERMIT
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+            .clone();
+        let permit = semaphore.try_acquire_owned().map_err(|_| {
+            AppError::business(409, 409, "已有群发邮件正在进行，请等待其完成后再发送")
+        })?;
         let scope_req = AdminUserBulkScopeRequest {
             scope: req.scope.clone(),
             user_ids: req.user_ids.clone(),
@@ -3687,16 +5558,15 @@ impl AdminService {
             sort: req.sort.clone(),
         };
         let scope = Self::resolve_bulk_scope(&scope_req)?;
-
         let app_name = self.settings.get_string("app_name", "XBoard").await?;
         let app_url = self.settings.get_string("app_url", "").await?;
-        let now_str = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        let now_str = fmt_beijing(Utc::now());
 
-        use futures_util::stream::{self, StreamExt};
         const CHUNK_SIZE: i64 = 1000;
+        const MAX_RECIPIENTS: usize = 100_000;
+        const INLINE_THRESHOLD: usize = 200;
+        let mut mail_requests: Vec<SendMailRequest> = Vec::new();
         let mut last_id: i64 = 0;
-        let mut sent_count = 0usize;
-
         loop {
             let users = self
                 .store
@@ -3712,61 +5582,62 @@ impl AdminService {
             if users.is_empty() {
                 break;
             }
+            for rel in users {
+                let u = &rel.user;
+                let mut placeholders = HashMap::new();
+                placeholders.insert("app.name".to_string(), app_name.clone());
+                placeholders.insert("app.url".to_string(), frontend_url(&app_url));
+                placeholders.insert("now".to_string(), now_str.clone());
+                placeholders.insert("user.id".to_string(), u.id.to_string());
+                placeholders.insert("user.email".to_string(), u.email.clone());
+                placeholders.insert("user.uuid".to_string(), u.uuid.to_string());
+                placeholders.insert(
+                    "user.plan_name".to_string(),
+                    rel.plan_name.clone().unwrap_or_default(),
+                );
+                placeholders.insert(
+                    "user.expired_at".to_string(),
+                    u.expired_at.map(fmt_beijing).unwrap_or_default(),
+                );
+                placeholders.insert(
+                    "user.transfer_enable".to_string(),
+                    u.transfer_enable.to_string(),
+                );
+                placeholders.insert(
+                    "user.transfer_used".to_string(),
+                    u.total_used_traffic().to_string(),
+                );
+                placeholders.insert(
+                    "user.transfer_left".to_string(),
+                    u.remaining_traffic().to_string(),
+                );
+                let rendered_subject = render_placeholders(&req.subject, &placeholders);
+                let rendered_content = render_placeholders(&req.content, &placeholders);
+                let mut tpl_vars = HashMap::new();
+                tpl_vars.insert("name".to_string(), app_name.clone());
+                tpl_vars.insert("url".to_string(), frontend_url(&app_url));
+                tpl_vars.insert("content".to_string(), rendered_content);
+                mail_requests.push(SendMailRequest {
+                    email: u.email.clone(),
+                    subject: rendered_subject,
+                    template_name: "notify".to_string(),
+                    template_vars: tpl_vars,
+                });
+            }
+            if mail_requests.len() > MAX_RECIPIENTS {
+                return Err(AppError::validation(format!(
+                    "群发收件人数超过上限 {MAX_RECIPIENTS}，请缩小筛选范围后分批发送"
+                )));
+            }
+            if page_len < CHUNK_SIZE {
+                break;
+            }
+        }
 
-            let mail_requests: Vec<SendMailRequest> = users
-                .into_iter()
-                .map(|rel| {
-                    let u = &rel.user;
-                    let mut placeholders = HashMap::new();
-                    placeholders.insert("app.name".to_string(), app_name.clone());
-                    placeholders.insert("app.url".to_string(), frontend_url(&app_url));
-                    placeholders.insert("now".to_string(), now_str.clone());
-                    placeholders.insert("user.id".to_string(), u.id.to_string());
-                    placeholders.insert("user.email".to_string(), u.email.clone());
-                    placeholders.insert("user.uuid".to_string(), u.uuid.to_string());
-                    placeholders.insert(
-                        "user.plan_name".to_string(),
-                        rel.plan_name.clone().unwrap_or_default(),
-                    );
-                    placeholders.insert(
-                        "user.expired_at".to_string(),
-                        u.expired_at
-                            .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
-                            .unwrap_or_default(),
-                    );
-                    placeholders.insert(
-                        "user.transfer_enable".to_string(),
-                        u.transfer_enable.to_string(),
-                    );
-                    placeholders.insert(
-                        "user.transfer_used".to_string(),
-                        u.total_used_traffic().to_string(),
-                    );
-                    placeholders.insert(
-                        "user.transfer_left".to_string(),
-                        u.remaining_traffic().to_string(),
-                    );
-
-                    let rendered_subject = render_placeholders(&req.subject, &placeholders);
-                    let rendered_content = render_placeholders(&req.content, &placeholders);
-
-                    let mut tpl_vars = HashMap::new();
-                    tpl_vars.insert("name".to_string(), app_name.clone());
-                    tpl_vars.insert("url".to_string(), frontend_url(&app_url));
-                    tpl_vars.insert("content".to_string(), rendered_content);
-
-                    SendMailRequest {
-                        email: u.email.clone(),
-                        subject: rendered_subject,
-                        template_name: "notify".to_string(),
-                        template_vars: tpl_vars,
-                    }
-                })
-                .collect();
-
-            // Dispatch with bounded concurrency (8 workers) per page and ONLY count mails whose SMTP
-            // delivery genuinely succeeded (`Ok(None)`, not `Ok(Some(smtp_err))` or `Err(_)`).
-            let mail_svc = self.mail.clone();
+        let recipients = mail_requests.len();
+        let mail_svc = self.mail.clone();
+        let dispatch = async move {
+            use futures_util::stream::{self, StreamExt};
             let outcomes: Vec<bool> = stream::iter(mail_requests)
                 .map(move |mail_req| {
                     let svc = mail_svc.clone();
@@ -3775,13 +5646,24 @@ impl AdminService {
                 .buffer_unordered(8)
                 .collect()
                 .await;
-
-            sent_count += outcomes.into_iter().filter(|&ok| ok).count();
-            if page_len < CHUNK_SIZE {
-                break;
-            }
+            outcomes.into_iter().filter(|&ok| ok).count()
+        };
+        if recipients <= INLINE_THRESHOLD {
+            let sent = dispatch.await;
+            drop(permit);
+            return Ok(sent);
         }
-        Ok(sent_count)
+        tokio::spawn(async move {
+            let _permit = permit;
+            let sent = dispatch.await;
+            tracing::info!(
+                recipients,
+                sent,
+                failed = recipients - sent,
+                "mass mail background dispatch finished"
+            );
+        });
+        Ok(recipients)
     }
 
     /// Fast cutoff (best-effort, `fast_cutoff_enable`-gated): after an
@@ -3866,6 +5748,10 @@ impl AdminService {
     }
 
     pub async fn reset_user_secret(&self, id: i64) -> AppResult<bool> {
+        // Round-8 B8-P1-3: capture the OLD uuid/group first -- a
+        // secret reset is leak response, and nodes kept honouring
+        // the old uuid until their next pull (up to 86400s).
+        let before = self.store.find_user_by_id(id).await?;
         let ok = self
             .store
             .reset_user_secret(id, &random_hex_32(), Uuid::new_v4())
@@ -3876,7 +5762,12 @@ impl AdminService {
         if let Some(ref auth) = self.auth {
             auth.invalidate_user(id).await;
         }
-        self.node_registry.bump_users_cache_epoch();
+        if let Some(before) = before {
+            self.push_user_cutoff(id, before.user.uuid, before.user.group_id)
+                .await;
+        } else {
+            self.node_registry.bump_users_cache_epoch();
+        }
         Ok(true)
     }
 
@@ -3909,12 +5800,33 @@ impl AdminService {
         self.store.set_user_invite(req.id, req.invite_user_id).await
     }
 
-    pub async fn destroy_user(&self, id: i64) -> AppResult<bool> {
+    pub async fn destroy_user(&self, id: i64, confirm_destroy: bool) -> AppResult<bool> {
+        // M22 second confirmation (see DestroyUserRequest). The
+        // operation itself is audit-logged by the admin middleware.
+        if !confirm_destroy {
+            // R3/P1-29 (D-M12): state the cascade scope explicitly —
+            // FK CASCADE removes personal tokens, invite codes,
+            // tickets/messages, per-user stats, traffic-reset logs and
+            // 2FA enrolment together with the user; financial history
+            // instead blocks deletion (see pg_store destroy_user).
+            return Err(AppError::validation(
+                "删除用户不可恢复：将同时删除其登录令牌、邀请码、工单、流量统计、重置记录与两步验证；存在订单/佣金等财务记录时拒绝删除。请二次确认后再删除",
+            ));
+        }
+        // Round-9 B9-P1-3: capture uuid/group BEFORE deletion so
+        // nodes drop the user now, not at next pull (up to 86400s).
+        let before = self.store.find_user_by_id(id).await?;
         if !self.store.destroy_user(id).await? {
             return Err(AppError::business(404, 400202, "用户不存在"));
         }
         if let Some(ref auth) = self.auth {
             auth.invalidate_user(id).await;
+        }
+        if let Some(before) = before {
+            self.push_user_cutoff(id, before.user.uuid, before.user.group_id)
+                .await;
+        } else {
+            self.node_registry.bump_users_cache_epoch();
         }
         Ok(true)
     }
@@ -3966,11 +5878,20 @@ impl AdminService {
         Ok(collect_batch_user_result(items))
     }
 
-    pub async fn batch_destroy_users(&self, ids: &[i64]) -> AppResult<BatchUserResult> {
+    pub async fn batch_destroy_users(
+        &self,
+        ids: &[i64],
+        confirm_destroy: bool,
+    ) -> AppResult<BatchUserResult> {
+        if !confirm_destroy {
+            return Err(AppError::validation(
+                "批量删除用户不可恢复，请二次确认后再删除",
+            ));
+        }
         let ids = validate_batch_user_ids(ids)?;
         let mut items = Vec::with_capacity(ids.len());
         for id in ids {
-            let outcome = self.destroy_user(id).await.map(|_| ());
+            let outcome = self.destroy_user(id, true).await.map(|_| ());
             items.push(batch_item_result(id, outcome));
         }
         Ok(collect_batch_user_result(items))
@@ -4053,6 +5974,32 @@ impl AdminService {
         if !matches!(req.coupon_type, 1 | 2) {
             return Err(AppError::validation("类型格式有误"));
         }
+        // Round-9 A附带: value range by type (fixed cents / percent).
+        match req.coupon_type {
+            1 if req.value <= 0 => {
+                return Err(AppError::validation("优惠金额须大于 0"));
+            }
+            2 if !(1..=100).contains(&req.value) => {
+                return Err(AppError::validation("优惠比例须在 1 到 100 之间"));
+            }
+            _ => {}
+        }
+        if req.limit_use.is_some_and(|v| v < 0) || req.limit_use_with_user.is_some_and(|v| v < 0) {
+            return Err(AppError::validation("可用次数不能为负数"));
+        }
+        // Round-10 A10-P2-5: dead-coupon guards (inverted window;
+        // zero limit on a NEW coupon -- editing an exhausted coupon
+        // with limit 0 stays legal).
+        if req.started_at > req.ended_at {
+            return Err(AppError::validation("开始时间不能晚于结束时间"));
+        }
+        // Round-11 A附带④: batch generate always creates NEW
+        // coupons, even when an id rides along.
+        if (req.id.is_none() || req.generate_count.is_some_and(|c| c > 0))
+            && (req.limit_use == Some(0) || req.limit_use_with_user == Some(0))
+        {
+            return Err(AppError::validation("可用次数须大于 0（不限制请留空）"));
+        }
         let started_at = DateTime::from_timestamp(req.started_at, 0)
             .ok_or_else(|| AppError::validation("开始时间格式有误"))?;
         let ended_at = DateTime::from_timestamp(req.ended_at, 0)
@@ -4086,9 +6033,9 @@ impl AdminService {
             let mut csv = String::from(
                 "名称,类型,金额或比例,开始时间,结束时间,可用次数,可用于订阅,券码,生成时间\r\n",
             );
-            let start_s = started_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let end_s = ended_at.format("%Y-%m-%d %H:%M:%S").to_string();
-            let create_s = now.format("%Y-%m-%d %H:%M:%S").to_string();
+            let start_s = fmt_beijing(started_at);
+            let end_s = fmt_beijing(ended_at);
+            let create_s = fmt_beijing(now);
             let type_s = if req.coupon_type == 1 {
                 "金额"
             } else {
@@ -4149,7 +6096,46 @@ impl AdminService {
         Ok(CouponGenerateOutcome::Saved)
     }
 
+    /// Round-11 A11-P2-1: enabling (show false->true) runs the
+    /// generate-time validation, so an import-disabled dirty
+    /// coupon cannot be one-click revived. Disabling never
+    /// validates. Limit 0 stays legal (exhausted coupon).
+    fn validate_coupon_enable(c: &Coupon) -> AppResult<()> {
+        if c.name.trim().is_empty() {
+            return Err(AppError::validation("优惠券名称不能为空，修复后再启用"));
+        }
+        match c.coupon_type {
+            1 if c.value <= 0 => {
+                return Err(AppError::validation("优惠金额须大于 0，修复后再启用"));
+            }
+            2 if !(1..=100).contains(&c.value) => {
+                return Err(AppError::validation(
+                    "优惠比例须在 1 到 100 之间，修复后再启用",
+                ));
+            }
+            1 | 2 => {}
+            _ => return Err(AppError::validation("优惠券类型格式有误，修复后再启用")),
+        }
+        if c.limit_use.is_some_and(|v| v < 0) || c.limit_use_with_user.is_some_and(|v| v < 0) {
+            return Err(AppError::validation("可用次数不能为负数，修复后再启用"));
+        }
+        if c.started_at > c.ended_at {
+            return Err(AppError::validation(
+                "开始时间不能晚于结束时间，修复后再启用",
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn toggle_coupon_show(&self, id: i64) -> AppResult<bool> {
+        let current = self
+            .store
+            .find_coupon(id)
+            .await?
+            .ok_or_else(|| AppError::business(404, 400202, "优惠券不存在"))?;
+        if !current.show {
+            Self::validate_coupon_enable(&current)?;
+        }
         if !self.store.toggle_coupon_show(id).await? {
             return Err(AppError::business(404, 400202, "优惠券不存在"));
         }
@@ -4158,6 +6144,16 @@ impl AdminService {
 
     pub async fn update_coupon(&self, req: &CouponUpdateRequest) -> AppResult<bool> {
         let show = req.show.unwrap_or(false);
+        if show {
+            let current = self
+                .store
+                .find_coupon(req.id)
+                .await?
+                .ok_or_else(|| AppError::business(404, 400201, "优惠券不存在"))?;
+            if !current.show {
+                Self::validate_coupon_enable(&current)?;
+            }
+        }
         if !self.store.update_coupon_show(req.id, show).await? {
             return Err(AppError::business(404, 400201, "优惠券不存在"));
         }
@@ -4191,7 +6187,7 @@ impl AdminService {
         query: &GiftCardTemplateQuery,
     ) -> AppResult<PaginatedData<GiftCardTemplateDto>> {
         let page = query.page.unwrap_or(1).max(1);
-        let per_page = query.per_page.unwrap_or(15).clamp(1, 1000);
+        let per_page = query.per_page.unwrap_or(15).clamp(1, 200); // R3/P1-46: match store clamp so PaginatedData metadata is truthful
         let (rows, total) = self.store.query_gift_templates(query).await?;
         let data = rows
             .into_iter()
@@ -4223,14 +6219,59 @@ impl AdminService {
         Ok(PaginatedData::new(total, page, per_page, data))
     }
 
+    /// R3/P1-46 (F-M20): template display fields are returned to users
+    /// (check preview), so icon/background_image must be http(s) URLs
+    /// (or empty) and theme_color a plain CSS color token — no
+    /// javascript:/data: URLs or CSS injection fragments.
+    fn validate_gift_template_fields(
+        name: Option<&str>,
+        icon: Option<Option<&str>>,
+        background_image: Option<Option<&str>>,
+        theme_color: Option<&str>,
+    ) -> AppResult<()> {
+        if let Some(name) = name
+            && name.trim().is_empty()
+        {
+            return Err(AppError::validation("礼品卡名称不能为空"));
+        }
+        for (label, val) in [("图标", icon), ("背景图", background_image)] {
+            if let Some(Some(url)) = val {
+                let url = url.trim();
+                if !url.is_empty() && !(url.starts_with("https://") || url.starts_with("http://")) {
+                    return Err(AppError::validation(format!(
+                        "{label}必须是 http(s):// 地址"
+                    )));
+                }
+                if url.len() > 2048 {
+                    return Err(AppError::validation(format!("{label}地址过长")));
+                }
+            }
+        }
+        if let Some(color) = theme_color {
+            let color = color.trim();
+            let ok = !color.is_empty()
+                && color.len() <= 32
+                && color
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" #(),.%".contains(&b));
+            if !ok {
+                return Err(AppError::validation("主题色格式不正确"));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn create_gift_template(
         &self,
         req: &GiftCardTemplateCreateRequest,
         admin_id: i64,
     ) -> AppResult<GiftCardTemplate> {
-        if req.name.trim().is_empty() {
-            return Err(AppError::validation("礼品卡名称不能为空"));
-        }
+        Self::validate_gift_template_fields(
+            Some(&req.name),
+            Some(req.icon.as_deref()),
+            Some(req.background_image.as_deref()),
+            req.theme_color.as_deref(),
+        )?;
         if !matches!(req.card_type, 1..=4) {
             return Err(AppError::validation("无效的礼品卡类型"));
         }
@@ -4243,8 +6284,14 @@ impl AdminService {
             .map_err(AppError::validation)?;
         validate_gift_card_rewards(req.card_type, &req.rewards, req.special_config.as_ref())
             .map_err(AppError::validation)?;
-        self.validate_gift_template_plan_ids(req.card_type, &req.rewards, req.conditions.as_ref())
-            .await?;
+        self.validate_gift_template_plan_ids(
+            req.card_type,
+            &req.rewards,
+            req.conditions.as_ref(),
+            true,
+            true,
+        )
+        .await?;
         self.store.create_gift_template(req, admin_id).await
     }
 
@@ -4255,12 +6302,14 @@ impl AdminService {
         _card_type: i16,
         rewards: &Value,
         conditions: Option<&Value>,
+        include_rewards: bool,
+        include_conditions: bool,
     ) -> AppResult<()> {
         let mut ids: Vec<i64> = vec![];
-        if let Some(pid) = rewards.get("plan_id").and_then(Value::as_i64) {
+        if include_rewards && let Some(pid) = rewards.get("plan_id").and_then(Value::as_i64) {
             ids.push(pid);
         }
-        if let Some(obj) = conditions.and_then(Value::as_object) {
+        if include_conditions && let Some(obj) = conditions.and_then(Value::as_object) {
             for key in ["plan_ids", "allowed_plans"] {
                 if let Some(arr) = obj.get(key).and_then(Value::as_array) {
                     ids.extend(arr.iter().filter_map(Value::as_i64));
@@ -4279,6 +6328,12 @@ impl AdminService {
         &self,
         req: &GiftCardTemplateUpdateRequest,
     ) -> AppResult<GiftCardTemplate> {
+        Self::validate_gift_template_fields(
+            req.name.as_deref(),
+            req.icon.as_ref().map(|o| o.as_deref()),
+            req.background_image.as_ref().map(|o| o.as_deref()),
+            req.theme_color.as_ref().and_then(|o| o.as_deref()),
+        )?;
         if let Some(ct) = req.card_type
             && !matches!(ct, 1..=4)
         {
@@ -4286,43 +6341,127 @@ impl AdminService {
         }
         // Update is partial: validate the MERGED template so cross-field
         // rules (e.g. min <= max) still hold when only one side changes.
+        // Round-11 A11-P2-1: status false->true (enabling an
+        // import-disabled template) also runs the merged
+        // validation; a status-only enable must not revive a
+        // dirty template unchecked. Disabling never validates.
+        // Round-27 A27-P2-3 (`round27_gift_carry_equal`): a
+        // container submitted EXACTLY equal to the stored
+        // value (frontend untouched carry, possibly
+        // non-object/dirty) skips its validator -- rename
+        // must not deadlock on a dirty container. Enabling a
+        // disabled template still validates everything
+        // (round-11), and a card_type change re-validates
+        // rewards against the new type. Carry containers are
+        // re-verified in the write transaction so a stale
+        // form cannot resurrect a corrected container.
+        let mut carry: Vec<String> = Vec::new();
         if req.conditions.is_some()
             || req.limits.is_some()
             || req.special_config.is_some()
             || req.rewards.is_some()
             || req.card_type.is_some()
+            || req.status == Some(true)
         {
             let current = self
                 .store
                 .find_gift_template(req.id)
                 .await?
                 .ok_or_else(|| AppError::NotFound("模板不存在".to_string()))?;
-            let card_type = req.card_type.unwrap_or(current.card_type);
-            let rewards = req.rewards.clone().unwrap_or(current.rewards.0);
-            let conditions = match &req.conditions {
-                Some(Some(v)) => Some(v.clone()),
-                Some(None) => None,
-                None => current.conditions.map(|c| c.0),
-            };
-            let limits = match &req.limits {
-                Some(Some(v)) => Some(v.clone()),
-                Some(None) => None,
-                None => current.limits.map(|c| c.0),
-            };
-            let special = match &req.special_config {
-                Some(Some(v)) => Some(v.clone()),
-                Some(None) => None,
-                None => current.special_config.map(|c| c.0),
-            };
-            validate_gift_card_conditions(conditions.as_ref()).map_err(AppError::validation)?;
-            validate_gift_card_limits(limits.as_ref()).map_err(AppError::validation)?;
-            validate_gift_card_special_config(special.as_ref()).map_err(AppError::validation)?;
-            validate_gift_card_rewards(card_type, &rewards, special.as_ref())
-                .map_err(AppError::validation)?;
-            self.validate_gift_template_plan_ids(card_type, &rewards, conditions.as_ref())
+            let enabling = req.status == Some(true) && !current.status;
+            let fields_changed = req.conditions.is_some()
+                || req.limits.is_some()
+                || req.special_config.is_some()
+                || req.rewards.is_some()
+                || req.card_type.is_some();
+            if fields_changed || enabling {
+                let card_type = req.card_type.unwrap_or(current.card_type);
+                let type_changed = req.card_type.is_some_and(|ct| ct != current.card_type);
+                let rewards = req
+                    .rewards
+                    .clone()
+                    .unwrap_or_else(|| current.rewards.0.clone());
+                let conditions = match &req.conditions {
+                    Some(Some(v)) => Some(v.clone()),
+                    Some(None) => None,
+                    None => current.conditions.clone().map(|c| c.0),
+                };
+                let limits = match &req.limits {
+                    Some(Some(v)) => Some(v.clone()),
+                    Some(None) => None,
+                    None => current.limits.clone().map(|c| c.0),
+                };
+                let special = match &req.special_config {
+                    Some(Some(v)) => Some(v.clone()),
+                    Some(None) => None,
+                    None => current.special_config.clone().map(|c| c.0),
+                };
+                // Absent = unchanged: also skips validation
+                // (partial edit of one container must not be
+                // blocked by a dirty untouched neighbour).
+                let carry_conditions = !enabling
+                    && (req.conditions.is_none()
+                        || conditions == current.conditions.clone().map(|c| c.0));
+                let carry_limits = !enabling
+                    && (req.limits.is_none() || limits == current.limits.clone().map(|c| c.0));
+                let carry_special = !enabling
+                    && (req.special_config.is_none()
+                        || special == current.special_config.clone().map(|c| c.0));
+                let carry_rewards = !enabling
+                    && !type_changed
+                    && (req.rewards.is_none() || rewards == current.rewards.0);
+                // Round-28 A28-P2-2 (`round28_gift_absent_skip`):
+                // absent = unchanged also skips validation.
+                if carry_conditions {
+                    if req.conditions.is_some() {
+                        carry.push("conditions".to_string());
+                    }
+                } else {
+                    validate_gift_card_conditions(conditions.as_ref())
+                        .map_err(AppError::validation)?;
+                }
+                // Round-28 A28-P2-2 (`round28_gift_absent_skip`):
+                // absent = unchanged also skips validation.
+                if carry_limits {
+                    if req.limits.is_some() {
+                        carry.push("limits".to_string());
+                    }
+                } else {
+                    validate_gift_card_limits(limits.as_ref()).map_err(AppError::validation)?;
+                }
+                // Round-28 A28-P2-2 (`round28_gift_absent_skip`):
+                // absent = unchanged also skips validation.
+                if carry_special {
+                    if req.special_config.is_some() {
+                        carry.push("special_config".to_string());
+                    }
+                } else {
+                    validate_gift_card_special_config(special.as_ref())
+                        .map_err(AppError::validation)?;
+                }
+                // Round-28 A28-P2-2 (`round28_gift_absent_skip`):
+                // absent = unchanged also skips validation.
+                if carry_rewards {
+                    if req.rewards.is_some() {
+                        carry.push("rewards".to_string());
+                    }
+                } else {
+                    validate_gift_card_rewards(card_type, &rewards, special.as_ref())
+                        .map_err(AppError::validation)?;
+                }
+                self.validate_gift_template_plan_ids(
+                    card_type,
+                    &rewards,
+                    conditions.as_ref(),
+                    !carry_rewards,
+                    !carry_conditions,
+                )
                 .await?;
+            }
         }
-        self.store.update_gift_template(req).await
+        self.store
+            .update_gift_template_carry_round27(req, &carry)
+            .await
     }
 
     pub async fn delete_gift_template(&self, id: i64) -> AppResult<bool> {
@@ -4340,14 +6479,31 @@ impl AdminService {
             return Err(AppError::validation("生成数量须在 1 到 10000 之间"));
         }
         let prefix = req.prefix.as_deref().unwrap_or("GC").trim();
-        if prefix.len() > 10
+        if prefix.is_empty()
+            || prefix.len() > 10
             || !prefix
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
         {
             return Err(AppError::validation(
-                "前缀只能包含大写字母和数字，且不超过10位",
+                "前缀只能包含大写字母和数字，且为1-10位",
             ));
+        }
+        // R3/P1-46 (F-M20/A8): unbounded expires_hours reached the
+        // panicking Duration::hours / DateTime+Duration constructors;
+        // negative silently meant lifetime. 0/absent = lifetime,
+        // otherwise 1 hour .. 10 years.
+        if let Some(h) = req.expires_hours
+            && !(0..=24 * 365 * 10).contains(&h)
+        {
+            return Err(AppError::validation(
+                "有效期小时数须在 0（长期）到 87600（10年）之间",
+            ));
+        }
+        if let Some(mu) = req.max_usage
+            && !(1..=1000).contains(&mu)
+        {
+            return Err(AppError::validation("最大使用次数须在 1 到 1000 之间"));
         }
 
         let template = self
@@ -4359,11 +6515,15 @@ impl AdminService {
             return Err(AppError::business(400, 400, "模板已被禁用"));
         }
 
-        let max_usage = req.max_usage.unwrap_or(1).clamp(1, 1000);
-        let expires_at = req
-            .expires_hours
-            .filter(|&h| h > 0)
-            .map(|h| Utc::now() + Duration::hours(h));
+        let max_usage = req.max_usage.unwrap_or(1);
+        let expires_at = match req.expires_hours.filter(|&h| h > 0) {
+            Some(h) => Some(
+                Utc::now()
+                    .checked_add_signed(Duration::hours(h))
+                    .ok_or_else(|| AppError::validation("有效期超出有效范围"))?,
+            ),
+            None => None,
+        };
         let batch_id = format!("batch_{}", random_alphanum(12));
 
         let mut seen = HashSet::with_capacity(req.count as usize);
@@ -4392,9 +6552,9 @@ impl AdminService {
             for c in &created {
                 let exp = c
                     .expires_at
-                    .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .map(fmt_beijing)
                     .unwrap_or_else(|| "长期有效".to_string());
-                let created_s = c.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
+                let created_s = fmt_beijing(c.created_at);
                 csv.push_str(&format!(
                     "{},{},{},{},{},{},{},{},{},{}\r\n",
                     c.code,
@@ -4426,7 +6586,7 @@ impl AdminService {
         query: &GiftCardCodeQuery,
     ) -> AppResult<PaginatedData<GiftCardCodeDto>> {
         let page = query.page.unwrap_or(1).max(1);
-        let per_page = query.per_page.unwrap_or(15).clamp(1, 500);
+        let per_page = query.per_page.unwrap_or(15).clamp(1, 200); // R3/P1-46: match store clamp
         let (rows, total) = self.store.query_gift_codes(query).await?;
         let data = rows
             .into_iter()
@@ -4496,6 +6656,24 @@ impl AdminService {
         &self,
         req: &GiftCardUpdateCodeRequest,
     ) -> AppResult<GiftCardCode> {
+        // R3/P1-46 (F-M20): previously any max_usage/status/expires_at
+        // persisted — negative max_usage, arbitrary status, and an
+        // out-of-range timestamp silently clearing expiry to lifetime.
+        if let Some(mu) = req.max_usage
+            && !(1..=1000).contains(&mu)
+        {
+            return Err(AppError::validation("最大使用次数须在 1 到 1000 之间"));
+        }
+        if let Some(st) = req.status
+            && !matches!(st, 0..=3)
+        {
+            return Err(AppError::validation("兑换码状态不合法"));
+        }
+        if let Some(Some(ts)) = req.expires_at
+            && DateTime::from_timestamp(ts, 0).is_none()
+        {
+            return Err(AppError::validation("过期时间超出有效范围"));
+        }
         self.store.update_gift_code(req).await
     }
 
@@ -4509,7 +6687,7 @@ impl AdminService {
         query: &GiftCardUsageQuery,
     ) -> AppResult<PaginatedData<GiftCardUsageDto>> {
         let page = query.page.unwrap_or(1).max(1);
-        let per_page = query.per_page.unwrap_or(15).clamp(1, 500);
+        let per_page = query.per_page.unwrap_or(15).clamp(1, 200); // R3/P1-46: match store clamp
         let (rows, total) = self.store.query_gift_usages(query).await?;
         let data = rows
             .into_iter()
@@ -4545,6 +6723,19 @@ impl AdminService {
             .end_date
             .clone()
             .unwrap_or_else(|| cst_now.format("%Y-%m-%d").to_string());
+        // R3/P1-46 (F-M20): validate dates and cap the daily range
+        // (unbounded range = unbounded daily rows).
+        let parse = |s: &str| {
+            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map_err(|_| AppError::validation("日期格式须为 YYYY-MM-DD"))
+        };
+        let (start_d, end_d) = (parse(&start)?, parse(&end)?);
+        if start_d > end_d {
+            return Err(AppError::validation("开始日期不能晚于结束日期"));
+        }
+        if (end_d - start_d).num_days() > 366 {
+            return Err(AppError::validation("统计日期范围不能超过 366 天"));
+        }
         self.store.gift_card_statistics(&start, &end).await
     }
 
@@ -4559,10 +6750,10 @@ impl AdminService {
                 .find_ticket_detail(id)
                 .await?
                 .ok_or_else(|| AppError::business(404, 400202, "工单不存在"))?;
-            let user_dto = match rec.user {
-                Some(u) => Some(self.map_user_dto(u).await),
-                None => None,
-            };
+            let user_dto = rec.user.map(|u| AdminTicketUserBriefDto {
+                id: u.user.id,
+                email: u.user.email,
+            });
             let owner_id = rec.ticket.user_id;
             let app_url = self.settings.get_opt_string("app_url").await?;
             let hosts_raw = self
@@ -4621,10 +6812,10 @@ impl AdminService {
         let (rows, total) = self.store.query_tickets(query).await?;
         let mut items = Vec::with_capacity(rows.len());
         for row in rows {
-            let user_dto = match row.user {
-                Some(u) => Some(self.map_user_dto(u).await),
-                None => None,
-            };
+            let user_dto = row.user.map(|u| AdminTicketUserBriefDto {
+                id: u.user.id,
+                email: u.user.email,
+            });
             items.push(AdminTicketItemDto {
                 id: row.ticket.id,
                 user_id: row.ticket.user_id,
@@ -4680,7 +6871,7 @@ impl AdminService {
         Ok(rows
             .into_iter()
             .map(|p: Payment| {
-                let path = format!("/api/v1/guest/payment/notify/{}/{}", p.payment, p.uuid);
+                let path = format!("/api/v1/guest/payment/notify/{}", p.uuid);
                 let notify_url = match p
                     .notify_domain
                     .as_deref()
@@ -4701,10 +6892,14 @@ impl AdminService {
                     config,
                     notify_domain: p.notify_domain,
                     notify_url,
+                    // Round-25: no DTO clamp -- display the
+                    // stored fee truthfully; save allows an
+                    // unchanged out-of-range value back.
                     handling_fee_fixed: p.handling_fee_fixed,
                     handling_fee_percent: p
                         .handling_fee_percent_bps
                         .map(|bps| f64::from(bps) / 100.0),
+                    handling_fee_percent_bps: p.handling_fee_percent_bps,
                     enable: p.enable,
                     sort: p.sort,
                     created_at: p.created_at,
@@ -4763,6 +6958,38 @@ impl AdminService {
                 "自定义通知域名格式有误，必须为合法 http(s):// 地址",
             ));
         }
+        // Round-25: unchanged stored fee/config shapes
+        // carry back even when out of the new-value range.
+        let existing_for_carry = if let Some(id) = req.id {
+            self.store.find_payment(id).await?
+        } else {
+            None
+        };
+        // T4/A4-M6: fixed fee / icon / config shape.
+        if let Some(fixed) = req.handling_fee_fixed
+            && !(0..=10_000_000).contains(&fixed)
+            && existing_for_carry
+                .as_ref()
+                .and_then(|p| p.handling_fee_fixed)
+                != Some(fixed)
+        {
+            return Err(AppError::validation("固定手续费须在 0-100000 元之间"));
+        }
+        // Round-5 U2: `//host` and `/\host` are protocol-relative
+        // external URLs, not site paths.
+        if let Some(icon) = req.icon.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !(icon.starts_with("https://")
+                || (icon.starts_with('/') && !icon.starts_with("//") && !icon.starts_with("/\\")))
+        {
+            return Err(AppError::validation("图标须为 https 地址或站内路径"));
+        }
+        if !req.config.is_object()
+            && existing_for_carry
+                .as_ref()
+                .is_none_or(|p| p.config.0 != req.config)
+        {
+            return Err(AppError::validation("支付配置必须是对象"));
+        }
         let handling_fee_percent_bps = match &req.handling_fee_percent {
             Some(v) if !v.is_null() => {
                 let raw = match v {
@@ -4775,7 +7002,13 @@ impl AdminService {
                 } else {
                     let bps = parse_decimal_str_scaled(&raw, 2)
                         .ok_or_else(|| AppError::validation("百分比手续费格式有误"))?;
-                    if !(0..=10_000).contains(&bps) {
+                    if !(0..=10_000).contains(&bps)
+                        && existing_for_carry
+                            .as_ref()
+                            .and_then(|p| p.handling_fee_percent_bps)
+                            .map(i64::from)
+                            != Some(bps)
+                    {
                         return Err(AppError::validation("百分比手续费范围须在0-100之间"));
                     }
                     Some(i32::try_from(bps).unwrap_or(0))
@@ -4788,32 +7021,121 @@ impl AdminService {
         // secret" — restore them from the stored payment config before persisting.
         // R-M1: restore against the canonical method, so an alias-spelled
         // row restores its secrets instead of persisting the mask literally.
-        let stored_cfg = if let Some(id) = req.id {
-            self.store.find_payment(id).await?.map(|p| p.config.0)
-        } else {
+        let existing = existing_for_carry;
+        let existing_enabled = existing.as_ref().is_some_and(|p| p.enable);
+        // Round-6 V3 (A6-L6): swapping the driver of an ENABLED
+        // channel orphans in-flight attempts (callbacks verify
+        // against the new driver and fail with no record).
+        if existing_enabled
+            && let Some(prev) = existing.as_ref()
+            && canonical_payment_method(&prev.payment) != Some(canonical_method)
+        {
+            return Err(AppError::validation(
+                "已启用的支付渠道不能直接更换驱动，请先禁用并确认无在途订单后再改",
+            ));
+        }
+        // A7-P2-3: on driver change, stored keys/secrets of the old
+        // driver must not merge into the new driver's config.
+        let driver_changed = existing
+            .as_ref()
+            .is_some_and(|p| canonical_payment_method(&p.payment) != Some(canonical_method));
+        let stored_cfg = if driver_changed {
             None
+        } else {
+            existing.map(|p| p.config.0)
         };
-        let config = restore_masked_payment_config(
-            canonical_method,
-            req.config.clone(),
-            stored_cfg.as_ref(),
-        );
+        // Round-6 V3 (A6-M4): preserve stored keys the form did not
+        // submit (hand-set/imported values) instead of washing
+        // them on every UI save. An explicitly submitted key --
+        // including empty string -- still wins/clears.
+        let mut merged = req.config.clone();
+        if let (Some(Value::Object(stored)), Value::Object(submitted)) =
+            (stored_cfg.as_ref(), &mut merged)
+        {
+            for (k, v) in stored {
+                submitted.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+        let config = restore_masked_payment_config(canonical_method, merged, stored_cfg.as_ref());
 
+        validate_payment_currency_draft(canonical_method, &config)?;
+        if existing_enabled {
+            validate_payment_config(canonical_method, &config)?;
+        }
+        // Round-26 A26-P2-1: record which values only passed
+        // validation via the carry-equal rule, so the write
+        // transaction can re-verify them against the current
+        // row (the reads above are outside the transaction).
+        let carry_fee_fixed = req
+            .handling_fee_fixed
+            .filter(|fixed| !(0..=10_000_000).contains(fixed));
+        let carry_fee_percent_bps =
+            handling_fee_percent_bps.filter(|bps| !(0..=10_000).contains(bps));
+        let carry_config = if req.config.is_object() {
+            None
+        } else {
+            Some(req.config.clone())
+        };
         let spec = NormalizedPaymentSave {
             id: req.id,
             uuid: random_alphanum(8),
             payment: canonical_method.to_string(),
             name: req.name.trim().to_string(),
-            icon: req.icon.clone(),
+            icon: req
+                .icon
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
             config,
             notify_domain: req.notify_domain.clone().filter(|s| !s.trim().is_empty()),
             handling_fee_fixed: req.handling_fee_fixed,
             handling_fee_percent_bps,
+            carry_fee_fixed,
+            carry_fee_percent_bps,
+            carry_config,
+            // Round-27 A27-P2-1: raw submitted object for the
+            // in-transaction merge/restore (existing rows only).
+            submitted_config: if req.id.is_some() && req.config.is_object() {
+                Some(req.config.clone())
+            } else {
+                None
+            },
         };
         self.store.save_payment(&spec).await
     }
 
     pub async fn toggle_payment(&self, id: i64) -> AppResult<bool> {
+        // T4/A4-M6: enabling requires a complete config.
+        if let Some(row) = self.store.find_payment(id).await?
+            && !row.enable
+        {
+            let canonical = canonical_payment_method(&row.payment)
+                .ok_or_else(|| AppError::validation("未知的支付方式，无法启用"))?;
+            validate_payment_config(canonical, &row.config.0)?;
+            // A12附带①: toggle must run the same currency draft
+            // check as save/import (import-disabled Stripe JPY
+            // could one-click enable into a dead channel).
+            validate_payment_currency_draft(canonical, &row.config.0)?;
+            if row
+                .handling_fee_fixed
+                .is_some_and(|f| !(0..=10_000_000).contains(&f))
+            {
+                return Err(AppError::validation(
+                    "固定手续费须在 0-100000 元之间，请修正后再启用",
+                ));
+            }
+            // D7-P1-2: enabling must check bps range too (imported
+            // >10000 bps channels enabled straight to >100% fee).
+            if row
+                .handling_fee_percent_bps
+                .is_some_and(|b| !(0..=10_000).contains(&b))
+            {
+                return Err(AppError::validation(
+                    "百分比手续费超出 0-100 范围，请修正后再启用",
+                ));
+            }
+        }
         if !self.store.toggle_payment(id).await? {
             return Err(AppError::business(404, 400202, "支付方式不存在"));
         }
@@ -5028,8 +7350,9 @@ impl AdminService {
     }
 }
 
-fn validate_server_json_shapes(
-    protocol_settings: &Value,
+pub(crate) fn validate_server_json_shapes(
+    server_type: &str,
+    protocol_settings: &mut Value,
     custom_outbounds: Option<&Value>,
     custom_routes: Option<&Value>,
 ) -> AppResult<()> {
@@ -5050,12 +7373,15 @@ fn validate_server_json_shapes(
                 "XHTTP extra 必须是 JSON 对象（例如 {...}），不能是数组或基础类型",
             ));
         };
+        // D15-P2-2 (`round15_xhttp_trim_gate`): trimmed judge.
         if protocol_settings
             .get("network")
             .and_then(Value::as_str)
-            .is_some_and(|n| n.eq_ignore_ascii_case("xhttp"))
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case("xhttp"))
             && let Some(headers) = extra_map.get("headers").and_then(Value::as_object)
-            && headers.keys().any(|k| k.eq_ignore_ascii_case("host"))
+            && headers
+                .keys()
+                .any(|k| k.trim().eq_ignore_ascii_case("host"))
         {
             return Err(AppError::validation(
                 "XHTTP extra.headers 不能包含 Host 字段，请改用顶层伪装域名 (Host)",
@@ -5081,6 +7407,361 @@ fn validate_server_json_shapes(
         ));
     }
 
+    // Round-5 U7: invalid listen_ip must fail at save, not silently
+    // widen to 0.0.0.0 at node-config time.
+    if let Some(listen_ip) = protocol_settings.get("listen_ip")
+        && !listen_ip.is_null()
+    {
+        let valid = listen_ip
+            .as_str()
+            .map(str::trim)
+            .is_some_and(|v| v.is_empty() || v.parse::<std::net::IpAddr>().is_ok());
+        if !valid {
+            return Err(AppError::validation(
+                "listen_ip 必须是合法 IP 地址（例如 0.0.0.0 或 ::）",
+            ));
+        }
+    }
+
+    // E7-P2-26: dirty protocol values rejected/normalized at save.
+    // Round-11 D11-P1-1: hysteria/tuic/anytls tls is an object;
+    // other protocols keep the 0/1/2 number. Branch on type.
+    if let Some(tls) = protocol_settings.get("tls").filter(|v| !v.is_null()) {
+        if crate::ops_cli::is_tls_object_server_type(server_type) {
+            crate::ops_cli::validate_tls_object(tls).map_err(AppError::validation)?;
+        } else {
+            let ok = match tls {
+                Value::Bool(_) => true,
+                Value::Number(n) => n.as_i64().is_some_and(|v| (0..=2).contains(&v)),
+                Value::String(s) => matches!(s.trim(), "0" | "1" | "2" | "true" | "false"),
+                _ => false,
+            };
+            if !ok {
+                return Err(AppError::validation("tls 必须是 0/1/2"));
+            }
+        }
+    }
+    if let Some(network) = protocol_settings.get("network").filter(|v| !v.is_null()) {
+        let ok = network.as_str().is_some_and(|n| {
+            matches!(
+                n.trim().to_ascii_lowercase().as_str(),
+                "tcp" | "ws" | "grpc" | "http" | "h2" | "xhttp" | "httpupgrade" | "kcp" | "quic"
+            )
+        });
+        if !ok {
+            return Err(AppError::validation("network 传输方式不受支持"));
+        }
+    }
+    if let Some(cipher) = protocol_settings.get("cipher").filter(|v| !v.is_null()) {
+        let ok = cipher.as_str().is_some_and(|c| {
+            let c = c.trim().to_ascii_lowercase();
+            !c.is_empty()
+                && c.len() <= 64
+                && c.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        });
+        if !ok {
+            return Err(AppError::validation("cipher 格式不正确"));
+        }
+    }
+    if let Some(ech_opts) = protocol_settings
+        .pointer("/tls_settings/ech-opts")
+        .filter(|v| !v.is_null())
+    {
+        let Some(map) = ech_opts.as_object() else {
+            return Err(AppError::validation("ech-opts 必须是 JSON 对象"));
+        };
+        for (k, v) in map {
+            let ok = match k.as_str() {
+                "enable" => v.is_boolean(),
+                "config" | "query-server-name" => v.is_string(),
+                _ => false,
+            };
+            if !ok {
+                return Err(AppError::validation(format!(
+                    "ech-opts 字段 {k} 不受支持或类型不正确"
+                )));
+            }
+        }
+    }
+    // Round-8 E8-P2-7: normalize write-back (renderers match
+    // canonical forms exactly; "true"/"WS"/"AES-128-GCM" used to
+    // save and silently mis-render downstream).
+    if let Some(obj) = protocol_settings.as_object_mut() {
+        if let Some(tls) = obj.get("tls").cloned().filter(|v| !v.is_null()) {
+            let normalized = match &tls {
+                Value::Bool(true) => Some(1),
+                Value::Bool(false) => Some(0),
+                Value::String(s) => match s.trim() {
+                    "true" => Some(1),
+                    "false" => Some(0),
+                    "0" => Some(0),
+                    "1" => Some(1),
+                    "2" => Some(2),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(n) = normalized {
+                obj.insert("tls".to_string(), Value::from(n));
+            }
+        }
+        // Round-12 D12-P2-2: object tls trims like the other faces.
+        if crate::ops_cli::is_tls_object_server_type(server_type)
+            && let Some(tls) = obj.get_mut("tls")
+        {
+            crate::ops_cli::normalize_tls_object_trim(tls);
+        }
+        for key in ["network", "cipher"] {
+            if let Some(v) = obj.get(key).and_then(Value::as_str).map(str::to_string) {
+                obj.insert(
+                    key.to_string(),
+                    Value::String(v.trim().to_ascii_lowercase()),
+                );
+            }
+        }
+    }
+    validate_multiplex(server_type, protocol_settings)?;
+    // Round-5 U4: persist the normalized protocol (renderers match
+    // lowercase exactly; "YAMUX" used to save and silently drop).
+    if let Some(proto) = protocol_settings
+        .pointer_mut("/multiplex/protocol")
+        .filter(|v| v.is_string())
+    {
+        let normalized = proto
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        *proto = Value::String(normalized);
+    }
+    Ok(())
+}
+
+/// Round-4 T2 (E4-M2): save-time multiplex validation, mirroring the
+/// RsNode `parse_multiplex` contract so a config the node would
+/// reject (unknown field, negative count, unknown protocol, brutal
+/// on AnyTLS, padding/brutal while disabled) fails here with a
+/// panel-visible error instead of silently taking the node down.
+/// AnyTLS additionally caps `max_streams` at the protocol limit
+/// 1024 (rejected, not silently clamped) and forbids Brutal
+/// outright: AnyTLS multiplexes natively, there is no sing-mux
+/// layer for Brutal to shape.
+fn validate_multiplex(server_type: &str, protocol_settings: &Value) -> AppResult<()> {
+    let Some(mux) = protocol_settings.get("multiplex") else {
+        return Ok(());
+    };
+    if mux.is_null() {
+        return Ok(());
+    }
+    let supports = matches!(server_type, "vmess" | "vless" | "trojan" | "anytls");
+    // Legacy boolean form (RsNode accepts it too).
+    if let Some(enabled) = mux.as_bool() {
+        if enabled
+            && server_type == "vless"
+            && protocol_settings
+                .get("flow")
+                .and_then(Value::as_str)
+                .is_some_and(|f| {
+                    f.trim()
+                        .to_ascii_lowercase()
+                        .starts_with("xtls-rprx-vision")
+                })
+        {
+            return Err(AppError::validation(
+                "VLESS Vision flow 不能与多路复用同时开启，请关闭其中一个后保存",
+            ));
+        }
+        if enabled && !supports {
+            return Err(AppError::validation(format!(
+                "{server_type} 不支持多路复用（multiplex）"
+            )));
+        }
+        return Ok(());
+    }
+    let Some(obj) = mux.as_object() else {
+        return Err(AppError::validation(
+            "multiplex 必须是 JSON 对象（例如 {\"enabled\": true, \"max_streams\": 16}），不能是数组或基础类型",
+        ));
+    };
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "enabled"
+                | "protocol"
+                | "max_connections"
+                | "min_streams"
+                | "max_streams"
+                | "padding"
+                | "brutal"
+        ) {
+            return Err(AppError::validation(format!(
+                "multiplex 字段 {key} 不受支持"
+            )));
+        }
+    }
+    let bool_field = |name: &str| -> AppResult<bool> {
+        match obj.get(name) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(v)) => Ok(*v),
+            Some(_) => Err(AppError::validation(format!(
+                "multiplex.{name} 必须是布尔值"
+            ))),
+        }
+    };
+    let enabled = bool_field("enabled")?;
+    let padding = bool_field("padding")?;
+    if enabled && !supports {
+        return Err(AppError::validation(format!(
+            "{server_type} 不支持多路复用（multiplex）"
+        )));
+    }
+    if let Some(protocol) = obj.get("protocol").filter(|v| !v.is_null()) {
+        let Some(protocol) = protocol.as_str() else {
+            return Err(AppError::validation("multiplex.protocol 必须是字符串"));
+        };
+        let protocol = protocol.trim().to_ascii_lowercase();
+        if !matches!(protocol.as_str(), "smux" | "yamux" | "h2mux") {
+            return Err(AppError::validation(format!(
+                "multiplex.protocol {protocol} 不受支持（可选 smux / yamux / h2mux）"
+            )));
+        }
+    }
+    for field in ["max_connections", "min_streams", "max_streams"] {
+        if let Some(value) = obj.get(field).filter(|v| !v.is_null()) {
+            let Some(number) = value.as_i64() else {
+                return Err(AppError::validation(format!(
+                    "multiplex.{field} 必须是整数"
+                )));
+            };
+            if number < 0 {
+                return Err(AppError::validation(format!(
+                    "multiplex.{field} 不能为负数"
+                )));
+            }
+            // Round-5 U4: bounded counts for every protocol (an
+            // i64-extreme count saved fine and broke clients).
+            let cap = if field == "max_connections" {
+                1024
+            } else {
+                65535
+            };
+            if number > cap {
+                return Err(AppError::validation(format!(
+                    "multiplex.{field} 不能超过 {cap}"
+                )));
+            }
+            if server_type == "anytls" && field == "max_streams" && number > 1024 {
+                return Err(AppError::validation(
+                    "AnyTLS multiplex.max_streams 不能超过 1024（协议上限）",
+                ));
+            }
+        }
+    }
+    let mut brutal_enabled = false;
+    if let Some(brutal) = obj.get("brutal").filter(|v| !v.is_null()) {
+        let Some(brutal) = brutal.as_object() else {
+            return Err(AppError::validation("multiplex.brutal 必须是 JSON 对象"));
+        };
+        for key in brutal.keys() {
+            if !matches!(key.as_str(), "enabled" | "up_mbps" | "down_mbps") {
+                return Err(AppError::validation(format!(
+                    "multiplex.brutal 字段 {key} 不受支持"
+                )));
+            }
+        }
+        brutal_enabled = match brutal.get("enabled") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(v)) => *v,
+            Some(_) => {
+                return Err(AppError::validation(
+                    "multiplex.brutal.enabled 必须是布尔值",
+                ));
+            }
+        };
+        for field in ["up_mbps", "down_mbps"] {
+            if let Some(value) = brutal.get(field).filter(|v| !v.is_null()) {
+                let Some(number) = value.as_i64() else {
+                    return Err(AppError::validation(format!(
+                        "multiplex.brutal.{field} 必须是整数"
+                    )));
+                };
+                if !(0..=i64::from(u32::MAX)).contains(&number) {
+                    return Err(AppError::validation(format!(
+                        "multiplex.brutal.{field} 超出范围"
+                    )));
+                }
+            }
+        }
+    }
+    // Round-5 U4 (宝宝拍板全协议拒绝): RsNode/Aerion rejects
+    // Brutal on every protocol; saving it took the node down.
+    if brutal_enabled {
+        return Err(AppError::validation(
+            "Brutal 不受支持（节点核心会拒绝整份配置），请关闭 Brutal 后保存",
+        ));
+    }
+    // Round-7 B7-P2-2: a present-but-disabled brutal object is
+    // rejected too (all protocols, like AnyTLS already did) --
+    // the node core's tolerance for the dead key is not something
+    // to bet a node config on; remove the key to save.
+    if obj.get("brutal").is_some_and(|v| !v.is_null()) {
+        return Err(AppError::validation(
+            "Brutal 不受支持，请删除 multiplex.brutal 配置后保存",
+        ));
+    }
+    // AnyTLS multiplex is native: only enabled/max_streams exist.
+    if server_type == "anytls" {
+        for field in [
+            "protocol",
+            "padding",
+            "max_connections",
+            "min_streams",
+            "brutal",
+        ] {
+            if obj.get(field).is_some_and(|v| !v.is_null()) {
+                return Err(AppError::validation(format!(
+                    "AnyTLS multiplex 只支持 enabled/max_streams，字段 {field} 不受支持"
+                )));
+            }
+        }
+    }
+    // Count combinations.
+    let count = |name: &str| obj.get(name).and_then(Value::as_i64).unwrap_or(0);
+    if count("min_streams") > 0
+        && count("max_streams") > 0
+        && count("min_streams") > count("max_streams")
+    {
+        return Err(AppError::validation(
+            "multiplex.min_streams 不能大于 max_streams",
+        ));
+    }
+    if count("max_connections") > 0 && (count("min_streams") > 0 || count("max_streams") > 0) {
+        return Err(AppError::validation(
+            "multiplex.max_connections 不能与 min_streams/max_streams 同时设置",
+        ));
+    }
+    // Vision + multiplex are mutually exclusive (RsNode rejects).
+    if enabled
+        && server_type == "vless"
+        && protocol_settings
+            .get("flow")
+            .and_then(Value::as_str)
+            .is_some_and(|f| {
+                f.trim()
+                    .to_ascii_lowercase()
+                    .starts_with("xtls-rprx-vision")
+            })
+    {
+        return Err(AppError::validation(
+            "VLESS Vision flow 不能与多路复用同时开启，请关闭其中一个后保存",
+        ));
+    }
+    if !enabled && (padding || brutal_enabled) {
+        return Err(AppError::validation(
+            "multiplex 未启用时不能开启 padding / Brutal，请先启用多路复用或关闭它们",
+        ));
+    }
     Ok(())
 }
 
@@ -5432,6 +8113,47 @@ mod tests {
     }
 
     #[test]
+    fn validate_config_value_rejects_bad_types_and_ranges() {
+        // R3/P1-44 (F-M19) regression cases from the audit.
+        for (key, v) in [
+            ("invite_commission", json!(-5)),
+            ("invite_commission", json!(500)),
+            ("register_limit_count", json!(0)),
+            ("password_limit_count", json!(-1)),
+            ("try_out_hour", json!(i64::MAX)),
+            ("server_pull_interval", json!(0)),
+            ("email_port", json!({"port": 587})),
+            ("email_port", json!(70000)),
+            ("captcha_enable", json!("maybe")),
+            ("captcha_enable", json!(2)),
+            ("app_name", json!(123)),
+            ("commission_withdraw_method", json!([1, 2])),
+            ("recaptcha_v3_score_threshold", json!("2")),
+        ] {
+            assert!(validate_config_value(key, &v).is_err(), "{key}={v}");
+        }
+        // Shapes the admin UI legitimately sends stay accepted.
+        for (key, v) in [
+            ("invite_commission", json!(10)),
+            ("register_limit_count", json!(3)),
+            ("email_port", json!("587")),
+            ("email_port", json!("")),
+            ("email_port", Value::Null),
+            ("captcha_enable", json!(true)),
+            ("captcha_enable", json!(1)),
+            ("force_https", json!(0)),
+            ("app_name", json!("XBoard")),
+            ("email_host", Value::Null),
+            ("commission_withdraw_method", json!(["alipay"])),
+            ("email_whitelist_suffix", json!(["gmail.com"])),
+            ("recaptcha_v3_score_threshold", json!("0.5")),
+            ("subscribe_guard_action_mode", json!("ban")),
+        ] {
+            assert!(validate_config_value(key, &v).is_ok(), "{key}={v}");
+        }
+    }
+
+    #[test]
     fn audit_action_resolution_and_secret_redaction_work() {
         assert_eq!(
             resolve_audit_action("/api/v2/mysecretpath/user/update"),
@@ -5460,6 +8182,149 @@ mod tests {
         assert!(sanitized.get("token").is_none());
         assert!(sanitized["nested"].get("api_key").is_none());
         assert_eq!(sanitized["nested"]["name"], json!("ok"));
+
+        // Round-3 P0-2: cert material / dns credentials / psk / auth.
+        let sanitized = sanitize_audit_payload(&json!({
+            "cert_config": {
+                "cert_mode": "content",
+                "key_content": "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----",
+                "cert_content": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+                "dns_env": {"CF_API_TOKEN": "dns-secret"},
+                "domain": "node.example.com"
+            },
+            "psk": "psk-secret",
+            "auth": "auth-secret",
+            "renamed_field": "-----BEGIN EC PRIVATE KEY-----\nx\n-----END EC PRIVATE KEY-----",
+            "name": "node-1"
+        }));
+        let cert = &sanitized["cert_config"];
+        assert!(cert.get("key_content").is_none());
+        assert!(cert.get("cert_content").is_none());
+        assert!(cert.get("dns_env").is_none());
+        assert_eq!(cert["domain"], json!("node.example.com"));
+        assert!(sanitized.get("psk").is_none());
+        assert!(sanitized.get("auth").is_none());
+        assert!(sanitized.get("renamed_field").is_none());
+        assert_eq!(sanitized["name"], json!("node-1"));
+
+        // Round-4 T3: case variants, *_psk / auth_* and bare PEM
+        // strings inside arrays (incl. nested arrays) are dropped.
+        let sanitized = sanitize_audit_payload(&json!({
+            "Key_Content": "pem-ish",
+            "foo_psk": "psk-secret",
+            "auth_token": "token-secret",
+            "items": [
+                "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----",
+                "keep-me",
+                ["-----BEGIN EC PRIVATE KEY-----\nx\n-----END EC PRIVATE KEY-----", 7],
+                {"nested_password": "pw", "ok": true}
+            ],
+            "name": "node-2"
+        }));
+        assert!(sanitized.get("Key_Content").is_none());
+        assert!(sanitized.get("foo_psk").is_none());
+        assert!(sanitized.get("auth_token").is_none());
+        assert_eq!(sanitized["items"], json!(["keep-me", [7], {"ok": true}]));
+        assert_eq!(sanitized["name"], json!("node-2"));
+        // Round-5 U1: nested VLESS encryption server private key.
+        let sanitized = sanitize_audit_payload(&json!({
+            "protocol_settings": {"encryption": {
+                "enabled": true,
+                "encryption": "mlkem768x25519plus.native.0rtt.clientPublicKey",
+                "decryption": "mlkem768x25519plus.native.600s.serverPrivateKey"
+            }},
+            "name": "node-enc"
+        }));
+        let enc = &sanitized["protocol_settings"]["encryption"];
+        assert!(enc.get("decryption").is_none());
+        assert_eq!(enc["enabled"], json!(true));
+        assert!(enc.get("encryption").is_some());
+        // Top-level bare PEM string never survives either.
+        assert_eq!(
+            sanitize_audit_payload(&json!("-----BEGIN PRIVATE KEY-----\nx")),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn validate_payment_config_types_round5_u2() {
+        // Numeric secret/url rejected; numeric pid allowed.
+        assert!(
+            validate_payment_config(
+                "Stripe",
+                &json!({"stripe_sk_live": 123, "stripe_webhook_key": "whsec"})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_payment_config(
+                "EPay",
+                &json!({"url": "https://pay.example.com", "pid": 1001, "key": "k"})
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_payment_config("EPay", &json!({"url": 123, "pid": 1001, "key": "k"})).is_err()
+        );
+        // Gateway base with query/fragment rejected.
+        assert!(
+            validate_payment_config(
+                "EPay",
+                &json!({"url": "https://pay.example.com/p?x=1", "pid": "1", "key": "k"})
+            )
+            .is_err()
+        );
+        assert!(validate_payment_config(
+            "MGate",
+            &json!({"mgate_url": "https://m.example.com#frag", "mgate_app_id": "a", "mgate_app_secret": "s"})
+        )
+        .is_err());
+        // Currency shape.
+        assert!(
+            validate_payment_config(
+                "Stripe",
+                &json!({"stripe_sk_live": "sk", "stripe_webhook_key": "wh", "currency": "CNY"})
+            )
+            .is_ok()
+        );
+        assert!(validate_payment_config(
+            "Stripe",
+            &json!({"stripe_sk_live": "sk", "stripe_webhook_key": "wh", "currency": "not a currency!"})
+        )
+        .is_err());
+        assert!(
+            validate_payment_config(
+                "Stripe",
+                &json!({"stripe_sk_live": "sk", "stripe_webhook_key": "wh", "currency": 840})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sanitize_audit_uri_round4_t3() {
+        assert_eq!(
+            sanitize_audit_uri("/api/v2/real-secure-path/server/manage/save?token=abc#frag"),
+            "/api/v2/{secure_path}/server/manage/save"
+        );
+        assert_eq!(
+            sanitize_audit_uri("/api/v1/real-secure-path/user/fetch"),
+            "/api/v1/{secure_path}/user/fetch"
+        );
+        assert_eq!(
+            sanitize_audit_uri("/api/v2/{secure_path}/config/fetch"),
+            "/api/v2/{secure_path}/config/fetch"
+        );
+        // Long token-shaped segment elsewhere is masked; ordinary
+        // words and numeric ids survive.
+        assert_eq!(
+            sanitize_audit_uri("/client/subscribe/0123456789abcdef0123456789abcdef"),
+            "/client/subscribe/***"
+        );
+        assert_eq!(
+            sanitize_audit_uri("/server/manage/sort"),
+            "/server/manage/sort"
+        );
     }
 
     #[test]
@@ -5509,7 +8374,8 @@ mod tests {
         // Valid shapes pass
         assert!(
             validate_server_json_shapes(
-                &json!({
+                "vless",
+                &mut json!({
                     "network": "xhttp",
                     "network_settings": {
                         "path": "/xhttp",
@@ -5531,7 +8397,8 @@ mod tests {
         // Array `finalmask` rejected
         assert!(
             validate_server_json_shapes(
-                &json!({ "finalmask": [{ "type": "fragment" }] }),
+                "vless",
+                &mut json!({ "finalmask": [{ "type": "fragment" }] }),
                 None,
                 None,
             )
@@ -5541,7 +8408,8 @@ mod tests {
         // Array XHTTP `extra` rejected
         assert!(
             validate_server_json_shapes(
-                &json!({
+                "vless",
+                &mut json!({
                     "network": "xhttp",
                     "network_settings": { "extra": [{ "noGRPCHeader": true }] }
                 }),
@@ -5554,7 +8422,8 @@ mod tests {
         // XHTTP `extra.headers` containing `Host` rejected (matches Xray SplitHTTPConfig.Build)
         assert!(
             validate_server_json_shapes(
-                &json!({
+                "vless",
+                &mut json!({
                     "network": "xhttp",
                     "network_settings": {
                         "extra": { "headers": { "Host": "bad.example.com" } }
@@ -5568,13 +8437,183 @@ mod tests {
 
         // Non-array `custom_outbounds` / `custom_routes` rejected
         assert!(
-            validate_server_json_shapes(&json!({}), Some(&json!({ "tag": "direct" })), None)
-                .is_err()
+            validate_server_json_shapes(
+                "vless",
+                &mut json!({}),
+                Some(&json!({ "tag": "direct" })),
+                None
+            )
+            .is_err()
         );
         assert!(
-            validate_server_json_shapes(&json!({}), None, Some(&json!({ "type": "field" })))
-                .is_err()
+            validate_server_json_shapes(
+                "vless",
+                &mut json!({}),
+                None,
+                Some(&json!({ "type": "field" }))
+            )
+            .is_err()
         );
+    }
+
+    #[test]
+    fn tls_object_shape_by_server_type_round11() {
+        // D11-P1-1: hy2/tuic/anytls object tls saves; numeric
+        // protocols still reject objects; object protocols
+        // reject the numeric form and dirty known fields.
+        for ty in ["hysteria", "hysteria2", "tuic", "anytls"] {
+            assert!(
+                validate_server_json_shapes(
+                    ty,
+                    &mut json!({"tls": {"server_name": "sni.example.com",
+                        "allow_insecure": false, "alpn": ["h3"],
+                        "ech": {"enabled": true, "config": "x", "key": "y"}}}),
+                    None,
+                    None,
+                )
+                .is_ok(),
+                "{ty}"
+            );
+            assert!(
+                validate_server_json_shapes(ty, &mut json!({"tls": 1}), None, None).is_err(),
+                "{ty} numeric"
+            );
+            assert!(
+                validate_server_json_shapes(
+                    ty,
+                    &mut json!({"tls": {"allow_insecure": "yes"}}),
+                    None,
+                    None,
+                )
+                .is_err(),
+                "{ty} dirty"
+            );
+        }
+        assert!(
+            validate_server_json_shapes(
+                "vless",
+                &mut json!({"tls": {"server_name": "x"}}),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(validate_server_json_shapes("vless", &mut json!({"tls": 1}), None, None).is_ok());
+    }
+
+    #[test]
+    fn multiplex_save_validation_round4_t2() {
+        let check = |ty: &str, mux: Value| {
+            validate_server_json_shapes(ty, &mut json!({ "multiplex": mux }), None, None)
+        };
+        // Valid forms pass, incl. legacy bool and absent handled by caller.
+        assert!(
+            check(
+                "vless",
+                json!({"enabled": true, "protocol": "yamux", "max_connections": 4})
+            )
+            .is_ok()
+        );
+        // Round-5 U4: Brutal rejected on every protocol.
+        for ty in ["vmess", "vless", "trojan", "anytls"] {
+            assert!(check(ty, json!({"enabled": true, "brutal": {"enabled": true, "up_mbps": 100, "down_mbps": 100}})).is_err(), "{ty}");
+        }
+        // Vision + mux rejected; either alone fine.
+        assert!(
+            validate_server_json_shapes(
+                "vless",
+                &mut json!({"flow": "xtls-rprx-vision", "multiplex": {"enabled": true}}),
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_server_json_shapes(
+                "vless",
+                &mut json!({"flow": "xtls-rprx-vision-udp443", "multiplex": true}),
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            validate_server_json_shapes(
+                "vless",
+                &mut json!({"flow": "xtls-rprx-vision"}),
+                None,
+                None
+            )
+            .is_ok()
+        );
+        // Normalization + count combos + AnyTLS extra fields.
+        let mut settings = json!({"multiplex": {"enabled": true, "protocol": " YAMUX "}});
+        assert!(validate_server_json_shapes("vless", &mut settings, None, None).is_ok());
+        assert_eq!(settings["multiplex"]["protocol"], json!("yamux"));
+        assert!(check("vless", json!({"enabled": true, "protocol": ""})).is_err());
+        assert!(check("vless", json!({"enabled": true, "max_streams": 999999})).is_err());
+        assert!(
+            check(
+                "vless",
+                json!({"enabled": true, "min_streams": 10, "max_streams": 5})
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                "vless",
+                json!({"enabled": true, "max_connections": 4, "max_streams": 16})
+            )
+            .is_err()
+        );
+        assert!(check("anytls", json!({"enabled": true, "protocol": "yamux"})).is_err());
+        assert!(check("anytls", json!({"enabled": true, "padding": true})).is_err());
+        assert!(check("anytls", json!({"enabled": true, "max_streams": 1024})).is_ok());
+        assert!(check("anytls", json!(true)).is_ok());
+        assert!(check("shadowsocks", json!(false)).is_ok());
+        // AnyTLS + Brutal rejected whether mux on or off (node would
+        // reject the config; panel must say so at save time).
+        assert!(
+            check(
+                "anytls",
+                json!({"enabled": true, "brutal": {"enabled": true, "up_mbps": 100}})
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                "anytls",
+                json!({"enabled": false, "brutal": {"enabled": true}})
+            )
+            .is_err()
+        );
+        // AnyTLS max_streams over protocol cap rejected, not clamped.
+        assert!(check("anytls", json!({"enabled": true, "max_streams": 1025})).is_err());
+        // Shape / whitelist / value-domain rejections (RsNode parity).
+        assert!(check("vless", json!("yamux")).is_err());
+        assert!(check("vless", json!({"enabled": true, "bogus": 1})).is_err());
+        assert!(check("vless", json!({"enabled": true, "protocol": "kcp"})).is_err());
+        assert!(check("vless", json!({"enabled": true, "max_connections": -1})).is_err());
+        assert!(check("vless", json!({"enabled": true, "max_streams": 1.5})).is_err());
+        assert!(check("vless", json!({"enabled": "yes"})).is_err());
+        assert!(check("vless", json!({"enabled": false, "padding": true})).is_err());
+        assert!(
+            check(
+                "vless",
+                json!({"enabled": false, "brutal": {"enabled": true}})
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                "vless",
+                json!({"enabled": true, "brutal": {"enabled": true, "up_mbps": -5}})
+            )
+            .is_err()
+        );
+        // Unsupported protocol cannot enable multiplex.
+        assert!(check("shadowsocks", json!({"enabled": true})).is_err());
+        assert!(check("mieru", json!(true)).is_err());
     }
 
     #[test]
@@ -5603,6 +8642,52 @@ mod tests {
         assert!(
             AdminService::resolve_bulk_scope(&unknown_filtered).is_err(),
             "unknown filter field must not degrade to all users"
+        );
+
+        // R1/P0-18: typo'd scope and missing scope must not become All.
+        let typo = AdminUserBulkScopeRequest {
+            scope: Some("selecetd".into()),
+            user_ids: vec![],
+            filter: vec![],
+            sort: vec![],
+        };
+        assert!(AdminService::resolve_bulk_scope(&typo).is_err());
+        let typo_with_ids = AdminUserBulkScopeRequest {
+            scope: Some("selecetd".into()),
+            user_ids: vec![1],
+            filter: vec![],
+            sort: vec![],
+        };
+        assert!(
+            AdminService::resolve_bulk_scope(&typo_with_ids).is_err(),
+            "unknown scope is rejected even when user_ids are present"
+        );
+        let missing = AdminUserBulkScopeRequest {
+            scope: None,
+            user_ids: vec![],
+            filter: vec![],
+            sort: vec![],
+        };
+        assert!(AdminService::resolve_bulk_scope(&missing).is_err());
+        let explicit_all = AdminUserBulkScopeRequest {
+            scope: Some("all".into()),
+            user_ids: vec![],
+            filter: vec![],
+            sort: vec![],
+        };
+        assert_eq!(
+            AdminService::resolve_bulk_scope(&explicit_all).unwrap(),
+            BulkScope::All
+        );
+        let inferred_selected = AdminUserBulkScopeRequest {
+            scope: None,
+            user_ids: vec![1],
+            filter: vec![],
+            sort: vec![],
+        };
+        assert_eq!(
+            AdminService::resolve_bulk_scope(&inferred_selected).unwrap(),
+            BulkScope::Selected
         );
     }
 
@@ -5649,5 +8734,50 @@ mod tests {
         assert_eq!(back.succeeded, 2);
         assert_eq!(back.failed, 1);
         assert_eq!(back.items[1].id, 2);
+    }
+    #[test]
+    fn round27_settings_merge_validator() {
+        // A27-P2-2 + cross-face: merged commission sum,
+        // path triple collision, carry-equal stale reject.
+        let current: HashMap<String, Option<String>> = [
+            (
+                "commission_distribution_l1".to_string(),
+                Some("60".to_string()),
+            ),
+            (
+                "commission_distribution_l2".to_string(),
+                Some("0".to_string()),
+            ),
+            (
+                "commission_distribution_l3".to_string(),
+                Some("0".to_string()),
+            ),
+            ("secure_path".to_string(), Some("admin-x".to_string())),
+            ("subscribe_path".to_string(), Some("s".to_string())),
+            ("guard_max_unique_ips".to_string(), Some("5000".to_string())),
+        ]
+        .into_iter()
+        .collect();
+        let batch: HashMap<String, Value> =
+            [("commission_distribution_l2".to_string(), Value::from(60))]
+                .into_iter()
+                .collect();
+        assert!(validate_settings_merge_round27(&batch, &HashSet::new(), &current).is_err());
+        let batch: HashMap<String, Value> =
+            [("subscribe_path".to_string(), Value::from("admin-x"))]
+                .into_iter()
+                .collect();
+        assert!(validate_settings_merge_round27(&batch, &HashSet::new(), &current).is_err());
+        let batch: HashMap<String, Value> =
+            [("guard_max_unique_ips".to_string(), Value::from(5000))]
+                .into_iter()
+                .collect();
+        let carry: HashSet<String> = ["guard_max_unique_ips".to_string()].into_iter().collect();
+        assert!(validate_settings_merge_round27(&batch, &carry, &current).is_ok());
+        let batch: HashMap<String, Value> =
+            [("guard_max_unique_ips".to_string(), Value::from(4000))]
+                .into_iter()
+                .collect();
+        assert!(validate_settings_merge_round27(&batch, &carry, &current).is_err());
     }
 }

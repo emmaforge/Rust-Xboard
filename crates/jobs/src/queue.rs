@@ -49,6 +49,12 @@ pub enum AsyncJob {
     TrafficFetch {
         server_id: i64,
         traffic: HashMap<String, Value>,
+        /// M14: mandatory idempotency key. A retried TrafficFetch
+        /// without a batch_id would double-count traffic; dispatch
+        /// rejects missing/empty/over-long values, and execution
+        /// passes it to the transactional dedup in commit_traffic_batch.
+        #[serde(default)]
+        batch_id: Option<String>,
     },
     StatDaily {
         target_date: DateTime<Utc>,
@@ -160,31 +166,63 @@ impl JobExecutorDeps {
                 users,
             } => {
                 self.node_registry.bump_users_cache_epoch();
+                let mut failed_nodes = Vec::new();
                 for &node_id in node_ids {
-                    // `node_id` tagged per target: the registry
-                    // only injects it for machine-multiplexed
-                    // sockets, and some nodes ignore delta frames
-                    // without it (see `push_user_delta` in
-                    // xboard-core).
                     let payload = json!({
                         "action": action,
                         "node_id": node_id,
                         "users": users,
                     });
-                    let _ = self
+                    if !self
                         .node_registry
                         .send_or_enqueue_node_event(node_id, "sync.user.delta", payload)
-                        .await;
+                        .await
+                    {
+                        failed_nodes.push(node_id);
+                    }
                 }
-                Ok(())
+                // M16: surface failures so the queue retries with
+                // backoff and eventually dead-letters + alerts,
+                // instead of silently dropping e.g. over-quota
+                // removals. Delta frames are idempotent, so resending
+                // to already-delivered nodes on retry is safe.
+                if failed_nodes.is_empty() {
+                    Ok(())
+                } else {
+                    Err(AppError::Internal(anyhow::anyhow!(
+                        "NodeUserSync delivery failed for nodes {failed_nodes:?}"
+                    )))
+                }
             }
-            AsyncJob::TrafficFetch { server_id, traffic } => {
-                let Some(server_node) = &self.server_node else {
-                    return Ok(());
+            AsyncJob::TrafficFetch {
+                server_id,
+                traffic,
+                batch_id,
+            } => {
+                // M14/M16: no batch_id = cannot dedup a retry; fail
+                // loudly (dead-letter) instead of double-counting.
+                let Some(batch_id) = batch_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty() && b.chars().count() <= 128)
+                else {
+                    return Err(AppError::validation(
+                        "TrafficFetch job missing mandatory batch_id",
+                    ));
                 };
-                if let Some(node) = server_node.store().find_server_by_id(*server_id).await? {
-                    server_node.process_traffic(&node, traffic).await?;
-                }
+                let Some(server_node) = &self.server_node else {
+                    return Err(AppError::Internal(anyhow::anyhow!(
+                        "TrafficFetch executor has no server_node service"
+                    )));
+                };
+                let Some(node) = server_node.store().find_server_by_id(*server_id).await? else {
+                    return Err(AppError::Internal(anyhow::anyhow!(
+                        "TrafficFetch node {server_id} not found"
+                    )));
+                };
+                server_node
+                    .process_traffic_with_batch_id(&node, traffic, Some(batch_id))
+                    .await?;
                 Ok(())
             }
             AsyncJob::StatDaily { target_date } => {
@@ -202,25 +240,31 @@ impl JobExecutorDeps {
 enum DispatcherBackend {
     InMemory {
         tx: mpsc::Sender<AsyncJob>,
-        dedup_keys: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+        dedup_keys: Arc<std::sync::Mutex<std::collections::HashMap<String, Instant>>>,
     },
     Postgres {
         db: PgPool,
         notify: Arc<Notify>,
     },
-    Redis {
-        redis: RedisPool,
-        notify: Arc<Notify>,
-    },
+    // L10: the Redis list backend was removed (never enabled in
+    // production; its lease model stole other replicas' processing
+    // jobs on startup, LREM-by-value could delete a twin job, and
+    // exhausted retries were silently dropped). The PG backend is
+    // the only durable queue; see spawn_with_redis.
 }
 
-/// Async job dispatcher supporting both Redis-backed durable queues (production)
-/// and bounded in-memory Tokio channels (unit tests), with retry & metrics.
+/// Async job dispatcher: PostgreSQL durable queue (production) or
+/// bounded in-memory Tokio channels (unit tests), with retry & metrics.
 #[derive(Clone)]
 pub struct JobDispatcher {
     backend: DispatcherBackend,
     metrics: Arc<JobMetricsRegistry>,
+    /// M15: bounds fire-and-forget enqueue spawns; excess try_dispatch
+    /// calls fail fast instead of spawning unbounded tasks.
+    try_semaphore: Arc<tokio::sync::Semaphore>,
 }
+
+pub const TRY_DISPATCH_MAX_INFLIGHT: usize = 64;
 
 /// Background worker pool handle created alongside `JobDispatcher`.
 pub struct JobWorkerPool {
@@ -262,6 +306,20 @@ fn jittered_poll_duration(base_ms: u64, worker_idx: usize, streak: u64) -> Durat
     Duration::from_millis(base_ms.saturating_add(jitter))
 }
 
+/// R6 P1-26 (B-M8): hard per-attempt execution ceiling by queue.
+/// A hung SMTP/TG/HTTP call previously held a worker (and its
+/// notification permit) forever, starving every other job. On
+/// timeout the attempt is cancelled and flows through the normal
+/// retry/dead-letter path; side effects already performed (e.g. an
+/// email actually sent) rely on the existing dedup/idempotency.
+fn job_execution_timeout(queue_name: &str) -> Duration {
+    match queue_name {
+        "send_email" | "send_telegram" | "send_admin_telegram" => Duration::from_secs(180),
+        "stat" => Duration::from_secs(300),
+        _ => Duration::from_secs(120),
+    }
+}
+
 async fn execute_with_retries(
     deps: &JobExecutorDeps,
     metrics: &JobMetricsRegistry,
@@ -275,7 +333,16 @@ async fn execute_with_retries(
     let mut last_err: Option<AppError> = None;
 
     for attempt in 1..=attempts {
-        match deps.execute(job).await {
+        let attempt_result =
+            tokio::time::timeout(job_execution_timeout(queue), deps.execute(job)).await;
+        let attempt_result = match attempt_result {
+            Ok(res) => res,
+            Err(_) => Err(AppError::Internal(anyhow::anyhow!(
+                "job execution timed out after {}s",
+                job_execution_timeout(queue).as_secs()
+            ))),
+        };
+        match attempt_result {
             Ok(()) => {
                 last_err = None;
                 break;
@@ -324,7 +391,11 @@ async fn recover_stale_pg_jobs(db: &PgPool, max_attempts: usize) -> u64 {
             last_error = COALESCE(last_error, 'Job lease expired after maximum attempts'),
             updated_at = NOW()
         WHERE status = 1
-          AND locked_at < NOW() - INTERVAL '5 minutes'
+          AND locked_at < NOW() - CASE
+              WHEN queue_name IN ('send_email', 'send_telegram')
+              THEN INTERVAL '15 minutes'
+              ELSE INTERVAL '5 minutes'
+          END
           AND attempts >= $1
         "#,
     )
@@ -348,7 +419,11 @@ async fn recover_stale_pg_jobs(db: &PgPool, max_attempts: usize) -> u64 {
             lease_token = NULL,
             updated_at = NOW()
         WHERE status = 1
-          AND locked_at < NOW() - INTERVAL '5 minutes'
+          AND locked_at < NOW() - CASE
+              WHEN queue_name IN ('send_email', 'send_telegram')
+              THEN INTERVAL '15 minutes'
+              ELSE INTERVAL '5 minutes'
+          END
           AND attempts < $1
         "#,
     )
@@ -442,9 +517,10 @@ impl JobDispatcher {
             Self {
                 backend: DispatcherBackend::InMemory {
                     tx,
-                    dedup_keys: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+                    dedup_keys: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
                 },
                 metrics,
+                try_semaphore: Arc::new(tokio::sync::Semaphore::new(TRY_DISPATCH_MAX_INFLIGHT)),
             },
             JobWorkerPool {
                 shutdown_tx: Some(shutdown_tx),
@@ -540,6 +616,22 @@ impl JobDispatcher {
                                 attempts = attempts + 1,
                                 updated_at = NOW()
                             WHERE id = COALESCE(
+                                -- R6 P1-25 (B-M7): aged notification
+                                -- jobs first, so a steady stream of
+                                -- non-notification work cannot starve
+                                -- email/telegram forever. Still bounded
+                                -- by the notification semaphore ($2).
+                                CASE WHEN $2::boolean THEN (
+                                    SELECT id
+                                    FROM v2_async_job
+                                    WHERE status = 0
+                                      AND queue_name IN ('send_email', 'send_telegram')
+                                      AND available_at <= NOW()
+                                      AND created_at <= NOW() - INTERVAL '120 seconds'
+                                    ORDER BY available_at ASC, id ASC
+                                    LIMIT 1
+                                    FOR UPDATE SKIP LOCKED
+                                ) END,
                                 (
                                     SELECT id
                                     FROM v2_async_job
@@ -601,7 +693,62 @@ impl JobDispatcher {
                                     let j_name = job.job_name();
                                     let started = Instant::now();
                                     let started_at = Utc::now();
-                                    match deps_clone.execute(&job).await {
+                                    // M14: lease heartbeat — renew
+                                    // locked_at every 60s while the job
+                                    // runs so a long job (slow SMTP/TG,
+                                    // big sync) is never reclaimed and
+                                    // executed twice. Notification
+                                    // queues also get a longer base
+                                    // lease in recover_stale_pg_jobs.
+                                    let exec_result = {
+                                        let exec_fut = deps_clone.execute(&job);
+                                        tokio::pin!(exec_fut);
+                                        // R6 P1-26: hard deadline; on
+                                        // expiry the future is dropped
+                                        // (cancelled) and the attempt
+                                        // goes through retry/dead-letter.
+                                        let deadline = tokio::time::Instant::now()
+                                            + job_execution_timeout(q_name);
+                                        loop {
+                                            tokio::select! {
+                                                biased;
+                                                res = &mut exec_fut => break res,
+                                                _ = tokio::time::sleep_until(deadline) => {
+                                                    break Err(AppError::Internal(
+                                                        anyhow::anyhow!(
+                                                            "job execution timed out after {}s",
+                                                            job_execution_timeout(q_name)
+                                                                .as_secs()
+                                                        ),
+                                                    ));
+                                                }
+                                                _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                                                    let renewed = sqlx::query(
+                                                        "UPDATE v2_async_job SET locked_at = NOW() WHERE id = $1 AND status = 1 AND lease_token = $2",
+                                                    )
+                                                    .bind(job_id)
+                                                    .bind(lease_token)
+                                                    .execute(&db_clone)
+                                                    .await;
+                                                    match renewed {
+                                                        Ok(r) if r.rows_affected() == 1 => {}
+                                                        Ok(_) => warn!(
+                                                            worker = worker_idx,
+                                                            job_id,
+                                                            "job lease lost during execution (heartbeat found no row)"
+                                                        ),
+                                                        Err(err) => warn!(
+                                                            worker = worker_idx,
+                                                            job_id,
+                                                            error = %err,
+                                                            "job lease heartbeat failed"
+                                                        ),
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    };
+                                    match exec_result {
                                         Ok(()) => {
                                             let elapsed_ms = started.elapsed().as_millis() as u64;
                                             metrics_clone.record_completed(q_name, elapsed_ms);
@@ -823,6 +970,7 @@ impl JobDispatcher {
             Self {
                 backend: DispatcherBackend::Postgres { db, notify },
                 metrics,
+                try_semaphore: Arc::new(tokio::sync::Semaphore::new(TRY_DISPATCH_MAX_INFLIGHT)),
             },
             JobWorkerPool {
                 shutdown_tx: Some(shutdown_tx),
@@ -831,142 +979,22 @@ impl JobDispatcher {
         )
     }
 
-    /// Creates a Redis-backed durable async queue (`xboard:jobs:pending` + `xboard:jobs:processing`)
-    /// so queued jobs survive restarts and are shared across multiple API replicas.
+    /// L10: Redis job queue backend is DISABLED. It was never enabled
+    /// in production and its lease model was unsafe (startup recovery
+    /// stole other replicas' in-flight jobs, LREM-by-value could
+    /// delete an identical twin, exhausted retries vanished without a
+    /// dead letter). Use `spawn_with_pg`. This stub exists only so a
+    /// mistaken call fails loudly instead of silently misbehaving.
     pub async fn spawn_with_redis(
-        deps: JobExecutorDeps,
-        redis: RedisPool,
-        metrics: Arc<JobMetricsRegistry>,
-        worker_count: usize,
-        max_attempts: usize,
-    ) -> (Self, JobWorkerPool) {
-        let workers = worker_count.max(1);
-        let attempts = max_attempts.max(1);
-        let pending_key = redis.key(REDIS_QUEUE_PENDING_KEY);
-        let processing_key = redis.key(REDIS_QUEUE_PROCESSING_KEY);
-
-        Self::register_default_queues(&metrics, workers);
-
-        // Recover any jobs stranded in `processing` from an abrupt crash/restart
-        let mut recover_conn = redis.connection();
-        let mut recovered = 0usize;
-        for _ in 0..1000 {
-            let moved: Result<Option<String>, _> = redis::cmd("LMOVE")
-                .arg(&processing_key)
-                .arg(&pending_key)
-                .arg("RIGHT")
-                .arg("LEFT")
-                .query_async(&mut recover_conn)
-                .await;
-            match moved {
-                Ok(Some(_)) => recovered += 1,
-                _ => break,
-            }
-        }
-        if recovered > 0 {
-            warn!(
-                recovered,
-                "Recovered stranded Redis jobs back to pending queue"
-            );
-        }
-
-        let notify = Arc::new(Notify::new());
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut handles = Vec::with_capacity(workers);
-
-        for worker_idx in 0..workers {
-            let redis_clone = redis.clone();
-            let pending_key = pending_key.clone();
-            let processing_key = processing_key.clone();
-            let deps_clone = deps.clone();
-            let metrics_clone = Arc::clone(&metrics);
-            let notify_clone = Arc::clone(&notify);
-            let mut stop_rx = shutdown_rx.clone();
-
-            let handle = tokio::spawn(async move {
-                let mut conn = redis_clone.connection();
-                loop {
-                    if *stop_rx.borrow() {
-                        info!(
-                            worker = worker_idx,
-                            "Durable Redis job worker draining complete"
-                        );
-                        break;
-                    }
-
-                    let claimed: Result<Option<String>, _> = redis::cmd("LMOVE")
-                        .arg(&pending_key)
-                        .arg(&processing_key)
-                        .arg("RIGHT")
-                        .arg("LEFT")
-                        .query_async(&mut conn)
-                        .await;
-
-                    match claimed {
-                        Ok(Some(raw_json)) => {
-                            match serde_json::from_str::<AsyncJob>(&raw_json) {
-                                Ok(job) => {
-                                    execute_with_retries(
-                                        &deps_clone,
-                                        &metrics_clone,
-                                        worker_idx,
-                                        attempts,
-                                        &job,
-                                    )
-                                    .await;
-                                }
-                                Err(err) => {
-                                    // `serde_json::Error` has no
-                                    // `log_detail()`; Debug carries the
-                                    // parse failure (never the payload).
-                                    error!(
-                                        worker = worker_idx,
-                                        error = %err,
-                                        detail = ?err,
-                                        "Discarding corrupted serialized AsyncJob payload"
-                                    );
-                                }
-                            }
-                            let _: Result<usize, _> = redis::cmd("LREM")
-                                .arg(&processing_key)
-                                .arg(1_i64)
-                                .arg(&raw_json)
-                                .query_async(&mut conn)
-                                .await;
-                        }
-                        Ok(None) => {
-                            tokio::select! {
-                                _ = stop_rx.changed() => {}
-                                _ = notify_clone.notified() => {}
-                                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-                            }
-                        }
-                        Err(err) => {
-                            // `redis::RedisError` has no `log_detail()`;
-                            // Debug carries the underlying cause.
-                            warn!(worker = worker_idx, error = %err, detail = ?err, "Redis job queue poll error");
-                            tokio::select! {
-                                _ = stop_rx.changed() => {}
-                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                            }
-                        }
-                    }
-                }
-            });
-            handles.push(handle);
-        }
-
-        metrics.mark_workers_started();
-        (
-            Self {
-                backend: DispatcherBackend::Redis { redis, notify },
-                metrics,
-            },
-            JobWorkerPool {
-                shutdown_tx: Some(shutdown_tx),
-                handles,
-            },
-        )
+        _deps: JobExecutorDeps,
+        _redis: RedisPool,
+        _metrics: Arc<JobMetricsRegistry>,
+        _worker_count: usize,
+        _max_attempts: usize,
+    ) -> anyhow::Result<(Self, JobWorkerPool)> {
+        Err(anyhow::anyhow!(
+            "Redis job queue backend is disabled (unsafe lease model); use the PostgreSQL queue"
+        ))
     }
 
     /// Enqueues `job` asynchronously (persisting to PostgreSQL `v2_async_job` in production,
@@ -981,22 +1009,55 @@ impl JobDispatcher {
     /// Transient execution errors (e.g. SMTP 4xx/5xx) are automatically retried by the durable worker pool.
     pub async fn dispatch_unique(&self, job: AsyncJob, dedup_key: &str) -> AppResult<bool> {
         let trimmed = dedup_key.trim();
+        // R6 B-L11: the column is VARCHAR(160). Truncating a longer
+        // key made distinct keys sharing a 160-char prefix collide
+        // (second job silently swallowed). Long keys keep a readable
+        // prefix + full SHA-256 of the original: 95 + 1 + 64 = 160.
         let norm: Option<String> = if trimmed.is_empty() {
             None
+        } else if trimmed.chars().count() <= 160 {
+            Some(trimmed.to_string())
         } else {
-            Some(trimmed.chars().take(160).collect())
+            Some(format!(
+                "{}:{}",
+                trimmed.chars().take(95).collect::<String>(),
+                xboard_core::crypto::sha256_hex(trimmed)
+            ))
         };
         self.dispatch_internal(job, norm.as_deref()).await
     }
 
     async fn dispatch_internal(&self, job: AsyncJob, dedup_key: Option<&str>) -> AppResult<bool> {
+        if let AsyncJob::TrafficFetch { batch_id, .. } = &job
+            && batch_id
+                .as_deref()
+                .is_none_or(|b| b.trim().is_empty() || b.chars().count() > 128)
+        {
+            return Err(AppError::validation(
+                "TrafficFetch job requires a batch_id of 1..=128 chars",
+            ));
+        }
         let queue = job.queue_name();
         match &self.backend {
             DispatcherBackend::InMemory { tx, dedup_keys } => {
                 if let Some(key) = dedup_key {
+                    // L11: dedup keys expire after 24h (matching the
+                    // Redis/PG dedup horizons) instead of growing
+                    // forever; expired entries are purged on insert.
                     let inserted = dedup_keys
                         .lock()
-                        .map(|mut set| set.insert(key.to_string()))
+                        .map(|mut map| {
+                            let now = Instant::now();
+                            map.retain(|_, seen| {
+                                now.duration_since(*seen) < Duration::from_secs(86_400)
+                            });
+                            if map.contains_key(key) {
+                                false
+                            } else {
+                                map.insert(key.to_string(), now);
+                                true
+                            }
+                        })
                         .unwrap_or(false);
                     if !inserted {
                         return Ok(false);
@@ -1007,9 +1068,9 @@ impl JobDispatcher {
                     Ok(()) => Ok(true),
                     Err(_) => {
                         if let Some(key) = dedup_key
-                            && let Ok(mut set) = dedup_keys.lock()
+                            && let Ok(mut map) = dedup_keys.lock()
                         {
-                            set.remove(key);
+                            map.remove(key);
                         }
                         self.metrics.record_failed(
                             queue,
@@ -1086,60 +1147,10 @@ impl JobDispatcher {
                     }
                 }
             }
-            DispatcherBackend::Redis { redis, notify } => {
-                let raw = serde_json::to_string(&job).map_err(|err| {
-                    AppError::Internal(anyhow::anyhow!("Failed to serialize AsyncJob: {err}"))
-                })?;
-                let mut conn = redis.connection();
-                let pending_key = redis.key(REDIS_QUEUE_PENDING_KEY);
-                let redis_dedup_key =
-                    dedup_key.map(|key| redis.key(&format!("xboard:job:dedup:{key}")));
-                if let Some(ref rkey) = redis_dedup_key {
-                    let acquired: Option<String> = redis::cmd("SET")
-                        .arg(rkey)
-                        .arg("1")
-                        .arg("NX")
-                        .arg("EX")
-                        .arg(86_400_u64)
-                        .query_async(&mut conn)
-                        .await
-                        .map_err(|err| {
-                            AppError::Internal(anyhow::anyhow!(
-                                "Failed to acquire Redis job dedup key: {err}"
-                            ))
-                        })?;
-                    if acquired.as_deref() != Some("OK") {
-                        return Ok(false);
-                    }
-                }
-                let res: Result<i64, _> = redis::cmd("LPUSH")
-                    .arg(&pending_key)
-                    .arg(&raw)
-                    .query_async(&mut conn)
-                    .await;
-                match res {
-                    Ok(_) => {
-                        self.metrics.record_enqueued(queue);
-                        notify.notify_one();
-                        Ok(true)
-                    }
-                    Err(err) => {
-                        if let Some(ref rkey) = redis_dedup_key {
-                            let _: Result<i64, _> =
-                                redis::cmd("DEL").arg(rkey).query_async(&mut conn).await;
-                        }
-                        self.metrics
-                            .record_failed(queue, "JobDispatcher", &err.to_string(), true);
-                        Err(AppError::Internal(anyhow::anyhow!(
-                            "Failed to push AsyncJob to Redis queue: {err}"
-                        )))
-                    }
-                }
-            }
         }
     }
 
-    /// Non-blocking fire-and-forget enqueue (spawns a short Redis `LPUSH` task in Redis mode).
+    /// Non-blocking fire-and-forget enqueue (bounded spawns, M15). Best-effort only: callers that must not lose a job await `dispatch`.
     pub fn try_dispatch(&self, job: AsyncJob) -> AppResult<()> {
         let queue = job.queue_name();
         match &self.backend {
@@ -1151,9 +1162,24 @@ impl JobDispatcher {
                     AppError::Internal(anyhow::anyhow!("Failed to enqueue async job: {err}"))
                 })
             }
-            DispatcherBackend::Postgres { .. } | DispatcherBackend::Redis { .. } => {
+            DispatcherBackend::Postgres { .. } => {
+                // M15: bounded spawns. Callers that must not lose the
+                // job (payment callback) await dispatch() instead;
+                // try_dispatch is only for best-effort notifications.
+                let permit = Arc::clone(&self.try_semaphore)
+                    .try_acquire_owned()
+                    .map_err(|_| {
+                        self.metrics.record_failed(
+                            queue,
+                            "JobDispatcher",
+                            "try_dispatch inflight limit reached",
+                            true,
+                        );
+                        AppError::Internal(anyhow::anyhow!("try_dispatch inflight limit reached"))
+                    })?;
                 let this = self.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(err) = this.dispatch(job).await {
                         warn!(error = %err, detail = %err.log_detail(), "Background durable job enqueue failed");
                     }
@@ -1210,5 +1236,72 @@ impl JobWorkerPool {
         for handle in &self.handles {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r6_job_execution_timeout_by_queue() {
+        assert_eq!(
+            job_execution_timeout("send_email"),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            job_execution_timeout("send_telegram"),
+            Duration::from_secs(180)
+        );
+        // Round-4 T1: timeout key must match StatDaily's queue_name
+        // ("stat", not "stat_daily" -- the 300s ceiling never applied).
+        let stat_job = AsyncJob::StatDaily {
+            target_date: Utc::now(),
+        };
+        assert_eq!(
+            job_execution_timeout(stat_job.queue_name()),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            job_execution_timeout("order_handle"),
+            Duration::from_secs(120)
+        );
+    }
+
+    #[tokio::test]
+    async fn r6_long_dedup_keys_do_not_collide_on_prefix() {
+        let (tx, _rx) = mpsc::channel::<AsyncJob>(16);
+        let dispatcher = JobDispatcher {
+            backend: DispatcherBackend::InMemory {
+                tx,
+                dedup_keys: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            },
+            metrics: Arc::new(JobMetricsRegistry::new()),
+            try_semaphore: Arc::new(tokio::sync::Semaphore::new(TRY_DISPATCH_MAX_INFLIGHT)),
+        };
+        let prefix = "k".repeat(200);
+        let job = || AsyncJob::OrderHandle {
+            trade_no: "t1".to_string(),
+        };
+        assert!(
+            dispatcher
+                .dispatch_unique(job(), &format!("{prefix}:a"))
+                .await
+                .unwrap()
+        );
+        // Same 160-char prefix, different tail: must NOT be swallowed.
+        assert!(
+            dispatcher
+                .dispatch_unique(job(), &format!("{prefix}:b"))
+                .await
+                .unwrap()
+        );
+        // Exact repeat still dedupes.
+        assert!(
+            !dispatcher
+                .dispatch_unique(job(), &format!("{prefix}:a"))
+                .await
+                .unwrap()
+        );
     }
 }

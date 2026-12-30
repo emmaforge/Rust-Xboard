@@ -35,13 +35,23 @@
 # directly faces Cloudflare with no reverse proxy (and the ranges must
 # then be in `TRUSTED_PROXIES` too).
 #
-# No request-body limit is set: Caddy imposes no default max body size on
-# reverse_proxy, so the 10 MiB theme-upload cap (MAX_THEME_ARCHIVE_BYTES
-# in crates/core/src/services/theme.rs) is enforced by the app itself.
+# L43: request-body cap matches the app's 10 MiB theme-upload cap
+# (MAX_THEME_ARCHIVE_BYTES) plus multipart overhead.
 
+# Round-9 F9-P2-8: this site log filters uri/auth/cookie/referer,
+# but a GLOBAL Caddy log (log default in the global options block)
+# would still record full URIs -- do not enable one on a panel host.
 panel.example.com {
 	# Automatic HTTPS (Caddy manages the certificate). If TLS is
 	# terminated elsewhere, use `http://panel.example.com` instead.
+	request_body {
+		max_size 17MB
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+	}
 	reverse_proxy 127.0.0.1:7001 {
 		# R2-M1 / R3-M1: strip any client-supplied `CF-Connecting-IP`
 		# before it reaches the API. Caddy passes request headers
@@ -55,8 +65,15 @@ panel.example.com {
 		header_up -CF-Connecting-IP
 	}
 
-	# Optional: access log for the panel vhost.
-	# log {
-	# 	output file /var/log/caddy/xboard-rust.log
-	# }
+	# Access log: the URI contains the hidden admin path and
+	# subscription tokens, so it is deleted from the log record.
+	log {
+		output file /var/log/caddy/xboard-rust.log
+		format filter {
+			request>uri delete
+			request>headers>Authorization delete
+			request>headers>Cookie delete
+			request>headers>Referer delete
+		}
+	}
 }

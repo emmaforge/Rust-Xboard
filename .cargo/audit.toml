@@ -1,0 +1,8 @@
+# Mirrors deny.toml ignores: chrono + chrono-tz unmaintained notices
+# (no fixed release; review by 2027-03-31). Zip ignores removed in round-3
+# S9 after upgrading zip 2.6.1 -> 9.10.1.
+[advisories]
+ignore = [
+  "RUSTSEC-2026-0543", # review by 2027-03-31
+  "RUSTSEC-2026-0555", # review by 2027-03-31
+]

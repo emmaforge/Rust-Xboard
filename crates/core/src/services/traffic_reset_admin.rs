@@ -947,7 +947,7 @@ impl TrafficResetStore for PgRedisTrafficResetStore {
         let f = filter.clone();
         Box::pin(async move {
             let per_page = f.per_page.unwrap_or(20).clamp(1, 200);
-            let page = f.page.unwrap_or(1).max(1);
+            let page = f.page.unwrap_or(1).clamp(1, 100_000);
             let offset = page.saturating_sub(1).saturating_mul(per_page);
 
             let mut count_qb: QueryBuilder<Postgres> = QueryBuilder::new(
@@ -1387,7 +1387,7 @@ impl TrafficResetService {
         filter: &TrafficResetLogFilter,
     ) -> AppResult<TrafficResetLogsResponse> {
         let per_page = filter.per_page.unwrap_or(20).clamp(1, 200);
-        let current_page = filter.page.unwrap_or(1).max(1);
+        let current_page = filter.page.unwrap_or(1).clamp(1, 100_000);
         let (rows, total) = self.store.query_logs(filter).await?;
         let last_page = (total.max(0).saturating_add(per_page - 1) / per_page).max(1);
 

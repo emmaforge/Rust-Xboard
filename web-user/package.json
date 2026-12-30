@@ -1,13 +1,14 @@
 {
   "name": "xboard-web-user",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.3.10",
   "type": "module",
+  "packageManager": "pnpm@12.10.0",
   "scripts": {
     "dev": "vite",
     "gen:api": "node scripts/gen-api.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/clipboard.test.mjs tests/captcha.test.mjs",
+    "test": "node --test tests/clipboard.test.mjs tests/captcha.test.mjs tests/use-action-mutex.test.mjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview"
   },
@@ -43,5 +44,9 @@
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "vite": "^8.4.0"
+  },
+  "engines": {
+    "node": ">=20",
+    "pnpm": ">=12"
   }
 }

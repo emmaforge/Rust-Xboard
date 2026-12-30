@@ -83,6 +83,19 @@ impl PaymentGateway for CoinbaseGateway {
                 },
             ),
             (
+                "currency".to_string(),
+                PaymentFormField {
+                    field_type: "string".to_string(),
+                    label: "结算货币".to_string(),
+                    placeholder: "USD".to_string(),
+                    description: "Coinbase Commerce 计价货币，默认 CNY；不支持的币种会建单失败"
+                        .to_string(),
+                    required: false,
+                    value: None,
+                    options: Vec::new(),
+                },
+            ),
+            (
                 "coinbase_webhook_key".to_string(),
                 PaymentFormField {
                     field_type: "string".to_string(),
@@ -149,6 +162,7 @@ impl PaymentGateway for CoinbaseGateway {
             Ok(PaymentPayResult {
                 pay_type: 1,
                 data: json!(hosted_url),
+                payable_cents: None,
             })
         })
     }
@@ -198,12 +212,17 @@ impl PaymentGateway for CoinbaseGateway {
                 .ok_or_else(|| AppError::business(400, 400, "Missing Coinbase outTradeNo"))?
                 .to_string();
 
+            // T4: confirmed+resolved are distinct events for the
+            // SAME charge; callback identity must be the charge,
+            // not the event, else resolved looks like a 2nd payment.
             let callback_no = json_param
-                .pointer("/event/id")
+                .pointer("/event/data/id")
+                .or_else(|| json_param.pointer("/event/data/code"))
+                .or_else(|| json_param.pointer("/event/id"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| AppError::business(400, 400, "Missing Coinbase event id"))?
+                .ok_or_else(|| AppError::business(400, 400, "Missing Coinbase charge id"))?
                 .to_string();
 
             // C2: Verify local pricing amount and currency from signed Coinbase event payload
@@ -216,11 +235,17 @@ impl PaymentGateway for CoinbaseGateway {
                 return Err(AppError::business(400, 400, "Invalid Coinbase amount"));
             }
 
-            let currency = json_param
-                .pointer("/event/data/pricing/local/currency")
-                .or_else(|| json_param.pointer("/event/data/local_price/currency"))
-                .and_then(Value::as_str)
-                .map(|c| c.trim().to_ascii_uppercase());
+            // Round-5 U7: missing currency must not skip the
+            // settlement currency comparison.
+            let currency = Some(
+                json_param
+                    .pointer("/event/data/pricing/local/currency")
+                    .or_else(|| json_param.pointer("/event/data/local_price/currency"))
+                    .and_then(Value::as_str)
+                    .map(|c| c.trim().to_ascii_uppercase())
+                    .filter(|c| !c.is_empty())
+                    .ok_or_else(|| AppError::business(400, 400, "Missing Coinbase currency"))?,
+            );
             // F-AT-6 (AQ-L2 treatment): advisory only — the
             // settlement snapshot check governs. A hard 400 here
             // made a legitimate callback fail before settlement

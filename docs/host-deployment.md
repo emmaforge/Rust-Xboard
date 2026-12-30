@@ -29,7 +29,7 @@ values all match:
 | `UPDATE_DIR=/opt/xboard-rust/data/updates` | `env.example`; also the new code default when unset (see §4) |
 | Service user `xboard` | unit `User=xboard`; `install.sh` creates it |
 | Reverse-proxy examples | `deploy/host/Caddyfile`, `deploy/host/nginx.conf` (note: **nginx.conf**, not `nginx-xboard.conf`) |
-| `systemctl` permission | shipped polkit files `deploy/host/polkit-49-xboard-api-restart.rules` (polkit ≥ 0.106) and `.pkla` (older polkit); `install.sh` installs the right one |
+| `systemctl` permission | shipped polkit rule `deploy/host/polkit-49-xboard-api-restart.rules` (polkit ≥ 0.106); older polkit has no unit-scoped form and `install.sh` refuses the broad `.pkla` grant (M45) |
 | Install script | `sudo bash deploy/host/install.sh [--dir /opt/xboard-rust] [--email …]` — see §5.2 |
 
 Remaining non-load-bearing examples (operator's choice, nothing breaks):
@@ -135,7 +135,7 @@ All paths are under the install root.
     ├── Caddyfile                 # reverse-proxy example
     ├── nginx.conf                # reverse-proxy example
     ├── NOTES-postgres-redis.md   # Postgres + Redis setup notes
-    └── polkit-49-xboard-api-restart.rules / .pkla   # systemctl permission for self-update
+    └── polkit-49-xboard-api-restart.rules   # systemctl permission for self-update
 
 /run/xboard-rust/
 └── xboard-api.pid                # XBOARD_PID_FILE;
@@ -239,10 +239,10 @@ ever write the file by hand, copy `deploy/host/env.example` to
 generate secrets first — never reuse the example placeholders:
 
 ```bash
-openssl rand -hex 24   # PostgreSQL role passwords (per .env.example)
+openssl rand -hex 24   # PostgreSQL role passwords (per deploy/host/env.example)
 openssl rand -hex 32   # JWT_SECRET — REQUIRED: at least 32 high-entropy
                        # bytes; startup refuses empty, <32-byte, low-entropy,
-                       # or placeholder secrets (.env.example)
+                       # or placeholder secrets (deploy/host/env.example)
 ```
 
 Minimum host `.env` (values in `<…>` are yours; everything else is
@@ -255,7 +255,8 @@ APP_PORT=7001
 
 # Runtime DB role (least privilege) + migrator role (DDL, startup only)
 DATABASE_URL=postgresql://xboard_app:<app-password>@127.0.0.1:5432/xboard
-MIGRATION_DATABASE_URL=postgresql://xboard_migrator:<migrator-password>@127.0.0.1:5432/xboard
+# MIGRATION_DATABASE_URL lives in migration.env (0600), not here (M60)
+RUN_MIGRATIONS=false
 DATABASE_MAX_CONNECTIONS=32
 DATABASE_MIN_CONNECTIONS=4
 
@@ -550,12 +551,13 @@ sudo systemctl status xboard-api --no-pager
 
 ### 6.1 First-run checklist — migrations run on startup (verified, not assumed)
 
-**Yes: migrations run on API startup by default.** `CoreContext::bootstrap`
-(`crates/core/src/lib.rs:82-96`) runs `run_migrations` whenever
-`RUN_MIGRATIONS` is not set to `0`/`false`/`no` (`config.rs:61-64`,
-default `true`). With `MIGRATION_DATABASE_URL` set, migrations run on a
-separate migrator pool that is closed immediately afterwards; without it
-they run on the runtime pool. So after the first start:
+**Migrations run in the `xboard-migrate.service` oneshot, not in the
+API process (M60).** The migrator credential lives only in
+`/opt/xboard-rust/migration.env` (0600); `xboard-api.service` has
+`Requires/After xboard-migrate.service` and `RUN_MIGRATIONS=false`, so the
+long-running API never holds DDL credentials. (A bare binary run without
+the units still defaults `RUN_MIGRATIONS` to true for dev convenience.)
+After the first start:
 
 ```bash
 # 1. Service is up and the health endpoint answers with the DB reachable
@@ -608,12 +610,12 @@ the polkit rule from the repo — `deploy/host/
 polkit-49-xboard-api-restart.rules` for polkit ≥ 0.106 (Debian 13,
 Ubuntu 24.04+, Fedora) into `/etc/polkit-1/rules.d/
 49-xboard-api-restart.rules` (picked up automatically, no daemon reload),
-or `deploy/host/polkit-49-xboard-api-restart.pkla` for older polkit
-(< 0.106: Debian 12, Ubuntu 22.04), where `.rules` files are ignored.
-The rule grants the `xboard` user exactly `start` / `stop` / `restart` /
-`reload` on `xboard-api.service` and nothing else. The `.pkla` form
-cannot scope by unit/verb, so it grants manage-units broadly — prefer
-upgrading polkit over the `.pkla` fallback where possible. What the
+For older polkit (< 0.106) `.rules` files are ignored and the `.pkla`
+form cannot scope by unit/verb, so `install.sh` **refuses** to install
+a broad manage-units grant (M45): upgrade polkit, or self-update
+restart stays denied (fail-closed). The rule grants the `xboard` user
+exactly `start` / `stop` / `restart` on `xboard-api.service` plus
+`start` on `xboard-migrate.service`, and nothing else. What the
 staging checklist (`docs/self-update.md` §7) still
 has to prove on a real host is that the rule as installed actually lets
 the admin-UI-triggered apply restart the service.
@@ -772,7 +774,7 @@ sequence):
 
 1. Lock, re-verify the staged bundle (SHA-256 + Ed25519), disk preflight.
 2. **PG backup FIRST** (`pg_dump --format=custom` to
-   `<UPDATE_DIR>/backup/<tag>/db-backup.dump`) — fails closed without a
+   `<UPDATE_DIR>/backup/<tag>-<timestamp>-<pid>/db-backup.dump`) — fails closed without a
    backup. Needs `pg_dump` on the service user's `PATH`.
 3. Snapshot binaries + `.env` + `.version` + `migrations/` with a hash
    manifest.
@@ -840,16 +842,65 @@ and keep the §9 backup until the new version is confirmed healthy.
 
 ## 9. Backup / rollback pointers
 
+- **Scheduled backup (H13):** `deploy/host/xboard-backup.sh` +
+  `.service`/`.timer` — daily `pg_dump` (custom format) into a 0700
+  directory, dump 0600, `pg_restore --list` verified, sha256 sidecar,
+  keep newest 14, optional operator off-site command
+  (`BACKUP_OFFSITE_CMD`, e.g. rclone). Install commands are in the
+  script header. Restore is manual and single-transaction
+  (`pg_restore --clean --if-exists --single-transaction --exit-on-error`).
 - **Panel backup (before any upgrade or cutover):** `pg_dump` of the
   `xboard` database (custom format) + a copy of `/opt/xboard-rust/.env`
   + a copy of `/opt/xboard-rust/data/` (update state/backups, themes).
   The self-update's own PG backup lives at
-  `<UPDATE_DIR>/backup/<tag>/db-backup.dump` — it is a per-update safety
+  `<UPDATE_DIR>/backup/<tag>-<timestamp>-<pid>/db-backup.dump` — it is a per-update safety
   net, not a substitute for a scheduled backup.
 - **Self-update rollback:** `xboard-cli update rollback [--restore-db]`
-  (§8.1, step 8). Old `backup/<tag>/` trees are pruned at the start of
+  (§8.1, step 8). Old `backup/<tag>-<timestamp>-<pid>/` trees are pruned at the start of
   each apply, keeping the 3 most recent plus the one the current
   `apply.json` references.
+- **Rollback vs applied migrations (round-5 U1 + round-6 V1):** the
+  migrate oneshot deliberately has no `RemainAfterExit`, so every API
+  start re-runs migrations first (an install.sh upgrade therefore
+  really applies new migrations; a migration failure keeps the API
+  down). Any rollback (install.sh, self-update automatic health-gate
+  rollback, manual `update rollback`) restores binaries/dist only,
+  never the DB by default: the old CLI then meets already-applied
+  newer migrations and would refuse (unknown-applied, fail-closed)
+  now and at reboot. The rollback therefore writes the single
+  acceptance marker `data/migrate-allow-unknown.env`
+  (`MIGRATION_ALLOW_UNKNOWN_APPLIED=1`; read DIRECTLY by the
+  migration code since round 7, with the migrate unit's
+  EnvironmentFile as a redundant channel -- a pure self-update
+  chain never reinstalls /etc units) BEFORE restarting the old
+  version, and
+  records it in apply state / rollback output (`update status`
+  shows whether it is present). The operator must then choose and
+  record one of: restore the pre-upgrade dump and delete the
+  marker, or keep the marker while running the old version.
+  Forward roll removes it only when every applied migration is
+  embedded in the target version (round-8 F8-P1-3): self-update
+  apply verifies and clears; an intermediate version keeps the
+  marker and status shows it. install.sh asks the new CLI to
+  verify/clear after the health gate and reports the rechecked
+  state. A successful `--restore-db` rollback also clears
+  it. Acceptance is evaluated across every systemd source (main
+  unit, drop-ins in /etc, /run, /usr/local/lib and /usr/lib,
+  and the EnvironmentFile chain including migration.env/.env)
+  with systemd last-wins/reset semantics; unreadable sources
+  fail closed. install.sh deletes accepting legacy drop-ins in
+  those .d dirs; a flag hand-written into the main unit or
+  migration.env/.env is reported, not silently edited.
+  "Rolled back and healthy" never means the DB was
+  restored.
+- **Single instance only (round-8 B8-P1-2):** run exactly one
+  `xboard-api` process per database. A second instance is detected
+  via a Postgres advisory lock and surfaces as a loud log warning +
+  `multi_instance_detected` in Admin → Updates (not fail-closed, so
+  rolling restarts are not bricked). Pure self-update machines
+  must refresh `/etc/polkit-1/rules.d/49-xboard-api-restart.rules`
+  from `deploy/host/` as root when the updater warns the rule is
+  stale (pre-round-8 rules lack `reset-failed`).
 - **Migration cutover rollback (traffic revert + manual replay):** the
   cutover runbook, `docs/migration-cutover.md` §"Rollback" — that
   procedure is about cutting traffic back to the PHP panel after a
@@ -880,7 +931,7 @@ cat /opt/xboard-rust/data/updates/state.json
 | Health endpoint connection refused | API not listening (crashed on start, or port conflict) | `journalctl`; `ss -ltnp \| grep 7001` — something else on 7001 must move or `APP_PORT` must change |
 | Admin/user portal 404 on `/` or `/admin` | `WEB_USER_DIST` / `WEB_ADMIN_DIST` wrong, or `WorkingDirectory` wrong so the relative defaults resolve elsewhere | Check the §4 absolute paths exist and contain `index.html`; `systemctl status` shows the working directory in the `CWD` line of `systemctl show xboard-api -p WorkingDirectory` |
 | `update check` says "not configured" | `UPDATE_REPO` unset | Set it in `.env` to the fork's repo; `systemctl restart xboard-api` (the API reads env at start; the CLI reads `.env` from its CWD) |
-| `update apply` fails: `systemctl restart xboard-api failed` | §6.2 — the service user cannot manage its own unit (polkit rule missing / wrong polkit version) | Check the installed rule (`/etc/polkit-1/rules.d/49-xboard-api-restart.rules` on polkit ≥ 0.106, else the `.pkla` file); re-run `install.sh` to reinstall it |
+| `update apply` fails: `systemctl restart xboard-api failed` | §6.2 — the service user cannot manage its own unit (polkit rule missing / wrong polkit version) | Check the installed rule (`/etc/polkit-1/rules.d/49-xboard-api-restart.rules`, polkit ≥ 0.106 required); re-run `install.sh` to reinstall it |
 | `update apply` fails: `pg_dump` missing / failed | `postgresql-client-18` not installed, or DB unreachable from the service user | `sudo apt-get install -y postgresql-client-18`; test `pg_dump` as the `xboard` user |
 | `update apply` restarts the wrong thing / two APIs on 7001 | `UPDATE_RESTART_STRATEGY` unset → auto-detect picked `direct` | Set `UPDATE_RESTART_STRATEGY=systemd` in `.env` (§4 table); kill the stray direct-spawned process, `systemctl restart xboard-api` |
 | `update apply` fails: disk space | Not enough free space under `UPDATE_DIR` | Free space; old staged dirs (`<UPDATE_DIR>/<tag>`) and old backups (`<UPDATE_DIR>/backup/`) are safe to delete when no apply is in progress |
@@ -890,21 +941,20 @@ cat /opt/xboard-rust/data/updates/state.json
 
 ## 11. What is UNVERIFIED (host)
 
+> Snapshot dated 2026-12-29 (round-9): counts below are historical;
+> staging has since run real installs/updates (see audit reports).
+> Re-verify before relying on any number here.
+
 - **`deploy/host/` has landed and this guide was diffed against it**
   (unit, install script, env template, proxy examples, Postgres/Redis
-  notes, polkit rules — see the box at the top). What has **not**
-  happened: no host install has ever run. The static checks that *were*
-  run in the sandbox: `systemd-analyze verify deploy/host/
-  xboard-api.service` (no unit-syntax errors; only the expected "binary
-  not executable" note, since no panel is installed here, plus
-  pre-existing sandbox timer warnings) and `bash -n` clean on
-  `deploy/host/install.sh`.
+  notes, polkit rules — see the box at the top). Historical note:
+  when this section was first written no host install had run and
+  only static checks (`systemd-analyze verify`, `bash -n`) had been
+  done in the sandbox; staging installs/updates have run since.
 - **No real host, no real Postgres/Redis, no real systemd service** were
   touched while writing this guide. The sandbox has no
   `pg_dump`/`psql` — `systemctl` exists and systemd is PID 1 here,
-  but no unit was created and no panel was started. (Cargo is present
-  in the sandbox at `~/.cargo/bin`; the test suite was re-run at
-  `cc448c1` — see the bullet above.)
+  but no unit was created and no panel was started.
 - **Self-update on host has never run end to end.** The systemd restart
   arms are covered by stub-`systemctl` unit tests in the tree
   (`rollback_under_systemd_restarts_via_systemctl_and_restores_version_marker`,
@@ -912,10 +962,8 @@ cat /opt/xboard-rust/data/updates/state.json
   `host_unit_env_resolves_to_host_layout`,
   `pg_dump_missing_error_tells_host_operators_to_install_the_client`,
   plus the re-audit's `shipped_systemd_unit_keeps_the_detached_updater_alive`
-  and `shipped_systemd_unit_read_write_paths_cover_the_swap_set`) —
-  re-verified at `cc448c1`: `cargo test --workspace` 333 passed / 0
-  failed / 2 ignored, `cargo clippy --workspace --all-targets` zero
-  warnings. Stub tests prove argv only, not real systemd/polkit/cgroup
+  and `shipped_systemd_unit_read_write_paths_cover_the_swap_set`).
+  Stub tests prove argv only, not real systemd/polkit/cgroup
   behaviour. The `systemctl` permission model (§6.2) and the no-`api-paused`
   restore path are code-traced only. The staging checklist that proves
   them is `docs/self-update.md` §7.
@@ -939,7 +987,9 @@ cat /opt/xboard-rust/data/updates/state.json
 - `deploy/host/env.example` — env template.
 - `deploy/host/Caddyfile`, `deploy/host/nginx.conf` — reverse-proxy examples.
 - `deploy/host/NOTES-postgres-redis.md` — Postgres + Redis setup notes.
-- `deploy/host/polkit-49-xboard-api-restart.rules` / `.pkla` — polkit rule for the updater's `systemctl` calls.
+- `deploy/host/polkit-49-xboard-api-restart.rules` — polkit rule for the updater's `systemctl` calls.
+- `deploy/host/xboard-migrate.service` — migration oneshot (M60).
+- `deploy/host/xboard-backup.{sh,service,timer}` — scheduled verified backups (H13).
 - `deploy/postgres/01-init-roles.sh` — role + pgvector init (exists; runs on host as documented in §3.1).
 - `docs/self-update.md` — the updater runbook (§2 systemd strategy, §7 host staging checklist).
 - `docs/migration-cutover.md` — cutover / rollback runbook (migration, not self-update).

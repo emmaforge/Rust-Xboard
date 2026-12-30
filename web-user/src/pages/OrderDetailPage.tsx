@@ -8,9 +8,10 @@ import {
   Loader2,
   XCircle,
 } from 'lucide-react';
-import { QRCodeSVG } from 'qrcode.react';
-import { useEffect, useMemo, useState } from 'react';
+import { SafeQrCode } from '@/components/SafeQrCode';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ApiRequestError, apiClient, unwrapEnvelope, unwrapRaw } from '@/api/client';
+import { isSafeHttpsUrl, isSafeImageUrl } from '@/lib/safeUrl';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -21,6 +22,8 @@ import {
 } from '@/components/ui/dialog';
 import { formatCents, formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
+import { QueryError } from '@/components/ui/query-state';
+import { pollingInterval } from '@/lib/polling';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
 
@@ -37,6 +40,8 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
   const [selectedMethodId, setSelectedMethodId] = useState<number | null>(null);
   const [qrPayload, setQrPayload] = useState<string | null>(null);
   const [redirectPayUrl, setRedirectPayUrl] = useState<string | null>(null);
+  // C7-P1-1: payable frozen at checkout initiation.
+  const [snapshotPayableCents, setSnapshotPayableCents] = useState<number | null>(null);
 
   const commConfigQuery = useQuery({
     queryKey: ['user', 'comm', 'config'],
@@ -65,6 +70,16 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
   const paymentMethods = methodsQuery.data ?? [];
 
   useEffect(() => {
+    if (
+      selectedMethodId !== null &&
+      paymentMethods.length > 0 &&
+      !paymentMethods.some((m) => m.id === selectedMethodId)
+    ) {
+      setSelectedMethodId(paymentMethods[0]?.id ?? null);
+      setQrPayload(null);
+      setRedirectPayUrl(null);
+      return;
+    }
     if (selectedMethodId !== null) return;
     if (order?.payment_id) {
       setSelectedMethodId(order.payment_id);
@@ -84,7 +99,7 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
         }),
       ),
     enabled: shouldPoll,
-    refetchInterval: shouldPoll ? 3000 : false,
+    refetchInterval: shouldPoll ? pollingInterval(3000) : false,
   });
 
   useEffect(() => {
@@ -97,8 +112,11 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
     void queryClient.invalidateQueries({ queryKey: ['user', 'subscribe'] });
     void queryClient.invalidateQueries({ queryKey: ['user', 'info'] });
     void queryClient.invalidateQueries({ queryKey: ['user', 'stat'] });
-    if (latestStatus === 3) {
+    if (latestStatus !== 0) {
       setQrPayload(null);
+      setRedirectPayUrl(null);
+    }
+    if (latestStatus === 3) {
       if (!toastedCompletedTradeNos.has(tradeNo)) {
         toastedCompletedTradeNos.add(tradeNo);
         toast.success(
@@ -108,17 +126,40 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
     }
   }, [checkQuery.data, order, queryClient, t, toast, tradeNo]);
 
+  // M05: one idempotency key per checkout intent (order + method).
+  // Double-clicks and retries reuse the key so the backend returns
+  // the same gateway session instead of creating a second one;
+  // switching method starts a new intent.
+  const checkoutKeyRef = useRef<{ method: number | null; key: string } | null>(null);
+  const checkoutIdempotencyKey = () => {
+    if (checkoutKeyRef.current?.method !== selectedMethodId) {
+      checkoutKeyRef.current = {
+        method: selectedMethodId,
+        key:
+          typeof crypto !== 'undefined' && 'randomUUID' in crypto
+            ? crypto.randomUUID()
+            : `${tradeNo}-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      };
+    }
+    return checkoutKeyRef.current.key;
+  };
+
   const checkoutMutation = useMutation({
-    mutationFn: async () =>
+    mutationFn: async (vars: { method: number | null; payable: number }) =>
       unwrapRaw(
         await apiClient.POST('/api/v1/user/order/checkout', {
           body: {
             trade_no: tradeNo,
-            method: selectedMethodId,
+            method: vars.method,
+            idempotency_key: checkoutIdempotencyKey(),
           },
         }),
       ),
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
+      // C7-P1-1: discard a result whose initiating method is no
+      // longer selected (QR/amount must match the shown method).
+      if (vars.method !== selectedMethodId) return;
+      setSnapshotPayableCents(vars.payable);
       if (res.type === -1) {
         // Mark toasted so the status poll below does not toast a second time.
         toastedCompletedTradeNos.add(tradeNo);
@@ -131,14 +172,22 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
         );
         return;
       }
-      if (res.type === 0 && typeof res.data === 'string') {
+      if (res.type === 0 && typeof res.data === 'string' && res.data.length <= 8192) {
+        setRedirectPayUrl(null);
         setQrPayload(res.data);
         return;
       }
       if (res.type === 1 && typeof res.data === 'string') {
+        if (!isSafeHttpsUrl(res.data)) {
+          toast.error(t('Request failed, please try again later'));
+          return;
+        }
+        setQrPayload(null);
         setRedirectPayUrl(res.data);
         window.open(res.data, '_blank', 'noopener,noreferrer');
+        return;
       }
+      toast.error(t('Request failed, please try again later'));
     },
     onError: (err) => {
       toast.error(
@@ -155,6 +204,8 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
         }),
       ),
     onSuccess: () => {
+      setQrPayload(null);
+      setRedirectPayUrl(null);
       void queryClient.invalidateQueries({ queryKey: ['user', 'order', tradeNo] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'orders'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'stat'] });
@@ -176,7 +227,7 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
     if (!order) return 0;
     if (order.status !== 0) return order.handling_amount ?? 0;
     if (order.total_amount <= 0 || !activeMethod) return 0;
-    const fixed = activeMethod.handling_fee_fixed ?? 0;
+    const fixed = Math.max(0, activeMethod.handling_fee_fixed ?? 0);
     const pct = Number(activeMethod.handling_fee_percent ?? 0);
     const pctFee =
       Number.isFinite(pct) && pct > 0 ? Math.round((order.total_amount * pct) / 100) : 0;
@@ -201,7 +252,9 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
         </div>
       </div>
 
-      {orderQuery.isLoading || !order ? (
+      {orderQuery.isError && !order ? (
+        <QueryError onRetry={() => void orderQuery.refetch()} />
+      ) : orderQuery.isLoading || !order ? (
         <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
         </div>
@@ -307,7 +360,11 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                     {t('order.paymentMethod')}
                   </h2>
 
-                  {order.total_amount > 0 && (
+                  {order.total_amount > 0 && methodsQuery.isError ? (
+                    <QueryError onRetry={() => void methodsQuery.refetch()} />
+                  ) : order.total_amount > 0 && !methodsQuery.isLoading && paymentMethods.length === 0 ? (
+                    <p className="text-sm text-danger">{t('topup.noMethod')}</p>
+                  ) : order.total_amount > 0 && (
                     <div className="space-y-2.5">
                       {paymentMethods.map((method) => {
                         const selected = method.id === selectedMethodId;
@@ -315,7 +372,8 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                           <button
                             key={method.id}
                             type="button"
-                            onClick={() => setSelectedMethodId(method.id)}
+                            disabled={checkoutMutation.isPending}
+                            onClick={() => { setSelectedMethodId(method.id); setQrPayload(null); setRedirectPayUrl(null); setSnapshotPayableCents(null); }}
                             className={cn(
                               'flex w-full items-center justify-between rounded-xl border px-4 py-3 text-start text-sm transition-[border-color,background-color,color] duration-180 cursor-pointer',
                               selected
@@ -324,10 +382,11 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                             )}
                           >
                             <span className="flex items-center gap-2.5">
-                              {method.icon ? (
+                              {isSafeImageUrl(method.icon) ? (
                                 <img
                                   src={method.icon}
                                   alt={method.name}
+                                  referrerPolicy="no-referrer"
                                   className="h-5 w-5 rounded object-contain"
                                 />
                               ) : (
@@ -365,9 +424,10 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                     className="w-full"
                     disabled={
                       checkoutMutation.isPending ||
-                      (order.total_amount > 0 && selectedMethodId === null)
+                      cancelMutation.isPending ||
+                      (order.total_amount > 0 && !activeMethod)
                     }
-                    onClick={() => checkoutMutation.mutate()}
+                    onClick={() => checkoutMutation.mutate({ method: selectedMethodId, payable: payableCents })}
                   >
                     {order.total_amount <= 0 ? t('order.settleFree') : t('order.payNow')}
                   </Button>
@@ -375,7 +435,7 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                     type="button"
                     variant="outline"
                     className="w-full"
-                    disabled={cancelMutation.isPending}
+                    disabled={cancelMutation.isPending || checkoutMutation.isPending}
                     onClick={() => cancelMutation.mutate()}
                   >
                     <XCircle className="h-4 w-4" />
@@ -402,7 +462,11 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
                           ? 'order.cancelledTopupHint'
                           : 'order.cancelledHint',
                       )
-                    : t('order.pollingHint')}
+                    : order.status === 1
+                      ? t('order.processingHint')
+                      : order.status === 4 || order.status === 5
+                        ? t(`order.status.${order.status}`)
+                        : t('order.pollingHint')}
                 </p>
                 <Button asChild variant="outline" size="sm">
                   <Link to={order.type === 5 ? '/topup' : '/plans'}>
@@ -430,8 +494,11 @@ export function OrderDetailPage({ tradeNo }: { tradeNo: string }) {
           {qrPayload && (
             <div className="flex flex-col items-center gap-4 py-2">
               <div className="rounded-xl border border-border bg-white p-3">
-                <QRCodeSVG value={qrPayload} size={216} level="M" />
+                <SafeQrCode value={qrPayload} size={216} level="M" />
               </div>
+              <p className="text-sm font-semibold text-foreground tabular-nums">
+                {t('order.amount')}: {formatCents(snapshotPayableCents ?? payableCents, currencySymbol)}
+              </p>
               <div className="flex items-center gap-2 text-xs text-secondary">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-brand" />
                 <span>{t('order.pollingHint')}</span>

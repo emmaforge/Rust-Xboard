@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
@@ -21,13 +21,13 @@ use crate::services::admin::dto::{
     GiftCardTypeStatDto, GiftCardUpdateCodeRequest, GiftCardUsageQuery, JobRunLogItemDto,
     JobRunLogQuery, KnowledgeSaveRequest, MachineHistoryQuery, MachineLoadHistoryItemDto,
     MailLogItemDto, MailLogQuery, NewAuditLog, NormalizedPlanSave, NormalizedServerSave,
-    NormalizedUserUpdate, NoticeSaveRequest, PaymentReconciliationDto, ServerGroupDto,
-    ServerGroupSaveRequest, ServerMachineDto, ServerMachineNodeDto, ServerMachineSaveRequest,
-    ServerRouteSaveRequest, SortClause, SortItem, SubscribeAbuseItemDto, SubscribeAbuseQuery,
-    SubscribeGuardDashboardDto, SubscribeLogItemDto, SubscribeLogQuery, SubscribeRiskBurnItemDto,
-    SubscribeRiskBurnQuery, SubscribeRiskDashboardDto, SubscribeRiskEventItemDto,
-    SubscribeRiskEventQuery, SubscribeUserIpDetailDto, SubscribeUserStatDto,
-    SubscribeUserStatsQuery, UserLoginLogItemDto, UserLoginLogQuery,
+    NormalizedUserUpdate, NoticeSaveRequest, OrderClawbackRequest, OrderClawbackResultDto,
+    PaymentReconciliationDto, ServerGroupDto, ServerGroupSaveRequest, ServerMachineDto,
+    ServerMachineNodeDto, ServerMachineSaveRequest, ServerRouteSaveRequest, SortClause, SortItem,
+    SubscribeAbuseItemDto, SubscribeAbuseQuery, SubscribeGuardDashboardDto, SubscribeLogItemDto,
+    SubscribeLogQuery, SubscribeRiskBurnItemDto, SubscribeRiskBurnQuery, SubscribeRiskDashboardDto,
+    SubscribeRiskEventItemDto, SubscribeRiskEventQuery, SubscribeUserIpDetailDto,
+    SubscribeUserStatDto, SubscribeUserStatsQuery, UserLoginLogItemDto, UserLoginLogQuery,
 };
 use crate::services::admin::store::{
     AdminStore, BoxFuture, GeneratedUserSpec, GiftCardCodeWithMeta, GiftCardTemplateWithStats,
@@ -402,14 +402,25 @@ fn push_dynamic_filter(
                         qb.push("1=0");
                         return;
                     }
-                    FilterColType::Email | FilterColType::Text => {}
+                    // M24: exact/comparison on text columns must not
+                    // CAST (it defeats every index); email compares
+                    // case-insensitively through LOWER(), which the
+                    // idx_v2_user_lower_email expression index serves.
+                    FilterColType::Email => {
+                        qb.push("LOWER(");
+                        qb.push(col_expr);
+                        qb.push(")");
+                        qb.push(sql_op);
+                        qb.push_bind(val_str.to_ascii_lowercase());
+                        return;
+                    }
+                    FilterColType::Text => {
+                        qb.push(col_expr);
+                        qb.push(sql_op);
+                        qb.push_bind(val_str);
+                        return;
+                    }
                 }
-                qb.push("CAST(");
-                qb.push(col_expr);
-                qb.push(" AS TEXT)");
-                qb.push(sql_op);
-                qb.push_bind(val_str);
-                return;
             }
             "like" | "notlike" => {
                 qb.push("CAST(");
@@ -420,7 +431,10 @@ fn push_dynamic_filter(
                 } else {
                     "ILIKE "
                 });
-                qb.push_bind(format!("%{}%", escape_like_pattern(&val_str)));
+                qb.push_bind(format!(
+                    "%{}%",
+                    escape_like_pattern(&cap_search_pattern(&val_str))
+                ));
                 qb.push(" ESCAPE '\\'");
                 return;
             }
@@ -428,21 +442,93 @@ fn push_dynamic_filter(
         }
     }
 
-    let plain = if col_type == FilterColType::Email {
-        normalize_email(&raw_str)
-    } else {
-        raw_str
-    };
+    // M24: a plain (operator-less) filter value used to become
+    // `CAST(col AS TEXT) ILIKE '%v%'` for EVERY type -- a full scan
+    // even for `id = 123`. Typed columns now compare exactly; a
+    // complete email address compares exactly through LOWER()
+    // (index); only genuinely partial text falls back to substring
+    // ILIKE, with the pattern length capped. Substring search on
+    // large tables additionally wants the optional pg_trgm indexes
+    // in docs/migration-operations.md; admin concurrency is capped
+    // by the heavy-query limiter on the admin router.
+    match col_type {
+        FilterColType::Numeric => {
+            if let Ok(num) = raw_str.trim().parse::<i64>() {
+                qb.push(col_expr);
+                qb.push(" = ");
+                qb.push_bind(num);
+                return;
+            }
+        }
+        FilterColType::Uuid => {
+            if let Ok(uid) = Uuid::parse_str(raw_str.trim()) {
+                qb.push(col_expr);
+                qb.push(" = ");
+                qb.push_bind(uid);
+                return;
+            }
+        }
+        FilterColType::Bool => {
+            let t = raw_str.trim().to_ascii_lowercase();
+            if matches!(t.as_str(), "1" | "true" | "0" | "false") {
+                qb.push(col_expr);
+                qb.push(" = ");
+                qb.push_bind(matches!(t.as_str(), "1" | "true"));
+                return;
+            }
+        }
+        FilterColType::Email => {
+            let plain = normalize_email(&raw_str);
+            if is_complete_email(&plain) {
+                qb.push("LOWER(");
+                qb.push(col_expr);
+                qb.push(") = ");
+                qb.push_bind(plain);
+                return;
+            }
+            qb.push(col_expr);
+            qb.push(" ILIKE ");
+            qb.push_bind(format!(
+                "%{}%",
+                escape_like_pattern(&cap_search_pattern(&plain))
+            ));
+            qb.push(" ESCAPE '\\'");
+            return;
+        }
+        FilterColType::Text | FilterColType::Timestamp => {}
+    }
     qb.push("CAST(");
     qb.push(col_expr);
     qb.push(" AS TEXT) ILIKE ");
-    qb.push_bind(format!("%{}%", escape_like_pattern(&plain)));
+    qb.push_bind(format!(
+        "%{}%",
+        escape_like_pattern(&cap_search_pattern(&raw_str))
+    ));
     qb.push(" ESCAPE '\\'");
+}
+
+/// M24: bound admin substring-search patterns (a multi-KB pattern is
+/// never a legitimate search and only makes the scan pricier).
+fn cap_search_pattern(v: &str) -> String {
+    v.chars().take(128).collect()
+}
+
+/// Whether `v` looks like a complete email address (one `@`, a dot
+/// in the domain) and can therefore take the exact-match path.
+fn is_complete_email(v: &str) -> bool {
+    let Some((local, domain)) = v.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
 }
 
 fn push_order_filters(qb: &mut QueryBuilder<Postgres>, query: &AdminOrderQuery) -> AppResult<()> {
     if query.is_commission == Some(true) {
-        qb.push(" AND o.invite_user_id IS NOT NULL AND o.status NOT IN (0, 2) AND o.commission_balance > 0");
+        qb.push(" AND o.invite_user_id IS NOT NULL AND o.status NOT IN (0, 2, 5) AND o.commission_balance > 0 AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id)");
     }
     for f in &query.filter {
         let Some((col, col_type)) = resolve_order_filter_column(&f.id) else {
@@ -582,6 +668,10 @@ struct JoinedUserRow {
     plan_name: Option<String>,
     group_name: Option<String>,
     invite_user_email: Option<String>,
+    /// M24: `COUNT(*) OVER()` from `query_users` (single scan
+    /// instead of COUNT + page queries); absent in other queries.
+    #[sqlx(default)]
+    total_count: i64,
 }
 
 impl From<JoinedUserRow> for UserWithRelations {
@@ -794,6 +884,51 @@ impl AdminStore for PgRedisAdminStore {
         })
     }
 
+    fn update_plugin_config_merged_round27(
+        &self,
+        code: &str,
+        submitted: Value,
+        payment_method: Option<String>,
+    ) -> BoxFuture<'_, AppResult<bool>> {
+        let c = code.to_string();
+        let db = self.db.clone();
+        Box::pin(async move {
+            // Round-27 A27-P2-1 (`round27_payment_config_merge_in_tx`):
+            // merge + masked-restore from the CURRENT row under
+            // its lock; a stale form's snapshot can no longer
+            // resurrect a rotated secret / corrected key.
+            let mut tx = db.begin().await?;
+            let row: Option<Option<Json<Value>>> =
+                sqlx::query_scalar("SELECT config FROM v2_plugins WHERE code = $1 FOR UPDATE")
+                    .bind(&c)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            let Some(stored) = row else {
+                tx.rollback().await?;
+                return Ok(false);
+            };
+            let stored = stored.map(|j| j.0);
+            let merged = crate::plugins::info::merge_plugin_config(stored.as_ref(), &submitted);
+            let config = match payment_method.as_deref() {
+                Some(method) => crate::plugins::forms::restore_masked_payment_config(
+                    method,
+                    merged,
+                    stored.as_ref(),
+                ),
+                None => merged,
+            };
+            let res = sqlx::query(
+                "UPDATE v2_plugins SET config = $1, updated_at = NOW() WHERE code = $2",
+            )
+            .bind(Json(config))
+            .bind(&c)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(res.rows_affected() > 0)
+        })
+    }
+
     fn delete_plugin(&self, code: &str) -> BoxFuture<'_, AppResult<bool>> {
         let c = code.to_string();
         Box::pin(async move {
@@ -832,7 +967,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<AuditLogItemDto>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(10, 200);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -919,7 +1054,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<UserLoginLogItemDto>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(10, 200);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -996,7 +1131,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<JobRunLogItemDto>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(10, 200);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -1075,7 +1210,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<MailLogItemDto>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(10, 200);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -1345,7 +1480,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<SubscribeLogItemDto>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 100);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -1445,7 +1580,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<SubscribeAbuseItemDto>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 100);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -1517,7 +1652,7 @@ impl AdminStore for PgRedisAdminStore {
         Box::pin(async move {
             let hours = q.hours.unwrap_or(24).max(1);
             let min_ips = q.min_ips.unwrap_or(2).max(1);
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 100);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -1642,15 +1777,30 @@ impl AdminStore for PgRedisAdminStore {
     }
 
     fn clean_subscribe_logs(&self, days: i64) -> BoxFuture<'_, AppResult<u64>> {
-        let days = days.max(0);
+        // Round-3 P1-17: floor at 1 day (service layer rejects < 1;
+        // this is the backstop) and delete in bounded chunks so a
+        // huge backlog cannot hold one long transaction / blow the
+        // request timeout mid-delete.
+        let days = days.max(1);
         Box::pin(async move {
-            let res = sqlx::query(
-                "DELETE FROM v2_subscribe_log WHERE created_at < NOW() - ($1 * INTERVAL '1 day')",
-            )
-            .bind(days)
-            .execute(&self.db)
-            .await?;
-            Ok(res.rows_affected())
+            let mut total: u64 = 0;
+            loop {
+                let res = sqlx::query(
+                    "DELETE FROM v2_subscribe_log WHERE id IN (\
+                         SELECT id FROM v2_subscribe_log \
+                         WHERE created_at < NOW() - ($1 * INTERVAL '1 day') \
+                         LIMIT 5000)",
+                )
+                .bind(days)
+                .execute(&self.db)
+                .await?;
+                let n = res.rows_affected();
+                total += n;
+                if n < 5000 {
+                    break;
+                }
+            }
+            Ok(total)
         })
     }
 
@@ -1702,7 +1852,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<SubscribeRiskEventItemDto>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 100);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -1807,7 +1957,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<SubscribeRiskBurnItemDto>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 100);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -2002,10 +2152,15 @@ impl AdminStore for PgRedisAdminStore {
 
     fn drop_server_group(&self, id: i64) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            // Round-23 A23-P2-1 (`round23_money_graph_all_write_paths`):
+            // cascade/multi-class write joins the same advisory lock
+            // (chosen over a reference guard: guard leaves a race window).
+            crate::services::money_graph_lock_round22(&mut tx).await?;
             let exists: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM v2_server_group WHERE id = $1)")
                     .bind(id)
-                    .fetch_one(&self.db)
+                    .fetch_one(&mut *tx)
                     .await?;
             if !exists {
                 return Err(AppError::business(404, 400202, "组不存在"));
@@ -2014,7 +2169,7 @@ impl AdminStore for PgRedisAdminStore {
                 "SELECT EXISTS(SELECT 1 FROM v2_server WHERE group_ids @> jsonb_build_array($1::bigint) OR group_ids @> jsonb_build_array($1::text))",
             )
             .bind(id)
-            .fetch_one(&self.db)
+            .fetch_one(&mut *tx)
             .await?;
             if in_servers {
                 return Err(AppError::business(400, 400, "该组已被节点所使用，无法删除"));
@@ -2022,7 +2177,7 @@ impl AdminStore for PgRedisAdminStore {
             let in_plans: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM v2_plan WHERE group_id = $1)")
                     .bind(id)
-                    .fetch_one(&self.db)
+                    .fetch_one(&mut *tx)
                     .await?;
             if in_plans {
                 return Err(AppError::business(400, 400, "该组已被订阅所使用，无法删除"));
@@ -2030,15 +2185,16 @@ impl AdminStore for PgRedisAdminStore {
             let in_users: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM v2_user WHERE group_id = $1)")
                     .bind(id)
-                    .fetch_one(&self.db)
+                    .fetch_one(&mut *tx)
                     .await?;
             if in_users {
                 return Err(AppError::business(400, 400, "该组已被用户所使用，无法删除"));
             }
             sqlx::query("DELETE FROM v2_server_group WHERE id = $1")
                 .bind(id)
-                .execute(&self.db)
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
             Ok(true)
         })
     }
@@ -2063,6 +2219,31 @@ impl AdminStore for PgRedisAdminStore {
                 .filter(|m| !m.is_empty())
                 .collect();
             if let Some(rid) = r.id {
+                // Round-27 cross-face
+                // (`round27_node_route_carry_in_tx`): unknown
+                // action preservation re-verified against the
+                // CURRENT row under its lock -- a stale form
+                // cannot resurrect an action another admin
+                // already corrected.
+                let mut tx = self.db.begin().await?;
+                let current_action: Option<String> = sqlx::query_scalar(
+                    "SELECT action FROM v2_server_route WHERE id = $1 FOR UPDATE",
+                )
+                .bind(rid)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some(current_action) = current_action else {
+                    tx.rollback().await?;
+                    return Err(AppError::business(404, 400202, "路由不存在"));
+                };
+                if !matches!(r.action.as_str(), "block" | "direct" | "dns" | "proxy")
+                    && current_action != r.action
+                {
+                    tx.rollback().await?;
+                    return Err(AppError::validation(
+                        "动作类型存量保全与现有路由不一致（可能已被其他管理员修改，请刷新后重试）",
+                    ));
+                }
                 let res = sqlx::query(
                     r#"
                     UPDATE v2_server_route
@@ -2075,11 +2256,13 @@ impl AdminStore for PgRedisAdminStore {
                 .bind(&r.action)
                 .bind(&r.action_value)
                 .bind(rid)
-                .execute(&self.db)
+                .execute(&mut *tx)
                 .await?;
                 if res.rows_affected() == 0 {
+                    tx.rollback().await?;
                     return Err(AppError::business(404, 400202, "路由不存在"));
                 }
+                tx.commit().await?;
             } else {
                 sqlx::query(
                     r#"
@@ -2163,8 +2346,52 @@ impl AdminStore for PgRedisAdminStore {
 
     fn save_server(&self, spec: &NormalizedServerSave) -> BoxFuture<'_, AppResult<bool>> {
         let s = spec.clone();
+        let db = self.db.clone();
         Box::pin(async move {
             if let Some(id) = s.id {
+                // Round-27 cross-face
+                // (`round27_node_route_carry_in_tx`): carry
+                // rate/transfer re-verified, cert masked merge
+                // and absent show/enabled resolved against
+                // the CURRENT row under its lock.
+                let mut tx = db.begin().await?;
+                type ServerSaveRow = (i64, Option<i64>, Option<Json<Value>>, bool, Option<bool>);
+                let row: Option<ServerSaveRow> = sqlx::query_as(
+                    "SELECT rate_bps, transfer_enable, cert_config, show, enabled \
+                     FROM v2_server WHERE id = $1 FOR UPDATE",
+                )
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some((cur_rate, cur_transfer, cur_cert, cur_show, cur_enabled)) = row else {
+                    tx.rollback().await?;
+                    return Err(AppError::business(404, 400202, "服务器不存在"));
+                };
+                if s.carry_rate_bps.is_some() && cur_rate != s.rate_bps {
+                    tx.rollback().await?;
+                    return Err(AppError::validation(
+                        "倍率存量保全与现有节点不一致（可能已被其他管理员修改，请刷新后重试）",
+                    ));
+                }
+                if s.carry_transfer_enable.is_some() && cur_transfer != s.transfer_enable {
+                    tx.rollback().await?;
+                    return Err(AppError::validation(
+                        "流量上限存量保全与现有节点不一致（可能已被其他管理员修改，请刷新后重试）",
+                    ));
+                }
+                let cert_config = match &s.cert_incoming {
+                    Some(incoming) => Some(super::cert_config::merge_cert_config_for_save(
+                        cur_cert.as_ref().map(|j| &j.0),
+                        incoming,
+                    )),
+                    None => s.cert_config.clone(),
+                };
+                let show = if s.preserve_show { cur_show } else { s.show };
+                let enabled = if s.preserve_enabled {
+                    cur_enabled.unwrap_or(true)
+                } else {
+                    s.enabled
+                };
                 let res = sqlx::query(
                     r#"
                     UPDATE v2_server SET
@@ -2199,15 +2426,17 @@ impl AdminStore for PgRedisAdminStore {
                 .bind(Json(&s.protocol_settings))
                 .bind(s.custom_outbounds.map(Json))
                 .bind(s.custom_routes.map(Json))
-                .bind(s.cert_config.map(Json))
-                .bind(s.show)
-                .bind(s.enabled)
+                .bind(cert_config.map(Json))
+                .bind(show)
+                .bind(enabled)
                 .bind(id)
-                .execute(&self.db)
+                .execute(&mut *tx)
                 .await?;
                 if res.rows_affected() == 0 {
+                    tx.rollback().await?;
                     return Err(AppError::business(404, 400202, "服务器不存在"));
                 }
+                tx.commit().await?;
             } else {
                 sqlx::query(
                     r#"
@@ -2346,7 +2575,10 @@ impl AdminStore for PgRedisAdminStore {
             .bind(s.custom_outbounds)
             .bind(s.custom_routes)
             .bind(s.cert_config)
-            .bind(s.enabled)
+            // Round-8 B8-P2-9: copy starts DISABLED (and hidden,
+            // show=FALSE above) -- it must not join the machine
+            // and serve traffic before the admin edits/enables it.
+            .bind(Some(false))
             .bind(s.sort)
             .execute(&self.db)
             .await?;
@@ -2713,6 +2945,8 @@ impl AdminStore for PgRedisAdminStore {
         let s = spec.clone();
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
+            // Round-22 A22-P2-1 (`round22_money_graph_lock`):
+            crate::services::money_graph_lock_round22(&mut tx).await?;
             if let Some(pid) = s.id {
                 // Audit #12: fetch the OLD plan traffic base before overwriting
                 // it — the force-sync below only follows `transfer_enable`
@@ -2724,6 +2958,41 @@ impl AdminStore for PgRedisAdminStore {
                         .fetch_optional(&mut *tx)
                         .await?;
                 let old_transfer_bytes = old_transfer_gb.map(plan_transfer_to_bytes).unwrap_or(0);
+                // Round-28 A28-P2-1
+                // (`round28_plan_carry_transfer_in_tx`):
+                // small-bytes carry must STILL equal the
+                // current stored raw value inside this tx.
+                if let Some(carry) = s.carry_transfer_bytes
+                    && old_transfer_gb != Some(carry)
+                {
+                    tx.rollback().await?;
+                    return Err(AppError::validation(
+                        "存量小字节流量配额保全与现有套餐不一致（可能已被其他管理员修改，请刷新后重试）",
+                    ));
+                }
+                // Round-26 A26-P2-1 (`round26_carry_equal_in_tx`):
+                // verbatim-carried price entries must STILL equal
+                // the current stored prices inside this write
+                // transaction (advisory lock held). The service
+                // layer compared against a pre-transaction read;
+                // without this recheck a stale form resurrects a
+                // dirty price another admin already corrected.
+                if !s.carry_prices_cents.is_empty() {
+                    let current: Option<Json<BTreeMap<String, i64>>> =
+                        sqlx::query_scalar("SELECT prices FROM v2_plan WHERE id = $1 FOR UPDATE")
+                            .bind(pid)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    let current = current.map(|j| j.0).unwrap_or_default();
+                    for (key, cents) in &s.carry_prices_cents {
+                        if current.get(key) != Some(cents) {
+                            tx.rollback().await?;
+                            return Err(AppError::validation(format!(
+                                "存量价格保全与现有套餐不一致（可能已被其他管理员修改，请刷新后重试）: {key}"
+                            )));
+                        }
+                    }
+                }
                 let res = sqlx::query(
                     r#"
                     UPDATE v2_plan SET
@@ -2783,6 +3052,10 @@ impl AdminStore for PgRedisAdminStore {
                     .await?;
                 }
             } else {
+                if !s.carry_prices_cents.is_empty() || s.carry_transfer_bytes.is_some() {
+                    tx.rollback().await?;
+                    return Err(AppError::validation("存量价格保全仅适用于已有套餐"));
+                }
                 sqlx::query(
                     r#"
                     INSERT INTO v2_plan (
@@ -2846,10 +3119,15 @@ impl AdminStore for PgRedisAdminStore {
 
     fn drop_plan(&self, id: i64) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            // Round-23 A23-P2-1 (`round23_money_graph_all_write_paths`):
+            // cascade/multi-class write joins the same advisory lock
+            // (chosen over a reference guard: guard leaves a race window).
+            crate::services::money_graph_lock_round22(&mut tx).await?;
             let has_orders: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM v2_order WHERE plan_id = $1)")
                     .bind(id)
-                    .fetch_one(&self.db)
+                    .fetch_one(&mut *tx)
                     .await?;
             if has_orders {
                 return Err(AppError::business(400, 400201, "该订阅下存在订单无法删除"));
@@ -2857,18 +3135,19 @@ impl AdminStore for PgRedisAdminStore {
             let has_users: bool =
                 sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM v2_user WHERE plan_id = $1)")
                     .bind(id)
-                    .fetch_one(&self.db)
+                    .fetch_one(&mut *tx)
                     .await?;
             if has_users {
                 return Err(AppError::business(400, 400201, "该订阅下存在用户无法删除"));
             }
             let res = sqlx::query("DELETE FROM v2_plan WHERE id = $1")
                 .bind(id)
-                .execute(&self.db)
+                .execute(&mut *tx)
                 .await?;
             if res.rows_affected() == 0 {
                 return Err(AppError::business(404, 400202, "该订阅不存在"));
             }
+            tx.commit().await?;
             Ok(true)
         })
     }
@@ -2879,6 +3158,13 @@ impl AdminStore for PgRedisAdminStore {
             if list.is_empty() {
                 return Ok(0);
             }
+            let mut tx = self.db.begin().await?;
+            // Round-23 A23-P2-1 (`round23_money_graph_all_write_paths`):
+            // cascade/multi-class write joins the same advisory lock
+            // (chosen over a reference guard: guard leaves a race window).
+            crate::services::money_graph_lock_round22(&mut tx).await?;
+            // Multi-plan row locks in input order could ring with
+            // open's id-ordered target/old plan locks.
             let sorts: Vec<i32> = (1..=list.len())
                 .map(|i| i32::try_from(i).unwrap_or(i32::MAX))
                 .collect();
@@ -2892,8 +3178,9 @@ impl AdminStore for PgRedisAdminStore {
             )
             .bind(&list)
             .bind(&sorts)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             Ok(res.rows_affected())
         })
     }
@@ -2907,7 +3194,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<OrderWithPlan>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 200);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -3046,8 +3333,21 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<bool>> {
         let status = status.to_string();
         Box::pin(async move {
-            // Only `pending_refund` rows move, and only to the two terminal
-            // states — a handled row is never re-opened or re-targeted.
+            // Round-16 A16-P2-1 (`round16_close_terminal_guard`):
+            // transaction + order lock + terminal close, so an
+            // admin registration on a terminal order cannot leave
+            // an imported open_failed row pending beside it.
+            let mut tx = self.db.begin().await?;
+            // Round-22 A22-P2-1 (`round22_money_graph_lock`):
+            crate::services::money_graph_lock_round22(&mut tx).await?;
+            let order_row: Option<(i64, i16)> = sqlx::query_as(
+                "SELECT o.id, o.status FROM v2_order o \
+                 JOIN v2_payment_reconciliation r ON r.order_id = o.id \
+                 WHERE r.id = $1 FOR UPDATE OF o",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
             let updated = sqlx::query(
                 r#"
                 UPDATE v2_payment_reconciliation
@@ -3057,9 +3357,985 @@ impl AdminStore for PgRedisAdminStore {
             )
             .bind(id)
             .bind(&status)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+            if updated.rows_affected() == 1
+                && let Some((order_id, order_status)) = order_row
+            {
+                crate::services::admin_ops::close_open_failed_if_terminal_round16(
+                    &mut tx,
+                    order_id,
+                    order_status,
+                    "admin reconciliation registration on terminal order",
+                )
+                .await?;
+            }
+            tx.commit().await?;
             Ok(updated.rows_affected() == 1)
+        })
+    }
+
+    fn update_payment_reconciliation_registration(
+        &self,
+        id: i64,
+        status: &str,
+        admin_id: Option<i64>,
+        gateway_refund_no: Option<String>,
+        refund_amount: Option<i64>,
+    ) -> BoxFuture<'_, AppResult<bool>> {
+        let status = status.to_string();
+        Box::pin(async move {
+            // R2/D-M7: recorded refund metadata must be sane (business
+            // error, not a DB truncation/constraint failure).
+            if let Some(amount) = refund_amount
+                && amount <= 0
+            {
+                return Err(AppError::validation("退款金额必须大于 0（不确定可不填）"));
+            }
+            if let Some(ref no) = gateway_refund_no
+                && no.trim().chars().count() > 255
+            {
+                return Err(AppError::validation("退款单号过长"));
+            }
+            // Round-14 A14-P2-5: registration refund_amount is
+            // capped at the row's paid_amount, same口径 as the
+            // clawback path (a stray extra zero must not land).
+            if let Some(amount) = refund_amount {
+                let paid: Option<i64> = sqlx::query_scalar(
+                    "SELECT paid_amount FROM v2_payment_reconciliation WHERE id = $1",
+                )
+                .bind(id)
+                .fetch_optional(&self.db)
+                .await?;
+                if let Some(paid) = paid
+                    && paid > 0
+                    && amount > paid
+                {
+                    return Err(AppError::validation(
+                        "退款金额超过该对账记录的金额（不确定可不填）",
+                    ));
+                }
+            }
+            // Round-16 A16-P2-1: same tx + terminal close.
+            let mut tx = self.db.begin().await?;
+            // Round-22 A22-P2-1 (`round22_money_graph_lock`):
+            crate::services::money_graph_lock_round22(&mut tx).await?;
+            let order_row: Option<(i64, i16)> = sqlx::query_as(
+                "SELECT o.id, o.status FROM v2_order o \
+                 JOIN v2_payment_reconciliation r ON r.order_id = o.id \
+                 WHERE r.id = $1 FOR UPDATE OF o",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let updated = sqlx::query(
+                r#"
+                UPDATE v2_payment_reconciliation
+                SET status = $2, handled_by = $3, handled_at = NOW(),
+                    gateway_refund_no = COALESCE($4, gateway_refund_no),
+                    refund_amount = COALESCE($5, refund_amount),
+                    updated_at = NOW()
+                WHERE id = $1 AND status = 'pending_refund' AND $2 IN ('refunded', 'confirmed')
+                  AND ($5::bigint IS NULL OR paid_amount <= 0 OR $5 <= paid_amount)
+                "#,
+            )
+            .bind(id)
+            .bind(&status)
+            .bind(admin_id)
+            .bind(gateway_refund_no.as_deref())
+            .bind(refund_amount)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() == 1
+                && let Some((order_id, order_status)) = order_row
+            {
+                crate::services::admin_ops::close_open_failed_if_terminal_round16(
+                    &mut tx,
+                    order_id,
+                    order_status,
+                    "admin reconciliation registration on terminal order",
+                )
+                .await?;
+            }
+            tx.commit().await?;
+            Ok(updated.rows_affected() == 1)
+        })
+    }
+
+    fn clawback_order(
+        &self,
+        req: OrderClawbackRequest,
+        admin_id: Option<i64>,
+    ) -> BoxFuture<'_, AppResult<OrderClawbackResultDto>> {
+        Box::pin(async move {
+            if !req.confirm_refund_returned {
+                return Err(AppError::validation(
+                    "请先确认已在支付平台完成退款/确认拒付，再收回权益和佣金",
+                ));
+            }
+            let gateway_refund_no = req.gateway_refund_no.trim().to_string();
+            if gateway_refund_no.is_empty() {
+                return Err(AppError::validation(
+                    "请填写支付平台的退款单号（面板登记不会向网关发起退款）",
+                ));
+            }
+            if gateway_refund_no.chars().count() > 255 {
+                return Err(AppError::validation("退款单号过长"));
+            }
+            let mut tx = self.db.begin().await?;
+            // Round-22 A22-P2-1 (`round22_money_graph_lock`):
+            crate::services::money_graph_lock_round22(&mut tx).await?;
+
+            // Resolve the order (by reconciliation row or trade_no) and
+            // lock it FIRST (global lock order order -> recon -> users,
+            // matching the callback path which locks the order before
+            // touching reconciliation rows): clawback serialises
+            // against settlement/open.
+            let order: Option<Order> = if let Some(recon_id) = req.reconciliation_id {
+                sqlx::query_as(
+                    r#"
+                    SELECT o.* FROM v2_order o
+                    JOIN v2_payment_reconciliation r ON r.order_id = o.id
+                    WHERE r.id = $1
+                    FOR UPDATE OF o
+                    "#,
+                )
+                .bind(recon_id)
+                .fetch_optional(&mut *tx)
+                .await?
+            } else if let Some(ref tno) = req.trade_no {
+                sqlx::query_as("SELECT * FROM v2_order WHERE trade_no = $1 FOR UPDATE")
+                    .bind(tno.trim())
+                    .fetch_optional(&mut *tx)
+                    .await?
+            } else {
+                None
+            };
+            let Some(order) = order else {
+                tx.rollback().await?;
+                return Err(AppError::business(404, 400202, "订单不存在"));
+            };
+            if let Some(ref tno) = req.trade_no
+                && tno.trim() != order.trade_no
+            {
+                tx.rollback().await?;
+                return Err(AppError::business(
+                    400,
+                    400,
+                    "对账记录与订单号不一致，已拒绝收回",
+                ));
+            }
+
+            // Round-21 A21-P2-1 (`round21_surplus_prelock`):
+            // surplus restore below UPDATEs surplus source rows
+            // after the user set locks; a concurrent clawback of
+            // a surplus source holds that row and waits for the
+            // buyer -- one row rings. Pre-lock surplus rows in
+            // id order right after the main order lock (set is
+            // read under the main lock, so it cannot move; no
+            // retry needed on this side). Round-22 A22-P2-1:
+            // narrowed to when the restore actually runs
+            // (completed orders only -- discounted is
+            // commission-only and never restores, other
+            // statuses are rejected below), and the mutual-
+            // surplus dirty edge is covered by the money-graph
+            // advisory lock taken first above, not by row
+            // order alone.
+            if order.status == Order::STATUS_COMPLETED
+                && let Some(ref ids) = order.surplus_order_ids
+                && !ids.0.is_empty()
+            {
+                let mut surplus_lock_ids = ids.0.clone();
+                surplus_lock_ids.sort_unstable();
+                surplus_lock_ids.dedup();
+                for oid in surplus_lock_ids {
+                    if oid == order.id {
+                        continue;
+                    }
+                    let _: Option<i64> =
+                        sqlx::query_scalar("SELECT id FROM v2_order WHERE id = $1 FOR UPDATE")
+                            .bind(oid)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                }
+            }
+
+            // R2/P0-4 (D-H5): when triggered from a reconciliation row,
+            // lock THAT row and validate it before touching money: only
+            // a still-pending gateway refund/dispute row may claw back
+            // entitlement. Duplicate/mismatch/late rows describe money
+            // that never opened this order — registering their refund
+            // result is the correct handling, not clawback.
+            if let Some(recon_id) = req.reconciliation_id {
+                let recon: Option<(String, String, i64)> = sqlx::query_as(
+                    "SELECT status, reason, paid_amount \
+                     FROM v2_payment_reconciliation WHERE id = $1 FOR UPDATE",
+                )
+                .bind(recon_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some((recon_status, recon_reason, recon_paid)) = recon else {
+                    tx.rollback().await?;
+                    return Err(AppError::business(404, 400202, "对账记录不存在"));
+                };
+                if recon_status != "pending_refund"
+                    || !crate::services::order::clawback_recon_reason_eligible(&recon_reason)
+                {
+                    tx.rollback().await?;
+                    return Err(AppError::business(
+                        400,
+                        400,
+                        "该对账记录不能触发权益收回：只有待处理的网关退款/拒付记录可以收回权益，重复付款/金额不符等记录请只登记退款结果",
+                    ));
+                }
+                if let Some(amount) = req.refund_amount
+                    && recon_paid > 0
+                    && amount > recon_paid
+                {
+                    tx.rollback().await?;
+                    return Err(AppError::validation(
+                        "退款金额超过该对账记录的金额（不确定可不填）",
+                    ));
+                }
+            }
+
+            // R2/D-M7: refund amount cannot exceed external payment.
+            if let Err(msg) = crate::services::order::validate_refund_amount(
+                req.refund_amount,
+                order.total_amount,
+                order.handling_amount,
+            ) {
+                tx.rollback().await?;
+                return Err(AppError::validation(msg));
+            }
+
+            // Idempotency anchor: one clawback row per order, ever.
+            let existing: Option<(i64, String, i64, i64, i64, i64, i64)> = sqlx::query_as(
+                r#"
+                SELECT id, entitlement_action, commission_clawed, commission_debt,
+                       balance_clawed, balance_debt, balance_restored
+                FROM v2_order_clawback WHERE order_id = $1
+                "#,
+            )
+            .bind(order.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((
+                clawback_id,
+                entitlement_action,
+                commission_clawed,
+                commission_debt,
+                balance_clawed,
+                balance_debt,
+                balance_restored,
+            )) = existing
+            {
+                // Round-21 A21-P2-2 (`round21_repeat_coupon_heal_order`):
+                // coupon heal BEFORE the buyer/admin user locks.
+                // It used to run after them (order -> users ->
+                // coupon), ringing with create-order (coupon ->
+                // buyer). Marker-gated once-only semantics
+                // unchanged; recon handled_by updates stay after
+                // the user locks (FK KEY SHARE on held admin).
+                // Round-14 A14-P2-4 heal: clawbacks done before
+                // this fix never restored the coupon pool. A
+                // repeat clawback on a clawed-back order restores
+                // it once (marker cleared atomically, so repeats
+                // after that are no-ops).
+                // A15-P2-3 (`round15_discounted_coupon_restore`):
+                // heal also covers discounted commission-only
+                // clawbacks done before the global pool restore
+                // existed (marker-gated, once).
+                if (order.status == crate::services::order::ORDER_STATUS_CLAWED_BACK
+                    || order.status == Order::STATUS_DISCOUNTED)
+                    && let Some(cid) = order.coupon_id
+                {
+                    sqlx::query(
+                        "UPDATE v2_coupon SET limit_use = limit_use + 1, updated_at = NOW() WHERE id = $1 AND limit_use IS NOT NULL AND EXISTS (SELECT 1 FROM v2_order WHERE id = $2 AND coupon_limit_deducted)",
+                    )
+                    .bind(cid)
+                    .bind(order.id)
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE v2_order SET coupon_limit_deducted = false, updated_at = NOW() WHERE id = $1 AND coupon_limit_deducted",
+                    )
+                    .bind(order.id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                // Round-20 A20-P2-1 (`round20_clawback_anchor_after_users`):
+                // the recon updates below write handled_by = admin,
+                // whose FK KEY SHARE must not wait while holding
+                // only the order lock. Lock buyer + admin in id
+                // order first (same set discipline as the first
+                // clawback path).
+                let mut repeat_lock_ids = vec![order.user_id];
+                if let Some(aid) = admin_id
+                    && aid != order.user_id
+                {
+                    repeat_lock_ids.push(aid);
+                }
+                repeat_lock_ids.sort_unstable();
+                for uid in repeat_lock_ids {
+                    let _: Option<i64> =
+                        sqlx::query_scalar("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+                            .bind(uid)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                }
+                // Round-10 A10-P2-4: repeat clawback closes ALL
+                // pending gateway rows for the order (same as the
+                // first clawback), not just the triggering row --
+                // rows that arrived after the first clawback must
+                // not each demand a manual repeat.
+                sqlx::query(
+                    r#"
+                    UPDATE v2_payment_reconciliation
+                    SET status = 'refunded', handled_by = $2, handled_at = NOW(),
+                        gateway_refund_no = COALESCE(gateway_refund_no, $3),
+                        notes = COALESCE(notes, '') || $4,
+                        updated_at = NOW()
+                    WHERE order_id = $1 AND status = 'pending_refund'
+                      AND (reason LIKE 'gateway_refund%' OR reason LIKE 'gateway_dispute%')
+                    "#,
+                )
+                .bind(order.id)
+                .bind(admin_id)
+                .bind(&gateway_refund_no)
+                .bind(format!("; closed by clawback #{clawback_id} (repeat)"))
+                .execute(&mut *tx)
+                .await?;
+                // R2/D-M1: a repeat clawback still closes the (already
+                // validated eligible) reconciliation row that led here.
+                if let Some(recon_id) = req.reconciliation_id {
+                    sqlx::query(
+                        r#"
+                        UPDATE v2_payment_reconciliation
+                        SET status = 'refunded', handled_by = $2, handled_at = NOW(),
+                            gateway_refund_no = $3,
+                            refund_amount = COALESCE($4, refund_amount),
+                            updated_at = NOW()
+                        WHERE id = $1 AND status = 'pending_refund'
+                        "#,
+                    )
+                    .bind(recon_id)
+                    .bind(admin_id)
+                    .bind(&gateway_refund_no)
+                    .bind(req.refund_amount)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                // A15-P2-1 (`round15_close_terminal_paths`):
+                // repeat clawback also closes imported
+                // open_failed rows (terminal order).
+                crate::services::admin_ops::close_open_failed_recon_tx(
+                    &mut tx,
+                    order.id,
+                    "order clawed back",
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(OrderClawbackResultDto {
+                    clawback_id,
+                    order_id: order.id,
+                    trade_no: order.trade_no,
+                    user_id: order.user_id,
+                    already_done: true,
+                    entitlement_action,
+                    commission_clawed,
+                    commission_debt,
+                    balance_clawed,
+                    balance_debt,
+                    balance_restored,
+                });
+            }
+
+            // Round-7 A7-P1-3: a DISCOUNTED order refunded at the
+            // gateway gets a commission-only clawback. Its
+            // entitlement was consumed by the surplus upgrade (the
+            // replacement order is separate real money -- clawing
+            // THAT would be wrong), but discounted commission is
+            // paid out, so refund-after-upgrade needs a recovery
+            // channel + audit row instead of manual balance edits.
+            let commission_only = order.status == Order::STATUS_DISCOUNTED;
+            if !commission_only && order.status != Order::STATUS_COMPLETED {
+                tx.rollback().await?;
+                return Err(AppError::business(
+                    400,
+                    400,
+                    "该订单尚未开通权益，无需收回；只需在对账页登记退款结果",
+                ));
+            }
+
+            // Round-20 A20-P2-1 (`round20_clawback_anchor_after_users`):
+            // the idempotency anchor INSERT writes user_id +
+            // admin_id; its FK KEY SHARE on buyer/admin used to
+            // fire here, BEFORE the id-ordered user locks below,
+            // ringing with assign/create (plan -> buyer+inviter).
+            // The anchor now inserts after those locks (order row
+            // lock already serialises same-order clawbacks and
+            // the existing-anchor check above runs under it, so
+            // idempotency is unchanged).
+
+            // Round-14 A14-P2-4 (`clawback_restore_coupon_round14`):
+            // restore the limited coupon's global limit_use, same
+            // shape as every cancel path (per-user counting already
+            // excludes clawed orders; the global pool was silently
+            // short one forever). Lock order order -> coupon ->
+            // user, before the user locks below. The deducted
+            // marker is cleared in the same transaction so a repeat
+            // clawback can never restore twice.
+            // A15-P2-3 (`round15_discounted_coupon_restore`,
+            // coordinator ruling: both limits consistent):
+            // per-user counting already releases clawed orders
+            // incl. discounted, so the global pool restores for
+            // commission-only too -- marker/idempotency prevents
+            // double restore. A15-P2-2: stock completed/discounted
+            // markers are backfilled by migration 00007 / importer.
+            if let Some(cid) = order.coupon_id {
+                sqlx::query(
+                    "UPDATE v2_coupon SET limit_use = limit_use + 1, updated_at = NOW() WHERE id = $1 AND limit_use IS NOT NULL AND EXISTS (SELECT 1 FROM v2_order WHERE id = $2 AND coupon_limit_deducted)",
+                )
+                .bind(cid)
+                .bind(order.id)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE v2_order SET coupon_limit_deducted = false, updated_at = NOW() WHERE id = $1 AND coupon_limit_deducted",
+                )
+                .bind(order.id)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            // Commission actually paid out for this order, per inviter.
+            let commission_rows: Vec<(i64, i64)> = sqlx::query_as(
+                r#"
+                SELECT invite_user_id, COALESCE(SUM(get_amount), 0)::bigint
+                FROM v2_commission_log
+                WHERE trade_no = $1
+                GROUP BY invite_user_id
+                HAVING COALESCE(SUM(get_amount), 0) > 0
+                ORDER BY invite_user_id ASC
+                "#,
+            )
+            .bind(&order.trade_no)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            // Round-8附带: commission marked VALID but no log rows
+            // (import/manual state) recovers 0 -- surface it instead
+            // of letting the admin believe it was recovered.
+            let commission_no_log =
+                commission_rows.is_empty() && order.actual_commission_balance.unwrap_or(0) > 0;
+            if commission_no_log {
+                tracing::warn!(
+                    order_id = order.id,
+                    actual_commission_balance = order.actual_commission_balance,
+                    "clawback: commission marked paid but no commission_log rows; recovered 0 (commission_no_log)"
+                );
+            }
+
+            // Round-19 A19-P2-1 (`round19_clawback_plan_key_share`):
+            // read the open snapshot and pre-lock its plan/group
+            // FOR KEY SHARE BEFORE the user FOR UPDATE locks.
+            // The snapshot restore UPDATE writes user.plan_id /
+            // group_id, whose FK checks take KEY SHARE; taking
+            // it after the user locks ringed with assign/create
+            // (plan FOR UPDATE -> user). The snapshot is
+            // immutable for a completed order, so reading it
+            // before the user locks changes no semantics.
+            #[allow(clippy::type_complexity)]
+            let snapshot: Option<(
+                Option<i64>,
+                Option<i64>,
+                Option<DateTime<Utc>>,
+                i64,
+                i64,
+                i64,
+                Option<i32>,
+                Option<i32>,
+                Option<DateTime<Utc>>,
+            )> = sqlx::query_as(
+                r#"
+                SELECT plan_id, group_id, expired_at, transfer_enable, u, d,
+                       speed_limit, device_limit, next_reset_at
+                FROM v2_order_open_snapshot WHERE order_id = $1
+                "#,
+            )
+            .bind(order.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((snap_plan, snap_group, ..)) = &snapshot {
+                if let Some(pid) = snap_plan {
+                    let _: Option<i64> =
+                        sqlx::query_scalar("SELECT id FROM v2_plan WHERE id = $1 FOR KEY SHARE")
+                            .bind(pid)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                }
+                if let Some(gid) = snap_group {
+                    let _: Option<i64> = sqlx::query_scalar(
+                        "SELECT id FROM v2_server_group WHERE id = $1 FOR KEY SHARE",
+                    )
+                    .bind(gid)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                }
+            }
+
+            // Lock every involved user row in id order (deadlock-free).
+            let mut user_ids: Vec<i64> = commission_rows.iter().map(|(id, _)| *id).collect();
+            user_ids.push(order.user_id);
+            if let Some(aid) = admin_id {
+                user_ids.push(aid);
+            }
+            user_ids.sort_unstable();
+            user_ids.dedup();
+            let mut users: HashMap<i64, User> = HashMap::new();
+            for uid in &user_ids {
+                if let Some(u) =
+                    sqlx::query_as::<_, User>("SELECT * FROM v2_user WHERE id = $1 FOR UPDATE")
+                        .bind(uid)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                {
+                    users.insert(*uid, u);
+                }
+            }
+            let Some(mut user) = users.remove(&order.user_id) else {
+                tx.rollback().await?;
+                return Err(AppError::business(400, 400, "该用户不存在"));
+            };
+            let clawback_id: i64 = sqlx::query_scalar(
+                r#"
+                INSERT INTO v2_order_clawback (
+                    order_id, trade_no, user_id, admin_id, gateway_refund_no,
+                    refund_amount, entitlement_action, created_at
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, 'in_progress', NOW())
+                RETURNING id
+                "#,
+            )
+            .bind(order.id)
+            .bind(&order.trade_no)
+            .bind(order.user_id)
+            .bind(admin_id)
+            .bind(&gateway_refund_no)
+            .bind(req.refund_amount)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            let (mut balance, mut balance_debt): (i64, i64) =
+                sqlx::query_as("SELECT balance, balance_debt FROM v2_user WHERE id = $1")
+                    .bind(order.user_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+
+            // --- Entitlement rollback ---------------------------------
+            // (snapshot read + FK pre-locks moved above the user
+            // locks, round-19 A19-P2-1)
+            let later_order_exists: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM v2_order
+                    WHERE user_id = $1 AND id <> $2 AND status IN (3, 4)
+                      AND "type" <> $3
+                      AND COALESCE(paid_at, created_at) > COALESCE($4, $5)
+                )
+                "#,
+            )
+            .bind(order.user_id)
+            .bind(order.id)
+            .bind(Order::TYPE_TOPUP)
+            .bind(order.paid_at)
+            .bind(order.created_at)
+            .fetch_one(&mut *tx)
+            .await?;
+            // R2/P1-3 (D-H6): a later plan-changing order (new purchase /
+            // upgrade / onetime) re-based the entitlement; renewal month
+            // subtraction against the current expiry is then wrong even
+            // if the user later changed back to the same plan. Later
+            // renewals / reset packs stacking on top are fine.
+            let later_plan_change_exists: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS(
+                    SELECT 1 FROM v2_order
+                    WHERE user_id = $1 AND id <> $2 AND status IN (3, 4)
+                      AND "type" NOT IN ($3, $4, $5)
+                      AND COALESCE(paid_at, created_at) > COALESCE($6, $7)
+                )
+                "#,
+            )
+            .bind(order.user_id)
+            .bind(order.id)
+            .bind(Order::TYPE_TOPUP)
+            .bind(Order::TYPE_RENEWAL)
+            .bind(Order::TYPE_RESET_TRAFFIC)
+            .bind(order.paid_at)
+            .bind(order.created_at)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            let now = Utc::now();
+            let period = crate::models::PlanPeriod::parse_flexible(&order.period);
+            let entitlement_action: String;
+            let mut balance_deduct: i64 = 0;
+            if commission_only {
+                entitlement_action = "discounted_commission_only".to_string();
+            } else if order.order_type == Order::TYPE_TOPUP {
+                // Top-up never granted entitlements; claw the credit.
+                balance_deduct = balance_deduct.saturating_add(order.total_amount);
+                entitlement_action = "topup_balance_clawed".to_string();
+            } else if period == Some(crate::models::PlanPeriod::ResetTraffic) {
+                if later_order_exists {
+                    // R2/P1-3: a newer order/reset re-based counters;
+                    // pushing pre-reset counters onto it would swallow
+                    // the new entitlement. Manual review instead.
+                    entitlement_action = "reset_traffic_later_order_manual_check".to_string();
+                } else if let Some((_, _, _, _, snap_u, snap_d, _, _, _)) = snapshot {
+                    // Restore at least the pre-reset counters (usage
+                    // since the reset stays counted on top via MAX).
+                    user.u = user.u.max(snap_u);
+                    user.d = user.d.max(snap_d);
+                    entitlement_action = "reset_traffic_counters_restored".to_string();
+                } else {
+                    entitlement_action = "reset_traffic_no_snapshot_manual_check".to_string();
+                }
+            } else if order.order_type == Order::TYPE_RENEWAL && user.plan_id == Some(order.plan_id)
+            {
+                if later_plan_change_exists {
+                    entitlement_action = "renewal_later_plan_change_manual_check".to_string();
+                } else if user.expired_at.is_none() {
+                    // R2/P1-3: lifetime expiry cannot have renewal
+                    // months subtracted; never record a fake success.
+                    entitlement_action = "renewal_lifetime_manual_check".to_string();
+                } else if !later_order_exists
+                    && let Some((
+                        snap_plan,
+                        snap_group,
+                        snap_exp,
+                        snap_transfer,
+                        snap_u,
+                        snap_d,
+                        snap_speed,
+                        snap_device,
+                        snap_next_reset,
+                    )) = snapshot
+                {
+                    // No later order: full snapshot restore also undoes
+                    // transfer/speed/device/next_reset changes the
+                    // renewal grant made (month subtraction alone did not).
+                    user.plan_id = snap_plan;
+                    user.group_id = snap_group;
+                    user.expired_at = snap_exp;
+                    user.transfer_enable = snap_transfer;
+                    user.u = user.u.max(snap_u);
+                    user.d = user.d.max(snap_d);
+                    user.speed_limit = snap_speed;
+                    user.device_limit = snap_device;
+                    user.next_reset_at = snap_next_reset;
+                    entitlement_action = "snapshot_restored".to_string();
+                } else if let Some(months) = period.and_then(|p| p.months()) {
+                    // Later renewals stacked on top: subtract exactly
+                    // the months this order added.
+                    if let Some(exp) = user.expired_at {
+                        user.expired_at = exp
+                            .checked_sub_months(chrono::Months::new(months))
+                            .map(|e| if e < now { now } else { e });
+                    }
+                    entitlement_action = format!("renewal_months_subtracted:{months}");
+                } else {
+                    entitlement_action = "renewal_unknown_period_manual_check".to_string();
+                }
+            } else if later_order_exists {
+                // A newer order now defines the entitlement; restoring
+                // this order's snapshot would clobber it. Commission /
+                // balance below are still clawed; admin reviews manually.
+                entitlement_action = "skipped_later_order_exists".to_string();
+            } else if let Some((
+                snap_plan,
+                snap_group,
+                snap_exp,
+                snap_transfer,
+                snap_u,
+                snap_d,
+                snap_speed,
+                snap_device,
+                snap_next_reset,
+            )) = snapshot
+            {
+                user.plan_id = snap_plan;
+                user.group_id = snap_group;
+                user.expired_at = snap_exp;
+                user.transfer_enable = snap_transfer;
+                user.u = user.u.max(snap_u);
+                user.d = user.d.max(snap_d);
+                user.speed_limit = snap_speed;
+                user.device_limit = snap_device;
+                user.next_reset_at = snap_next_reset;
+                entitlement_action = "snapshot_restored".to_string();
+            } else if user.plan_id == Some(order.plan_id) {
+                // Pre-snapshot order: expire now and zero the quota.
+                user.expired_at = Some(now);
+                user.transfer_enable = 0;
+                entitlement_action = "expired_no_snapshot".to_string();
+            } else {
+                entitlement_action = "plan_already_changed".to_string();
+            }
+
+            // Surplus credit granted by this order is clawed; the
+            // balance portion the user paid from balance is restored
+            // (the gateway refund only returns the external payment).
+            if !commission_only {
+                balance_deduct =
+                    balance_deduct.saturating_add(order.surplus_credit.unwrap_or(0).max(0));
+            }
+            let balance_restore = if commission_only {
+                0
+            } else {
+                order.balance_amount.unwrap_or(0).max(0)
+            };
+            let (new_balance, new_debt, balance_clawed, balance_debt_added, balance_restored) =
+                crate::services::admin::dto::clawback_balance_math(
+                    balance,
+                    balance_debt,
+                    balance_deduct,
+                    balance_restore,
+                );
+            balance = new_balance;
+            balance_debt = new_debt;
+
+            // Restore surplus-replaced orders to completed — except
+            // any that were themselves clawed back (R2/D-M5: a restored
+            // clawed order would become surplus-eligible again).
+            if !commission_only
+                && let Some(ref ids) = order.surplus_order_ids
+                && !ids.0.is_empty()
+            {
+                // Round-16 A16-P2-2 (`round16_close_actual_flipped`):
+                // restored discounted->completed orders close
+                // open_failed rows imported while discounted;
+                // only actually-restored rows (RETURNING).
+                let restored: Vec<i64> = sqlx::query_scalar(
+                    "UPDATE v2_order SET status = $1, updated_at = NOW() \
+                     WHERE id = ANY($2) AND user_id = $3 AND status = $4 \
+                       AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c \
+                                       WHERE c.order_id = v2_order.id) \
+                     RETURNING id",
+                )
+                .bind(Order::STATUS_COMPLETED)
+                .bind(&ids.0)
+                .bind(order.user_id)
+                .bind(Order::STATUS_DISCOUNTED)
+                .fetch_all(&mut *tx)
+                .await?;
+                crate::services::admin_ops::close_open_failed_recon_many_tx(
+                    &mut tx,
+                    &restored,
+                    "surplus restored to completed",
+                )
+                .await?;
+            }
+
+            sqlx::query(
+                r#"
+                UPDATE v2_user
+                SET balance = $1, balance_debt = $2, u = $3, d = $4,
+                    transfer_enable = $5, plan_id = $6, group_id = $7,
+                    expired_at = $8, speed_limit = $9, device_limit = $10,
+                    next_reset_at = $11, updated_at = NOW()
+                WHERE id = $12
+                "#,
+            )
+            .bind(balance)
+            .bind(balance_debt)
+            .bind(user.u)
+            .bind(user.d)
+            .bind(user.transfer_enable)
+            .bind(user.plan_id)
+            .bind(user.group_id)
+            .bind(user.expired_at)
+            .bind(user.speed_limit)
+            .bind(user.device_limit)
+            .bind(user.next_reset_at)
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+
+            // --- Commission clawback ----------------------------------
+            let mut commission_clawed: i64 = 0;
+            let mut commission_debt_total: i64 = 0;
+            let mut commission_missing_inviter: i64 = 0;
+            for (inviter_id, amount) in &commission_rows {
+                // R2/D-M6: a deleted inviter must not roll back the
+                // whole clawback; record the unrecoverable amount.
+                if !users.contains_key(inviter_id) && *inviter_id != order.user_id {
+                    commission_missing_inviter = commission_missing_inviter.saturating_add(*amount);
+                    continue;
+                }
+                let Some((comm_balance, comm_debt)): Option<(i64, i64)> = sqlx::query_as(
+                    "SELECT commission_balance, commission_debt FROM v2_user WHERE id = $1",
+                )
+                .bind(inviter_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                else {
+                    commission_missing_inviter = commission_missing_inviter.saturating_add(*amount);
+                    continue;
+                };
+                let (nb, nd, clawed, debt_added, _) =
+                    crate::services::admin::dto::clawback_balance_math(
+                        comm_balance,
+                        comm_debt,
+                        *amount,
+                        0,
+                    );
+                commission_clawed = commission_clawed.saturating_add(clawed);
+                commission_debt_total = commission_debt_total.saturating_add(debt_added);
+                sqlx::query(
+                    "UPDATE v2_user SET commission_balance = $1, commission_debt = $2, updated_at = NOW() WHERE id = $3",
+                )
+                .bind(nb)
+                .bind(nd)
+                .bind(inviter_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            // R2/P0-2: the clawed order leaves COMPLETED for the
+            // terminal clawed-back status, so surplus / gift /
+            // commission eligibility can never count the refunded
+            // money again. Unsettled commission must never pay out.
+            if commission_only {
+                // Stay DISCOUNTED (value consumed by the upgrade);
+                // the clawback row is the idempotency/audit anchor
+                // and blocks surplus-restore. Unsettled commission
+                // must never pay out after a refund.
+                sqlx::query(
+                    "UPDATE v2_order SET \
+                         commission_status = CASE WHEN commission_status IN (0, 1) \
+                                                  THEN 3 ELSE commission_status END, \
+                         updated_at = NOW() \
+                     WHERE id = $1 AND status = $2",
+                )
+                .bind(order.id)
+                .bind(Order::STATUS_DISCOUNTED)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE v2_order SET status = $1, \
+                         commission_status = CASE WHEN commission_status IN (0, 1) \
+                                                  THEN 3 ELSE commission_status END, \
+                         updated_at = NOW() \
+                     WHERE id = $2 AND status = $3",
+                )
+                .bind(crate::services::order::ORDER_STATUS_CLAWED_BACK)
+                .bind(order.id)
+                .bind(Order::STATUS_COMPLETED)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            sqlx::query(
+                r#"
+                UPDATE v2_order_clawback
+                SET entitlement_action = $1, commission_clawed = $2,
+                    commission_debt = $3, balance_clawed = $4,
+                    balance_debt = $5, balance_restored = $6,
+                    notes = $7
+                WHERE id = $8
+                "#,
+            )
+            .bind(&entitlement_action)
+            .bind(commission_clawed)
+            .bind(commission_debt_total)
+            .bind(balance_clawed)
+            .bind(balance_debt_added)
+            .bind(balance_restored)
+            .bind(format!(
+                "admin clawback after gateway refund {gateway_refund_no}; \
+                 entitlement={entitlement_action}; \
+                 commission_missing_inviter={commission_missing_inviter}; \
+                 commission_no_log={commission_no_log}"
+            ))
+            .bind(clawback_id)
+            .execute(&mut *tx)
+            .await?;
+
+            // Round-9 A9-P2-6: one refund can leave several pending
+            // rows (charge.refunded cumulative + refund.* per-refund
+            // + dispute stages). Close them all in this transaction
+            // so they stop re-alerting and double-counting.
+            sqlx::query(
+                r#"
+                UPDATE v2_payment_reconciliation
+                SET status = 'refunded', handled_by = $2, handled_at = NOW(),
+                    gateway_refund_no = COALESCE(gateway_refund_no, $3),
+                    notes = COALESCE(notes, '') || $4,
+                    updated_at = NOW()
+                WHERE order_id = $1 AND status = 'pending_refund'
+                  AND (reason LIKE 'gateway_refund%' OR reason LIKE 'gateway_dispute%')
+                "#,
+            )
+            .bind(order.id)
+            .bind(admin_id)
+            .bind(&gateway_refund_no)
+            .bind(format!("; closed by clawback #{clawback_id}"))
+            .execute(&mut *tx)
+            .await?;
+
+            // Close the reconciliation row that led here, if any.
+            if let Some(recon_id) = req.reconciliation_id {
+                sqlx::query(
+                    r#"
+                    UPDATE v2_payment_reconciliation
+                    SET status = 'refunded', handled_by = $2, handled_at = NOW(),
+                        gateway_refund_no = $3,
+                        refund_amount = COALESCE($4, refund_amount),
+                        updated_at = NOW()
+                    WHERE id = $1 AND status = 'pending_refund'
+                    "#,
+                )
+                .bind(recon_id)
+                .bind(admin_id)
+                .bind(&gateway_refund_no)
+                .bind(req.refund_amount)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            // A15-P2-1: clawback is terminal for open_failed.
+            crate::services::admin_ops::close_open_failed_recon_tx(
+                &mut tx,
+                order.id,
+                "order clawed back",
+            )
+            .await?;
+            tx.commit().await?;
+            tracing::warn!(
+                order_id = order.id,
+                trade_no = %order.trade_no,
+                admin_id = ?admin_id,
+                entitlement_action = %entitlement_action,
+                commission_clawed,
+                commission_debt = commission_debt_total,
+                "order clawback completed"
+            );
+            Ok(OrderClawbackResultDto {
+                clawback_id,
+                order_id: order.id,
+                trade_no: order.trade_no,
+                user_id: order.user_id,
+                already_done: false,
+                entitlement_action,
+                commission_clawed,
+                commission_debt: commission_debt_total,
+                balance_clawed,
+                balance_debt: balance_debt_added,
+                balance_restored,
+            })
         })
     }
 
@@ -3071,6 +4347,8 @@ impl AdminStore for PgRedisAdminStore {
         let tno = trade_no.to_string();
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
+            // Round-22 A22-P2-1 (`round22_money_graph_lock`):
+            crate::services::money_graph_lock_round22(&mut tx).await?;
             let Some(order): Option<Order> =
                 sqlx::query_as("SELECT * FROM v2_order WHERE trade_no = $1 FOR UPDATE")
                     .bind(&tno)
@@ -3087,10 +4365,20 @@ impl AdminStore for PgRedisAdminStore {
             .bind(&order.trade_no)
             .fetch_one(&mut *tx)
             .await?;
+            // Round-8 A8-P2-1: clawback anchor check under the row lock.
+            let has_clawback: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM v2_order_clawback WHERE order_id = $1)",
+            )
+            .bind(order.id)
+            .fetch_one(&mut *tx)
+            .await?;
 
-            if let Err(err) =
-                validate_admin_commission_transition(&order, commission_status, has_commission_log)
-            {
+            if let Err(err) = validate_admin_commission_transition(
+                &order,
+                commission_status,
+                has_commission_log,
+                has_clawback,
+            ) {
                 tx.rollback().await?;
                 return Err(err);
             }
@@ -3122,7 +4410,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<UserWithRelations>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 200);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -3131,13 +4419,13 @@ impl AdminStore for PgRedisAdminStore {
                 LEFT JOIN v2_server_group g ON g.id = u.group_id \
                 LEFT JOIN v2_user inv ON inv.id = u.invite_user_id WHERE 1=1";
 
-            let mut count_qb: QueryBuilder<Postgres> =
-                QueryBuilder::new(format!("SELECT COUNT(*)::BIGINT {base_from}"));
-            push_user_filters(&mut count_qb, &q.filter)?;
-            let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
-
+            // M24: one scan -- the page query carries COUNT(*) OVER()
+            // instead of a separate COUNT query re-running the same
+            // (possibly ILIKE) filters. Only an empty page beyond the
+            // first needs the fallback count to report a total.
             let mut data_qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-                "SELECT u.*, p.name AS plan_name, g.name AS group_name, inv.email AS invite_user_email {base_from}"
+                "SELECT u.*, p.name AS plan_name, g.name AS group_name, \
+                 inv.email AS invite_user_email, COUNT(*) OVER()::BIGINT AS total_count {base_from}"
             ));
             push_user_filters(&mut data_qb, &q.filter)?;
             push_user_sort(&mut data_qb, &q.sort);
@@ -3147,6 +4435,16 @@ impl AdminStore for PgRedisAdminStore {
             data_qb.push_bind(offset);
 
             let rows: Vec<JoinedUserRow> = data_qb.build_query_as().fetch_all(&self.db).await?;
+            let total = match rows.first() {
+                Some(r) => r.total_count,
+                None if offset == 0 => 0,
+                None => {
+                    let mut count_qb: QueryBuilder<Postgres> =
+                        QueryBuilder::new(format!("SELECT COUNT(*)::BIGINT {base_from}"));
+                    push_user_filters(&mut count_qb, &q.filter)?;
+                    count_qb.build_query_scalar().fetch_one(&self.db).await?
+                }
+            };
             Ok((rows.into_iter().map(Into::into).collect(), total))
         })
     }
@@ -3280,105 +4578,226 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<bool>> {
         let s = spec.clone();
         Box::pin(async move {
-            let mut tx = self.db.begin().await?;
-            let mut qb: QueryBuilder<Postgres> =
-                QueryBuilder::new("UPDATE v2_user SET updated_at = NOW()");
-            if let Some(ref email) = s.email {
-                qb.push(", email = ");
-                qb.push_bind(email.clone());
-            }
-            if let Some(ref pw) = s.password_hash {
-                qb.push(", password = ");
-                qb.push_bind(pw.clone());
-                qb.push(", password_algo = NULL, password_salt = NULL");
-            }
-            if let Some(te) = s.transfer_enable {
-                qb.push(", transfer_enable = ");
-                qb.push_bind(te);
-            }
-            if let Some(exp) = s.expired_at {
-                qb.push(", expired_at = ");
-                qb.push_bind(exp);
-            }
-            if let Some(banned) = s.banned {
-                qb.push(", banned = ");
-                qb.push_bind(banned);
-            }
-            if let Some(pid) = s.plan_id {
-                qb.push(", plan_id = ");
-                qb.push_bind(pid);
-            }
-            if let Some(gid) = s.group_id {
-                qb.push(", group_id = ");
-                qb.push_bind(gid);
-            }
-            if let Some(cr) = s.commission_rate {
-                qb.push(", commission_rate = ");
-                qb.push_bind(cr);
-            }
-            if let Some(d) = s.discount {
-                qb.push(", discount = ");
-                qb.push_bind(d);
-            }
-            if let Some(v) = s.is_admin {
-                qb.push(", is_admin = ");
-                qb.push_bind(v);
-            }
-            if let Some(v) = s.is_staff {
-                qb.push(", is_staff = ");
-                qb.push_bind(v);
-            }
-            if let Some(v) = s.u {
-                qb.push(", u = ");
-                qb.push_bind(v);
-            }
-            if let Some(v) = s.d {
-                qb.push(", d = ");
-                qb.push_bind(v);
-            }
-            if let Some(v) = s.balance_cents {
-                qb.push(", balance = ");
-                qb.push_bind(v);
-            }
-            if let Some(v) = s.commission_type {
-                qb.push(", commission_type = ");
-                qb.push_bind(v);
-            }
-            if let Some(v) = s.commission_balance_cents {
-                qb.push(", commission_balance = ");
-                qb.push_bind(v);
-            }
-            if let Some(v) = s.invite_user_id {
-                qb.push(", invite_user_id = ");
-                qb.push_bind(v);
-            }
-            if let Some(ref v) = s.remarks {
-                qb.push(", remarks = ");
-                qb.push_bind(v.clone());
-            }
-            if let Some(v) = s.speed_limit {
-                qb.push(", speed_limit = ");
-                qb.push_bind(v);
-            }
-            if let Some(v) = s.device_limit {
-                qb.push(", device_limit = ");
-                qb.push_bind(v);
-            }
-            qb.push(" WHERE id = ");
-            qb.push_bind(s.id);
-            let res = qb.build().execute(&mut *tx).await?;
-            if res.rows_affected() == 0 {
-                return Err(AppError::business(404, 400202, "用户不存在"));
-            }
-
-            if revoke_sessions {
-                sqlx::query("DELETE FROM personal_access_tokens WHERE tokenable_id = $1")
-                    .bind(s.id)
-                    .execute(&mut *tx)
+            // Round-21 A21-P2-2 (`round21_update_user_union_order`):
+            // demote/ban used to lock target+inviter first, then
+            // scan-lock all admins -- union unsorted, two such
+            // updates could ring. Pre-read admin ids, lock the
+            // union (target+inviter+admins) in id order once,
+            // verify the admin set under lock; moved set retries
+            // the whole transaction (<=5, then admin-facing error).
+            for attempt in 0..5 {
+                let mut tx = self.db.begin().await?;
+                // Round-22 A22-P2-1 (`round22_money_graph_lock`):
+                crate::services::money_graph_lock_round22(&mut tx).await?;
+                let needs_admin_scan = s.is_admin == Some(false) || s.banned == Some(true);
+                let pre_admin_ids: Vec<i64> = if needs_admin_scan {
+                    sqlx::query_scalar("SELECT id FROM v2_user WHERE is_admin = TRUE ORDER BY id")
+                        .fetch_all(&mut *tx)
+                        .await?
+                } else {
+                    Vec::new()
+                };
+                // Round-20 A20-P2-2 (`round20_update_user_fk_prelock`):
+                // the single UPDATE below writes plan_id / group_id /
+                // invite_user_id; its FK KEY SHAREs used to fire after
+                // the target row lock, ringing with assign/create
+                // (plan -> buyer+inviter). Pre-lock in global order:
+                // plan KEY SHARE, group KEY SHARE, then target +
+                // inviter FOR UPDATE in id order, before any other
+                // user lock (incl. the admin scan below).
+                if let Some(Some(pid)) = s.plan_id {
+                    let _: Option<i64> =
+                        sqlx::query_scalar("SELECT id FROM v2_plan WHERE id = $1 FOR KEY SHARE")
+                            .bind(pid)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                }
+                if let Some(Some(gid)) = s.group_id {
+                    let _: Option<i64> = sqlx::query_scalar(
+                        "SELECT id FROM v2_server_group WHERE id = $1 FOR KEY SHARE",
+                    )
+                    .bind(gid)
+                    .fetch_optional(&mut *tx)
                     .await?;
+                }
+                {
+                    let mut lock_ids = vec![s.id];
+                    if let Some(Some(inv)) = s.invite_user_id
+                        && inv != s.id
+                    {
+                        lock_ids.push(inv);
+                    }
+                    lock_ids.extend(pre_admin_ids.iter().copied());
+                    lock_ids.sort_unstable();
+                    lock_ids.dedup();
+                    for uid in lock_ids {
+                        let _: Option<i64> =
+                            sqlx::query_scalar("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+                                .bind(uid)
+                                .fetch_optional(&mut *tx)
+                                .await?;
+                    }
+                }
+                // R3/P0-5 (D-H2/F-M17): demoting or banning the last usable
+                // admin locks the panel. Lock every admin row first so two
+                // concurrent demote/ban operations serialize and the second
+                // one sees the updated count.
+                if needs_admin_scan {
+                    // All admin rows already locked above in union id
+                    // order; this scan only reads + verifies the set.
+                    let admins: Vec<(i64, bool)> = sqlx::query_as(
+                        "SELECT id, banned FROM v2_user WHERE is_admin = TRUE ORDER BY id",
+                    )
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    let scanned_ids: Vec<i64> = admins.iter().map(|(id, _)| *id).collect();
+                    if scanned_ids != pre_admin_ids {
+                        tx.rollback().await?;
+                        if attempt == 4 {
+                            return Err(AppError::business(
+                                409,
+                                400409,
+                                "管理员名单正在变化，请刷新后重试",
+                            ));
+                        }
+                        continue;
+                    }
+                    let target_usable = admins.iter().any(|(id, banned)| *id == s.id && !banned);
+                    let usable = admins.iter().filter(|(_, banned)| !banned).count();
+                    if target_usable && usable <= 1 {
+                        tx.rollback().await?;
+                        return Err(AppError::business(
+                            400,
+                            400203,
+                            "不能降权或封禁最后一个管理员（面板会被锁死），请先设置其他管理员",
+                        ));
+                    }
+                }
+                let mut qb: QueryBuilder<Postgres> =
+                    QueryBuilder::new("UPDATE v2_user SET updated_at = NOW()");
+                if let Some(ref email) = s.email {
+                    qb.push(", email = ");
+                    qb.push_bind(email.clone());
+                }
+                if let Some(ref pw) = s.password_hash {
+                    qb.push(", password = ");
+                    qb.push_bind(pw.clone());
+                    qb.push(", password_algo = NULL, password_salt = NULL");
+                }
+                if let Some(te) = s.transfer_enable {
+                    qb.push(", transfer_enable = ");
+                    qb.push_bind(te);
+                }
+                if let Some(exp) = s.expired_at {
+                    qb.push(", expired_at = ");
+                    qb.push_bind(exp);
+                }
+                if let Some(banned) = s.banned {
+                    qb.push(", banned = ");
+                    qb.push_bind(banned);
+                }
+                if let Some(pid) = s.plan_id {
+                    qb.push(", plan_id = ");
+                    qb.push_bind(pid);
+                }
+                if let Some(gid) = s.group_id {
+                    qb.push(", group_id = ");
+                    qb.push_bind(gid);
+                }
+                if let Some(cr) = s.commission_rate {
+                    qb.push(", commission_rate = ");
+                    qb.push_bind(cr);
+                }
+                if let Some(d) = s.discount {
+                    qb.push(", discount = ");
+                    qb.push_bind(d);
+                }
+                if let Some(v) = s.is_admin {
+                    qb.push(", is_admin = ");
+                    qb.push_bind(v);
+                }
+                if let Some(v) = s.is_staff {
+                    qb.push(", is_staff = ");
+                    qb.push_bind(v);
+                }
+                if let Some(v) = s.u {
+                    qb.push(", u = ");
+                    qb.push_bind(v);
+                }
+                if let Some(v) = s.d {
+                    qb.push(", d = ");
+                    qb.push_bind(v);
+                }
+                if let Some(v) = s.balance_cents {
+                    qb.push(", balance = ");
+                    qb.push_bind(v);
+                }
+                if let Some(v) = s.commission_type {
+                    qb.push(", commission_type = ");
+                    qb.push_bind(v);
+                }
+                if let Some(v) = s.commission_balance_cents {
+                    qb.push(", commission_balance = ");
+                    qb.push_bind(v);
+                }
+                if let Some(v) = s.invite_user_id {
+                    qb.push(", invite_user_id = ");
+                    qb.push_bind(v);
+                }
+                if let Some(ref v) = s.remarks {
+                    qb.push(", remarks = ");
+                    qb.push_bind(v.clone());
+                }
+                if let Some(v) = s.speed_limit {
+                    qb.push(", speed_limit = ");
+                    qb.push_bind(v);
+                }
+                if let Some(v) = s.device_limit {
+                    qb.push(", device_limit = ");
+                    qb.push_bind(v);
+                }
+                qb.push(" WHERE id = ");
+                qb.push_bind(s.id);
+                // Round-5 U2: atomic CAS for balance/commission. A
+                // concurrent credit between the service pre-check and
+                // this UPDATE makes rows_affected 0 instead of being
+                // overwritten by the admin's stale snapshot.
+                if let Some(expected) = s.expected_balance_cents {
+                    qb.push(" AND balance = ");
+                    qb.push_bind(expected);
+                }
+                if let Some(expected) = s.expected_commission_balance_cents {
+                    qb.push(" AND commission_balance = ");
+                    qb.push_bind(expected);
+                }
+                let res = qb.build().execute(&mut *tx).await?;
+                if res.rows_affected() == 0 {
+                    let exists: bool =
+                        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM v2_user WHERE id = $1)")
+                            .bind(s.id)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                    tx.rollback().await?;
+                    if !exists {
+                        return Err(AppError::business(404, 400202, "用户不存在"));
+                    }
+                    return Err(AppError::business(
+                        409,
+                        400409,
+                        "余额已被其他操作更新，请刷新后重试",
+                    ));
+                }
+
+                if revoke_sessions {
+                    sqlx::query("DELETE FROM personal_access_tokens WHERE tokenable_id = $1")
+                        .bind(s.id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                tx.commit().await?;
+                return Ok(true);
             }
-            tx.commit().await?;
-            Ok(true)
+            unreachable!("update_user retry loop returns or continues")
         })
     }
 
@@ -3468,17 +4887,38 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<Vec<i64>>> {
         let r = req.clone();
         Box::pin(async move {
+            // R3/P0-5 (D-H2/F-M17): bulk ban must never ban admins —
+            // All/Filtered scopes silently exclude them (a whole-site
+            // ban must not lock the panel), while explicitly selecting
+            // an admin is an error so the admin notices (demote first).
+            if scope == BulkScope::Selected {
+                let admin_selected: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM v2_user WHERE id = ANY($1) AND is_admin = TRUE)",
+                )
+                .bind(&r.user_ids)
+                .fetch_one(&self.db)
+                .await?;
+                if admin_selected {
+                    return Err(AppError::business(
+                        400,
+                        400203,
+                        "不能封禁管理员账号，请先取消其管理员权限",
+                    ));
+                }
+            }
             const CHUNK_SIZE: i64 = 1000;
             let mut last_id: i64 = 0;
             let mut all_banned_ids = Vec::new();
 
             loop {
                 let mut tx = self.db.begin().await?;
+                // Round-22 A22-P2-1 (`round22_money_graph_lock`):
+                crate::services::money_graph_lock_round22(&mut tx).await?;
                 let mut sel: QueryBuilder<Postgres> = QueryBuilder::new(
                     "SELECT u.id FROM v2_user u \
                      LEFT JOIN v2_plan p ON p.id = u.plan_id \
                      LEFT JOIN v2_user inv ON inv.id = u.invite_user_id \
-                     WHERE u.id > ",
+                     WHERE u.is_admin = FALSE AND u.id > ",
                 );
                 sel.push_bind(last_id);
                 match scope {
@@ -3606,13 +5046,35 @@ impl AdminStore for PgRedisAdminStore {
         invite_user_id: Option<i64>,
     ) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
+            // Round-20 A20-P2-2 (`round20_update_user_fk_prelock`):
+            // lock target + new inviter in id order before the
+            // UPDATE writes invite_user_id, so its FK KEY SHARE
+            // never waits while holding only the target row.
+            let mut tx = self.db.begin().await?;
+            // Round-22 A22-P2-1 (`round22_money_graph_lock`):
+            crate::services::money_graph_lock_round22(&mut tx).await?;
+            let mut lock_ids = vec![id];
+            if let Some(inv) = invite_user_id
+                && inv != id
+            {
+                lock_ids.push(inv);
+            }
+            lock_ids.sort_unstable();
+            for uid in lock_ids {
+                let _: Option<i64> =
+                    sqlx::query_scalar("SELECT id FROM v2_user WHERE id = $1 FOR UPDATE")
+                        .bind(uid)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+            }
             let res = sqlx::query(
                 "UPDATE v2_user SET invite_user_id = $1, updated_at = NOW() WHERE id = $2",
             )
             .bind(invite_user_id)
             .bind(id)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             Ok(res.rows_affected() > 0)
         })
     }
@@ -3620,15 +5082,74 @@ impl AdminStore for PgRedisAdminStore {
     fn destroy_user(&self, id: i64) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
+            // Round-22 A22-P2-1 (`round22_money_graph_lock`):
+            crate::services::money_graph_lock_round22(&mut tx).await?;
+            // M22: lock the user row first so balance checks below
+            // cannot race a concurrent top-up/commission credit.
+            let balances: Option<(i64, i64, i64, i64, bool, String)> = sqlx::query_as(
+                "SELECT balance, commission_balance, balance_debt, commission_debt, is_admin, email \
+                 FROM v2_user WHERE id = $1 FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((balance, commission_balance, balance_debt, commission_debt, is_admin, email)) =
+                balances
+            else {
+                tx.rollback().await?;
+                return Ok(false);
+            };
+            // R3/P0-5 (D-H2): never delete an admin account — that covers
+            // deleting yourself, another admin, and the last admin
+            // (panel lockout) in one race-free rule under the row lock.
+            // Demote first (itself guarded against removing the last
+            // usable admin), then delete.
+            if is_admin {
+                tx.rollback().await?;
+                return Err(AppError::business(
+                    400,
+                    400203,
+                    "不能删除管理员账号，请先取消其管理员权限再删除",
+                ));
+            }
+            // M22: a non-zero balance/commission (or outstanding
+            // clawback debt) is a liability record -- deleting the
+            // user would silently erase money owed either way.
+            // Refuse; the admin zeroes/settles first (that action is
+            // itself audit-logged), then deletes.
+            if balance != 0 || commission_balance != 0 || balance_debt != 0 || commission_debt != 0
+            {
+                tx.rollback().await?;
+                return Err(AppError::business(
+                    400,
+                    400203,
+                    format!(
+                        "该用户仍有余额/佣金/欠款（余额 {balance} 分、佣金 {commission_balance} 分、\
+                         余额欠款 {balance_debt} 分、佣金欠款 {commission_debt} 分），\
+                         请先清零或结算后再删除"
+                    ),
+                ));
+            }
             // Financial history is protected by ON DELETE RESTRICT (migration
             // 20261201000004): orders, commission logs and payment
             // reconciliation rows are never cascade-deleted with the user.
+            // M22 adds gift-card usage: it is redemption audit history
+            // (previously CASCADE via user_id, silently erased).
             // Refuse with a clear business error instead of letting the
             // DELETE trip the FK and surface as a bare database error.
+            // R3/P1-29 (D-M9): also protect invite-side financial
+            // relations — deleting the inviter used to SET NULL the
+            // pending-commission attribution on other users' orders /
+            // gift usages, and the redeemer attribution on gift codes;
+            // snapshot/clawback rows are financial audit history too.
             let has_financial_records: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM v2_order WHERE user_id = $1) \
+                "SELECT EXISTS(SELECT 1 FROM v2_order WHERE user_id = $1 OR invite_user_id = $1) \
                  OR EXISTS(SELECT 1 FROM v2_commission_log WHERE user_id = $1 OR invite_user_id = $1) \
-                 OR EXISTS(SELECT 1 FROM v2_payment_reconciliation WHERE user_id = $1)",
+                 OR EXISTS(SELECT 1 FROM v2_payment_reconciliation WHERE user_id = $1) \
+                 OR EXISTS(SELECT 1 FROM v2_gift_card_usage WHERE user_id = $1 OR invite_user_id = $1) \
+                 OR EXISTS(SELECT 1 FROM v2_gift_card_code WHERE user_id = $1) \
+                 OR EXISTS(SELECT 1 FROM v2_order_open_snapshot WHERE user_id = $1) \
+                 OR EXISTS(SELECT 1 FROM v2_order_clawback WHERE user_id = $1)",
             )
             .bind(id)
             .fetch_one(&mut *tx)
@@ -3638,11 +5159,79 @@ impl AdminStore for PgRedisAdminStore {
                 return Err(AppError::business(
                     400,
                     400203,
-                    "该用户存在订单或佣金等财务记录，无法删除（财务记录受保护）",
+                    "该用户存在订单、佣金、支付对账或礼品卡兑换等财务记录，无法删除（财务记录受保护）",
                 ));
             }
-            // Remaining foreign keys cascade codes, stats, tickets, tokens
-            // and reset logs; invite/parent links are SET NULL.
+            // M22: tables that reference the user WITHOUT a foreign
+            // key would otherwise keep orphan rows forever (polluting
+            // statistics and retaining personal data). Clean them in
+            // the same transaction. FK-backed tables cascade / SET
+            // NULL as before (codes, stats, tickets, tokens, reset
+            // logs, invite/parent links).
+            for table in [
+                "v2_subscribe_log",
+                "v2_subscribe_abuse",
+                "v2_subscription_risk_events",
+                "v2_subscription_risk_burns",
+                "v2_subscription_risk_blocks",
+                "v2_user_node_device",
+                "v2_traffic_pending_check",
+                "v2_user_login_log",
+                "v2_plugin_telegram_suite_prefs",
+                "v2_plugin_telegram_suite_checkin",
+                "v2_plugin_telegram_suite_jackpot",
+            ] {
+                // Table names are a fixed allowlist above, never input.
+                sqlx::query(sqlx::AssertSqlSafe(
+                    format!("DELETE FROM {table} WHERE user_id = $1").as_str(),
+                ))
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            // R3/P1-29 (D-M10), same transaction:
+            // - other users' tickets where this user was last replier:
+            //   clear the dangling reference;
+            // - TG suite audit: keep the audit row, anonymize target;
+            // - mail log rows for this email carry personal data;
+            // - pending async jobs addressed to this user must not run;
+            // - suite kv cooldown / security-once keys for this user.
+            // Deliberately kept: v2_admin_audit_log.admin_id,
+            // v2_gift_card_template.admin_id, clawback.admin_id — admins
+            // cannot be destroyed (guard above), so those references
+            // cannot dangle via this path and audit history stays
+            // attributable. Broadcast cursor_user_id is a pagination
+            // cursor, not personal data.
+            sqlx::query(
+                "UPDATE v2_ticket SET last_reply_user_id = NULL WHERE last_reply_user_id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE v2_plugin_telegram_suite_audit SET target_user_id = NULL WHERE target_user_id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM v2_mail_log WHERE email = $1")
+                .bind(&email)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "DELETE FROM v2_async_job WHERE status = 0 AND payload->>'user_id' = $1::text",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "DELETE FROM v2_plugin_telegram_suite_kv \
+                 WHERE key = 'self_reset:' || $1::text \
+                    OR key LIKE 'security_once:' || $1::text || ':%'",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
             let res = sqlx::query("DELETE FROM v2_user WHERE id = $1")
                 .bind(id)
                 .execute(&mut *tx)
@@ -3661,7 +5250,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<Coupon>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 200);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -3821,6 +5410,16 @@ impl AdminStore for PgRedisAdminStore {
         })
     }
 
+    fn find_coupon(&self, id: i64) -> BoxFuture<'_, AppResult<Option<Coupon>>> {
+        Box::pin(async move {
+            let row = sqlx::query_as::<_, Coupon>("SELECT * FROM v2_coupon WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&self.db)
+                .await?;
+            Ok(row)
+        })
+    }
+
     fn toggle_coupon_show(&self, id: i64) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
             let res = sqlx::query(
@@ -3847,10 +5446,18 @@ impl AdminStore for PgRedisAdminStore {
 
     fn drop_coupon(&self, id: i64) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            // Round-23 A23-P2-1 (`round23_money_graph_all_write_paths`):
+            // cascade/multi-class write joins the same advisory lock
+            // (chosen over a reference guard: guard leaves a race window).
+            crate::services::money_graph_lock_round22(&mut tx).await?;
+            // DELETE cascades ON DELETE SET NULL into referencing
+            // orders (RI row locks) -- that is the second class.
             let res = sqlx::query("DELETE FROM v2_coupon WHERE id = $1")
                 .bind(id)
-                .execute(&self.db)
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
             Ok(res.rows_affected() > 0)
         })
     }
@@ -3864,7 +5471,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<GiftCardTemplateWithStats>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let page = q.page.unwrap_or(1).max(1);
+            let page = q.page.unwrap_or(1).clamp(1, 100_000);
             let per_page = q.per_page.unwrap_or(15).clamp(1, 200);
             let offset = page.saturating_sub(1).saturating_mul(per_page);
 
@@ -3970,8 +5577,77 @@ impl AdminStore for PgRedisAdminStore {
         &self,
         req: &GiftCardTemplateUpdateRequest,
     ) -> BoxFuture<'_, AppResult<GiftCardTemplate>> {
+        self.update_gift_template_carry_round27(req, &[])
+    }
+
+    fn update_gift_template_carry_round27(
+        &self,
+        req: &GiftCardTemplateUpdateRequest,
+        carry: &[String],
+    ) -> BoxFuture<'_, AppResult<GiftCardTemplate>> {
         let r = req.clone();
+        let carry = carry.to_vec();
+        let db = self.db.clone();
         Box::pin(async move {
+            // Round-27 A27-P2-3 (`round27_gift_carry_equal`):
+            // carry containers re-verified against the
+            // CURRENT row under its lock, in the same
+            // transaction as the update.
+            let mut tx = db.begin().await?;
+            if !carry.is_empty() {
+                type GiftCarryRow = (
+                    Option<Json<Value>>,
+                    Json<Value>,
+                    Option<Json<Value>>,
+                    Option<Json<Value>>,
+                );
+                let row: Option<GiftCarryRow> = sqlx::query_as(
+                    "SELECT conditions, rewards, limits, special_config \
+                     FROM v2_gift_card_template WHERE id = $1 FOR UPDATE",
+                )
+                .bind(r.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let Some((cur_conditions, cur_rewards, cur_limits, cur_special)) = row else {
+                    tx.rollback().await?;
+                    return Err(AppError::NotFound("模板不存在".to_string()));
+                };
+                let mismatch = carry.iter().any(|name| match name.as_str() {
+                    "conditions" => {
+                        r.conditions.clone().flatten() != cur_conditions.clone().map(|j| j.0)
+                            || r.conditions.is_none()
+                    }
+                    "rewards" => r.rewards.as_ref() != Some(&cur_rewards.0),
+                    "limits" => {
+                        r.limits.clone().flatten() != cur_limits.clone().map(|j| j.0)
+                            || r.limits.is_none()
+                    }
+                    "special_config" => {
+                        r.special_config.clone().flatten() != cur_special.clone().map(|j| j.0)
+                            || r.special_config.is_none()
+                    }
+                    _ => true,
+                });
+                if mismatch {
+                    tx.rollback().await?;
+                    return Err(AppError::validation(
+                        "礼品卡模板存量保全与现有模板不一致（可能已被其他管理员修改，请刷新后重试）",
+                    ));
+                }
+            } else {
+                // Still lock the row so concurrent template
+                // updates serialize with carry re-verification.
+                let exists: Option<i64> = sqlx::query_scalar(
+                    "SELECT id FROM v2_gift_card_template WHERE id = $1 FOR UPDATE",
+                )
+                .bind(r.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if exists.is_none() {
+                    tx.rollback().await?;
+                    return Err(AppError::NotFound("模板不存在".to_string()));
+                }
+            }
             let mut qb: QueryBuilder<Postgres> =
                 QueryBuilder::new("UPDATE v2_gift_card_template SET updated_at = NOW()");
             if let Some(ref v) = r.name {
@@ -4016,7 +5692,9 @@ impl AdminStore for PgRedisAdminStore {
             }
             if let Some(ref v) = r.theme_color {
                 qb.push(", theme_color = ");
-                qb.push_bind(v.clone());
+                // T8: explicit null clears to the default color
+                // (column is NOT NULL).
+                qb.push_bind(v.clone().unwrap_or_else(|| "#1890ff".to_string()));
             }
             if let Some(v) = r.sort {
                 qb.push(", sort = ");
@@ -4026,8 +5704,13 @@ impl AdminStore for PgRedisAdminStore {
             qb.push_bind(r.id);
             qb.push(" RETURNING *");
             let row: Option<GiftCardTemplate> =
-                qb.build_query_as().fetch_optional(&self.db).await?;
-            row.ok_or_else(|| AppError::NotFound("模板不存在".to_string()))
+                qb.build_query_as().fetch_optional(&mut *tx).await?;
+            let Some(row) = row else {
+                tx.rollback().await?;
+                return Err(AppError::NotFound("模板不存在".to_string()));
+            };
+            tx.commit().await?;
+            Ok(row)
         })
     }
 
@@ -4117,6 +5800,7 @@ impl AdminStore for PgRedisAdminStore {
                 FROM UNNEST(
                     $1::bigint[], $2::text[], $3::text[], $4::timestamptz[], $5::int4[]
                 ) AS b(template_id, code, batch_id, expires_at, max_usage)
+                ON CONFLICT (code) DO NOTHING
                 RETURNING *
                 "#,
             )
@@ -4138,7 +5822,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<GiftCardCodeWithMeta>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let page = q.page.unwrap_or(1).max(1);
+            let page = q.page.unwrap_or(1).clamp(1, 100_000);
             let per_page = q.per_page.unwrap_or(15).clamp(1, 200);
             let offset = page.saturating_sub(1).saturating_mul(per_page);
 
@@ -4317,7 +6001,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<GiftCardUsageWithMeta>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let page = q.page.unwrap_or(1).max(1);
+            let page = q.page.unwrap_or(1).clamp(1, 100_000);
             let per_page = q.per_page.unwrap_or(15).clamp(1, 200);
             let offset = page.saturating_sub(1).saturating_mul(per_page);
 
@@ -4409,11 +6093,16 @@ impl AdminStore for PgRedisAdminStore {
                     .fetch_one(&self.db)
                     .await?;
 
+            // R3/P1-46 (F-M20): range bounds as timestamptz (indexable,
+            // no per-row to_char) and type_stats honours the same range
+            // (it previously ignored the dates entirely).
             let daily_rows: Vec<(String, i64)> = sqlx::query_as(
                 r#"
-                SELECT to_char(created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') AS d, COUNT(*)::BIGINT
+                SELECT to_char((created_at AT TIME ZONE 'Asia/Shanghai')::date, 'YYYY-MM-DD') AS d,
+                       COUNT(*)::BIGINT
                 FROM v2_gift_card_usage
-                WHERE to_char(created_at AT TIME ZONE 'Asia/Shanghai', 'YYYY-MM-DD') BETWEEN $1 AND $2
+                WHERE created_at >= ($1::date::timestamp AT TIME ZONE 'Asia/Shanghai')
+                  AND created_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
                 GROUP BY d
                 ORDER BY d ASC
                 "#,
@@ -4428,9 +6117,13 @@ impl AdminStore for PgRedisAdminStore {
                 SELECT COALESCE(t.name, ''), COALESCE(t."type", 1::SMALLINT), COUNT(*)::BIGINT
                 FROM v2_gift_card_usage u
                 LEFT JOIN v2_gift_card_template t ON t.id = u.template_id
+                WHERE u.created_at >= ($1::date::timestamp AT TIME ZONE 'Asia/Shanghai')
+                  AND u.created_at < (($2::date + 1)::timestamp AT TIME ZONE 'Asia/Shanghai')
                 GROUP BY t.id, t.name, t."type"
                 "#,
             )
+            .bind(&sd)
+            .bind(&ed)
             .fetch_all(&self.db)
             .await?;
 
@@ -4467,7 +6160,7 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<(Vec<TicketWithUser>, i64)>> {
         let q = query.clone();
         Box::pin(async move {
-            let current = q.current.unwrap_or(1).max(1);
+            let current = q.current.unwrap_or(1).clamp(1, 100_000);
             let page_size = q.page_size.unwrap_or(10).clamp(1, 200);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
@@ -4571,8 +6264,10 @@ impl AdminStore for PgRedisAdminStore {
             else {
                 return Ok(None);
             };
+            // Round-10 E10-P2-4: same recent-500 bound as the
+            // user side (unbounded fetch could OOM the panel).
             let messages: Vec<TicketMessage> = sqlx::query_as(
-                "SELECT * FROM v2_ticket_message WHERE ticket_id = $1 ORDER BY created_at ASC, id ASC",
+                "SELECT * FROM (SELECT * FROM v2_ticket_message WHERE ticket_id = $1 ORDER BY id DESC LIMIT 500) recent ORDER BY id ASC",
             )
             .bind(id)
             .fetch_all(&self.db)
@@ -4611,8 +6306,112 @@ impl AdminStore for PgRedisAdminStore {
 
     fn save_payment(&self, spec: &NormalizedPaymentSave) -> BoxFuture<'_, AppResult<bool>> {
         let s = spec.clone();
+        let db = self.db.clone();
         Box::pin(async move {
             if let Some(pid) = s.id {
+                // Round-5 U2: lock the row and re-validate under the
+                // lock. Service-side check-then-act let save (saw
+                // disabled, skipped validation) interleave with
+                // toggle (validated the old complete config) and
+                // enable an incomplete config.
+                let mut tx = db.begin().await?;
+                type PaymentSaveRow = (bool, String, Json<Value>, Option<i64>, Option<i32>);
+                let row: Option<PaymentSaveRow> = sqlx::query_as(
+                    "SELECT enable, payment, config, handling_fee_fixed, \
+                     handling_fee_percent_bps FROM v2_payment WHERE id = $1 FOR UPDATE",
+                )
+                .bind(pid)
+                .fetch_optional(&mut *tx)
+                .await?;
+                let mut final_config = s.config.clone();
+                match row {
+                    None => {
+                        tx.rollback().await?;
+                        return Err(AppError::business(404, 400202, "支付方式不存在"));
+                    }
+                    Some((enabled, prev_payment, cur_config, cur_fee_fixed, cur_fee_bps)) => {
+                        // Round-26 A26-P2-1 (`round26_carry_equal_in_tx`):
+                        // carried out-of-range fee / non-object config
+                        // must still equal the current row under this
+                        // lock; a stale form must not resurrect a
+                        // value another admin already corrected.
+                        if s.carry_fee_fixed.is_some() && cur_fee_fixed != s.carry_fee_fixed {
+                            tx.rollback().await?;
+                            return Err(AppError::validation(
+                                "固定手续费存量保全与现有渠道不一致（可能已被其他管理员修改，请刷新后重试）",
+                            ));
+                        }
+                        if s.carry_fee_percent_bps.is_some()
+                            && cur_fee_bps != s.carry_fee_percent_bps
+                        {
+                            tx.rollback().await?;
+                            return Err(AppError::validation(
+                                "百分比手续费存量保全与现有渠道不一致（可能已被其他管理员修改，请刷新后重试）",
+                            ));
+                        }
+                        if let Some(carry) = &s.carry_config
+                            && &cur_config.0 != carry
+                        {
+                            tx.rollback().await?;
+                            return Err(AppError::validation(
+                                "支付配置存量保全与现有渠道不一致（可能已被其他管理员修改，请刷新后重试）",
+                            ));
+                        }
+                        // A7-P2-3: driver-swap check under the lock
+                        // (service-side read raced with toggle).
+                        if enabled
+                            && crate::plugins::forms::canonical_payment_method(&prev_payment)
+                                != crate::plugins::forms::canonical_payment_method(&s.payment)
+                        {
+                            tx.rollback().await?;
+                            return Err(AppError::validation(
+                                "已启用的支付渠道不能直接更换驱动，请先禁用并确认无在途订单后再改",
+                            ));
+                        }
+                        // Round-27 A27-P2-1
+                        // (`round27_payment_config_merge_in_tx`):
+                        // unknown-key preservation + masked-secret
+                        // restore recomputed HERE from the current
+                        // row (same driver only), never from the
+                        // service-side snapshot.
+                        if let Some(submitted) = &s.submitted_config {
+                            let same_driver =
+                                crate::plugins::forms::canonical_payment_method(&prev_payment)
+                                    == crate::plugins::forms::canonical_payment_method(&s.payment);
+                            let mut merged = submitted.clone();
+                            if same_driver
+                                && let (Value::Object(stored), Value::Object(map)) =
+                                    (&cur_config.0, &mut merged)
+                            {
+                                for (k, v) in stored {
+                                    map.entry(k.clone()).or_insert_with(|| v.clone());
+                                }
+                            }
+                            final_config = crate::plugins::forms::restore_masked_payment_config(
+                                &s.payment,
+                                merged,
+                                if same_driver {
+                                    Some(&cur_config.0)
+                                } else {
+                                    None
+                                },
+                            );
+                        }
+                        if let Err(err) =
+                            super::validate_payment_currency_draft(&s.payment, &final_config)
+                        {
+                            tx.rollback().await?;
+                            return Err(err);
+                        }
+                        if enabled
+                            && let Err(err) =
+                                super::validate_payment_config(&s.payment, &final_config)
+                        {
+                            tx.rollback().await?;
+                            return Err(err);
+                        }
+                    }
+                }
                 let res = sqlx::query(
                     r#"
                     UPDATE v2_payment SET
@@ -4625,17 +6424,26 @@ impl AdminStore for PgRedisAdminStore {
                 .bind(&s.payment)
                 .bind(&s.name)
                 .bind(&s.icon)
-                .bind(Json(&s.config))
+                .bind(Json(&final_config))
                 .bind(&s.notify_domain)
                 .bind(s.handling_fee_fixed)
                 .bind(s.handling_fee_percent_bps)
                 .bind(pid)
-                .execute(&self.db)
+                .execute(&mut *tx)
                 .await?;
                 if res.rows_affected() == 0 {
+                    tx.rollback().await?;
                     return Err(AppError::business(404, 400202, "支付方式不存在"));
                 }
+                tx.commit().await?;
             } else {
+                if s.carry_fee_fixed.is_some()
+                    || s.carry_fee_percent_bps.is_some()
+                    || s.carry_config.is_some()
+                {
+                    return Err(AppError::validation("手续费/配置存量保全仅适用于已有渠道"));
+                }
+                super::validate_payment_currency_draft(&s.payment, &s.config)?;
                 sqlx::query(
                     r#"
                     INSERT INTO v2_payment (
@@ -4662,13 +6470,45 @@ impl AdminStore for PgRedisAdminStore {
     }
 
     fn toggle_payment(&self, id: i64) -> BoxFuture<'_, AppResult<bool>> {
+        let db = self.db.clone();
         Box::pin(async move {
+            // Round-5 U2: validate the stored config under the row
+            // lock when enabling (see save_payment).
+            let mut tx = db.begin().await?;
+            type PaymentToggleRow = (bool, String, Json<Value>, Option<i32>, Option<i64>);
+            let row: Option<PaymentToggleRow> = sqlx::query_as(
+                "SELECT enable, payment, config, handling_fee_percent_bps, handling_fee_fixed \
+                     FROM v2_payment WHERE id = $1 FOR UPDATE",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((enable, payment, config, fee_bps, fee_fixed)) = row else {
+                tx.rollback().await?;
+                return Ok(false);
+            };
+            if !enable {
+                let canonical = crate::plugins::forms::canonical_payment_method(&payment)
+                    .ok_or_else(|| AppError::validation("未知的支付方式，无法启用"))?;
+                if let Err(err) = super::validate_payment_config(canonical, &config.0) {
+                    tx.rollback().await?;
+                    return Err(err);
+                }
+                // D7-P1-2: fee range under the same lock.
+                if fee_bps.is_some_and(|b| !(0..=10_000).contains(&b))
+                    || fee_fixed.is_some_and(|f| f < 0)
+                {
+                    tx.rollback().await?;
+                    return Err(AppError::validation("手续费超出允许范围，请修正后再启用"));
+                }
+            }
             let res = sqlx::query(
                 "UPDATE v2_payment SET enable = NOT enable, updated_at = NOW() WHERE id = $1",
             )
             .bind(id)
-            .execute(&self.db)
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             Ok(res.rows_affected() > 0)
         })
     }
@@ -4676,6 +6516,11 @@ impl AdminStore for PgRedisAdminStore {
     fn drop_payment(&self, id: i64) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
+            // Round-23 A23-P2-1 (`round23_money_graph_all_write_paths`):
+            // cascade/multi-class write joins the same advisory lock
+            // (chosen over a reference guard: guard leaves a race window).
+            crate::services::money_graph_lock_round22(&mut tx).await?;
+
             let exists: Option<i64> =
                 sqlx::query_scalar("SELECT id FROM v2_payment WHERE id = $1 FOR UPDATE")
                     .bind(id)
@@ -5104,5 +6949,44 @@ mod tests {
             "got: {}",
             qb_bad.sql().as_str()
         );
+    }
+
+    #[test]
+    fn m24_plain_filters_take_exact_paths() {
+        // Plain numeric / complete-email filters must not become
+        // CAST(...) ILIKE full scans.
+        let filters = vec![
+            FilterItem {
+                id: "id".into(),
+                value: json!("123"),
+                logic: None,
+            },
+            FilterItem {
+                id: "email".into(),
+                value: json!("Alice@Example.com"),
+                logic: None,
+            },
+            FilterItem {
+                id: "email".into(),
+                value: json!("alice@"),
+                logic: None,
+            },
+        ];
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new("SELECT u.id FROM v2_user u WHERE 1=1");
+        push_user_filters(&mut qb, &filters).expect("filters");
+        let sql_owned = qb.sql();
+        let sql = sql_owned.as_str();
+        assert!(sql.contains("u.id = $1"), "numeric exact: {sql}");
+        assert!(sql.contains("LOWER(u.email) = $2"), "email exact: {sql}");
+        assert!(
+            sql.contains("u.email ILIKE $3"),
+            "partial email substring: {sql}"
+        );
+        assert!(!sql.contains("CAST(u.id"), "no cast scan: {sql}");
+        assert!(is_complete_email("a@b.co"));
+        assert!(!is_complete_email("a@b"));
+        assert!(!is_complete_email("@b.co"));
+        assert_eq!(cap_search_pattern(&"x".repeat(200)).len(), 128);
     }
 }

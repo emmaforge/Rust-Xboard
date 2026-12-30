@@ -17,7 +17,12 @@ USAGE:
 
 SUBCOMMANDS:
   install [--email <email>] [--password <password>] [--secure-path <path>] [--server-token <token>]
+          [--rotate-credentials] [--promote-existing]
       Run PostgreSQL migrations, initialize `secure_path` & `server_token`, and create/update the admin account.
+      Re-running install PRESERVES the existing admin password, secure_path and
+      server_token; pass --rotate-credentials to replace them (sessions are
+      revoked on password change). Promoting an existing non-admin account
+      requires --promote-existing.
       Secrets passed on argv are visible in `ps`/shell history — omit --password/--server-token to auto-generate.
       Auto-generated secrets are printed ONLY on an interactive terminal, never to piped/logged stdout.
 
@@ -35,7 +40,7 @@ SUBCOMMANDS:
   check-server
       Inspect top-level nodes whose last heartbeat exceeds 1800s and send Telegram offline alerts.
 
-  migrate-from-v2b --input <bundle.json|bundle-dir> [--overwrite-settings]
+  migrate-from-v2b --input <bundle.json|bundle-dir> [--overwrite-settings] [--force]
       Import legacy V2Board / Xboard data into PostgreSQL. `--input` takes
       either a v1 single-file bundle (`bundle.json`) or a v2 chunked bundle
       directory (`manifest.json` + `bundle.json` + `*.jsonl`, as produced by
@@ -45,6 +50,10 @@ SUBCOMMANDS:
       refused — the v1 form would import only the small tables and
       silently drop every user/order in the chunk files. Pass the bundle
       DIRECTORY for v2 bundles.
+      Stop the panel and take a backup first: if the target already has
+      orders / non-zero balances / rows overlapping the bundle, or the
+      panel is still connected, the import refuses unless `--force` is
+      given (re-importing an old bundle overwrites live balances).
 
   update check
       Check the configured GitHub Releases repo (UPDATE_REPO) for a newer
@@ -67,6 +76,13 @@ SUBCOMMANDS:
 
   update status
       Print the on-disk update state JSON plus the `update.*` settings keys.
+
+  update clear-unknown-marker
+      Clear the rollback unknown-applied acceptance marker, but only
+      when every applied migration is embedded in this install.
+
+  --version
+      Print the exact release version.
 
   help
       Print this usage information.
@@ -98,15 +114,21 @@ fn warn_argv_secret(flag: &str) {
 #[derive(Debug, PartialEq, Eq)]
 enum CliCommand {
     Help,
+    Version,
     Install {
         email: Option<String>,
         password: Option<String>,
+        password_from_argv: bool,
         secure_path: Option<String>,
         server_token: Option<String>,
+        token_from_argv: bool,
+        rotate_credentials: bool,
+        promote_existing: bool,
     },
     ResetPassword {
         email: String,
         password: Option<String>,
+        password_from_argv: bool,
     },
     ResetUser {
         yes: bool,
@@ -118,6 +140,7 @@ enum CliCommand {
     MigrateFromV2b {
         input_path: String,
         overwrite_settings: bool,
+        force: bool,
     },
     Update {
         action: update_apply::UpdateAction,
@@ -136,11 +159,15 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
 
     match cmd {
         "help" | "--help" | "-h" => Ok(CliCommand::Help),
+        // F16-P2-8 (`round16_release_exact_assert`)
+        "--version" | "-V" | "version" if args.len() == 1 => Ok(CliCommand::Version),
         "install" | "xboard:install" => {
             let mut email = None;
             let mut password = None;
             let mut secure_path = None;
             let mut server_token = None;
+            let mut rotate_credentials = false;
+            let mut promote_existing = false;
             let mut idx = 1usize;
             while idx < args.len() {
                 match args[idx].as_str() {
@@ -148,6 +175,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         idx += 1;
                         email = Some(
                             args.get(idx)
+                                .filter(|v| !v.starts_with("--"))
                                 .ok_or_else(|| "Missing value for --email".to_string())?
                                 .clone(),
                         );
@@ -156,6 +184,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         idx += 1;
                         password = Some(
                             args.get(idx)
+                                .filter(|v| !v.starts_with("--"))
                                 .ok_or_else(|| "Missing value for --password".to_string())?
                                 .clone(),
                         );
@@ -164,6 +193,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         idx += 1;
                         secure_path = Some(
                             args.get(idx)
+                                .filter(|v| !v.starts_with("--"))
                                 .ok_or_else(|| "Missing value for --secure-path".to_string())?
                                 .clone(),
                         );
@@ -172,20 +202,36 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         idx += 1;
                         server_token = Some(
                             args.get(idx)
+                                .filter(|v| !v.starts_with("--"))
                                 .ok_or_else(|| "Missing value for --server-token".to_string())?
                                 .clone(),
                         );
+                    }
+                    "--rotate-credentials" => {
+                        rotate_credentials = true;
+                    }
+                    "--promote-existing" => {
+                        promote_existing = true;
                     }
                     "--help" | "-h" => return Ok(CliCommand::Help),
                     unknown => return Err(format!("Unknown option for install: {unknown}")),
                 }
                 idx += 1;
             }
+            // M42: secrets may come from the environment instead of
+            // argv (ps-visible). Empty env counts as unset; argv wins.
+            let env_secret = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+            let password_from_argv = password.is_some();
+            let token_from_argv = server_token.is_some();
             Ok(CliCommand::Install {
                 email,
-                password,
-                secure_path,
-                server_token,
+                password: password.or_else(|| env_secret("XBOARD_ADMIN_PASSWORD")),
+                password_from_argv,
+                secure_path: secure_path.or_else(|| env_secret("XBOARD_SECURE_PATH")),
+                server_token: server_token.or_else(|| env_secret("XBOARD_SERVER_TOKEN")),
+                token_from_argv,
+                rotate_credentials,
+                promote_existing,
             })
         }
         "reset-password" | "reset:password" => {
@@ -194,21 +240,47 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 .filter(|s| !s.starts_with('-'))
                 .ok_or_else(|| "Usage: xboard-cli reset-password <email> [password]".to_string())?
                 .clone();
-            let password = args.get(2).cloned();
-            Ok(CliCommand::ResetPassword { email, password })
+            if args.len() > 3 {
+                return Err("Usage: xboard-cli reset-password <email> [password]".to_string());
+            }
+            let password_from_argv = args.get(2).is_some();
+            let password = args.get(2).cloned().or_else(|| {
+                std::env::var("XBOARD_ADMIN_PASSWORD")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            });
+            Ok(CliCommand::ResetPassword {
+                email,
+                password,
+                password_from_argv,
+            })
         }
-        "reset-user" | "reset:user" => {
-            let yes = args[1..].iter().any(|a| a == "--yes" || a == "-y");
-            Ok(CliCommand::ResetUser { yes })
+        "reset-user" | "reset:user" | "clear-user" | "clear:user" => {
+            // Strict: an unknown argument must not be silently
+            // ignored next to a destructive confirmation flag.
+            let mut yes = false;
+            for a in &args[1..] {
+                match a.as_str() {
+                    "--yes" | "-y" => yes = true,
+                    other => return Err(format!("Unknown option for {cmd}: {other}")),
+                }
+            }
+            if cmd.starts_with("reset") {
+                Ok(CliCommand::ResetUser { yes })
+            } else {
+                Ok(CliCommand::ClearUser { yes })
+            }
         }
-        "clear-user" | "clear:user" => {
-            let yes = args[1..].iter().any(|a| a == "--yes" || a == "-y");
-            Ok(CliCommand::ClearUser { yes })
+        "check-server" | "check:server" => {
+            if args.len() > 1 {
+                return Err(format!("check-server takes no arguments: {}", args[1]));
+            }
+            Ok(CliCommand::CheckServer)
         }
-        "check-server" | "check:server" => Ok(CliCommand::CheckServer),
         "migrate-from-v2b" | "migrateFromV2b" => {
             let mut input_path = None;
             let mut overwrite_settings = false;
+            let mut force = false;
             let mut idx = 1usize;
             while idx < args.len() {
                 match args[idx].as_str() {
@@ -216,12 +288,16 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         idx += 1;
                         input_path = Some(
                             args.get(idx)
+                                .filter(|v| !v.starts_with("--"))
                                 .ok_or_else(|| "Missing value for --input".to_string())?
                                 .clone(),
                         );
                     }
                     "--overwrite-settings" => {
                         overwrite_settings = true;
+                    }
+                    "--force" => {
+                        force = true;
                     }
                     "--help" | "-h" => return Ok(CliCommand::Help),
                     other if !other.starts_with('-') && input_path.is_none() => {
@@ -234,17 +310,18 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                 idx += 1;
             }
             let input_path = input_path.ok_or_else(|| {
-                "Usage: xboard-cli migrate-from-v2b --input <bundle.json|bundle-dir> [--overwrite-settings]"
+                "Usage: xboard-cli migrate-from-v2b --input <bundle.json|bundle-dir> [--overwrite-settings] [--force]"
                     .to_string()
             })?;
             Ok(CliCommand::MigrateFromV2b {
                 input_path,
                 overwrite_settings,
+                force,
             })
         }
         "update" => {
             let action_name = args.get(1).map(String::as_str).ok_or_else(|| {
-                "Usage: xboard-cli update <check|download|apply|rollback|status>".to_string()
+                "Usage: xboard-cli update <check|download|apply|rollback|status|clear-unknown-marker>".to_string()
             })?;
             let mut tag: Option<String> = None;
             let mut restore_db = false;
@@ -255,6 +332,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                         idx += 1;
                         tag = Some(
                             args.get(idx)
+                                .filter(|v| !v.starts_with("--"))
                                 .ok_or_else(|| "Missing value for --tag".to_string())?
                                 .clone(),
                         );
@@ -297,22 +375,50 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
                     }
                     update_apply::UpdateAction::Status
                 }
+                "clear-unknown-marker" => {
+                    if tag.is_some() || restore_db {
+                        return Err(
+                            "update clear-unknown-marker takes no --tag/--restore-db".to_string()
+                        );
+                    }
+                    update_apply::UpdateAction::ClearUnknownMarker
+                }
                 other => {
                     return Err(format!(
-                        "Unknown update action: {other} (expected check|download|apply|rollback|status)"
+                        "Unknown update action: {other} (expected check|download|apply|rollback|status|clear-unknown-marker)"
                     ));
                 }
             };
             Ok(CliCommand::Update { action })
         }
-        "__run-migrations" => Ok(CliCommand::RunMigrations),
+        "__run-migrations" => {
+            if args.len() > 1 {
+                return Err("__run-migrations takes no arguments".to_string());
+            }
+            Ok(CliCommand::RunMigrations)
+        }
         other => Err(format!("Unknown subcommand: {other}")),
     }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let _ = dotenvy::dotenv();
+    // Never load .env from the current directory: running the CLI
+    // (especially `update`) from an untrusted directory must not let
+    // a planted .env redirect DATABASE_URL / UPDATE_DIR. Only an
+    // explicit XBOARD_ENV_FILE or the .env beside/above the binary.
+    if let Ok(explicit) = std::env::var("XBOARD_ENV_FILE") {
+        let _ = dotenvy::from_path(explicit);
+    } else if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for cand in [dir.join(".env"), dir.join("../.env")] {
+            if cand.is_file() {
+                let _ = dotenvy::from_path(cand);
+                break;
+            }
+        }
+    }
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
 
     let parsed = match parse_cli_args(&raw_args) {
@@ -326,6 +432,10 @@ async fn main() -> ExitCode {
 
     if parsed == CliCommand::Help {
         print_usage();
+        return ExitCode::SUCCESS;
+    }
+    if parsed == CliCommand::Version {
+        println!("xboard-cli {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
 
@@ -370,21 +480,25 @@ async fn main() -> ExitCode {
 
     let outcome: anyhow::Result<()> = async {
         match parsed {
-            CliCommand::Help => {}
+            CliCommand::Help | CliCommand::Version => {}
             CliCommand::Install {
                 email,
                 password,
+                password_from_argv,
                 secure_path,
                 server_token,
+                token_from_argv,
+                rotate_credentials,
+                promote_existing,
             } => {
                 // R-L24: argv-supplied secrets are visible in `ps`/history;
                 // warn, and never echo them back (the operator chose them).
                 let password_supplied = password.is_some();
                 let token_supplied = server_token.is_some();
-                if password_supplied {
+                if password_from_argv {
                     warn_argv_secret("--password");
                 }
-                if token_supplied {
+                if token_from_argv {
                     warn_argv_secret("--server-token");
                 }
                 let summary = core
@@ -394,22 +508,38 @@ async fn main() -> ExitCode {
                         password,
                         secure_path,
                         server_token,
+                        rotate_credentials,
+                        promote_existing,
                     })
                     .await?;
                 let tty = std::io::stdout().is_terminal();
                 println!("🎉 Xboard Rust 初始化完成！");
                 println!("管理员 ID   : {}", summary.admin_user_id);
                 println!("管理员邮箱  : {}", summary.admin_email);
-                if password_supplied {
+                // F-H7: preserved markers are parsed by install.sh /
+                // deploy/host/install.sh to decide whether
+                // credentials.txt may be (re)written.
+                if summary.password_preserved {
+                    println!("管理员密码  : （保留现有密码，未轮换；轮换请加 --rotate-credentials）");
+                } else if password_supplied {
                     println!("管理员密码  : （由命令行提供，未回显）");
-                } else {
-                    println!(
-                        "管理员密码  : {}",
-                        display_secret(&summary.admin_password, tty)
-                    );
+                } else if let Some(pw) = &summary.admin_password {
+                    println!("管理员密码  : {}", display_secret(pw, tty));
                 }
-                println!("后台安全路径: /{}", summary.secure_path);
-                if token_supplied {
+                // The hidden admin path is a secret: show it on a
+                // TTY, or when install.sh explicitly asks (it parses
+                // this exact line into credentials.txt).
+                if tty
+                    || std::env::var("XBOARD_CLI_SHOW_SECURE_PATH")
+                        .is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+                {
+                    println!("后台安全路径: /{}", summary.secure_path);
+                } else {
+                    println!("后台安全路径: /********（非交互终端不显示；见 credentials.txt 或在终端重跑）");
+                }
+                if summary.server_token_preserved {
+                    println!("节点通信密钥: （保留现有密钥，未轮换）");
+                } else if token_supplied {
                     println!("节点通信密钥: （由命令行提供，未回显）");
                 } else {
                     println!(
@@ -417,18 +547,25 @@ async fn main() -> ExitCode {
                         display_secret(&summary.server_token, tty)
                     );
                 }
-                if !tty && (!password_supplied || !token_supplied) {
+                if summary.promoted_existing {
+                    println!("提示：已有普通用户已被提升为管理员（--promote-existing），其旧会话已吊销。");
+                }
+                if !tty && !summary.password_preserved && !password_supplied {
                     println!(
-                        "提示：自动生成的凭据仅在交互终端中显示；如需查看，请在终端中重新运行 install（将重新生成未提供的凭据）。"
+                        "提示：自动生成的密码仅在交互终端中显示。重跑 install 不会重新生成凭据；如需轮换请加 --rotate-credentials，或用 reset-password 重置。"
                     );
                 }
             }
-            CliCommand::ResetPassword { email, password } => {
+            CliCommand::ResetPassword {
+                email,
+                password,
+                password_from_argv,
+            } => {
                 // R-L24: same posture as install — an argv-supplied password
                 // is never echoed; an auto-generated one is shown only on
                 // an interactive terminal.
                 let password_supplied = password.is_some();
-                if password_supplied {
+                if password_from_argv {
                     warn_argv_secret("reset-password <password>");
                 }
                 let summary = core
@@ -511,6 +648,7 @@ async fn main() -> ExitCode {
             CliCommand::MigrateFromV2b {
                 input_path,
                 overwrite_settings,
+                force,
             } => {
                 // v2 chunked bundle directory (manifest-verified before any
                 // DB write) vs v1 single-file bundle. A tarball must be
@@ -526,7 +664,7 @@ async fn main() -> ExitCode {
                     .unwrap_or(false);
                 let summary = if is_dir {
                     core.ops_cli
-                        .migrate_from_v2b_dir(std::path::Path::new(&input_path), overwrite_settings)
+                        .migrate_from_v2b_dir(std::path::Path::new(&input_path), overwrite_settings, force)
                         .await?
                 } else {
                     // R-H3: refuse the v1 form on a v2 chunked bundle —
@@ -537,13 +675,37 @@ async fn main() -> ExitCode {
                     )?;
                     // R-L29: stream the file through a BufReader instead
                     // of reading it whole into memory.
+                    // Round-5 U7: v1 single-file cap + regular-file
+                    // check (FIFO would block on open).
+                    let meta = std::fs::metadata(&input_path)?;
+                    if !meta.is_file() || meta.len() > 256 * 1024 * 1024 {
+                        return Err(anyhow::anyhow!(
+                            "v1 bundle 过大或不是普通文件（{} 字节，上限 256MiB），导入已中止",
+                            meta.len()
+                        ));
+                    }
                     let file = std::fs::File::open(&input_path)?;
                     let reader = std::io::BufReader::new(file);
                     core.ops_cli
-                        .migrate_from_v2b_reader(reader, overwrite_settings)
+                        .migrate_from_v2b_reader(reader, overwrite_settings, force)
                         .await?
                 };
                 println!("🎉 V2Board / Xboard 数据清洗导入完成！");
+                if summary.existing_users_overwritten > 0
+                    || summary.existing_orders_overwritten > 0
+                {
+                    println!(
+                        "⚠️ 本次覆盖了目标库已有用户 {} 位、已有订单 {} 笔（--force）",
+                        summary.existing_users_overwritten,
+                        summary.existing_orders_overwritten
+                    );
+                }
+                if summary.api_connections_detected > 0 {
+                    println!(
+                        "⚠️ 导入时面板仍有 {} 个连接（未停服，--force 强行导入）",
+                        summary.api_connections_detected
+                    );
+                }
                 if summary.bundle_format_version == 2 {
                     println!(
                         "Bundle 格式：v2 chunked（清单已校验 {} 个文件，读取 {} 个 chunk）",
@@ -698,6 +860,12 @@ async fn main() -> ExitCode {
                 }
                 println!("导入流量重置日志: {} 条", summary.traffic_reset_logs_imported);
                 println!("导入管理审计日志: {} 条", summary.audit_logs_imported);
+                if summary.audit_logs_sanitized > 0 {
+                    println!(
+                        "  其中 {} 条审计日志的请求数据/URI 已脱敏（密钥字段剥除、安全路径掩码）",
+                        summary.audit_logs_sanitized
+                    );
+                }
                 if summary.audit_logs_skipped_retention > 0 {
                     println!(
                         "审计日志已按原站保留策略跳过（超过 3 个月）: {} 条",
@@ -720,6 +888,74 @@ async fn main() -> ExitCode {
                 }
                 if summary.strings_truncated > 0 {
                     println!("超长字符串已截断: {} 处", summary.strings_truncated);
+                }
+                // Round-5 U6/D5-L6: every safety counter reaches the
+                // operator, not just tracing.
+                if summary.settings_skipped_existing > 0 {
+                    println!(
+                        "系统配置因目标库已有而跳过（未加 --overwrite-settings）: {} 项",
+                        summary.settings_skipped_existing
+                    );
+                }
+                if summary.settings_sensitive_overwritten > 0 {
+                    println!(
+                        "⚠️ 敏感系统配置已被覆盖（安全路径/节点令牌）: {} 项",
+                        summary.settings_sensitive_overwritten
+                    );
+                }
+                if summary.servers_mux_sanitized > 0 {
+                    println!(
+                        "⚠️ 节点多路复用配置不合规已清理（Brutal/Vision 等）: {} 个",
+                        summary.servers_mux_sanitized
+                    );
+                }
+                if summary.stat_stale_rows_deleted > 0 {
+                    println!(
+                        "统计行 id/唯一键交叉冲突，旧行已删除: {} 条",
+                        summary.stat_stale_rows_deleted
+                    );
+                }
+                if summary.stat_rows_skipped_invalid_record_type > 0 {
+                    println!(
+                        "统计行 record_type 非法已跳过: {} 条",
+                        summary.stat_rows_skipped_invalid_record_type
+                    );
+                }
+                if summary.sessions_abilities_defaulted > 0
+                    || summary.sessions_abilities_invalid > 0
+                {
+                    println!(
+                        "登录会话 abilities 已默认全权限 {} 个 / 非法已修正 {} 个",
+                        summary.sessions_abilities_defaulted,
+                        summary.sessions_abilities_invalid
+                    );
+                }
+                if summary.servers_shape_fields_stripped > 0 {
+                    println!(
+                        "⚠️ 节点非法形状字段已剥除: {} 处",
+                        summary.servers_shape_fields_stripped
+                    );
+                }
+                if summary.users_identity_regenerated > 0 {
+                    println!(
+                        "⚠️ 用户 uuid/token 无效已重新生成（订阅链接变化）: {} 人",
+                        summary.users_identity_regenerated
+                    );
+                }
+                if summary.settings_protected_skipped > 0 {
+                    println!(
+                        "⚠️ 受保护系统配置导入已跳过: {} 项",
+                        summary.settings_protected_skipped
+                    );
+                }
+                if summary.numeric_values_clamped > 0 {
+                    println!("数值超出范围已钳制: {} 处", summary.numeric_values_clamped);
+                }
+                if summary.existing_rows_retained > 0 {
+                    println!(
+                        "目标库原有、bundle 未覆盖而保留的行: {} 行",
+                        summary.existing_rows_retained
+                    );
                 }
             }
             // Handled before the CoreContext bootstrap above; unreachable here.
@@ -759,8 +995,12 @@ mod tests {
             CliCommand::Install {
                 email: Some("root@xboard.io".to_string()),
                 password: None,
+                password_from_argv: false,
                 secure_path: Some("ops888".to_string()),
                 server_token: None,
+                token_from_argv: false,
+                rotate_credentials: false,
+                promote_existing: false,
             }
         );
 
@@ -775,6 +1015,7 @@ mod tests {
             CliCommand::ResetPassword {
                 email: "admin@demo.com".to_string(),
                 password: Some("NewSecret123".to_string()),
+                password_from_argv: true,
             }
         );
 
@@ -813,6 +1054,7 @@ mod tests {
             CliCommand::MigrateFromV2b {
                 input_path: "dump.json".to_string(),
                 overwrite_settings: true,
+                force: false,
             }
         );
 
@@ -829,6 +1071,7 @@ mod tests {
             CliCommand::MigrateFromV2b {
                 input_path: "bundle-dir".to_string(),
                 overwrite_settings: false,
+                force: false,
             }
         );
     }
@@ -910,5 +1153,22 @@ mod tests {
         assert!(!masked.contains("sk_live_abc123"));
         assert!(!masked.contains("abc123"));
         assert!(masked.contains("仅在交互终端显示"));
+    }
+
+    #[test]
+    fn round16_cli_version_parse_exact() {
+        // F16-P2-8: release asserts exact --version output; the
+        // parser must accept only the single-arg forms.
+        for arg in ["--version", "-V", "version"] {
+            assert_eq!(
+                parse_cli_args(&[arg.to_string()]).expect("parse version"),
+                CliCommand::Version,
+                "{arg}"
+            );
+        }
+        assert!(
+            parse_cli_args(&["--version".to_string(), "extra".to_string()]).is_err(),
+            "version with extra args must not parse as Version"
+        );
     }
 }

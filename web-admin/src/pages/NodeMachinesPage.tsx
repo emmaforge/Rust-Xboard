@@ -1,3 +1,4 @@
+import { pollingInterval } from '@/lib/polling';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
@@ -19,7 +20,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useRef } from 'react';
 import { useForm } from 'react-hook-form';
 import {
   Area,
@@ -39,6 +40,7 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
+import { PageHero } from '@/components/layout/PageHero';
 import { Switch } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import {
@@ -56,6 +58,7 @@ import { formatBytes, formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
+import { useActionMutex, useMutexPending, useMutexPendingList, type ActionMutex } from '@/lib/use-action-mutex';
 
 // ---------------------------------------------------------------------------
 // Original xboard-admin-dist machine page, ported 1:1 in layout and copy.
@@ -122,10 +125,13 @@ function parseLoad(raw: unknown): MachineLoad | null {
 }
 
 function loadPercents(load: MachineLoad) {
+  // R3 C-L3: clamp display percents; raw values can exceed 100
+  // or go negative on malformed load reports.
+  const clamp = (v: number) => Math.min(100, Math.max(0, Number.isFinite(v) ? v : 0));
   return {
-    cpu: load.cpu,
-    mem: load.memTotal > 0 ? (load.memUsed / load.memTotal) * 100 : 0,
-    disk: load.diskTotal > 0 ? (load.diskUsed / load.diskTotal) * 100 : 0,
+    cpu: clamp(load.cpu),
+    mem: clamp(load.memTotal > 0 ? (load.memUsed / load.memTotal) * 100 : 0),
+    disk: clamp(load.diskTotal > 0 ? (load.diskUsed / load.diskTotal) * 100 : 0),
   };
 }
 
@@ -156,13 +162,13 @@ function isHighLoad(m: Schemas['ServerMachineDto']): boolean {
 }
 
 function toneBarClass(tone: LoadTone): string {
-  return tone === 'danger' ? 'bg-red-500' : tone === 'warn' ? 'bg-amber-500' : 'bg-brand';
+  return tone === 'danger' ? 'bg-danger' : tone === 'warn' ? 'bg-warning' : 'bg-brand';
 }
 
 function statusBadgeClass(status: MachineStatus): string {
   switch (status) {
     case 'online':
-      return 'border-0 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400';
+      return 'border-0 bg-success/10 text-success';
     case 'offline':
       return 'bg-danger/10 text-danger';
     case 'never':
@@ -190,7 +196,7 @@ function StatusBadge({ machine }: { machine: Schemas['ServerMachineDto'] }) {
   return (
     <span
       className={cn(
-        'inline-flex rounded px-2 py-0.5 text-xs font-medium',
+        'inline-flex min-h-8 items-center rounded-full px-3 py-1 text-[13px] font-bold',
         statusBadgeClass(status),
       )}
     >
@@ -203,12 +209,12 @@ function StatusDot({ status }: { status: MachineStatus }) {
   return (
     <span
       className={cn(
-        'size-2 shrink-0 rounded-full',
+        'size-3 shrink-0 rounded-full ring-4 ring-subtle',
         status === 'online'
-          ? 'bg-emerald-500'
+          ? 'bg-success'
           : status === 'offline'
-            ? 'bg-red-500'
-            : 'bg-slate-400',
+            ? 'bg-danger'
+            : 'bg-muted',
       )}
     />
   );
@@ -228,17 +234,17 @@ function LoadBar({
 }) {
   const tone = toneFor(value, kind);
   return (
-    <div className="space-y-1">
+    <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-muted">
+        <span className="flex items-center gap-1.5 text-xs font-bold tracking-wide text-secondary">
           {icon}
           {label}
         </span>
-        <span className="font-mono text-[10px] font-medium text-foreground">
+        <span className="font-mono text-sm font-semibold text-foreground tabular-nums">
           {value.toFixed(0)}%
         </span>
       </div>
-      <div className="h-1.5 overflow-hidden rounded-full bg-subtle">
+      <div className="h-2 overflow-hidden rounded-full bg-subtle">
         <div
           className={cn('h-full rounded-full transition-all', toneBarClass(tone))}
           style={{ width: `${Math.min(100, Math.max(0, value))}%` }}
@@ -248,91 +254,79 @@ function LoadBar({
   );
 }
 
-/** Overview stat strip (original `j3t`): total / online / offline / high load / hosted nodes. */
+/** Fleet board: ink panel carrying the same derived fleet stats —
+ * total / online / offline / high load / hosted nodes — as one
+ * ledger figure with a proportion bar, not five equal chips. */
 function OverviewStrip({ machines }: { machines: Schemas['ServerMachineDto'][] }) {
   const total = machines.length;
   const online = machines.filter((m) => machineStatusOf(m) === 'online').length;
   const offline = machines.filter((m) => {
-    const s = machineStatusOf(m);
-    return s === 'offline' || s === 'never';
+    const status = machineStatusOf(m);
+    return status === 'offline' || status === 'never';
   }).length;
   const highLoad = machines.filter(isHighLoad).length;
   const hosted = machines.reduce((sum, m) => sum + (m.servers_count ?? 0), 0);
-  const stats: { key: string; label: string; hint?: string; value: number; tone: string }[] = [
-    {
-      key: 'total',
-      label: t('nodeMachines.k061'),
-      hint: t('nodeMachines.k062', { v0: hosted }),
-      value: total,
-      tone: 'bg-brand/10 text-brand',
-    },
-    {
-      key: 'online',
-      label: t('nodeMachines.k063'),
-      hint: t('nodeMachines.k064'),
-      value: online,
-      tone: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
-    },
-    {
-      key: 'offline',
-      label: t('nodeMachines.k065'),
-      hint: t('nodeMachines.k066'),
-      value: offline,
-      tone:
-        offline > 0
-          ? 'bg-red-500/10 text-red-600 dark:text-red-400'
-          : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
-    },
-    {
-      key: 'highLoad',
-      label: t('nodeMachines.k058'),
-      value: highLoad,
-      tone:
-        highLoad > 0
-          ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
-          : 'bg-subtle text-muted',
-    },
-    {
-      key: 'hosted',
-      label: t('nodeMachines.k067'),
-      value: hosted,
-      tone: 'bg-subtle text-muted',
-    },
+  const cells = [
+    { key: 'offline', label: t('nodeMachines.k065'), hint: t('nodeMachines.k066'), value: offline },
+    { key: 'highLoad', label: t('nodeMachines.k058'), hint: undefined, value: highLoad },
+    { key: 'hosted', label: t('nodeMachines.k067'), hint: t('nodeMachines.k062', { v0: hosted }), value: hosted },
   ];
   return (
-    <div className="flex flex-wrap items-stretch gap-2 rounded-xl border border-border bg-surface px-3 py-2.5 shadow-sm">
-      {stats.map((s) => (
-        <div
-          key={s.key}
-          className="flex min-w-[130px] flex-1 items-center justify-between gap-3 rounded-lg border border-border bg-subtle/20 px-3 py-2"
-        >
-          <div className="min-w-0">
-            <p className="text-[11px] uppercase tracking-wide text-muted">{s.label}</p>
-            <div className="mt-1 text-xl font-semibold leading-none text-foreground">
-              {s.value}
-            </div>
-            {s.hint ? (
-              <p className="mt-1 truncate text-[11px] text-muted" title={s.hint}>
-                {s.hint}
-              </p>
-            ) : null}
+    <section className="xb-soft-panel overflow-hidden rounded-[1.25rem]">
+      <div className="grid gap-6 p-5 sm:p-8 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
+        <div className="min-w-0">
+          <div className="mb-5 h-1 w-12 rounded-full bg-brand" aria-hidden="true" />
+          <p className="text-sm font-semibold opacity-70">{t('nodeMachines.k063')}</p>
+          <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1">
+            <span className="font-display text-[3rem] leading-none sm:text-[3.5rem] font-[750] tracking-[-0.03em] tabular-nums">
+              {online}
+              <span className="opacity-45"> / {total}</span>
+            </span>
+            <span className="text-base font-semibold opacity-80">{t('nodeMachines.k064')}</span>
           </div>
-          <span className={cn('rounded-md px-2 py-1 text-xs font-medium', s.tone)}>
-            {s.key === 'total' ? (
-              <Server className="size-3.5" />
-            ) : s.key === 'online' ? (
-              <Activity className="size-3.5" />
-            ) : s.key === 'offline' ? (
-              <X className="size-3.5" />
-            ) : s.key === 'highLoad' ? (
-              <Cpu className="size-3.5" />
-            ) : (
-              <span className="font-mono text-xs font-semibold">{t('nodeMachines.k067')}</span>
+          <div className="mt-6 flex h-2.5 overflow-hidden rounded-full bg-white/12" aria-hidden="true">
+            {total > 0 && (
+              <>
+                <span
+                  className="h-full bg-success-bright"
+                  style={{ width: `${(online / total) * 100}%` }}
+                />
+                <span
+                  className="h-full bg-danger-bright"
+                  style={{ width: `${(offline / total) * 100}%` }}
+                />
+              </>
             )}
-          </span>
+          </div>
+          <p className="mt-5 text-sm font-medium opacity-70 tabular-nums">
+            {t('nodeMachines.k061')} {total} · {t('nodeMachines.k062', { v0: hosted })}
+          </p>
         </div>
-      ))}
-    </div>
+        <dl className="grid grid-cols-3 gap-x-10 gap-y-6">
+          {cells.map((cell) => (
+            <div key={cell.key}>
+              <dt className="text-sm font-semibold opacity-70">{cell.label}</dt>
+              <dd
+                className={
+                  cell.key === 'offline' && cell.value > 0
+                    ? 'mt-1.5 font-display text-4xl font-[750] tracking-[-0.02em] text-danger-bright tabular-nums'
+                    : cell.key === 'highLoad' && cell.value > 0
+                      ? 'mt-1.5 font-display text-4xl font-[750] tracking-[-0.02em] text-warning-bright tabular-nums'
+                      : 'mt-1.5 font-display text-4xl font-[750] tracking-[-0.02em] tabular-nums'
+                }
+              >
+                {cell.value}
+              </dd>
+              {cell.hint ? (
+                <p className="mt-1 max-w-36 text-[13px] leading-snug font-medium opacity-60">
+                  {cell.hint}
+                </p>
+              ) : null}
+            </div>
+          ))}
+        </dl>
+      </div>
+    </section>
   );
 }
 
@@ -358,12 +352,14 @@ function formatSpeed(bytesPerSec: number | null | undefined): string {
 
 function formatChartTime(recordedAt: string | number | null, short: boolean): string {
   if (recordedAt == null) return '';
-  const d = new Date(typeof recordedAt === 'number' ? recordedAt * 1000 : recordedAt);
-  if (Number.isNaN(d.getTime())) return '';
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
+  const raw = new Date(typeof recordedAt === 'number' ? recordedAt * 1000 : recordedAt);
+  if (Number.isNaN(raw.getTime())) return '';
+  // Beijing time (UTC+8) regardless of browser timezone.
+  const d = new Date(raw.getTime() + 8 * 3600 * 1000);
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
   if (short) return `${hh}:${mm}`;
-  return `${String(d.getMonth() + 1).padStart(2, '0')}/${String(d.getDate()).padStart(2, '0')} ${hh}:${mm}`;
+  return `${String(d.getUTCMonth() + 1).padStart(2, '0')}/${String(d.getUTCDate()).padStart(2, '0')} ${hh}:${mm}`;
 }
 
 /** Token card (original `I3t`): show/hide with a 180s auto-hide countdown. */
@@ -383,6 +379,18 @@ function TokenCard({
   const [copied, setCopied] = useState(false);
   const [secondsLeft, setSecondsLeft] = useState(0);
   const [confirmReset, setConfirmReset] = useState(false);
+  // Round-9 C9-P2-3: a reset invalidates any in-flight getToken.
+  const tokenGenRef = useRef(0);
+
+  // Round-10 C10-P2-1: while a reset is in flight the old token
+  // must not be (re)shown; hide + invalidate any in-flight fetch.
+  useEffect(() => {
+    if (resetPending) {
+      tokenGenRef.current += 1;
+      setVisible(false);
+      setToken(null);
+    }
+  }, [resetPending]);
 
   useEffect(() => {
     if (!visible) return;
@@ -402,18 +410,21 @@ function TokenCard({
   }, [visible]);
 
   const show = async () => {
+    if (resetPending) return;
     if (visible) {
       setVisible(false);
       setToken(null);
       return;
     }
     setLoading(true);
+    const gen = tokenGenRef.current;
     try {
       const res = await unwrapEnvelope(
         await apiClient.GET('/api/v2/{secure_path}/server/machine/getToken', {
           params: { path: adminPathParams(), query: { id: machineId } },
         }),
       );
+      if (gen !== tokenGenRef.current) return;
       setToken(res.token);
       setVisible(true);
     } catch {
@@ -438,9 +449,9 @@ function TokenCard({
   const mm = Math.floor(secondsLeft / 60);
   const ss = String(secondsLeft % 60).padStart(2, '0');
   return (
-    <section className="rounded-xl border border-border bg-surface">
-      <div className="flex items-center justify-between border-b border-border px-4 py-3">
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+    <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
+      <div className="flex items-center justify-between border-b border-border px-6 py-4">
+        <h3 className="flex items-center gap-2.5 text-base font-bold text-foreground">
           <KeyRound className="size-4 text-muted" />
           {t('nodeMachines.k078')}
         </h3>
@@ -462,12 +473,12 @@ function TokenCard({
           <div className="flex items-center gap-2 rounded-lg border border-border bg-subtle/50 p-3">
             <code className="flex-1 break-all font-mono text-xs text-foreground">{token}</code>
             <Button type="button" variant="ghost" size="icon" className="h-7 w-7 shrink-0" onClick={copy} aria-label={t('nodeMachines.k085')}>
-              {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+              {copied ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
             </Button>
           </div>
         ) : null}
         <div className="flex gap-2">
-          <Button type="button" variant="outline" size="sm" className="font-mono text-xs" onClick={show} disabled={loading}>
+          <Button type="button" variant="outline" size="sm" className="h-11 font-mono text-sm" onClick={show} disabled={loading || resetPending}>
             {loading ? (
               <RefreshCw className="mr-1.5 h-3.5 w-3.5 animate-spin" />
             ) : visible ? (
@@ -481,8 +492,8 @@ function TokenCard({
             type="button"
             variant="outline"
             size="sm"
-            className="font-mono text-xs"
-            disabled={resetPending}
+            className="h-11 font-mono text-sm"
+            disabled={resetPending || loading}
             onClick={() => setConfirmReset(true)}
           >
             <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
@@ -505,6 +516,7 @@ function TokenCard({
               variant="danger"
               disabled={resetPending}
               onClick={() => {
+                tokenGenRef.current += 1;
                 setConfirmReset(false);
                 setVisible(false);
                 setToken(null);
@@ -521,9 +533,22 @@ function TokenCard({
 }
 
 /** Install card (original `R3t`): one-click command with hover-reveal copy. */
-function InstallCard({ machineId }: { machineId: number }) {
+function InstallCard({ machineId, resetPending }: { machineId: number; resetPending: boolean }) {
   const toast = useToast();
   const [copied, setCopied] = useState(false);
+  // R3 C-L3: the install command embeds the machine token —
+  // masked until explicitly revealed, auto-hide after 180s,
+  // same bar as the token card.
+  const [revealed, setRevealed] = useState(false);
+  const revealTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (revealTimerRef.current !== null) window.clearTimeout(revealTimerRef.current);
+  }, []);
+  // Round-10 C10-P2-1: a token reset hides the install command;
+  // the refetched (new-token) command must not auto-reveal.
+  useEffect(() => {
+    if (resetPending) setRevealed(false);
+  }, [resetPending]);
   const installQuery = useQuery({
     queryKey: ['admin', 'machine-install', machineId],
     queryFn: async () =>
@@ -535,7 +560,8 @@ function InstallCard({ machineId }: { machineId: number }) {
   });
   const command = installQuery.data?.command ?? '';
   const copy = async () => {
-    if (!command) return;
+    // Round-11 C11-P2-3: copy is masked like display during reset.
+    if (!command || resetPending || installQuery.isFetching) return;
     try {
       if (!(await copyTextToClipboard(command))) throw new Error('copy failed');
       setCopied(true);
@@ -546,9 +572,9 @@ function InstallCard({ machineId }: { machineId: number }) {
     }
   };
   return (
-    <section className="rounded-xl border border-border bg-surface">
-      <div className="border-b border-border px-4 py-3">
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+    <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
+      <div className="border-b border-border px-6 py-4">
+        <h3 className="flex items-center gap-2.5 text-base font-bold text-foreground">
           <Terminal className="size-4 text-muted" />
           {t('nodeMachines.k088')}
         </h3>
@@ -557,7 +583,13 @@ function InstallCard({ machineId }: { machineId: number }) {
         <p className="text-xs text-muted">{t('nodeMachines.k089')}</p>
         <div className="group relative rounded-lg border border-border bg-subtle/50 p-3">
           <code className="block whitespace-pre-wrap break-all pr-8 font-mono text-xs text-foreground">
-            {installQuery.isLoading ? t('nodeMachines.k093') : command || t('nodeMachines.k069')}
+            {installQuery.isLoading
+              ? t('nodeMachines.k093')
+              : !command
+                ? t('nodeMachines.k069')
+                : revealed && !installQuery.isFetching && !resetPending
+                  ? command
+                  : '••••••••••••••••••••••••••••••••'}
           </code>
           <Button
             type="button"
@@ -565,10 +597,10 @@ function InstallCard({ machineId }: { machineId: number }) {
             size="icon"
             className="absolute right-2 top-2 h-7 w-7 opacity-0 transition-opacity group-hover:opacity-100"
             onClick={copy}
-            disabled={installQuery.isLoading || !command}
+            disabled={installQuery.isFetching || resetPending || !command}
             aria-label={t('nodeMachines.k090')}
           >
-            {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+            {copied ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
           </Button>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -579,10 +611,30 @@ function InstallCard({ machineId }: { machineId: number }) {
             size="sm"
             className="gap-1.5 font-mono text-xs"
             onClick={copy}
-            disabled={installQuery.isLoading || !command}
+            disabled={installQuery.isFetching || resetPending || !command}
           >
-            {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+            {copied ? <Check className="h-3.5 w-3.5 text-success" /> : <Copy className="h-3.5 w-3.5" />}
             {copied ? t('nodeMachines.k005') : t('nodeMachines.k090')}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="gap-1.5 font-mono text-xs"
+            disabled={!command || resetPending || installQuery.isFetching}
+            onClick={() => {
+              if (revealTimerRef.current !== null) {
+                window.clearTimeout(revealTimerRef.current);
+                revealTimerRef.current = null;
+              }
+              setRevealed((v) => !v);
+              if (!revealed) {
+                revealTimerRef.current = window.setTimeout(() => setRevealed(false), 180_000);
+              }
+            }}
+          >
+            <Eye className="h-3.5 w-3.5" />
+            {revealed ? t('settings.k099') : t('settings.k098')}
           </Button>
         </div>
       </div>
@@ -595,9 +647,9 @@ function LoadCard({ machine }: { machine: Schemas['ServerMachineDto'] }) {
   const load = parseLoad(machine.load_status);
   const p = load ? loadPercents(load) : null;
   return (
-    <section className="rounded-xl border border-border bg-surface">
-      <div className="border-b border-border px-4 py-3">
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+    <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
+      <div className="border-b border-border px-6 py-4">
+        <h3 className="flex items-center gap-2.5 text-base font-bold text-foreground">
           <Activity className="size-4 text-muted" />
           {t('nodeMachines.k068')}
         </h3>
@@ -678,7 +730,7 @@ function HistoryChart({ machineId }: { machineId: number }) {
           },
         }),
       ),
-    refetchInterval: range.hours >= 12 ? 120_000 : 30_000,
+    refetchInterval: pollingInterval(range.hours >= 12 ? 120_000 : 30_000),
   });
   const rows = historyQuery.data ?? [];
   const hasNet = rows.some((r) => r.net_in_speed != null);
@@ -695,13 +747,13 @@ function HistoryChart({ machineId }: { machineId: number }) {
     [rows, range.hours],
   );
   const series = [
-    { key: 'cpu', label: 'CPU', color: 'hsl(var(--primary))', axis: 'pct' },
-    { key: 'mem', label: 'MEM', color: '#f59e0b', axis: 'pct' },
-    { key: 'disk', label: 'DISK', color: '#ef4444', axis: 'pct' },
+    { key: 'cpu', label: 'CPU', color: 'var(--brand)', axis: 'pct' },
+    { key: 'mem', label: 'MEM', color: 'var(--warning)', axis: 'pct' },
+    { key: 'disk', label: 'DISK', color: 'var(--danger)', axis: 'pct' },
     ...(hasNet
       ? [
-          { key: 'netIn', label: '↓ IN', color: '#10b981', axis: 'speed' },
-          { key: 'netOut', label: '↑ OUT', color: '#3b82f6', axis: 'speed' },
+          { key: 'netIn', label: '↓ IN', color: 'var(--success)', axis: 'speed' },
+          { key: 'netOut', label: '↑ OUT', color: 'var(--chart-3)', axis: 'speed' },
         ]
       : []),
   ] as const;
@@ -713,9 +765,9 @@ function HistoryChart({ machineId }: { machineId: number }) {
       return next;
     });
   return (
-    <section className="rounded-xl border border-border bg-surface">
-      <div className="flex items-center justify-between border-b border-border px-4 py-3">
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+    <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
+      <div className="flex items-center justify-between border-b border-border px-6 py-4">
+        <h3 className="flex items-center gap-2.5 text-base font-bold text-foreground">
           <Activity className="size-4 text-muted" />
           {t('nodeMachines.k074')}
         </h3>
@@ -741,10 +793,10 @@ function HistoryChart({ machineId }: { machineId: number }) {
         {historyQuery.isLoading ? (
           <div className="h-56 w-full animate-pulse rounded-lg bg-subtle/50" />
         ) : data.length === 0 ? (
-          <p className="py-10 text-center text-xs text-muted">{t('nodeMachines.k076')}</p>
+          <p className="py-10 text-center text-[15px] font-medium text-secondary">{t('nodeMachines.k076')}</p>
         ) : (
           <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-semibold">
               {series.map((s, i) => (
                 <span key={s.key} className="contents">
                   {i === 3 && hasNet ? <span className="text-border">|</span> : null}
@@ -752,12 +804,12 @@ function HistoryChart({ machineId }: { machineId: number }) {
                     type="button"
                     onClick={() => toggle(s.key)}
                     className={cn(
-                      'inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 transition-opacity hover:bg-subtle',
+                      'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 transition-opacity hover:bg-subtle',
                       hidden.has(s.key) ? 'opacity-30 line-through' : 'opacity-100',
                     )}
                   >
-                    <span className="size-2 rounded-full" style={{ backgroundColor: s.color }} />
-                    <span className="text-muted">{s.label}</span>
+                    <span className="size-3 rounded-full" style={{ backgroundColor: s.color }} />
+                    <span className="text-foreground">{s.label}</span>
                   </button>
                 </span>
               ))}
@@ -836,10 +888,14 @@ function AssociatedNodesCard({
   machine,
   onBindOpen,
   onOpenNodeManage,
+  mutex,
+  actionPending,
 }: {
   machine: Schemas['ServerMachineDto'];
   onBindOpen: () => void;
   onOpenNodeManage: () => void;
+  mutex: ActionMutex;
+  actionPending: boolean;
 }) {
   const toast = useToast();
   const queryClient = useQueryClient();
@@ -855,8 +911,11 @@ function AssociatedNodesCard({
   });
   const nodes = nodesQuery.data ?? [];
   const enabledCount = nodes.filter((n) => n.enabled).length;
+  // C15-P2-1 (`round15_machines_mutex`): toggle/unbind join page group.
+  useMutexPending(mutex, `machine-nodes:${machine.id}`, busyIds.size > 0);
 
   const updateNode = async (id: number, patch: Record<string, unknown>, onOk?: () => void) => {
+    if (mutex.pendingRef.current) return;
     setBusyIds((prev) => new Set(prev).add(id));
     try {
       await unwrapEnvelope(
@@ -880,7 +939,7 @@ function AssociatedNodesCard({
   };
 
   return (
-    <section className="rounded-xl border border-border bg-surface">
+    <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
       <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
         <h3 className="text-sm font-semibold text-foreground">{t('nodeMachines.k033')}</h3>
         <div className="flex items-center gap-2">
@@ -890,11 +949,11 @@ function AssociatedNodesCard({
           <span className="rounded border border-border px-2 py-0.5 text-xs font-medium text-secondary">
             {t('nodeMachines.k104', { v0: enabledCount })}
           </span>
-          <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-xs" onClick={onBindOpen}>
+          <Button type="button" variant="ghost" size="sm" className="h-11 gap-1.5 text-sm" disabled={actionPending} onClick={() => { if (!actionPending) onBindOpen(); }}>
             <Plus className="size-3.5" />
             {t('nodeMachines.k034')}
           </Button>
-          <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-xs" onClick={onOpenNodeManage}>
+          <Button type="button" variant="ghost" size="sm" className="h-11 gap-1.5 text-sm" disabled={actionPending} onClick={() => { if (!actionPending) onOpenNodeManage(); }}>
             {t('nodeMachines.k049')}
             <Eye className="size-3.5" />
           </Button>
@@ -925,15 +984,16 @@ function AssociatedNodesCard({
                     <td className="px-3 py-2 font-mono">
                       <button
                         type="button"
-                        className="inline-flex cursor-pointer items-center gap-1 text-left text-brand hover:underline"
-                        onClick={onOpenNodeManage}
+                        className="inline-flex cursor-pointer items-center gap-1 text-left text-brand hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+                        disabled={actionPending}
+                        onClick={() => { if (!actionPending) onOpenNodeManage(); }}
                       >
                         <span className="text-muted">#{n.id}</span>
                         {n.name}
                       </button>
                     </td>
                     <td className="px-3 py-2">
-                      <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-secondary">
+                      <span className="inline-flex min-h-7 items-center rounded-full bg-subtle px-2.5 py-0.5 font-mono text-xs font-bold text-secondary">
                         {n.type.toUpperCase()}
                       </span>
                     </td>
@@ -943,7 +1003,7 @@ function AssociatedNodesCard({
                     <td className="px-3 py-2 text-center">
                       <Switch
                         checked={n.enabled}
-                        disabled={busyIds.has(n.id)}
+                        disabled={busyIds.has(n.id) || actionPending}
                         onCheckedChange={(v) => void updateNode(n.id, { enabled: v })}
                         aria-label={n.enabled ? 'Enabled' : 'Disabled'}
                       />
@@ -954,7 +1014,7 @@ function AssociatedNodesCard({
                         variant="ghost"
                         size="icon"
                         className="size-7 text-muted hover:text-danger"
-                        disabled={busyIds.has(n.id)}
+                        disabled={busyIds.has(n.id) || actionPending}
                         title={t('nodeMachines.k045')}
                         onClick={() =>
                           void updateNode(n.id, { machine_id: null, enabled: false }, () =>
@@ -976,7 +1036,7 @@ function AssociatedNodesCard({
               <Server className="size-6 text-muted" />
             </div>
             <p className="text-sm text-muted">{t('nodeMachines.k048')}</p>
-            <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={onBindOpen}>
+            <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={actionPending} onClick={() => { if (!actionPending) onBindOpen(); }}>
               <Plus className="size-3.5" />
               {t('nodeMachines.k077')}
             </Button>
@@ -992,16 +1052,19 @@ function BindDialog({
   machine,
   open,
   onOpenChange,
+  mutex,
 }: {
   machine: Schemas['ServerMachineDto'] | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  mutex: ActionMutex;
 }) {
   const toast = useToast();
   const queryClient = useQueryClient();
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [binding, setBinding] = useState(false);
+  useMutexPending(mutex, `machine-bind:${machine?.id ?? 'none'}`, binding);
 
   const allNodesQuery = useQuery({
     queryKey: ['admin', 'nodes'],
@@ -1027,30 +1090,72 @@ function BindDialog({
     );
   }, [allNodesQuery.data, search]);
 
-  const close = () => {
-    if (binding) return;
+  // Round-14 C14-P2-4: success path closes with force (the old
+  // close() checked `binding` before finally cleared it, so a
+  // successful bind never closed the dialog).
+  const close = (force = false) => {
+    if (binding && !force) return;
     setSelected(new Set());
     setSearch('');
     onOpenChange(false);
   };
 
   const bind = async () => {
-    if (!machine || selected.size === 0) return;
+    if (!machine || selected.size === 0 || binding || mutex.pendingRef.current) return;
+    const snapshot = new Set(selected);
     setBinding(true);
+    const done: number[] = [];
+    const failed: number[] = [];
     try {
-      for (const id of selected) {
-        await unwrapEnvelope(
-          await apiClient.POST('/api/v2/{secure_path}/server/manage/update', {
-            params: { path: adminPathParams() },
-            body: { id, machine_id: machine.id },
-          }),
-        );
+      // Refetch candidates first: a node bound elsewhere since
+      // the dialog opened must not be silently re-bound.
+      const fresh = await allNodesQuery.refetch();
+      if (fresh.isError) {
+        // Refetch failure is reported, not counted as all-failed.
+        toast.error(t('nodeMachines.k044'));
+        return;
       }
-      toast.success(t('nodeMachines.k043', { v0: selected.size, v1: machine.name }));
+      const stillFree = new Set(
+        (fresh.data ?? []).filter((n) => n.machine_id == null).map((n) => n.id),
+      );
+      for (const id of snapshot) {
+        if (!stillFree.has(id)) {
+          failed.push(id);
+          continue;
+        }
+        try {
+          await unwrapEnvelope(
+            await apiClient.POST('/api/v2/{secure_path}/server/manage/update', {
+              params: { path: adminPathParams() },
+              body: { id, machine_id: machine.id },
+            }),
+          );
+          done.push(id);
+        } catch {
+          failed.push(id);
+        }
+      }
       await queryClient.invalidateQueries({ queryKey: ['admin', 'machine-nodes'] });
       await queryClient.invalidateQueries({ queryKey: ['admin', 'nodes'] });
       await queryClient.invalidateQueries({ queryKey: ['admin', 'server-machines'] });
-      close();
+      if (failed.length === 0) {
+        toast.success(t('nodeMachines.k043', { v0: done.length, v1: machine.name }));
+        setBinding(false);
+        close(true);
+      } else {
+        // Partial failure: report both counts, keep only the
+        // failed nodes selected for retry.
+        if (done.length > 0) {
+          toast.success(t('nodeMachines.k043', { v0: done.length, v1: machine.name }));
+        }
+        toast.error(`${t('nodeMachines.k044')} (${failed.length})`);
+        // Keep failed + any selection changes made in flight.
+        setSelected((cur) => {
+          const next = new Set(failed);
+          for (const id of cur) if (!snapshot.has(id)) next.add(id);
+          return next;
+        });
+      }
     } catch (err) {
       toast.error(err instanceof ApiRequestError ? err.message : t('nodeMachines.k044'));
     } finally {
@@ -1066,7 +1171,7 @@ function BindDialog({
             <Plus className="size-4" />
             {t('nodeMachines.k034')}
           </DialogTitle>
-          <DialogDescription className="font-mono text-xs">
+          <DialogDescription className="h-11 font-mono text-sm">
             {t('nodeMachines.k035', { v0: machine?.name ?? '' })}
           </DialogDescription>
         </DialogHeader>
@@ -1075,7 +1180,8 @@ function BindDialog({
             <Search className="absolute left-2.5 top-2.5 size-3.5 text-muted" />
             <Input
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              disabled={binding}
+              onChange={(e) => { if (!binding) setSearch(e.target.value); }}
               placeholder={t('nodeMachines.k036')}
               className="h-9 pl-8 font-mono text-xs"
             />
@@ -1098,14 +1204,15 @@ function BindDialog({
             <div className="space-y-1 py-2">
               <button
                 type="button"
-                className="flex w-full cursor-pointer items-center gap-3 rounded-md px-2 py-1.5 text-left hover:bg-subtle/50"
-                onClick={() =>
+                disabled={binding}
+                className="flex w-full cursor-pointer items-center gap-3 rounded-md px-2 py-1.5 text-left hover:bg-subtle/50 disabled:cursor-not-allowed disabled:opacity-50"
+                onClick={() => { if (binding) return;
                   setSelected(
                     selected.size === candidates.length
                       ? new Set()
                       : new Set(candidates.map((n) => n.id)),
-                  )
-                }
+                  );
+                }}
               >
                 <input
                   type="checkbox"
@@ -1121,15 +1228,17 @@ function BindDialog({
                 <button
                   key={n.id}
                   type="button"
-                  className="flex w-full cursor-pointer items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-subtle/50"
-                  onClick={() =>
+                  disabled={binding}
+                  className="flex w-full cursor-pointer items-center gap-3 rounded-md px-2 py-2 text-left hover:bg-subtle/50 disabled:cursor-not-allowed disabled:opacity-50"
+                  onClick={() => {
+                    if (binding) return;
                     setSelected((prev) => {
                       const next = new Set(prev);
                       if (next.has(n.id)) next.delete(n.id);
                       else next.add(n.id);
                       return next;
-                    })
-                  }
+                    });
+                  }}
                 >
                   <input
                     type="checkbox"
@@ -1143,11 +1252,11 @@ function BindDialog({
                         <span className="text-muted">#{n.id}</span>
                         {n.name}
                       </span>
-                      <span className="font-mono text-[11px] text-muted">
+                      <span className="text-sm font-semibold text-foreground">
                         {n.host}:{n.port}
                       </span>
                     </span>
-                    <span className="shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-secondary">
+                    <span className="inline-flex min-h-7 shrink-0 items-center rounded-full bg-subtle px-2.5 py-0.5 font-mono text-xs font-bold text-secondary">
                       {n.type.toUpperCase()}
                     </span>
                   </span>
@@ -1161,10 +1270,10 @@ function BindDialog({
             {t('nodeMachines.k040', { v0: selected.size })}
           </span>
           <div className="flex gap-2">
-            <Button type="button" variant="ghost" size="sm" className="h-8 font-mono text-xs" onClick={close}>
+            <Button type="button" variant="ghost" size="sm" className="h-11 font-mono text-sm" disabled={binding} onClick={() => close()}>
               {t('users.k091')}
             </Button>
-            <Button type="button" size="sm" className="h-8 font-mono text-xs" disabled={binding || selected.size === 0} onClick={bind}>
+            <Button type="button" size="sm" className="h-11 font-mono text-sm" disabled={binding || selected.size === 0} onClick={bind}>
               {binding ? t('nodeMachines.k042') : t('nodeMachines.k041', { v0: selected.size })}
             </Button>
           </div>
@@ -1184,6 +1293,8 @@ function MachineDetailSheet({
   onOpenNodeManage,
   onRotateToken,
   rotatePending,
+  mutex,
+  actionPending,
 }: {
   machine: Schemas['ServerMachineDto'] | null;
   open: boolean;
@@ -1193,35 +1304,47 @@ function MachineDetailSheet({
   onOpenNodeManage: (m: Schemas['ServerMachineDto']) => void;
   onRotateToken: (id: number) => void;
   rotatePending: boolean;
+  mutex: ActionMutex;
+  actionPending: boolean;
 }) {
   const [bindOpen, setBindOpen] = useState(false);
   if (!machine) return null;
   const load = parseLoad(machine.load_status);
   const cpuPct = load ? loadPercents(load).cpu : 0;
   const cpuTone = toneFor(cpuPct, 'cpu');
+  /* C16-P2-1 (`round16_machines_drawer_guard`): closing the
+     detail drawer while toggle/unbind is in flight would
+     unmount AssociatedNodesCard and unregister its mutex
+     entry, freeing page actions to race the node update. */
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(o) => { if (!o && actionPending) return; onOpenChange(o); }}>
       <DrawerContent className="max-w-2xl lg:max-w-4xl">
         <div className="space-y-4 pr-2">
-          <div className="flex items-center gap-2">
-            <Server className="h-5 w-5 text-muted" />
-            <DialogTitle className="font-mono text-lg">{machine.name}</DialogTitle>
-          </div>
-          <div className="mt-6 space-y-4">
-            {/* Info card */}
-            <section className="rounded-xl border border-border bg-surface">
-              <div className="px-4 py-4">
+          <div className="space-y-4">
+            {/* Info card: ink masthead for the machine */}
+            <section className="xb-soft-panel overflow-hidden rounded-[1.25rem]">
+              <div className="p-5 sm:p-7">
+                <div className="mb-4 h-1 w-12 rounded-full bg-brand" aria-hidden="true" />
+                <div className="flex items-center gap-3">
+                  <Server className="h-6 w-6 shrink-0 opacity-70" />
+                  <DialogTitle className="font-display text-[1.625rem] sm:text-3xl font-[750] tracking-[-0.02em] break-words">
+                    {machine.name}
+                  </DialogTitle>
+                </div>
+                <div className="mt-6">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded border border-border px-2 py-0.5 font-mono text-xs text-secondary">
+                      <span className="inline-flex min-h-8 items-center rounded-full bg-white/8 px-3 py-1 font-mono text-[13px] font-semibold">
                         SID:{machine.id}
                       </span>
                       <StatusBadge machine={machine} />
                       <StatusDot status={cpuTone === 'danger' ? 'offline' : cpuTone === 'warn' ? 'never' : 'online'} />
-                      <span className="font-mono text-xs text-muted">CPU {cpuPct.toFixed(0)}%</span>
+                      <span className="font-mono text-sm font-semibold opacity-80 tabular-nums">
+                        CPU {cpuPct.toFixed(0)}%
+                      </span>
                     </div>
-                    <div className="flex items-center gap-3 text-xs text-muted">
+                    <div className="flex flex-wrap items-center gap-3 text-sm font-medium opacity-75 tabular-nums">
                       <span>
                         {t('nodeMachines.k011')}: {relativeTime(machine.last_seen_at)}
                       </span>
@@ -1231,23 +1354,24 @@ function MachineDetailSheet({
                       </span>
                     </div>
                     {machine.notes ? (
-                      <p className="max-w-[520px] text-sm text-muted">{machine.notes}</p>
+                      <p className="max-w-[520px] text-[15px] leading-relaxed opacity-85">{machine.notes}</p>
                     ) : null}
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    <Button type="button" size="sm" className="gap-1.5" onClick={() => onAddNode(machine)}>
+                    <Button type="button" className="h-11 gap-1.5 px-4" disabled={actionPending} onClick={() => { if (!actionPending) onAddNode(machine); }}>
                       {t('nodeMachines.k077')}
                       <Plus className="size-4" />
                     </Button>
-                    <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={() => onOpenNodeManage(machine)}>
+                    <Button type="button" variant="outline" className="h-11 gap-1.5 px-4" disabled={actionPending} onClick={() => { if (!actionPending) onOpenNodeManage(machine); }}>
                       {t('nodeMachines.k049')}
                       <Eye className="size-4" />
                     </Button>
-                    <Button type="button" variant="outline" size="sm" className="gap-1.5" onClick={() => onEdit(machine)}>
+                    <Button type="button" variant="outline" className="h-11 gap-1.5 px-4" disabled={actionPending} onClick={() => { if (!actionPending) onEdit(machine); }}>
                       <Edit3 className="size-4" />
                       {t('nodeMachines.k016')}
                     </Button>
                   </div>
+                </div>
                 </div>
               </div>
             </section>
@@ -1263,16 +1387,18 @@ function MachineDetailSheet({
               onReset={() => onRotateToken(machine.id)}
               resetPending={rotatePending}
             />
-            <InstallCard machineId={machine.id} />
+            <InstallCard machineId={machine.id} resetPending={rotatePending} />
             <AssociatedNodesCard
               machine={machine}
               onBindOpen={() => setBindOpen(true)}
               onOpenNodeManage={() => onOpenNodeManage(machine)}
+              mutex={mutex}
+              actionPending={actionPending}
             />
           </div>
         </div>
       </DrawerContent>
-      <BindDialog machine={machine} open={bindOpen} onOpenChange={setBindOpen} />
+      <BindDialog machine={machine} open={bindOpen} onOpenChange={setBindOpen} mutex={mutex} />
     </Dialog>
   );
 }
@@ -1289,7 +1415,9 @@ export function NodeMachinesPage() {
   const [editOpen, setEditOpen] = useState(false);
   const [editing, setEditing] = useState<Schemas['ServerMachineDto'] | null>(null);
   const [deleteMachine, setDeleteMachine] = useState<Schemas['ServerMachineDto'] | null>(null);
-  const [createdCreds, setCreatedCreds] = useState<{ token: string; command: string } | null>(null);
+  const [createdCreds, setCreatedCreds] = useState<{ token: string; command: string; session: number } | null>(null);
+  const editSessionRef = useRef(0);
+  const machineMutex = useActionMutex();
 
   const form = useForm<MachineFormValues>({
     resolver: zodResolver(machineSchema),
@@ -1304,16 +1432,17 @@ export function NodeMachinesPage() {
           params: { path: adminPathParams() },
         }),
       ),
-    refetchInterval: 60_000,
+    refetchInterval: pollingInterval(60_000),
   });
 
   const saveMutation = useMutation({
-    mutationFn: async (values: MachineFormValues) => {
+    mutationFn: async (vars: { values: MachineFormValues; id: number | null; session: number }) => {
+      const { values } = vars;
       const res = await unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/server/machine/save', {
           params: { path: adminPathParams() },
           body: {
-            id: editing?.id ?? null,
+            id: vars.id,
             name: values.name,
             notes: values.notes.trim() || null,
             is_active: values.isActive,
@@ -1322,19 +1451,21 @@ export function NodeMachinesPage() {
       );
       return res as unknown;
     },
-    onSuccess: async (res) => {
+    onSuccess: async (res, vars) => {
       await queryClient.invalidateQueries({ queryKey: ['admin', 'server-machines'] });
-      if (editing) {
-        setEditOpen(false);
+      const sameSession = editSessionRef.current === vars.session;
+      if (vars.id !== null) {
+        if (sameSession) setEditOpen(false);
         toast.success(t('nodeMachines.k097'));
       } else {
-        // Original: the create dialog shows the fresh token + install command.
         const created = res as { id?: number; token?: string; install_command?: string };
         if (created?.token && created?.install_command) {
-          setCreatedCreds({ token: created.token, command: created.install_command });
+          if (sameSession) {
+            setCreatedCreds({ token: created.token, command: created.install_command, session: vars.session });
+          }
           toast.success(t('nodeMachines.k096'));
         } else {
-          setEditOpen(false);
+          if (sameSession) setEditOpen(false);
           toast.success(t('nodeMachines.k096'));
         }
       }
@@ -1366,15 +1497,23 @@ export function NodeMachinesPage() {
           body: { id },
         }),
       ),
-    onSuccess: () => {
-      setDeleteMachine(null);
-      setDetailMachine((cur) => (cur && cur.id === deleteMachine?.id ? null : cur));
+    onSuccess: (_data, id) => {
+      setDeleteMachine((cur) => (cur?.id === id ? null : cur));
+      setDetailMachine((cur) => (cur && cur.id === id ? null : cur));
       void queryClient.invalidateQueries({ queryKey: ['admin', 'server-machines'] });
       toast.success(t('nodeMachines.k004'));
     },
   });
 
+  const machinePending = useMutexPendingList(machineMutex, 'node-machines', [
+    saveMutation.isPending,
+    rotateTokenMutation.isPending,
+    dropMutation.isPending,
+  ]);
+
   const openEdit = (machine: Schemas['ServerMachineDto'] | null) => {
+    if (machineMutex.pendingRef.current) return;
+    editSessionRef.current += 1;
     setEditing(machine);
     setCreatedCreds(null);
     form.reset({
@@ -1424,23 +1563,23 @@ export function NodeMachinesPage() {
           const status = machineStatusOf(m);
           return (
             <div className="flex min-w-[260px] items-start gap-3">
-              <div className="mt-0.5 rounded-md border border-border bg-subtle/40 p-2">
-                <Server className="h-4 w-4 text-muted" />
+              <div className="mt-0.5 rounded-2xl bg-brand-soft p-3">
+                <Server className="h-5 w-5 text-brand" />
               </div>
               <div className="min-w-0 space-y-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="max-w-[220px] truncate font-medium text-foreground">{m.name}</span>
+                  <span className="max-w-[240px] truncate text-base font-bold text-foreground">{m.name}</span>
                   <StatusDot status={status} />
-                  <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-secondary">
+                  <span className="inline-flex min-h-7 items-center rounded-full bg-subtle px-2.5 py-0.5 font-mono text-xs font-semibold text-secondary">
                     SID:{m.id}
                   </span>
                   {isHighLoad(m) ? (
-                    <span className="rounded border-0 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                    <span className="inline-flex min-h-7 items-center rounded-full bg-warning/10 px-2.5 py-0.5 text-xs font-bold text-warning dark:text-warning-bright">
                       {t('nodeMachines.k058')}
                     </span>
                   ) : null}
                 </div>
-                <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-secondary tabular-nums">
                   <StatusBadge machine={m} />
                   <span>•</span>
                   <span>
@@ -1452,7 +1591,7 @@ export function NodeMachinesPage() {
                   </span>
                 </div>
                 {m.notes ? (
-                  <p className="max-w-[420px] truncate text-xs text-muted">{m.notes}</p>
+                  <p className="max-w-[420px] truncate text-sm text-secondary">{m.notes}</p>
                 ) : null}
               </div>
             </div>
@@ -1470,18 +1609,18 @@ export function NodeMachinesPage() {
         cell: ({ row }) => {
           const load = parseLoad(row.original.load_status);
           if (!load) {
-            return <span className="text-xs text-muted">{t('nodeMachines.k069')}</span>;
+            return <span className="text-sm font-medium text-secondary">{t('nodeMachines.k069')}</span>;
           }
           const p = loadPercents(load);
           return (
-            <div className="w-[180px] space-y-2">
-              <LoadBar label="CPU" value={p.cpu} kind="cpu" icon={<Cpu className="size-3" />} />
-              <LoadBar label="MEM" value={p.mem} kind="mem" icon={<MemoryStick className="size-3" />} />
-              <div className="flex items-center justify-between text-[10px] text-muted">
-                <span className="flex items-center gap-1">
-                  <HardDrive className="size-3" /> DISK
+            <div className="w-[200px] space-y-2.5">
+              <LoadBar label="CPU" value={p.cpu} kind="cpu" icon={<Cpu className="size-4" />} />
+              <LoadBar label="MEM" value={p.mem} kind="mem" icon={<MemoryStick className="size-4" />} />
+              <div className="flex items-center justify-between text-xs font-semibold text-secondary">
+                <span className="flex items-center gap-1.5">
+                  <HardDrive className="size-4" /> DISK
                 </span>
-                <span className="font-mono">
+                <span className="font-mono text-sm text-foreground tabular-nums">
                   {formatBytes(load.diskUsed)} / {formatBytes(load.diskTotal)}
                 </span>
               </div>
@@ -1497,8 +1636,8 @@ export function NodeMachinesPage() {
           return (
             <div className="min-w-[140px] space-y-2">
               <div className="flex items-center gap-2">
-                <div className="font-mono text-base font-semibold text-foreground">{m.servers_count}</div>
-                <div className="text-xs text-muted">
+                <div className="font-display text-3xl font-[750] text-foreground tabular-nums">{m.servers_count}</div>
+                <div className="text-sm font-medium text-secondary">
                   {m.servers_count > 0 ? t('nodeMachines.k056') : t('nodeMachines.k057')}
                 </div>
               </div>
@@ -1506,10 +1645,10 @@ export function NodeMachinesPage() {
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-7 gap-1.5 px-2 text-xs"
+                className="h-11 gap-1.5 px-4 text-sm"
                 onClick={() => setDetailMachine(m)}
               >
-                <Eye className="size-3.5" />
+                <Eye className="size-4" />
                 {t('nodeMachines.k072')}
               </Button>
             </div>
@@ -1523,14 +1662,14 @@ export function NodeMachinesPage() {
           const m = row.original;
           const load = parseLoad(m.load_status);
           return (
-            <div className="space-y-1 text-xs">
-              <div className="font-medium text-foreground">{relativeTime(m.last_seen_at)}</div>
-              <div className="text-muted">
+            <div className="space-y-1 text-sm">
+              <div className="font-display text-xl font-[750] text-foreground tabular-nums">{relativeTime(m.last_seen_at)}</div>
+              <div className="font-medium text-secondary tabular-nums">
                 {load?.updatedAt
                   ? `${t('nodeMachines.k071')}: ${relativeTime(load.updatedAt)}`
                   : t('nodeMachines.k069')}
               </div>
-              <div className="text-[11px] text-muted">{formatDateTime(m.last_seen_at)}</div>
+              <div className="text-[13px] font-medium text-secondary tabular-nums">{formatDateTime(m.last_seen_at)}</div>
             </div>
           );
         },
@@ -1547,72 +1686,81 @@ export function NodeMachinesPage() {
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="h-8 w-8"
+                className="h-11 w-11"
                 onClick={() => setDetailMachine(m)}
                 title={t('nodeMachines.k072')}
               >
-                <Eye className="h-4 w-4" />
+                <Eye className="h-5 w-5" />
               </Button>
               <Button
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="h-8 w-8"
-                onClick={() => openEdit(m)}
+                className="h-11 w-11"
+                disabled={machinePending}
+                onClick={() => { if (!machinePending) openEdit(m); }}
                 title={t('nodeMachines.k016')}
               >
-                <Edit3 className="h-4 w-4" />
+                <Edit3 className="h-5 w-5" />
               </Button>
               <Button
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="h-8 w-8 text-danger hover:text-danger"
-                onClick={() => setDeleteMachine(m)}
+                className="h-11 w-11 text-danger hover:text-danger"
+                disabled={machinePending}
+                onClick={() => { if (!machinePending) setDeleteMachine(m); }}
                 title={t('nodeMachines.k004')}
               >
-                <Trash2 className="h-4 w-4" />
+                <Trash2 className="h-5 w-5" />
               </Button>
             </div>
           );
         },
       },
     ],
-    [],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [machinePending],
   );
 
   return (
-    <div className="space-y-5">
-      <div className="mb-2 flex items-center justify-between space-y-2">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('nodeMachines.k112')}</h1>
-          <p className="mt-2 text-xs text-muted">{t('nodeMachines.k113')}</p>
-        </div>
-      </div>
+    <div className="space-y-6">
+      <PageHero
+        title={t('nodeMachines.k112')}
+        description={t('nodeMachines.k113')}
+        statValue={`${onlineCount} / ${totalCount}`}
+        statLabel={t('nodeMachines.k063')}
+        actions={
+          <Button type="button" disabled={machinePending} onClick={() => { if (!machinePending) openEdit(null); }}>
+            <Plus className="h-4 w-4" />
+            <span>{t('nodeMachines.k015')}</span>
+          </Button>
+        }
+      />
 
-      <div className="space-y-3">
-        <OverviewStrip machines={machinesQuery.data ?? []} />
-        {/* Toolbar (original `r3t`) */}
-        <div className="flex flex-col gap-2">
-          <div className="flex flex-col gap-2 xl:flex-row xl:items-center xl:justify-between">
-            <div className="flex flex-1 flex-wrap items-center gap-2">
-              <Button type="button" onClick={() => openEdit(null)}>
-                <Plus className="h-4 w-4" />
-                <span>{t('nodeMachines.k015')}</span>
-              </Button>
-              <div className="relative w-full min-w-[180px] sm:w-[220px] lg:w-[280px]">
-                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
-                <Input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder={t('nodeMachines.k053')}
-                  className={cn('h-9 pl-9', filtersActive && 'border-brand/50 ring-1 ring-brand/20')}
-                />
-              </div>
+      <OverviewStrip machines={machinesQuery.data ?? []} />
+
+      {/* Fleet rail + machine table */}
+      <div className="grid items-start gap-6 xl:grid-cols-[340px_minmax(0,1fr)]">
+        <aside className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
+          <div className="space-y-3 p-5 sm:p-6">
+            <div className="relative w-full">
+              <Search className="pointer-events-none absolute top-1/2 left-3.5 h-5 w-5 -translate-y-1/2 text-muted" />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={t('nodeMachines.k053')}
+                className={cn(
+                  'h-11 pl-11 text-[15px] font-medium',
+                  filtersActive && 'border-brand/50 ring-1 ring-brand/20',
+                )}
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
               <Select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
-                className="h-9 w-36 text-xs"
+                className="h-11 w-full text-sm font-medium"
                 aria-label={t('nodeMachines.k054')}
               >
                 <option value="ALL">{t('nodeMachines.k054')}</option>
@@ -1624,7 +1772,7 @@ export function NodeMachinesPage() {
               <Select
                 value={nodeFilter}
                 onChange={(e) => setNodeFilter(e.target.value)}
-                className="h-9 w-36 text-xs"
+                className="h-11 w-full text-sm font-medium"
                 aria-label={t('nodeMachines.k055')}
               >
                 <option value="ALL">{t('nodeMachines.k055')}</option>
@@ -1632,42 +1780,81 @@ export function NodeMachinesPage() {
                 <option value="idle_nodes">{t('nodeMachines.k057')}</option>
                 <option value="high_load">{t('nodeMachines.k058')}</option>
               </Select>
-              {filtersActive && (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  className="h-9 px-2 lg:px-3"
-                  onClick={() => {
-                    setSearch('');
-                    setStatusFilter('ALL');
-                    setNodeFilter('ALL');
-                  }}
-                >
-                  {t('nodeMachines.k059')}
-                  <X className="ml-2 h-4 w-4" />
-                </Button>
-              )}
             </div>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
-              <span className="rounded-md border border-border bg-subtle/40 px-2.5 py-1 font-mono">
+            {filtersActive && (
+              <Button
+                type="button"
+                variant="ghost"
+                className="h-11 w-full px-3 text-sm"
+                onClick={() => {
+                  setSearch('');
+                  setStatusFilter('ALL');
+                  setNodeFilter('ALL');
+                }}
+              >
+                {t('nodeMachines.k059')}
+                <X className="ml-2 h-4 w-4" />
+              </Button>
+            )}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <span className="inline-flex min-h-9 items-center rounded-full bg-subtle px-3.5 py-1.5 font-mono text-sm font-semibold text-foreground tabular-nums">
                 {t('nodeMachines.k051')}: {onlineCount}/{totalCount}
               </span>
-              <span className="rounded-md border border-border bg-subtle/40 px-2.5 py-1 font-mono">
+              <span className="inline-flex min-h-9 items-center rounded-full bg-subtle px-3.5 py-1.5 font-mono text-sm font-semibold text-foreground tabular-nums">
                 {t('nodeMachines.k058')}: {highLoadCount}
               </span>
             </div>
+            <p className="text-sm leading-relaxed font-medium text-secondary">
+              {t('nodeMachines.k060')}
+            </p>
           </div>
-          <p className="text-xs text-muted">{t('nodeMachines.k060')}</p>
-        </div>
-      </div>
 
-      <DataTable columns={columns} data={filteredMachines} isLoading={machinesQuery.isLoading} />
+          <div className="border-t border-border">
+            {filteredMachines.length === 0 ? (
+              <p className="px-5 py-6 text-[15px] font-medium text-secondary sm:px-6">
+                {t('common.noRecords')}
+              </p>
+            ) : (
+              filteredMachines.map((m) => {
+                const load = parseLoad(m.load_status);
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setDetailMachine(m)}
+                    className="flex min-h-16 w-full cursor-pointer items-center gap-3.5 border-b border-border px-5 py-3.5 text-left transition-colors last:border-b-0 hover:bg-subtle/50 sm:px-6"
+                  >
+                    <StatusDot status={machineStatusOf(m)} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[15px] font-bold text-foreground">
+                        {m.name}
+                      </span>
+                      <span className="mt-0.5 block text-[13px] font-medium text-secondary tabular-nums">
+                        {t('nodeMachines.k011')}: {relativeTime(m.last_seen_at)} ·{' '}
+                        {t('nodeMachines.k067')}: {m.servers_count}
+                      </span>
+                    </span>
+                    {load ? (
+                      <span className="shrink-0 font-mono text-sm font-semibold text-secondary tabular-nums">
+                        CPU {load.cpu.toFixed(0)}%
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </aside>
+
+        <DataTable columns={columns} data={filteredMachines} isLoading={machinesQuery.isLoading} />
+      </div>
 
       {/* Create / Edit Machine Dialog (original `n3t`) */}
       <Dialog
         open={editOpen}
         onOpenChange={(o) => {
           if (!o) {
+            if (machinePending) return;
             setEditOpen(false);
             setCreatedCreds(null);
           }
@@ -1680,13 +1867,13 @@ export function NodeMachinesPage() {
               {editing ? t('nodeMachines.k108') : t('nodeMachines.k107')}
             </DialogDescription>
           </DialogHeader>
-          {createdCreds ? (
+          {createdCreds && createdCreds.session === editSessionRef.current ? (
             <div className="space-y-4">
-              <p className="text-xs text-muted">{t('nodeMachines.k087')}</p>
+              <p className="text-sm leading-relaxed font-medium text-secondary">{t('nodeMachines.k087')}</p>
               <div className="space-y-1.5">
                 <Label>{t('nodeMachines.k078')}</Label>
                 <div className="flex items-center gap-2">
-                  <Input readOnly value={createdCreds.token} className="font-mono text-xs" />
+                  <Input readOnly value={createdCreds.token} className="h-11 font-mono text-sm" />
                   <Button type="button" variant="outline" onClick={() => void handleCopy(createdCreds.token, t('nodeMachines.k085'))}>
                     <Copy className="h-3.5 w-3.5" />
                   </Button>
@@ -1694,7 +1881,7 @@ export function NodeMachinesPage() {
               </div>
               <div className="space-y-1.5">
                 <Label>{t('nodeMachines.k088')}</Label>
-                <pre className="whitespace-pre-wrap break-all rounded-lg border border-border bg-subtle p-3 font-mono text-xs text-foreground">
+                <pre className="whitespace-pre-wrap break-all rounded-2xl border border-border bg-subtle p-4 font-mono text-sm leading-relaxed text-foreground">
                   {createdCreds.command}
                 </pre>
                 <Button type="button" className="w-full" onClick={() => void handleCopy(createdCreds.command, t('nodeMachines.k091'))}>
@@ -1716,19 +1903,21 @@ export function NodeMachinesPage() {
               </div>
             </div>
           ) : (
-            <form onSubmit={form.handleSubmit((vals) => saveMutation.mutate(vals))} className="space-y-4">
+            <form onSubmit={form.handleSubmit((vals) => { if (!machinePending) saveMutation.mutate({ values: vals, id: editing?.id ?? null, session: editSessionRef.current }); })} className="space-y-4">
+              {/* Round-17 C17-P2-1: freeze while saving. */}
+              <fieldset disabled={machinePending} className="min-w-0 space-y-4">
               <div className="space-y-1.5">
-                <Label className="font-mono text-[11px] text-muted">{t('nodeMachines.k007')}</Label>
-                <Input placeholder={t('nodeMachines.k110')} {...form.register('name')} className="w-full font-mono text-xs" />
+                <Label className="text-sm font-semibold text-foreground">{t('nodeMachines.k007')}</Label>
+                <Input placeholder={t('nodeMachines.k110')} {...form.register('name')} className="h-11 w-full text-[15px] font-medium" />
               </div>
               <div className="space-y-1.5">
-                <Label className="font-mono text-[11px] text-muted">{t('nodeMachines.k018')}</Label>
-                <Textarea rows={3} placeholder={t('nodeMachines.k111')} {...form.register('notes')} className="w-full resize-none font-mono text-xs" />
+                <Label className="text-sm font-semibold text-foreground">{t('nodeMachines.k018')}</Label>
+                <Textarea rows={3} placeholder={t('nodeMachines.k111')} {...form.register('notes')} className="w-full resize-none text-[15px] font-medium" />
               </div>
               <div className="flex flex-row items-center justify-between rounded-lg border border-border p-3">
                 <div className="space-y-0.5">
-                  <Label className="font-mono text-[11px]">{t('nodeMachines.k020')}</Label>
-                  <p className="font-mono text-[10px] text-muted">{t('nodeMachines.k109')}</p>
+                  <Label className="text-sm font-semibold text-foreground">{t('nodeMachines.k020')}</Label>
+                  <p className="text-sm font-medium text-secondary">{t('nodeMachines.k109')}</p>
                 </div>
                 <Switch
                   checked={form.watch('isActive')}
@@ -1736,34 +1925,35 @@ export function NodeMachinesPage() {
                 />
               </div>
               <div className="flex flex-row items-center justify-end gap-3 border-t border-border bg-subtle/20 px-2 py-4">
-                <Button type="button" variant="ghost" className="h-9 px-4 font-mono text-xs" onClick={() => setEditOpen(false)}>
+                <Button type="button" variant="ghost" className="h-11 px-5 text-sm" disabled={machinePending} onClick={() => { if (!machinePending) setEditOpen(false); }}>
                   {t('users.k091')}
                 </Button>
-                <Button type="submit" disabled={saveMutation.isPending} className="h-9 px-4 font-mono text-xs">
+                <Button type="submit" disabled={machinePending} className="h-11 px-5 text-sm">
                   {t('nodeGroups.k014')}
                 </Button>
               </div>
+              </fieldset>
             </form>
           )}
         </DialogContent>
       </Dialog>
 
       {/* Delete confirm (original `messages.deleteConfirm`) */}
-      <Dialog open={deleteMachine !== null} onOpenChange={(o) => !o && setDeleteMachine(null)}>
+      <Dialog open={deleteMachine !== null} onOpenChange={(o) => { if (!o && !machinePending) setDeleteMachine(null); }}>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t('nodeMachines.k094')}</DialogTitle>
             <DialogDescription>{t('nodeMachines.k095')}</DialogDescription>
           </DialogHeader>
           <div className="flex justify-end gap-2">
-            <Button type="button" variant="outline" onClick={() => setDeleteMachine(null)}>
+            <Button type="button" variant="outline" disabled={machinePending} onClick={() => { if (!machinePending) setDeleteMachine(null); }}>
               {t('users.k091')}
             </Button>
             <Button
               type="button"
               variant="danger"
-              disabled={dropMutation.isPending}
-              onClick={() => deleteMachine && dropMutation.mutate(deleteMachine.id)}
+              disabled={machinePending}
+              onClick={() => { if (!machinePending && deleteMachine) dropMutation.mutate(deleteMachine.id); }}
             >
               {t('common.delete')}
             </Button>
@@ -1774,18 +1964,22 @@ export function NodeMachinesPage() {
       <MachineDetailSheet
         machine={detailMachine}
         open={detailMachine !== null}
-        onOpenChange={(o) => !o && setDetailMachine(null)}
+        onOpenChange={(o) => { if (!o && !machinePending) setDetailMachine(null); }}
         onEdit={(m) => openEdit(m)}
         onAddNode={() => {
+          if (machinePending) return;
           setDetailMachine(null);
           void navigate({ to: '/nodes' });
         }}
         onOpenNodeManage={() => {
+          if (machinePending) return;
           setDetailMachine(null);
           void navigate({ to: '/nodes' });
         }}
-        onRotateToken={(id) => rotateTokenMutation.mutate(id)}
-        rotatePending={rotateTokenMutation.isPending}
+        onRotateToken={(id) => { if (!machinePending) rotateTokenMutation.mutate(id); }}
+        rotatePending={machinePending}
+        mutex={machineMutex}
+        actionPending={machinePending}
       />
     </div>
   );

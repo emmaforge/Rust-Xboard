@@ -512,6 +512,9 @@ struct RuntimeRedisInner {
     /// Durable pending-invalidation journal shared by all panel replicas.
     db: std::sync::RwLock<Option<PgPool>>,
     connect_lock: Mutex<()>,
+    /// Bumped by disable()/mode switch; an in-flight activation that
+    /// started under an older generation must not store its pool.
+    runtime_generation: AtomicU64,
 }
 
 /// Optional, hot-toggleable Redis read-cache runtime with automatic PostgreSQL fallback.
@@ -594,6 +597,7 @@ impl RuntimeRedisCache {
                 last_version: AtomicU64::new(0),
                 db: std::sync::RwLock::new(None),
                 connect_lock: Mutex::new(()),
+                runtime_generation: AtomicU64::new(0),
             }),
         }
     }
@@ -640,6 +644,7 @@ impl RuntimeRedisCache {
         if self.cluster_mode() == cluster {
             return;
         }
+        self.inner.runtime_generation.fetch_add(1, Ordering::AcqRel);
         self.inner.cluster_mode.store(cluster, Ordering::Release);
         self.inner.pool.store(Arc::new(None));
         self.inner.unhealthy_until_ms.store(0, Ordering::Release);
@@ -878,6 +883,8 @@ impl RuntimeRedisCache {
     }
 
     async fn activate_pool(&self, pool: Arc<RedisPool>) -> AppResult<()> {
+        let generation = self.inner.runtime_generation.load(Ordering::Acquire);
+        let cluster = self.cluster_mode();
         // Replay this replica's marks plus everything journaled by other replicas/restarts.
         self.merge_persisted_invalidations().await;
         for _ in 0..RECOVERY_MAX_ROUNDS {
@@ -888,6 +895,14 @@ impl RuntimeRedisCache {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if pending.is_empty() {
+                    if self.inner.runtime_generation.load(Ordering::Acquire) != generation
+                        || self.cluster_mode() != cluster
+                    {
+                        return Err(anyhow::anyhow!(
+                            "Redis runtime changed during activation; pool discarded"
+                        )
+                        .into());
+                    }
                     self.inner.pool.store(Arc::new(Some(pool)));
                     self.inner.enabled.store(true, Ordering::Release);
                     self.inner.unhealthy_until_ms.store(0, Ordering::Release);
@@ -961,11 +976,10 @@ impl RuntimeRedisCache {
     /// Tests connectivity to configured `REDIS_URL` (`CONNECT + PING` within 3s) and activates
     /// Redis caching on this instance if healthy. Fails cleanly without flipping `enabled` on error.
     pub async fn test_and_enable(&self) -> AppResult<RedisCacheStatusDto> {
+        let _guard = self.inner.connect_lock.lock().await;
         let Some(config) = self.active_config() else {
             return Err(AppError::validation(self.missing_config_message()));
         };
-
-        let _guard = self.inner.connect_lock.lock().await;
         let activated = match Self::connect(&config).await {
             Ok(pool) => self.activate_pool(Arc::new(pool)).await,
             Err(err) => Err(err),
@@ -993,6 +1007,7 @@ impl RuntimeRedisCache {
 
     /// Immediately disables Redis caching on this instance and drops the active pool.
     pub fn disable(&self) -> RedisCacheStatusDto {
+        self.inner.runtime_generation.fetch_add(1, Ordering::AcqRel);
         self.inner.enabled.store(false, Ordering::Release);
         self.inner.pool.store(Arc::new(None));
         self.inner.unhealthy_until_ms.store(0, Ordering::Release);
@@ -1023,13 +1038,13 @@ impl RuntimeRedisCache {
 
         self.inner.enabled.store(true, Ordering::Release);
 
-        let Some(config) = self.active_config() else {
+        if self.active_config().is_none() {
             let message = self.missing_config_message();
             if let Ok(mut err_guard) = self.inner.last_error.write() {
                 *err_guard = Some(message);
             }
             return;
-        };
+        }
 
         let existing = self.inner.pool.load_full().as_ref().clone();
         let circuit_open = self.is_circuit_open();
@@ -1044,10 +1059,17 @@ impl RuntimeRedisCache {
             return;
         }
 
+        let generation = self.inner.runtime_generation.load(Ordering::Acquire);
         let _guard = self.inner.connect_lock.lock().await;
-        if !self.is_enabled() {
+        if !self.is_enabled()
+            || self.inner.runtime_generation.load(Ordering::Acquire) != generation
+            || self.cluster_mode() != cluster
+        {
             return;
         }
+        let Some(config) = self.active_config() else {
+            return;
+        };
 
         if let Some(pool) = self.inner.pool.load_full().as_ref().clone() {
             match tokio::time::timeout(CONNECT_TIMEOUT, pool.ping()).await {

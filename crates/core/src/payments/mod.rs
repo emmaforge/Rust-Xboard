@@ -72,6 +72,13 @@ pub struct PaymentPayResult {
     #[serde(rename = "type")]
     pub pay_type: i32,
     pub data: Value,
+    /// Round-7 A7-P2-7: payable snapshot (incl. handling fee) for
+    /// THIS attempt/session, set by checkout. Display surfaces
+    /// (TG) must use it, not the order's current handling_amount,
+    /// which a later web checkout on another channel rewrites.
+    /// Serialized so the idempotency cache keeps it on cache hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payable_cents: Option<i64>,
 }
 
 /// Incoming HTTP webhook/callback payload passed into `PaymentGateway::verify_notify`.
@@ -138,6 +145,17 @@ pub enum NotifyOutcome {
     Verified(VerifiedNotify),
     /// Callback signature is valid, but event/status is non-terminal (e.g., `charge:created`, `InvoiceCreated`, pending IPN).
     Ignored { custom_result: String },
+    /// M03: signature-valid dispute/refund event. Never settles an
+    /// order; the caller records a reconciliation row + admin alert so
+    /// a chargeback/gateway refund is never silently ignored.
+    Reconciliation {
+        reason: String,
+        trade_no: Option<String>,
+        callback_no: String,
+        amount_cents: i64,
+        currency: Option<String>,
+        custom_result: String,
+    },
 }
 
 /// Compile-time, type-safe payment gateway trait replacing PHP dynamic directory reflection.

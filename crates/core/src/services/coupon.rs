@@ -219,7 +219,7 @@ impl CouponStore for PgCouponStore {
                 FROM v2_order
                 WHERE coupon_id = $1
                   AND user_id = $2
-                  AND status NOT IN (0, 2)
+                  AND status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = v2_order.id)
                 "#,
             )
             .bind(coupon_id)

@@ -437,6 +437,32 @@ const PROTOCOL_FLAG_TABLE: &[(ClientProtocolFlag, &[&str])] = &[
     (ClientProtocolFlag::Clash, &["clash"]),
 ];
 
+/// L36: flag match with word-ish boundaries so short flags (`meta`,
+/// `loon`, `sfm`) don't fire inside unrelated words (`metadata`,
+/// `balloon`). Boundary = start/end or a non-alphanumeric byte; flags
+/// containing separators (e.g. `quantumult x`) match as-is.
+fn flag_matches(lower: &str, flag: &str) -> bool {
+    // Short flags (meta/loon/sfm) need word boundaries so "metadata" /
+    // "balloon" don't match; longer client names legitimately concatenate
+    // (ClashForWindows, HiddifyNext) and keep substring matching.
+    if flag.len() > 4 || flag.chars().any(|c| !c.is_ascii_alphanumeric()) {
+        return lower.contains(flag);
+    }
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find(flag) {
+        let start = from + pos;
+        let end = start + flag.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
 pub fn resolve_client_info(input: UserAgentOrFlag) -> ClientInfo {
     match input {
         UserAgentOrFlag::Protocol(protocol) => ClientInfo {
@@ -449,7 +475,7 @@ pub fn resolve_client_info(input: UserAgentOrFlag) -> ClientInfo {
             let lower = raw.to_ascii_lowercase();
             let mut matched_protocol = ClientProtocolFlag::General;
             for &(proto, flags) in PROTOCOL_FLAG_TABLE {
-                if flags.iter().any(|f| lower.contains(f)) {
+                if flags.iter().any(|f| flag_matches(&lower, f)) {
                     matched_protocol = proto;
                     break;
                 }
@@ -500,7 +526,7 @@ pub fn resolve_client_info(input: UserAgentOrFlag) -> ClientInfo {
 
             if client_name.is_none() {
                 for (flag_name, flag_re) in SORTED_FLAG_MATCHERS.iter() {
-                    if lower.contains(flag_name) {
+                    if flag_matches(&lower, flag_name) {
                         client_name = Some((*flag_name).to_string());
                         if client_version.is_none()
                             && let Some(caps) = flag_re.captures(&lower)
@@ -587,6 +613,9 @@ fn prepare_nodes_for_client(
         })
         .collect();
 
+    // R8: compatibility exclusions count as rejected too, and the
+    // virtual info nodes clone an already-compatible template.
+    filtered.retain(|node| is_node_compatible_with_client(node, client));
     let reject_count = total_before.saturating_sub(filtered.len());
     prepend_virtual_info_nodes(&mut filtered, user, reject_count, client.protocol);
 
@@ -596,10 +625,58 @@ fn prepare_nodes_for_client(
         }
     }
 
+    // L36 + R8: same-name nodes break name-keyed clients; also avoid
+    // reserved names (proxy groups / built-ins / app name) and loop
+    // the suffix until unused (a real node may already be "A (2)").
+    let mut seen: std::collections::HashSet<String> = [
+        "DIRECT",
+        "REJECT",
+        "REJECT-DROP",
+        "PASS",
+        "COMPATIBLE",
+        "GLOBAL",
+        "自动选择",
+        "direct",
+        "block",
+        "dns-out",
+        user.app_name.as_str(),
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+    // Round-5 U7: line clients sanitize names at render; dedupe on
+    // the sanitized form so names differing only by `= # [],;`
+    // cannot collide (or become empty) after sanitization.
+    let line_client = matches!(
+        client.protocol,
+        ClientProtocolFlag::Loon
+            | ClientProtocolFlag::Surge
+            | ClientProtocolFlag::Surfboard
+            | ClientProtocolFlag::QuantumultX
+    );
+    for node in &mut filtered {
+        if line_client {
+            node.name = crate::helpers::sanitize_conf_name(&node.name);
+        }
+        if node.name.trim().is_empty() {
+            node.name = "节点".to_string();
+        }
+        if seen.contains(&node.name) {
+            let base = node.name.clone();
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{base} ({n})");
+                if !seen.contains(&candidate) {
+                    node.name = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        seen.insert(node.name.clone());
+    }
+
     filtered
-        .into_iter()
-        .filter(|node| is_node_compatible_with_client(node, client))
-        .collect()
 }
 
 fn parse_requested_types(input: Option<&str>) -> Vec<String> {
@@ -615,10 +692,19 @@ fn parse_requested_types(input: Option<&str>) -> Vec<String> {
             .map(|t| (*t).to_string())
             .collect();
     }
-    s.split(['|', ',', '｜'])
+    let parsed: Vec<String> = s
+        .split(['|', ',', '｜'])
         .map(normalize_server_type)
         .filter(|t| VALID_SERVER_TYPES.contains(&t.as_str()))
-        .collect()
+        .collect();
+    // L36: all-illegal types filter must not yield an empty subscription.
+    if parsed.is_empty() {
+        return VALID_SERVER_TYPES
+            .iter()
+            .map(|t| (*t).to_string())
+            .collect();
+    }
+    parsed
 }
 
 fn parse_filter_keywords(input: Option<&str>) -> Option<Vec<String>> {
@@ -667,7 +753,7 @@ fn prepend_virtual_info_nodes(
 
     if user.show_info_to_server {
         let used = user.upload_bytes.saturating_add(user.download_bytes);
-        let remaining = traffic_convert(user.total_bytes - used);
+        let remaining = traffic_convert(user.total_bytes.saturating_sub(used));
 
         let mut remain_node = template_node.clone();
         remain_node.name = format!("剩余流量：{remaining}");
@@ -704,7 +790,7 @@ fn prepend_virtual_info_nodes(
 
 fn prefixed_server_name(node: &NodeConfig) -> String {
     let prefix = match node.node_type.as_str() {
-        "hysteria" => match json_i64(&node.protocol_settings, "/version").unwrap_or(1) {
+        "hysteria" => match json_i64(&node.protocol_settings, "/version").unwrap_or(2) {
             2 => "[Hy2]",
             1 => "[Hy]",
             _ => "",
@@ -812,6 +898,10 @@ fn allowed_protocols_for(protocol: ClientProtocolFlag) -> &'static [&'static str
 
 /// Evaluates `allowedProtocols`, global `*` compatibility rules, and version-gated requirements
 /// matching `AbstractProtocol::filterServersByVersion`.
+fn is_build_number(ver: &str) -> bool {
+    !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit())
+}
+
 fn is_node_compatible_with_client(node: &NodeConfig, client: &ClientInfo) -> bool {
     let t = node.node_type.as_str();
     if !allowed_protocols_for(client.protocol).contains(&t) {
@@ -822,6 +912,73 @@ fn is_node_compatible_with_client(node: &NodeConfig, client: &ClientInfo) -> boo
     let net = json_str(s, "/network");
     let tls_mode = json_i64(s, "/tls").unwrap_or(0);
     let hy_ver = json_i64(s, "/version").unwrap_or(2);
+
+    // R8: no renderer emits REALITY for VMess — exclude instead of
+    // silently downgrading to ordinary TLS (unconnectable node).
+    if t == "vmess" && tls_mode == 2 {
+        return false;
+    }
+    // R8 + round-5 U4: Trojan REALITY builders exist only where
+    // verified (Stash gate already excludes; Clash/Surge/Surfboard
+    // builders silently downgraded REALITY to plain TLS). Exclude
+    // at the gate so reject_count reflects it.
+    if matches!(
+        client.protocol,
+        ClientProtocolFlag::Loon
+            | ClientProtocolFlag::Clash
+            | ClientProtocolFlag::Surge
+            | ClientProtocolFlag::Surfboard
+    ) && t == "trojan"
+        && tls_mode == 2
+    {
+        return false;
+    }
+    // Round-5 U4: Loon/Surge builders return empty for Hy1; exclude
+    // at the gate instead of silently vanishing from the sub.
+    if matches!(
+        client.protocol,
+        ClientProtocolFlag::Loon | ClientProtocolFlag::Surge
+    ) && t == "hysteria"
+        && hy_ver != 2
+    {
+        return false;
+    }
+    // R8: transport whitelist per renderer — anything the builder
+    // has no arm for would be silently emitted as bare TCP.
+    if matches!(t, "vmess" | "vless" | "trojan") {
+        let n = net.unwrap_or("tcp");
+        let supported: &[&str] = match (client.protocol, t) {
+            (ClientProtocolFlag::Clash, _) => &["tcp", "ws", "grpc"],
+            (ClientProtocolFlag::Stash, "vmess") => &["tcp", "ws", "grpc", "h2"],
+            (ClientProtocolFlag::Stash, "vless") => &["tcp", "ws", "grpc", "h2", "xhttp"],
+            (ClientProtocolFlag::Stash, "trojan") => &["tcp", "ws", "grpc", "h2"],
+            (ClientProtocolFlag::Surge | ClientProtocolFlag::Surfboard, _) => &["tcp", "ws"],
+            (ClientProtocolFlag::Loon, _) => &["tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp"],
+            (ClientProtocolFlag::Shadowrocket, "vmess") => {
+                &["tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp", "kcp"]
+            }
+            (ClientProtocolFlag::Shadowrocket, "vless") => {
+                &["tcp", "ws", "grpc", "h2", "httpupgrade", "xhttp", "kcp"]
+            }
+            (ClientProtocolFlag::SingBox, _) => {
+                &["tcp", "ws", "grpc", "h2", "http", "httpupgrade", "quic"]
+            }
+            (ClientProtocolFlag::General, _) => &[
+                "tcp",
+                "ws",
+                "grpc",
+                "h2",
+                "httpupgrade",
+                "xhttp",
+                "kcp",
+                "quic",
+            ],
+            _ => &[],
+        };
+        if !supported.is_empty() && !supported.contains(&n) {
+            return false;
+        }
+    }
 
     // 1. Global rules (apply regardless of client version)
     match client.protocol {
@@ -1030,21 +1187,23 @@ fn is_node_compatible_with_client(node: &NodeConfig, client: &ClientInfo) -> boo
                 return false;
             }
         }
+        // R8: these floors are BUILD numbers. A dotted marketing
+        // version (e.g. Shadowrocket 2.2.86) cannot be compared
+        // against them — applying the gate would exclude every
+        // Hy2 node for current clients. Only bare-digit versions
+        // (build numbers) are gated.
         ClientProtocolFlag::Shadowrocket if cname == "shadowrocket" => {
-            if t == "hysteria" && hy_ver == 2 && lt("1993") {
+            if t == "hysteria" && hy_ver == 2 && is_build_number(ver) && lt("1993") {
                 return false;
             }
         }
         ClientProtocolFlag::Loon if cname == "loon" => {
-            if t == "hysteria" && hy_ver == 2 && lt("637") {
-                return false;
-            }
-            if t == "trojan" && tls_mode == 2 && lt("999.9.9") {
+            if t == "hysteria" && hy_ver == 2 && is_build_number(ver) && lt("637") {
                 return false;
             }
         }
         ClientProtocolFlag::Surge if cname == "surge" => {
-            if t == "hysteria" && hy_ver == 2 && lt("2398") {
+            if t == "hysteria" && hy_ver == 2 && is_build_number(ver) && lt("2398") {
                 return false;
             }
         }
@@ -1163,6 +1322,110 @@ proxy-groups:
             .collect();
         // Order preserved and HK nodes NOT duplicated by second regex
         assert_eq!(group_proxies, vec!["HK-01", "SG-01", "HK-02"]);
+    }
+
+    fn r8_node(name: &str, node_type: &str, settings: Value) -> NodeConfig {
+        NodeConfig {
+            id: 1,
+            name: name.to_string(),
+            node_type: node_type.to_string(),
+            host: "hk.example.com".to_string(),
+            port: 443,
+            ports: None,
+            password: None,
+            created_at: 1_700_000_000,
+            tags: vec![],
+            protocol_settings: settings,
+        }
+    }
+
+    #[test]
+    fn round5_trojan_reality_and_hy1_gate_matches_builders() {
+        let mk = |protocol| ClientInfo {
+            protocol,
+            name: None,
+            version: None,
+            raw_flag: String::new(),
+        };
+        let trojan_reality = r8_node("T", "trojan", json!({"tls": 2, "network": "tcp"}));
+        for protocol in [
+            ClientProtocolFlag::Clash,
+            ClientProtocolFlag::Surge,
+            ClientProtocolFlag::Surfboard,
+            ClientProtocolFlag::Loon,
+            ClientProtocolFlag::Stash,
+        ] {
+            assert!(
+                !is_node_compatible_with_client(&trojan_reality, &mk(protocol)),
+                "{protocol:?}"
+            );
+        }
+        let hy1 = r8_node("H", "hysteria", json!({"version": 1}));
+        assert!(!is_node_compatible_with_client(
+            &hy1,
+            &mk(ClientProtocolFlag::Loon)
+        ));
+        assert!(!is_node_compatible_with_client(
+            &hy1,
+            &mk(ClientProtocolFlag::Surge)
+        ));
+        let hy2 = r8_node("H", "hysteria", json!({"version": 2}));
+        assert!(is_node_compatible_with_client(
+            &hy2,
+            &mk(ClientProtocolFlag::Surge)
+        ));
+    }
+
+    #[test]
+    fn r8_vmess_reality_and_unsupported_transport_excluded() {
+        let user = UserSubscriptionInfo::default();
+        let client = ClientInfo {
+            protocol: ClientProtocolFlag::ClashMeta,
+            name: None,
+            version: None,
+            raw_flag: String::new(),
+        };
+        let reality = r8_node("R", "vmess", json!({"tls": 2, "network": "tcp"}));
+        assert!(!is_node_compatible_with_client(&reality, &client));
+        let clash = ClientInfo {
+            protocol: ClientProtocolFlag::Clash,
+            name: None,
+            version: None,
+            raw_flag: String::new(),
+        };
+        let xhttp = r8_node("X", "trojan", json!({"tls": 1, "network": "xhttp"}));
+        assert!(!is_node_compatible_with_client(&xhttp, &clash));
+        let ok = r8_node("OK", "trojan", json!({"tls": 1, "network": "ws"}));
+        assert!(is_node_compatible_with_client(&ok, &clash));
+        let _ = user;
+    }
+
+    #[test]
+    fn r8_dedupe_reserved_and_suffix_collision() {
+        let user = UserSubscriptionInfo {
+            app_name: "MyApp".to_string(),
+            show_info_to_server: false,
+            ..Default::default()
+        };
+        let client = ClientInfo {
+            protocol: ClientProtocolFlag::General,
+            name: None,
+            version: None,
+            raw_flag: String::new(),
+        };
+        let nodes = vec![
+            r8_node("A", "vless", json!({"tls": 1, "network": "tcp"})),
+            r8_node("A (2)", "vless", json!({"tls": 1, "network": "tcp"})),
+            r8_node("A", "vless", json!({"tls": 1, "network": "tcp"})),
+            r8_node("DIRECT", "vless", json!({"tls": 1, "network": "tcp"})),
+            r8_node("MyApp", "vless", json!({"tls": 1, "network": "tcp"})),
+        ];
+        let prepared = prepare_nodes_for_client(&user, nodes, &client);
+        let names: Vec<&str> = prepared.iter().map(|n| n.name.as_str()).collect();
+        let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
+        assert_eq!(names.len(), unique.len(), "{names:?}");
+        assert!(!names.contains(&"DIRECT"), "{names:?}");
+        assert!(!names.contains(&"MyApp"), "{names:?}");
     }
 }
 

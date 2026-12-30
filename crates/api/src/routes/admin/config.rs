@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{Multipart, Path, Query, State};
@@ -14,8 +16,8 @@ use xboard_core::services::admin::dto::{
     MailTemplateSaveRequest, MailTemplateTestRequest, NodeAuthRequireMachineTokenRequest,
     PluginCodeRequest, PluginConfigUpdateRequest, PluginInfoDto, PluginListQuery, PluginTypeDto,
     QueueStatsDto, QueueWorkloadItemDto, SaveThemeConfigRequest, SetTelegramWebhookRequest,
-    SystemStatusDto, ThemeInfoDto, ThemeListResponse, ThemeNameRequest, ToggleRedisCacheRequest,
-    UserLoginLogPageDto, UserLoginLogQuery,
+    StepUpRequest, SystemStatusDto, ThemeInfoDto, ThemeListResponse, ThemeNameRequest,
+    ToggleRedisCacheRequest, UserLoginLogPageDto, UserLoginLogQuery,
 };
 use xboard_core::services::telegram::SetTelegramWebhookResult;
 use xboard_core::services::theme::MAX_THEME_ARCHIVE_BYTES;
@@ -28,6 +30,57 @@ use crate::state::AppState;
 // =============================================================================
 // 1. Config (`V2\Admin\ConfigController`)
 // =============================================================================
+
+/// R3 P1-19: step-up re-authentication for sensitive config
+/// actions, same bar as self-update execute/rollback: password
+/// always, TOTP/recovery code when 2FA is enabled, bound to the
+/// session admin, fail-closed when the service is unavailable.
+async fn require_step_up(
+    state: &AppState,
+    admin_id: i64,
+    password: Option<&str>,
+    code: Option<&str>,
+) -> ApiResult<()> {
+    let password = password.unwrap_or("");
+    if password.is_empty() {
+        return Err(AppError::business(403, 403003, "敏感操作需要重新输入管理员密码").into());
+    }
+    // Multi-call flows (webhook: save URL + set webhook;
+    // node-auth: save server tab + flip switch) present the same
+    // credentials twice in quick succession, but a TOTP code is
+    // single-use (anti-replay claims the step). A short grace
+    // window for the SAME admin + SAME credential hash (90s,
+    // max 4 uses) lets the second call through without weakening
+    // the bar for anyone who does not hold the credentials.
+    type StepUpGrace = Mutex<HashMap<i64, (String, Instant, u8)>>;
+    static STEP_UP_GRACE: OnceLock<StepUpGrace> = OnceLock::new();
+    let cred_hash = xboard_core::crypto::sha256_hex(&format!("{password}\0{}", code.unwrap_or("")));
+    let grace = STEP_UP_GRACE.get_or_init(|| Mutex::new(HashMap::new()));
+    {
+        let mut map = grace.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((hash, expiry, uses)) = map.get_mut(&admin_id)
+            && *hash == cred_hash
+            && *expiry > Instant::now()
+            && *uses < 4
+        {
+            *uses += 1;
+            return Ok(());
+        }
+    }
+    state
+        .two_factor_service()?
+        .verify_step_up(admin_id, password, code)
+        .await?;
+    {
+        let mut map = grace.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (_, expiry, _)| *expiry > Instant::now());
+        map.insert(
+            admin_id,
+            (cred_hash, Instant::now() + Duration::from_secs(90), 1),
+        );
+    }
+    Ok(())
+}
 
 #[utoipa::path(
     get,
@@ -69,10 +122,30 @@ pub async fn config_fetch(
 pub async fn config_save(
     State(state): State<AppState>,
     Path(_secure_path): Path<String>,
-    AdminUser(_admin): AdminUser,
-    FlexibleBody(payload): FlexibleBody<HashMap<String, Value>>,
+    AdminUser(admin): AdminUser,
+    FlexibleBody(mut payload): FlexibleBody<HashMap<String, Value>>,
 ) -> ApiResult<Json<ApiEnvelope<bool>>> {
-    let ok = state.admin_service()?.save_config(payload).await?;
+    // R3 P1-19: step-up fields ride in the payload (stripped here,
+    // never persisted; audit sanitizer drops password/code keys).
+    // Required only when the payload actually changes a sensitive
+    // value — masked/unchanged echoes do not prompt.
+    let step_up_password = payload
+        .remove("__step_up_password")
+        .and_then(|v| v.as_str().map(str::to_string));
+    let step_up_code = payload
+        .remove("__step_up_code")
+        .and_then(|v| v.as_str().map(str::to_string));
+    let svc = state.admin_service()?;
+    if svc.sensitive_config_change(&payload).await? {
+        require_step_up(
+            &state,
+            admin.user().id,
+            step_up_password.as_deref(),
+            step_up_code.as_deref(),
+        )
+        .await?;
+    }
+    let ok = svc.save_config(payload).await?;
     Ok(ApiEnvelope::success(ok))
 }
 
@@ -80,11 +153,12 @@ pub async fn config_save(
 /// masks it (F-25), so provisioning a node needs this dedicated reveal
 /// (admin only; the reveal is recorded in the admin audit log).
 #[utoipa::path(
-    get,
+    post,
     path = "/api/v2/{secure_path}/config/serverToken/reveal",
     tag = "AdminConfig",
     security(("bearer_auth" = [])),
     params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    request_body = StepUpRequest,
     responses(
         (status = 200, description = "Current node communication key (admin only)", body = ApiEnvelope<Value>)
     )
@@ -93,7 +167,15 @@ pub async fn config_reveal_server_token(
     State(state): State<AppState>,
     Path(_secure_path): Path<String>,
     AdminUser(admin): AdminUser,
+    OptionalFlexibleBody(req): OptionalFlexibleBody<StepUpRequest>,
 ) -> ApiResult<Json<ApiEnvelope<Value>>> {
+    require_step_up(
+        &state,
+        admin.user().id,
+        req.password.as_deref(),
+        req.code.as_deref(),
+    )
+    .await?;
     let token = state
         .admin_service()?
         .reveal_server_token(admin.user().id)
@@ -111,6 +193,7 @@ pub async fn config_reveal_server_token(
     tag = "AdminConfig",
     security(("bearer_auth" = [])),
     params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    request_body = StepUpRequest,
     responses(
         (status = 200, description = "Newly generated node communication key (old key invalid immediately)", body = ApiEnvelope<Value>)
     )
@@ -118,8 +201,16 @@ pub async fn config_reveal_server_token(
 pub async fn config_rotate_server_token(
     State(state): State<AppState>,
     Path(_secure_path): Path<String>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
+    OptionalFlexibleBody(req): OptionalFlexibleBody<StepUpRequest>,
 ) -> ApiResult<Json<ApiEnvelope<Value>>> {
+    require_step_up(
+        &state,
+        admin.user().id,
+        req.password.as_deref(),
+        req.code.as_deref(),
+    )
+    .await?;
     let token = state.admin_service()?.rotate_server_token().await?;
     Ok(ApiEnvelope::success(json!({ "server_token": token })))
 }
@@ -149,6 +240,14 @@ pub async fn config_set_node_auth_require_machine_token(
     AdminUser(admin): AdminUser,
     FlexibleBody(req): FlexibleBody<NodeAuthRequireMachineTokenRequest>,
 ) -> ApiResult<Json<ApiEnvelope<bool>>> {
+    // R3 P1-19: password + 2FA code (when enabled), not password only.
+    require_step_up(
+        &state,
+        admin.user().id,
+        Some(&req.password),
+        req.code.as_deref(),
+    )
+    .await?;
     let enabled = state
         .admin_service()?
         .set_node_auth_require_machine_token(admin.user().id, req.enabled, &req.password)
@@ -209,9 +308,18 @@ pub async fn config_get_theme_template(
 pub async fn config_set_telegram_webhook(
     State(state): State<AppState>,
     Path(_secure_path): Path<String>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     OptionalFlexibleBody(req): OptionalFlexibleBody<SetTelegramWebhookRequest>,
 ) -> ApiResult<Json<ApiEnvelope<SetTelegramWebhookResult>>> {
+    // R3 P1-19: (re)pointing the bot webhook is sensitive even
+    // when the stored token is reused.
+    require_step_up(
+        &state,
+        admin.user().id,
+        req.password.as_deref(),
+        req.code.as_deref(),
+    )
+    .await?;
     let result = state
         .admin_service()?
         .set_telegram_webhook(req.telegram_bot_token.as_deref())

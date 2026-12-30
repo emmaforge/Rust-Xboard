@@ -2,7 +2,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
-use tracing::error;
+use tracing::{error, warn};
 use utoipa::ToSchema;
 use xboard_core::error::AppError;
 
@@ -13,6 +13,8 @@ pub struct ApiEnvelope<T: Serialize> {
     pub message: String,
     pub data: Option<T>,
     pub error: Option<serde_json::Value>,
+    /// Machine-readable error code; null on success.
+    pub code: Option<u32>,
 }
 
 impl<T: Serialize> ApiEnvelope<T> {
@@ -22,6 +24,7 @@ impl<T: Serialize> ApiEnvelope<T> {
             message: "操作成功".to_string(),
             data: Some(data),
             error: None,
+            code: None,
         })
     }
 
@@ -31,6 +34,7 @@ impl<T: Serialize> ApiEnvelope<T> {
             message: message.into(),
             data: Some(data),
             error: None,
+            code: None,
         })
     }
 }
@@ -58,6 +62,17 @@ impl<T: Serialize> PaginatedEnvelope<T> {
             data,
         })
     }
+}
+
+tokio::task_local! {
+    /// M01 audience flag: set by the admin middleware for the whole handler
+    /// future. Admin sees full error detail; everyone else (user/guest/
+    /// node/spa) gets the fuzzed public message, full text only in logs.
+    pub static ADMIN_AUDIENCE: bool;
+}
+
+pub fn is_admin_audience() -> bool {
+    ADMIN_AUDIENCE.try_with(|v| *v).unwrap_or(false)
 }
 
 /// Wrapper converting `xboard_core::error::AppError` into an HTTP JSON response.
@@ -88,11 +103,29 @@ impl IntoResponse for ApiError {
 
         let status = StatusCode::from_u16(err.http_status_code())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let (message, error_payload) = if is_admin_audience() {
+            (
+                err.client_message().to_string(),
+                err.validation_errors().cloned(),
+            )
+        } else {
+            let public = err.public_message();
+            if public != err.client_message() {
+                // Full detail stays server-side only.
+                warn!(error = %err.log_detail(), status = %status, "user-facing error fuzzed (M01)");
+            }
+            (
+                public,
+                err.validation_errors()
+                    .map(xboard_core::error::fuzz_validation_errors),
+            )
+        };
         let body = ApiEnvelope::<serde_json::Value> {
             status: "fail",
-            message: err.client_message().to_string(),
+            message,
             data: None,
-            error: err.validation_errors().cloned(),
+            error: error_payload,
+            code: Some(err.code()),
         };
 
         (status, Json(body)).into_response()

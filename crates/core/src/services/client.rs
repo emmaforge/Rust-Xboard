@@ -39,9 +39,31 @@ type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 // =============================================================================
 
 /// Validates a 32-character hexadecimal subscription token (`Helper::validateSubscriptionToken`).
-pub fn validate_subscription_token(raw: &str) -> Option<&str> {
+/// L33: returns the lower-cased token — stored tokens are lowercase hex,
+/// so an upper-case presentation of the same token must match instead of
+/// passing validation and then failing the exact DB lookup.
+pub fn validate_subscription_token(raw: &str) -> Option<String> {
     if raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Some(raw)
+        Some(raw.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Normalizes a presented token for exact-match lookup: 32-hex tokens
+/// fold to lowercase (L33); anything else passes through unchanged so
+/// failure logging / unknown-token handling keep their shape.
+pub fn normalize_token_for_lookup(raw: &str) -> String {
+    validate_subscription_token(raw).unwrap_or_else(|| raw.to_string())
+}
+
+/// C01: first 8 *chars* of a presented token for the fetch log. The old
+/// byte slice `t[..8]` panicked (panic=abort: whole process) when byte 8
+/// fell inside a multi-byte UTF-8 character of an unauthenticated token.
+pub fn token_log_prefix(raw: &str) -> Option<String> {
+    let prefix: String = raw.chars().take(8).collect();
+    if prefix.chars().count() >= 8 {
+        Some(prefix)
     } else {
         None
     }
@@ -280,7 +302,7 @@ pub async fn load_subscribe_guard_config(settings: &SettingService) -> Subscribe
         .get_i64("subscribe_guard_max_unique_ips", defaults.max_unique_ips)
         .await
     {
-        cfg.max_unique_ips = v.max(1);
+        cfg.max_unique_ips = v.clamp(1, 1_000);
     }
     if let Ok(v) = settings
         .get_i64(
@@ -289,7 +311,7 @@ pub async fn load_subscribe_guard_config(settings: &SettingService) -> Subscribe
         )
         .await
     {
-        cfg.time_window_hours = v.max(1);
+        cfg.time_window_hours = v.clamp(1, 720);
     }
     if let Ok(v) = settings
         .get_string("subscribe_guard_action_mode", &defaults.action_mode)
@@ -313,13 +335,26 @@ pub async fn load_subscribe_guard_config(settings: &SettingService) -> Subscribe
         .get_opt_string("subscribe_guard_ip_whitelist")
         .await
     {
-        cfg.ip_whitelist = v
-            .unwrap_or_default()
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
+        // L34: invalid whitelist entries are dropped loudly (admin log),
+        // never silently — a typo'd whitelist must be visible, and the
+        // entry cap keeps a pathological setting from bloating checks.
+        let mut whitelist = Vec::new();
+        for entry in v.unwrap_or_default().lines().map(str::trim) {
+            if entry.is_empty() {
+                continue;
+            }
+            if IpCidr::parse(entry).is_some() {
+                if whitelist.len() < 1_000 {
+                    whitelist.push(entry.to_string());
+                }
+            } else {
+                tracing::warn!(
+                    entry,
+                    "subscribe guard whitelist entry is not a valid IP/CIDR; ignoring"
+                );
+            }
+        }
+        cfg.ip_whitelist = whitelist;
     }
     if let Ok(v) = settings
         .get_bool(
@@ -337,7 +372,7 @@ pub async fn load_subscribe_guard_config(settings: &SettingService) -> Subscribe
         )
         .await
     {
-        cfg.rate_limit_seconds = v.max(0);
+        cfg.rate_limit_seconds = v.clamp(0, 86_400);
     }
     if let Ok(v) = settings
         .get_i64(
@@ -346,7 +381,7 @@ pub async fn load_subscribe_guard_config(settings: &SettingService) -> Subscribe
         )
         .await
     {
-        cfg.log_retention_days = v.max(0);
+        cfg.log_retention_days = v.clamp(0, 3_650);
     }
     if let Ok(v) = settings
         .get_bool("subscribe_guard_exclude_admin", defaults.exclude_admin)
@@ -392,48 +427,64 @@ pub struct SubscribeIpStat {
     pub last_pull: DateTime<Utc>,
 }
 
+/// M37: grouping key for one fetch IP. IPv6 always folds to its /64
+/// (privacy-address rotation inside one subscriber prefix is one
+/// household, not many sharers — the old code never grouped IPv6 and
+/// false-triggered multi-IP abuse); IPv4-mapped IPv6 folds to IPv4;
+/// IPv4 folds to /24 only when subnet grouping is enabled.
+pub fn subscribe_ip_group_key(ip: &str, subnet_grouping: bool) -> String {
+    use std::net::IpAddr;
+    match ip.trim().parse::<IpAddr>() {
+        Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => subscribe_ip_group_key(&v4.to_string(), subnet_grouping),
+            None => {
+                let masked = u128::from(v6) & (!0u128 << 64);
+                format!("{}/64", std::net::Ipv6Addr::from(masked))
+            }
+        },
+        Ok(IpAddr::V4(v4)) => {
+            if subnet_grouping {
+                let o = v4.octets();
+                format!("{}.{}.{}.0/24", o[0], o[1], o[2])
+            } else {
+                v4.to_string()
+            }
+        }
+        Err(_) => ip.trim().to_string(),
+    }
+}
+
 /// Groups per-IP stats into the "independent IP" list used for detection:
-/// whitelisted IPs are dropped; with subnet grouping, IPv4 addresses in
-/// the same /24 collapse into one entry (representative = the IP with the
-/// most pulls, counts summed, latest pull kept). IPv6 addresses are never
-/// grouped (matches the original plugin).
+/// whitelisted IPs are dropped; IPv6 collapses per /64 always (M37);
+/// with subnet grouping, IPv4 addresses in the same /24 also collapse
+/// (representative = first-seen IP of the group, counts summed, latest
+/// pull kept).
 pub fn group_subscribe_ips(
     stats: &[SubscribeIpStat],
     subnet_grouping: bool,
     whitelist: &[String],
 ) -> Vec<SubscribeIpStat> {
-    let mut kept: Vec<SubscribeIpStat> = stats
-        .iter()
-        .filter(|s| !subscribe_ip_is_whitelisted(&s.ip, whitelist))
-        .cloned()
-        .collect();
-    if !subnet_grouping {
-        return kept;
-    }
-    let mut grouped: Vec<SubscribeIpStat> = Vec::with_capacity(kept.len());
-    for stat in kept.drain(..) {
-        let key = stat
-            .ip
-            .parse::<std::net::Ipv4Addr>()
-            .ok()
-            .map(|v4| v4.octets()[..3].to_vec());
-        let Some(key) = key else {
-            grouped.push(stat);
-            continue;
-        };
-        if let Some(existing) = grouped.iter_mut().find(|g| {
-            g.ip.parse::<std::net::Ipv4Addr>()
-                .ok()
-                .map(|v4| v4.octets()[..3].to_vec())
-                == Some(key.clone())
-        }) {
+    // R6 E-M4: parse the whitelist ONCE. The old per-stat filter
+    // re-parsed up to 1,000 CIDRs for every IP row.
+    let parsed_whitelist: Vec<IpCidr> = whitelist.iter().filter_map(|e| IpCidr::parse(e)).collect();
+    let is_whitelisted = |ip: &str| {
+        ip.parse::<std::net::IpAddr>()
+            .is_ok_and(|addr| parsed_whitelist.iter().any(|cidr| cidr.contains(addr)))
+    };
+    let mut grouped: Vec<SubscribeIpStat> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+    for stat in stats.iter().filter(|s| !is_whitelisted(&s.ip)) {
+        let key = subscribe_ip_group_key(&stat.ip, subnet_grouping);
+        if let Some(&idx) = index.get(&key) {
+            let existing = &mut grouped[idx];
             existing.pull_count += stat.pull_count;
             if stat.last_pull > existing.last_pull {
                 existing.last_pull = stat.last_pull;
                 existing.region = stat.region.clone();
             }
         } else {
-            grouped.push(stat);
+            index.insert(key, grouped.len());
+            grouped.push(stat.clone());
         }
     }
     grouped.sort_by(|a, b| {
@@ -536,13 +587,17 @@ pub trait ClientStore: Send + Sync {
         let _ = entry;
         Box::pin(async { Ok(()) })
     }
+    /// R6 E-M4: dedup is split by outcome — a recent FAILURE row must
+    /// not suppress recording (and detecting) the next SUCCESS, and
+    /// vice versa. `ip: None` matches NULL-ip rows, not ''.
     fn has_recent_subscribe_fetch(
         &self,
         user_id: Option<i64>,
-        ip: &str,
+        ip: Option<&str>,
+        success: bool,
         within_secs: i64,
     ) -> BoxFuture<'_, AppResult<bool>> {
-        let _ = (user_id, ip, within_secs);
+        let _ = (user_id, ip, success, within_secs);
         Box::pin(async { Ok(false) })
     }
     fn list_subscribe_ip_stats(
@@ -582,6 +637,36 @@ pub trait ClientStore: Send + Sync {
     ) -> BoxFuture<'_, AppResult<bool>> {
         let _ = (user_id, new_token, remarks_line);
         Box::pin(async { Ok(false) })
+    }
+    /// R6 E-M3: punishment + abuse record as ONE unit. The PG impl
+    /// runs both writes in a single transaction, so a failure can
+    /// never leave a banned/reset user with no abuse record (or an
+    /// abuse record suppressing punishment for an hour with no
+    /// punishment applied). `action` is already normalised to
+    /// `auto_ban` | `reset_only` | `alert_only` by the caller.
+    /// Default (test doubles): sequential, same observable order.
+    fn punish_and_record_abuse<'a>(
+        &'a self,
+        action: &'a str,
+        user_id: i64,
+        new_token: &'a str,
+        remarks_line: &'a str,
+        abuse: &'a NewSubscribeAbuse,
+    ) -> BoxFuture<'a, AppResult<()>> {
+        Box::pin(async move {
+            match action {
+                "auto_ban" => {
+                    self.ban_and_reset_subscribe(user_id, new_token, remarks_line)
+                        .await?;
+                }
+                "reset_only" => {
+                    self.reset_subscribe_token(user_id, new_token, remarks_line)
+                        .await?;
+                }
+                _ => {}
+            }
+            self.upsert_subscribe_abuse(abuse).await
+        })
     }
 
     // --- Subscription Risk Control (`v2_subscription_risk_events`,
@@ -640,16 +725,43 @@ pub trait ClientStore: Send + Sync {
         let _ = user_id;
         Box::pin(async { Ok(false) })
     }
+    /// M37: serialises one token's guard evaluation (dedup check +
+    /// success insert + abuse check + punishment) so concurrent pulls
+    /// cannot double-record, double-punish, or double-notify. The PG
+    /// impl holds a session advisory lock on a dedicated connection
+    /// for the whole future; test doubles run it directly.
+    fn with_subscribe_guard_lock<'a>(
+        &'a self,
+        _lock_key: i64,
+        fut: BoxFuture<'a, AppResult<SubscribeGuardOutcome>>,
+    ) -> BoxFuture<'a, AppResult<SubscribeGuardOutcome>> {
+        fut
+    }
 }
 
 #[derive(Clone)]
 pub struct PgClientStore {
     db: PgPool,
+    /// R6 P1-6 (B-M5/E-H2): hard cap on concurrent guard
+    /// evaluations, derived from the pool size. Each evaluation
+    /// holds ONE dedicated connection for the advisory lock while
+    /// its inner queries transiently take a second connection from
+    /// the same pool, so capping concurrency at pool/4 bounds
+    /// guard connection use to pool/2 no matter how large
+    /// `HEAVY_QUERY_MAX_CONCURRENCY` is configured (its clamp is
+    /// decoupled from the pool) — the guard can never starve the
+    /// pool it depends on.
+    guard_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl PgClientStore {
     pub fn new(db: PgPool) -> Self {
-        Self { db }
+        let pool_size = db.options().get_max_connections() as usize;
+        let guard_cap = (pool_size / 4).max(1);
+        Self {
+            db,
+            guard_semaphore: Arc::new(tokio::sync::Semaphore::new(guard_cap)),
+        }
     }
 }
 
@@ -685,6 +797,7 @@ impl ClientStore for PgClientStore {
                 r#"
                 SELECT * FROM v2_server
                 WHERE show = TRUE
+                  AND COALESCE(enabled, TRUE) = TRUE
                   AND (group_ids @> $1::jsonb OR group_ids @> $2::jsonb)
                   AND (transfer_enable IS NULL OR transfer_enable = 0 OR (u::numeric + d::numeric) < transfer_enable::numeric)
                 ORDER BY sort ASC NULLS LAST, id ASC
@@ -764,22 +877,28 @@ impl ClientStore for PgClientStore {
     fn has_recent_subscribe_fetch(
         &self,
         user_id: Option<i64>,
-        ip: &str,
+        ip: Option<&str>,
+        success: bool,
         within_secs: i64,
     ) -> BoxFuture<'_, AppResult<bool>> {
-        let ip = ip.to_string();
+        let ip = ip.map(str::to_string);
         Box::pin(async move {
-            // 60s same user+IP dedup (original: cache; here a DB lookup —
-            // no Redis exists on staging and this survives restarts).
+            // 60s same user+IP+outcome dedup (original: cache; here a
+            // DB lookup — no Redis exists on staging and this
+            // survives restarts). R6 E-M4: `IS NOT DISTINCT FROM`
+            // matches NULL-ip rows when the client IP is unknown
+            // (the old `ip = ''` never matched the NULL it wrote).
             let (exists,): (bool,) = match user_id {
                 Some(uid) => {
                     sqlx::query_as(
                         "SELECT EXISTS(SELECT 1 FROM v2_subscribe_log \
-                         WHERE user_id = $1 AND ip = $2 \
-                           AND created_at >= NOW() - make_interval(secs => $3))",
+                         WHERE user_id = $1 AND ip IS NOT DISTINCT FROM $2 \
+                           AND success = $3 \
+                           AND created_at >= NOW() - make_interval(secs => $4))",
                     )
                     .bind(uid)
                     .bind(ip)
+                    .bind(success)
                     .bind(within_secs as f64)
                     .fetch_one(&self.db)
                     .await?
@@ -787,10 +906,12 @@ impl ClientStore for PgClientStore {
                 None => {
                     sqlx::query_as(
                         "SELECT EXISTS(SELECT 1 FROM v2_subscribe_log \
-                         WHERE user_id IS NULL AND ip = $1 \
-                           AND created_at >= NOW() - make_interval(secs => $2))",
+                         WHERE user_id IS NULL AND ip IS NOT DISTINCT FROM $1 \
+                           AND success = $2 \
+                           AND created_at >= NOW() - make_interval(secs => $3))",
                     )
                     .bind(ip)
+                    .bind(success)
                     .bind(within_secs as f64)
                     .fetch_one(&self.db)
                     .await?
@@ -810,7 +931,7 @@ impl ClientStore for PgClientStore {
                 r#"
                 SELECT ip, MAX(ip_region), COUNT(*)::bigint, MAX(created_at)
                 FROM v2_subscribe_log
-                WHERE user_id = $1 AND success = TRUE AND created_at >= $2
+                WHERE user_id = $1 AND success = TRUE AND ip IS NOT NULL AND created_at >= $2
                 GROUP BY ip
                 ORDER BY COUNT(*) DESC, MAX(created_at) DESC
                 "#,
@@ -930,6 +1051,79 @@ impl ClientStore for PgClientStore {
         })
     }
 
+    fn punish_and_record_abuse<'a>(
+        &'a self,
+        action: &'a str,
+        user_id: i64,
+        new_token: &'a str,
+        remarks_line: &'a str,
+        abuse: &'a NewSubscribeAbuse,
+    ) -> BoxFuture<'a, AppResult<()>> {
+        let action = action.to_string();
+        let new_token = new_token.to_string();
+        let remarks_line = remarks_line.to_string();
+        let abuse = abuse.clone();
+        Box::pin(async move {
+            // R6 E-M3: one transaction for punishment + abuse record.
+            let mut tx = self.db.begin().await?;
+            match action.as_str() {
+                "auto_ban" => {
+                    sqlx::query(
+                        r#"
+                        UPDATE v2_user SET banned = TRUE, token = $2,
+                            remarks = CASE WHEN remarks IS NULL OR remarks = ''
+                                THEN $3 ELSE remarks || E'\n' || $3 END
+                        WHERE id = $1
+                        "#,
+                    )
+                    .bind(user_id)
+                    .bind(&new_token)
+                    .bind(&remarks_line)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                "reset_only" => {
+                    sqlx::query(
+                        r#"
+                        UPDATE v2_user SET token = $2,
+                            remarks = CASE WHEN remarks IS NULL OR remarks = ''
+                                THEN $3 ELSE remarks || E'\n' || $3 END
+                        WHERE id = $1
+                        "#,
+                    )
+                    .bind(user_id)
+                    .bind(&new_token)
+                    .bind(&remarks_line)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                _ => {}
+            }
+            sqlx::query(
+                r#"
+                INSERT INTO v2_subscribe_abuse
+                    (user_id, unique_ip_count, ip_list, action_taken, details, created_at)
+                VALUES ($1, $2, $3, $4, $5, NOW())
+                ON CONFLICT (user_id) DO UPDATE SET
+                    unique_ip_count = EXCLUDED.unique_ip_count,
+                    ip_list = EXCLUDED.ip_list,
+                    action_taken = EXCLUDED.action_taken,
+                    details = EXCLUDED.details,
+                    created_at = NOW()
+                "#,
+            )
+            .bind(abuse.user_id)
+            .bind(abuse.unique_ip_count)
+            .bind(Json(abuse.ip_list))
+            .bind(abuse.action_taken)
+            .bind(abuse.details.map(Json))
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })
+    }
+
     // --- Subscription Risk Control ---
     // One transaction: user-row lock (serialises concurrent pulls for
     // the same user) + decide + event insert + optional block upsert.
@@ -996,34 +1190,38 @@ impl ClientStore for PgClientStore {
                 rate_start = rate_start.max(until);
             }
 
-            // IP stats: distinct allow IPs (NULL excluded) + seen check.
+            // IP stats: distinct allow IPs (NULL excluded) + seen
+            // check. R6 E-M1: group exactly like the guard — IPv6
+            // folds to /64, IPv4-mapped folds to IPv4 — so privacy
+            // rotation inside one household prefix is ONE ip for
+            // both systems (the old COUNT(DISTINCT ip) false-denied
+            // IPv6 users the guard had allowed).
             let (ip_distinct, ip_seen) = if input.ip.is_some() && cfg.ip_limit_enabled {
-                let distinct: i64 = sqlx::query_scalar(
+                let ips: Vec<String> = sqlx::query_scalar(
                     r#"
-                    SELECT COUNT(DISTINCT ip)::bigint FROM v2_subscription_risk_events
+                    SELECT DISTINCT ip FROM v2_subscription_risk_events
                     WHERE user_id = $1 AND decision = 'allow' AND created_at >= $2
                       AND ip IS NOT NULL
                     "#,
                 )
                 .bind(input.user_id)
                 .bind(ip_start)
-                .fetch_one(&mut *tx)
+                .fetch_all(&mut *tx)
                 .await?;
-                let seen: bool = sqlx::query_scalar(
-                    r#"
-                    SELECT EXISTS(
-                        SELECT 1 FROM v2_subscription_risk_events
-                        WHERE user_id = $1 AND decision = 'allow' AND created_at >= $2
-                          AND ip = $3
-                    )
-                    "#,
-                )
-                .bind(input.user_id)
-                .bind(ip_start)
-                .bind(input.ip.as_deref())
-                .fetch_one(&mut *tx)
-                .await?;
-                (distinct, seen)
+                let current_key = input
+                    .ip
+                    .as_deref()
+                    .map(|ip| subscribe_ip_group_key(ip, false));
+                let mut keys = std::collections::HashSet::new();
+                let mut seen = false;
+                for ip in &ips {
+                    let key = subscribe_ip_group_key(ip, false);
+                    if Some(&key) == current_key.as_ref() {
+                        seen = true;
+                    }
+                    keys.insert(key);
+                }
+                (keys.len() as i64, seen)
             } else {
                 (0, false)
             };
@@ -1173,6 +1371,89 @@ impl ClientStore for PgClientStore {
     fn cancel_subscribe_risk_burn(&self, user_id: i64) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move { burn_cancel(&self.db, user_id, Utc::now()).await })
     }
+
+    fn with_subscribe_guard_lock<'a>(
+        &'a self,
+        lock_key: i64,
+        fut: BoxFuture<'a, AppResult<SubscribeGuardOutcome>>,
+    ) -> BoxFuture<'a, AppResult<SubscribeGuardOutcome>> {
+        let db = self.db.clone();
+        let semaphore = Arc::clone(&self.guard_semaphore);
+        Box::pin(async move {
+            // R6 P1-6: bound guard concurrency to pool/4 BEFORE
+            // taking the dedicated lock connection (see
+            // `guard_semaphore`). Queueing is bounded too: a guard
+            // that cannot start within 10s errors, and the route
+            // layer's existing fail-closed / risk-off-degrade policy
+            // decides the response — it must not queue unboundedly
+            // behind a stalled pool.
+            let _permit = tokio::time::timeout(Duration::from_secs(10), semaphore.acquire_owned())
+                .await
+                .map_err(|_| {
+                    AppError::Internal(anyhow::anyhow!("subscribe guard concurrency limit reached"))
+                })?
+                .map_err(|_| {
+                    AppError::Internal(anyhow::anyhow!("subscribe guard semaphore closed"))
+                })?;
+            // Dedicated connection: pg_advisory_lock is session-scoped,
+            // and the guard's own writes go through the pool while the
+            // lock is held, so the whole check-then-act sequence is
+            // serialised across replicas for this token.
+            // T5/P1-7: detach from pool BEFORE locking. If this
+            // future is cancelled (30s timeout) while holding the
+            // session advisory lock, dropping a detached connection
+            // closes the socket and releases the lock — a pooled
+            // connection would return still-locked and poison every
+            // later guard for this token until pool recycling.
+            let mut conn = db.acquire().await?.detach();
+            // R3 P1-2 (E3-M5): bounded wait. pg_advisory_lock() has no
+            // timeout, so a holder stuck on a dead connection would eat
+            // guard permits one by one forever. Poll try-lock against a
+            // deadline instead; on expiry the route's fail-closed /
+            // risk-off-degrade policy decides the response.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+                    .bind(lock_key)
+                    .fetch_one(&mut conn)
+                    .await?;
+                if locked {
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(AppError::Internal(anyhow::anyhow!(
+                        "subscribe guard advisory lock wait timed out"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let result = fut.await;
+            // R3 P1-2 (E3-M5): an unlock failure must not return a
+            // still-locked session to the pool — every later guard for
+            // this token would block on a lock nobody owns. Close the
+            // connection (session end releases the lock) and log it.
+            use sqlx::Connection as _;
+            match sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1)")
+                .bind(lock_key)
+                .fetch_one(&mut conn)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::warn!(
+                        lock_key,
+                        "subscribe guard advisory unlock reported not-held; closing connection"
+                    );
+                    let _ = conn.close().await;
+                }
+                Err(err) => {
+                    tracing::warn!(lock_key, error = %err, "subscribe guard advisory unlock failed; closing connection");
+                    let _ = conn.close().await;
+                }
+            }
+            result
+        })
+    }
 }
 
 // =============================================================================
@@ -1251,7 +1532,7 @@ impl ClientService {
             return Err(AppError::business(403, 403, "token is error"));
         };
         self.store
-            .find_user_by_token(valid_token)
+            .find_user_by_token(&valid_token)
             .await?
             .ok_or_else(|| AppError::business(403, 403, "token is error"))
     }
@@ -1288,6 +1569,60 @@ impl ClientService {
         &self,
         meta: SubscribeFetchMeta,
     ) -> AppResult<SubscribeGuardOutcome> {
+        self.record_subscribe_fetch_mode(meta, false).await
+    }
+
+    /// R6 P1-7 (B-M6): record ONLY the failure side. The route calls
+    /// this when prepare/render failed, so invalid-token guessing and
+    /// banned/expired/quota pulls keep their audit row (the
+    /// render-then-record flow made those branches unreachable). An
+    /// available user whose render merely failed records NOTHING —
+    /// never a success row for a body that was not delivered, and no
+    /// detection/punishment runs here.
+    pub async fn record_subscribe_fetch_failure(
+        &self,
+        meta: SubscribeFetchMeta,
+    ) -> AppResult<SubscribeGuardOutcome> {
+        self.record_subscribe_fetch_mode(meta, true).await
+    }
+
+    async fn record_subscribe_fetch_mode(
+        &self,
+        meta: SubscribeFetchMeta,
+        failure_only: bool,
+    ) -> AppResult<SubscribeGuardOutcome> {
+        // M37: one advisory lock per presented token serialises the
+        // dedup/insert/detect/punish sequence (see store trait).
+        // R6 E-H2 note: key from the digest BYTES (first 16 hex
+        // chars), not the first 8 ASCII hex characters.
+        let lock_key = {
+            let raw = meta.token.as_deref().unwrap_or("");
+            let digest = sha256_hex(&normalize_token_for_lookup(raw));
+            i64::from_str_radix(&digest[..16], 16).unwrap_or(0)
+        };
+        // R3 P1-2 (E3-M1): failure-only recording never runs
+        // detection/punishment, so it needs neither the guard
+        // semaphore nor the per-token advisory lock. Routing it
+        // through them let unauthenticated invalid-token floods
+        // occupy the same pool/4 quota as real guard evaluations
+        // and hold the response open for the dedup query + insert.
+        // The only race given up is dedup exactness: concurrent
+        // identical failures may each write a row, which is
+        // harmless audit noise. The route additionally bounds
+        // in-flight failure recording with its own small quota.
+        if failure_only {
+            return self.record_subscribe_fetch_locked(meta, true).await;
+        }
+        let fut: BoxFuture<'_, AppResult<SubscribeGuardOutcome>> =
+            Box::pin(self.record_subscribe_fetch_locked(meta, failure_only));
+        self.store.with_subscribe_guard_lock(lock_key, fut).await
+    }
+
+    async fn record_subscribe_fetch_locked(
+        &self,
+        meta: SubscribeFetchMeta,
+        failure_only: bool,
+    ) -> AppResult<SubscribeGuardOutcome> {
         let cfg = load_subscribe_guard_config(&self.settings).await;
         let now = Utc::now();
         let ip = meta
@@ -1298,11 +1633,7 @@ impl ClientService {
             .map(str::to_string);
         let geo = ip.as_deref().map(lookup_geo);
         let client = describe_subscribe_client(meta.user_agent.as_deref());
-        let token_prefix = meta
-            .token
-            .as_deref()
-            .filter(|t| t.len() >= 8)
-            .map(|t| t[..8].to_string());
+        let token_prefix = meta.token.as_deref().and_then(token_log_prefix);
         let user_agent: Option<String> = meta
             .user_agent
             .as_deref()
@@ -1328,11 +1659,7 @@ impl ClientService {
         let Some(token) = meta.token.as_deref().filter(|t| !t.is_empty()) else {
             if !self
                 .store
-                .has_recent_subscribe_fetch(
-                    None,
-                    ip.as_deref().unwrap_or(""),
-                    cfg.rate_limit_seconds,
-                )
+                .has_recent_subscribe_fetch(None, ip.as_deref(), false, cfg.rate_limit_seconds)
                 .await?
             {
                 self.store
@@ -1341,14 +1668,14 @@ impl ClientService {
             }
             return Ok(allow(SubscribeGuardDecision::Allow));
         };
-        let Some(user) = self.store.find_user_by_token(token).await? else {
+        let Some(user) = self
+            .store
+            .find_user_by_token(&normalize_token_for_lookup(token))
+            .await?
+        else {
             if !self
                 .store
-                .has_recent_subscribe_fetch(
-                    None,
-                    ip.as_deref().unwrap_or(""),
-                    cfg.rate_limit_seconds,
-                )
+                .has_recent_subscribe_fetch(None, ip.as_deref(), false, cfg.rate_limit_seconds)
                 .await?
             {
                 self.store
@@ -1376,7 +1703,8 @@ impl ClientService {
                 .store
                 .has_recent_subscribe_fetch(
                     Some(user.id),
-                    ip.as_deref().unwrap_or(""),
+                    ip.as_deref(),
+                    false,
                     cfg.rate_limit_seconds,
                 )
                 .await?
@@ -1385,6 +1713,13 @@ impl ClientService {
                     .record_subscribe_fetch(&failure_row(Some(user.id), reason))
                     .await?;
             }
+            return Ok(allow(SubscribeGuardDecision::Allow));
+        }
+
+        // R6 P1-7: failure-only recording stops here for an
+        // available user — the pull failed downstream (render), it
+        // is neither a success nor a guard failure.
+        if failure_only {
             return Ok(allow(SubscribeGuardDecision::Allow));
         }
 
@@ -1398,11 +1733,7 @@ impl ClientService {
         // 5. 60s same user+IP dedup.
         if self
             .store
-            .has_recent_subscribe_fetch(
-                Some(user.id),
-                ip.as_deref().unwrap_or(""),
-                cfg.rate_limit_seconds,
-            )
+            .has_recent_subscribe_fetch(Some(user.id), ip.as_deref(), true, cfg.rate_limit_seconds)
             .await?
         {
             return Ok(allow(SubscribeGuardDecision::Allow));
@@ -1439,24 +1770,30 @@ impl ClientService {
         // 9. Act per action_mode.
         // Timestamp in the stored ban line is Shanghai wall-clock time.
         let ts = now.with_timezone(&CST).format("%Y-%m-%d %H:%M");
-        let (action_label, decision) = match cfg.action_mode.as_str() {
-            "auto_ban" => {
-                let line = format!("[{ts}] {} (IP数: {unique})", cfg.ban_reason);
-                self.store
-                    .ban_and_reset_subscribe(user.id, &random_hex_32(), &line)
-                    .await?;
-                ("已封禁并重置订阅", SubscribeGuardDecision::Block)
-            }
-            "reset_only" => {
-                let line = format!("[{ts}] 订阅已重置 - 多IP拉取检测 (IP数: {unique})",);
-                self.store
-                    .reset_subscribe_token(user.id, &random_hex_32(), &line)
-                    .await?;
-                ("已重置订阅", SubscribeGuardDecision::Block)
-            }
+        // R6 E-M3: normalise the action ONCE — an unknown configured
+        // value behaves as alert_only AND is recorded as such (the
+        // old code stored the raw typo in `action_taken`).
+        let (action, action_label, decision, line) = match cfg.action_mode.as_str() {
+            "auto_ban" => (
+                "auto_ban",
+                "已封禁并重置订阅",
+                SubscribeGuardDecision::Block,
+                format!("[{ts}] {} (IP数: {unique})", cfg.ban_reason),
+            ),
+            "reset_only" => (
+                "reset_only",
+                "已重置订阅",
+                SubscribeGuardDecision::Block,
+                format!("[{ts}] 订阅已重置 - 多IP拉取检测 (IP数: {unique})"),
+            ),
             // `alert_only` — and any unknown value (fail-safe: a typo'd
             // config must never ban a user).
-            _ => ("仅告警（未处罚）", SubscribeGuardDecision::Allow),
+            _ => (
+                "alert_only",
+                "仅告警（未处罚）",
+                SubscribeGuardDecision::Allow,
+                String::new(),
+            ),
         };
         let ip_list = json!(
             ips.iter()
@@ -1468,14 +1805,21 @@ impl ClientService {
             "max_unique_ips": cfg.max_unique_ips,
             "unique_ip_count": unique,
         });
+        // R6 E-M3: punishment + abuse record in one transaction.
         self.store
-            .upsert_subscribe_abuse(&NewSubscribeAbuse {
-                user_id: user.id,
-                unique_ip_count: unique,
-                ip_list,
-                action_taken: cfg.action_mode.clone(),
-                details: Some(details),
-            })
+            .punish_and_record_abuse(
+                action,
+                user.id,
+                &random_hex_32(),
+                &line,
+                &NewSubscribeAbuse {
+                    user_id: user.id,
+                    unique_ip_count: unique,
+                    ip_list,
+                    action_taken: action.to_string(),
+                    details: Some(details),
+                },
+            )
             .await?;
         Ok(SubscribeGuardOutcome {
             decision,
@@ -1521,12 +1865,23 @@ impl ClientService {
         {
             return Ok(RiskPrecheckOutcome::Skipped);
         }
-        let Some(user) = self.store.find_user_by_token(token).await? else {
+        let Some(user) = self
+            .store
+            .find_user_by_token(&normalize_token_for_lookup(token))
+            .await?
+        else {
             return Ok(RiskPrecheckOutcome::Skipped);
         };
         // Admin/staff exclusion: the original hook returns early — no
         // event is written and no burn check runs.
         if cfg.exclude_admin && (user.is_admin || user.is_staff) {
+            return Ok(RiskPrecheckOutcome::Skipped);
+        }
+        // R6 E-M2: banned/expired/quota-exhausted users get no risk
+        // event, no burn rotation and consume no IP/rate budget —
+        // the normal flow 403s them; risk state is for available
+        // subscriptions only (same order as the guard).
+        if !user_is_subscription_available(&user, now) {
             return Ok(RiskPrecheckOutcome::Skipped);
         }
         let token_hash = sha256_hex(&user.token);
@@ -1636,7 +1991,9 @@ impl ClientService {
         Ok(cleaned.to_string())
     }
 
-    /// Enforces `safe_mode_enable` domain binding on `GET /` (`routes/web.php` lines 23–30).
+    /// Enforces `safe_mode_enable` domain binding on every user-portal HTML
+    /// route (M09; originally only `GET /`). Fail-closed: safe_mode on but
+    /// `app_url` missing/invalid denies and warns (admin must fix app_url).
     pub async fn is_root_host_allowed(&self, request_host: Option<&str>) -> AppResult<bool> {
         let safe_mode = self.settings.get_bool("safe_mode_enable", false).await?;
         if !safe_mode {
@@ -1648,13 +2005,19 @@ impl ClientService {
             .await?
             .filter(|s| !s.trim().is_empty())
         else {
-            return Ok(true);
+            tracing::warn!(
+                "safe_mode_enable 已开启但 app_url 未配置：用户端 HTML 路由已拒绝访问，请在管理端补齐站点域名"
+            );
+            return Ok(false);
         };
         let Some(config_host) = url::Url::parse(app_url.trim())
             .ok()
             .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
         else {
-            return Ok(true);
+            tracing::warn!(
+                "safe_mode_enable 已开启但 app_url 无效：用户端 HTML 路由已拒绝访问，请在管理端修正站点域名"
+            );
+            return Ok(false);
         };
         let req_host = request_host.and_then(extract_host_without_port);
         Ok(req_host.is_some_and(|h| h.eq_ignore_ascii_case(&config_host)))
@@ -1712,7 +2075,15 @@ impl ClientService {
                     Ok(err) => err,
                     Err(shared) => AppError::Internal(anyhow::anyhow!("{shared}")),
                 })?;
-            return Ok((*cached).clone());
+            // L39: re-roll ranged ports per request — the 5s group cache
+            // must not pin every user to the same "random" port.
+            let mut nodes = (*cached).clone();
+            for node in &mut nodes {
+                if let Some(range) = &node.ports {
+                    node.port = resolve_server_port(range).0;
+                }
+            }
+            return Ok(nodes);
         }
         Self::load_nodes_for_group_uncached(self.store.as_ref(), gid).await
     }
@@ -1883,19 +2254,28 @@ impl ClientService {
         raw_token: Option<&str>,
     ) -> AppResult<(String, Vec<ResolvedClientNode>, Option<String>)> {
         let user = self.authenticate_token(raw_token).await?;
-        let nodes = if user_is_subscription_available(&user, Utc::now()) {
-            self.resolve_nodes_for_group(user.group_id).await?
-        } else {
-            Vec::new()
-        };
+        // Round-8 B8-P2-3: same availability gate as v2 -- an
+        // unavailable user got 200 + empty nodes and risk/guard
+        // finalized as a successful subscription fetch.
+        if !user_is_subscription_available(&user, Utc::now()) {
+            return Err(AppError::business(403, 403, "token is error"));
+        }
+        let nodes = self.resolve_nodes_for_group(user.group_id).await?;
         let templates = self.load_cached_subscribe_templates().await?;
         let custom_app_tpl = templates.get("app_clash").cloned();
         Ok((user.uuid.to_string(), nodes, custom_app_tpl))
     }
 
     /// Builds JSON payload for `V2\Client\AppController@getConfig`.
+    /// H03: field-minimal — no payment/withdraw config, no captcha site
+    /// keys or score thresholds, no fallback server names: any token
+    /// holder could read them, and the app needs none of them here.
     pub async fn get_v2_app_config(&self, raw_token: Option<&str>) -> AppResult<Value> {
-        let _user = self.authenticate_token(raw_token).await?;
+        let user = self.authenticate_token(raw_token).await?;
+        // Round-7 B7-P2-3: same availability gate as getVersion.
+        if !user_is_subscription_available(&user, Utc::now()) {
+            return Err(AppError::business(403, 403, "token is error"));
+        }
 
         let app_name = self.settings.get_string("app_name", "XB加速器").await?;
         let app_description = self
@@ -1927,34 +2307,6 @@ impl ClientService {
                 .await?
                 .as_deref(),
             json!([7, 3, 1]),
-        );
-        let fallback_servers = json_array_setting(
-            self.settings
-                .get_opt_string("app_fallback_servers")
-                .await?
-                .as_deref(),
-            json!(["server1", "server2"]),
-        );
-        let v3_threshold = json_decimal_literal(
-            self.settings
-                .get_opt_string("recaptcha_v3_score_threshold")
-                .await?
-                .as_deref(),
-            "0.5",
-        );
-        let withdraw_methods = json_array_setting(
-            self.settings
-                .get_opt_string("app_withdraw_methods")
-                .await?
-                .as_deref(),
-            json!(["alipay", "wechat", "bank"]),
-        );
-        let withdraw_fee_rate = json_decimal_literal(
-            self.settings
-                .get_opt_string("app_withdraw_fee_rate")
-                .await?
-                .as_deref(),
-            "0.01",
         );
 
         let mut cfg = Map::new();
@@ -2016,8 +2368,6 @@ impl ClientService {
             "business_rules".to_string(),
             json!({
                 "min_password_length": self.settings.get_i64("app_min_password_length", 8).await?,
-                "max_login_attempts": self.settings.get_i64("app_max_login_attempts", 5).await?,
-                "session_timeout_minutes": self.settings.get_i64("app_session_timeout_minutes", 30).await?,
                 "auto_disconnect_after_minutes": self.settings.get_i64("app_auto_disconnect_after_minutes", 60).await?,
                 "max_concurrent_connections": self.settings.get_i64("app_max_concurrent_connections", 3).await?,
                 "traffic_warning_threshold": warn_threshold,
@@ -2031,7 +2381,6 @@ impl ClientService {
             json!({
                 "default_kernel": self.settings.get_string("app_default_kernel", "clash").await?,
                 "auto_select_fastest": self.settings.get_bool("app_auto_select_fastest", true).await?,
-                "fallback_servers": fallback_servers,
                 "enable_auto_switch": self.settings.get_bool("app_enable_auto_switch", true).await?,
                 "switch_threshold_ms": self.settings.get_i64("app_switch_threshold_ms", 1000).await?,
             }),
@@ -2046,20 +2395,6 @@ impl ClientService {
                 "email_whitelist_suffix": i64::from(self.settings.get_bool("email_whitelist_suffix", false).await?),
                 "is_captcha": i64::from(self.settings.get_bool("captcha_enable", true).await?),
                 "captcha_type": self.settings.get_string("captcha_type", "recaptcha").await?,
-                "recaptcha_site_key": self.settings.get_string("recaptcha_site_key", "6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI").await?,
-                "recaptcha_v3_site_key": self.settings.get_string("recaptcha_v3_site_key", "6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI").await?,
-                "recaptcha_v3_score_threshold": v3_threshold,
-                "turnstile_site_key": self.settings.get_string("turnstile_site_key", "0x4AAAAAAAABkMYinukE8nzUg").await?,
-            }),
-        );
-        cfg.insert(
-            "payment_config".to_string(),
-            json!({
-                "currency": self.settings.get_string("currency", "CNY").await?,
-                "currency_symbol": self.settings.get_string("currency_symbol", "¥").await?,
-                "withdraw_methods": withdraw_methods,
-                "min_withdraw_amount": self.settings.get_i64("app_min_withdraw_amount", 100).await?,
-                "withdraw_fee_rate": withdraw_fee_rate,
             }),
         );
         cfg.insert(
@@ -2084,12 +2419,14 @@ impl ClientService {
                 "user_info_cache_duration": self.settings.get_i64("app_user_info_cache_duration", 900).await?,
             }),
         );
-        cfg.insert("last_updated".to_string(), json!(Utc::now().timestamp()));
-
+        // B7-P2-3: hash over config content only -- last_updated
+        // changes every call and made config_hash useless for
+        // change detection.
         let partial = Value::Object(cfg.clone());
         let serialized = serde_json::to_vec(&partial).unwrap_or_default();
         let config_hash = hex::encode(Md5::digest(&serialized));
         cfg.insert("config_hash".to_string(), Value::String(config_hash));
+        cfg.insert("last_updated".to_string(), json!(Utc::now().timestamp()));
 
         Ok(Value::Object(cfg))
     }
@@ -2100,7 +2437,14 @@ impl ClientService {
         raw_token: Option<&str>,
         user_agent: Option<&str>,
     ) -> AppResult<ClientAppVersionResponse> {
-        let _user = self.authenticate_token(raw_token).await?;
+        let user = self.authenticate_token(raw_token).await?;
+        // R6 E-M7: same availability gate as subscribe/getConfig —
+        // a banned/expired/quota-exhausted token must not keep
+        // reading version/download metadata. Vague 403, same shape
+        // as an invalid token.
+        if !user_is_subscription_available(&user, Utc::now()) {
+            return Err(AppError::business(403, 403, "token is error"));
+        }
         let ua = user_agent.unwrap_or("");
 
         if ua.contains("tidalab/4.0.0") || ua.contains("tunnelab/4.0.0") {
@@ -2137,12 +2481,45 @@ mod tests {
     #[test]
     fn subscription_token_validator_matches_32_hex_chars() {
         assert_eq!(
-            validate_subscription_token("0123456789abcdef0123456789ABCDEF"),
-            Some("0123456789abcdef0123456789ABCDEF")
+            validate_subscription_token("0123456789abcdef0123456789ABCDEF").as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
         );
         assert!(validate_subscription_token("").is_none());
         assert!(validate_subscription_token("0123456789abcdef").is_none());
         assert!(validate_subscription_token("0123456789abcdef0123456789abcdeg").is_none());
+    }
+
+    #[test]
+    fn token_log_prefix_never_panics_on_unicode() {
+        // C01: byte 8 inside a multi-byte char used to panic (abort).
+        assert_eq!(token_log_prefix("aéééééééé").as_deref(), Some("aééééééé"));
+        assert_eq!(
+            token_log_prefix("0123456789abcdef").as_deref(),
+            Some("01234567")
+        );
+        assert_eq!(token_log_prefix("short"), None);
+        assert_eq!(token_log_prefix(""), None);
+    }
+
+    #[test]
+    fn subscribe_ips_group_ipv6_by_slash64() {
+        // M37: privacy rotation inside one /64 is one independent IP.
+        let now = Utc::now();
+        let stat = |ip: &str| SubscribeIpStat {
+            ip: ip.to_string(),
+            region: None,
+            pull_count: 1,
+            last_pull: now,
+        };
+        let stats = vec![
+            stat("2606:54c1:1:cd8::1"),
+            stat("2606:54c1:1:cd8:ffff::2"),
+            stat("2606:54c1:1:daa::1"),
+            stat("203.0.113.7"),
+            stat("::ffff:203.0.113.7"),
+        ];
+        let grouped = group_subscribe_ips(&stats, false, &[]);
+        assert_eq!(grouped.len(), 3, "{grouped:?}");
     }
 
     #[test]
@@ -2271,6 +2648,8 @@ mod tests {
             commission_rate: None,
             commission_auto_check: false,
             commission_balance: 0,
+            commission_debt: 0,
+            balance_debt: 0,
             t: None,
             u: 100,
             d: 200,
@@ -2510,7 +2889,8 @@ mod tests {
         fn has_recent_subscribe_fetch(
             &self,
             user_id: Option<i64>,
-            ip: &str,
+            ip: Option<&str>,
+            success: bool,
             _within_secs: i64,
         ) -> BoxFuture<'_, AppResult<bool>> {
             // In-memory logs carry no timestamps; any matching row counts
@@ -2520,7 +2900,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|l| l.user_id == user_id && l.ip.as_deref() == Some(ip));
+                .any(|l| l.user_id == user_id && l.ip.as_deref() == ip && l.success == success);
             Box::pin(async move { Ok(found) })
         }
         fn list_subscribe_ip_stats(
@@ -2537,7 +2917,8 @@ mod tests {
                 .iter()
                 .filter(|l| l.user_id == Some(user_id) && l.success)
             {
-                let ip = l.ip.clone().unwrap_or_default();
+                // R6: NULL-ip success rows never enter IP stats.
+                let Some(ip) = l.ip.clone() else { continue };
                 let entry = by_ip.entry(ip).or_insert((l.ip_region.clone(), 0));
                 entry.1 += 1;
             }
@@ -2658,18 +3039,24 @@ mod tests {
                 }
                 let events = self.risk_events.lock().unwrap();
                 let (ip_distinct, ip_seen) = if input.ip.is_some() && cfg.ip_limit_enabled {
+                    // R6 E-M1: same /64 grouping as production.
                     let mut ips = std::collections::HashSet::new();
                     let mut seen = false;
+                    let current_key = input
+                        .ip
+                        .as_deref()
+                        .map(|ip| subscribe_ip_group_key(ip, false));
                     for e in events.iter().filter(|e| {
                         e.user_id == input.user_id
                             && e.decision == "allow"
                             && e.created_at >= ip_start
                     }) {
                         if let Some(ip) = e.ip.as_deref() {
-                            ips.insert(ip);
-                            if Some(ip) == input.ip.as_deref() {
+                            let key = subscribe_ip_group_key(ip, false);
+                            if Some(&key) == current_key.as_ref() {
                                 seen = true;
                             }
+                            ips.insert(key);
                         }
                     }
                     (ips.len() as i64, seen)
@@ -2875,6 +3262,8 @@ mod tests {
             commission_rate: None,
             commission_auto_check: false,
             commission_balance: 0,
+            commission_debt: 0,
+            balance_debt: 0,
             t: None,
             u: 100,
             d: 200,
@@ -3272,7 +3661,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subscribe_risk_config_defaults_match_original_plugin() {
+    async fn subscribe_risk_config_defaults_are_alert_only() {
         let svc_settings = SettingService::with_store(
             Arc::new(MapSettings {
                 map: HashMap::new(),
@@ -3284,24 +3673,27 @@ mod tests {
         assert_eq!(cfg.max_unique_ips, 3);
         assert_eq!(cfg.ip_window_seconds, 600);
         assert_eq!(cfg.ip_block_seconds, 0);
-        assert_eq!(cfg.ip_action, "deny");
+        assert_eq!(cfg.ip_action, "alert_only");
         assert!(!cfg.rate_enabled);
         assert_eq!(cfg.max_pulls, 10);
         assert_eq!(cfg.rate_window_seconds, 86400);
         assert_eq!(cfg.rate_block_seconds, 0);
-        assert_eq!(cfg.rate_action, "deny");
+        assert_eq!(cfg.rate_action, "alert_only");
         assert!(!cfg.ua_blacklist_enabled);
         assert!(cfg.ua_blacklist.is_empty());
-        assert_eq!(cfg.ua_action, "deny");
+        assert_eq!(cfg.ua_action, "alert_only");
         assert!(!cfg.burn_enabled);
         assert_eq!(cfg.burn_delay_seconds, 3600);
         assert!(cfg.exclude_admin);
     }
 
     #[tokio::test]
-    async fn subscribe_risk_ip_limit_blocks_fourth_new_ip_by_default() {
+    async fn subscribe_risk_ip_limit_blocks_fourth_new_ip_when_deny_selected() {
+        // M36: deny is explicit opt-in; the default is alert_only.
+        let mut settings = HashMap::new();
+        settings.insert("subscribe_risk_ip_action".to_string(), "deny".to_string());
         let store = Arc::new(GuardTestStore::new(guard_test_user()));
-        let svc = guard_service(store.clone(), HashMap::new());
+        let svc = guard_service(store.clone(), settings);
         let token = store.current_token();
         // Three distinct IPs in the 600s window: all allowed.
         for i in 1..=3 {
@@ -3356,6 +3748,7 @@ badbot
 python-requests"
                 .to_string(),
         );
+        settings.insert("subscribe_risk_ua_action".to_string(), "deny".to_string());
         let store = Arc::new(GuardTestStore::new(guard_test_user()));
         let svc = guard_service(store.clone(), settings);
         let token = store.current_token();
@@ -3407,6 +3800,7 @@ python-requests"
             "true".to_string(),
         );
         settings.insert("subscribe_risk_max_pulls".to_string(), "3".to_string());
+        settings.insert("subscribe_risk_rate_action".to_string(), "deny".to_string());
         let store = Arc::new(GuardTestStore::new(guard_test_user()));
         let svc = guard_service(store.clone(), settings);
         let token = store.current_token();
@@ -3683,5 +4077,22 @@ python-requests"
         assert_eq!(event.decision, "failed");
         assert_eq!(event.reason, "subscription_failed");
         assert_eq!(event.response_status, Some(403));
+    }
+
+    #[test]
+    fn r6_risk_group_key_ipv6_slash64() {
+        // Same /64 (privacy rotation) = one group; different /64 differs.
+        assert_eq!(
+            subscribe_ip_group_key("2606:54c1:1:cd8::1", false),
+            subscribe_ip_group_key("2606:54c1:1:cd8:ffff::2", false)
+        );
+        assert_ne!(
+            subscribe_ip_group_key("2606:54c1:1:cd8::1", false),
+            subscribe_ip_group_key("2606:54c1:1:daa::1", false)
+        );
+        assert_eq!(
+            subscribe_ip_group_key("::ffff:203.0.113.7", false),
+            subscribe_ip_group_key("203.0.113.7", false)
+        );
     }
 }

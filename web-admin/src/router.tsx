@@ -3,6 +3,7 @@ import {
   createRoute,
   createRouter,
   lazyRouteComponent,
+  Link,
   Outlet,
   redirect,
   useNavigate,
@@ -14,6 +15,10 @@ import { RoutePending } from '@/components/layout/RoutePending';
 import { useAdminAuth } from '@/providers/auth';
 
 const rootRoute = createRootRoute({
+  notFoundComponent: RouteNotFound,
+  errorComponent: lazyRouteComponent(() =>
+    Promise.resolve({ default: RouteError }),
+  ),
   component: () => (
     <Suspense fallback={<RoutePending />}>
       <Outlet />
@@ -232,6 +237,28 @@ const telegramSuiteRoute = createRoute({
   path: '/system/telegram-suite',
   component: lazyRouteComponent(() => import('@/pages/TelegramSuitePage'), 'TelegramSuitePage'),
 });
+
+function RouteNotFound() {
+  return (
+    <div style={{ padding: '3rem 1.5rem', textAlign: 'center' }}>
+      <h1 style={{ fontSize: '1.5rem', fontWeight: 700 }}>404</h1>
+      <p>Page not found.</p>
+      <Link to="/">Home</Link>
+    </div>
+  );
+}
+
+function RouteError({ error }: { error: unknown; reset: () => void }) {
+  return (
+    <div style={{ padding: '3rem 1.5rem', textAlign: 'center' }}>
+      <h1 style={{ fontSize: '1.5rem', fontWeight: 700 }}>Something went wrong</h1>
+      <p>{error instanceof Error ? error.message : String(error)}</p>
+      <button type="button" onClick={() => window.location.reload()}>
+        Reload
+      </button>
+    </div>
+  );
+}
 
 const routeTree = rootRoute.addChildren([
   indexRoute,

@@ -15,27 +15,6 @@ use super::PluginConfigField;
 use crate::error::{AppError, AppResult};
 use crate::services::admin::dto::PaymentFormFieldDto;
 
-fn field(
-    field_type: &str,
-    label: &str,
-    description: &str,
-    existing: &Value,
-    key: &str,
-) -> PaymentFormFieldDto {
-    let value = existing
-        .get(key)
-        .cloned()
-        .unwrap_or_else(|| Value::String(String::new()));
-    PaymentFormFieldDto {
-        field_type: field_type.to_string(),
-        label: label.to_string(),
-        placeholder: String::new(),
-        description: description.to_string(),
-        value,
-        options: Vec::new(),
-    }
-}
-
 /// Canonical admin-facing payment method name for an arbitrary method string
 /// (R-M1 / NEW-F1).
 ///
@@ -139,285 +118,42 @@ pub fn restore_masked_payment_config(
     Value::Object(map)
 }
 
-/// Builds the admin configuration form schema for each built-in payment driver.
+/// Builds the admin configuration form schema for each built-in
+/// payment driver.
+///
+/// Round-6 V3 (A6-M4): SINGLE SOURCE -- derived from the driver's
+/// own `config_form()` via the registry. The old hand-written
+/// second table had drifted: Stripe tolerance/payment_method_types
+/// and BTCPay/Coinbase currency were unreachable in the admin UI,
+/// EPay https wording was stale, and saving washed stored keys
+/// the form did not carry.
 pub fn payment_driver_form(
     method: &str,
     existing_config: Option<&Value>,
 ) -> AppResult<BTreeMap<String, PaymentFormFieldDto>> {
     let empty = json!({});
     let cfg = existing_config.unwrap_or(&empty);
-    let mut map = BTreeMap::new();
-
-    // R-M1: canonicalise before matching, so `"stripe"`, `"StripeCheckout"`,
-    // `"epay"` etc. render the same form as their canonical driver instead
-    // of 400ing while the row still settles payments.
     let Some(canonical) = canonical_payment_method(method) else {
         return Err(AppError::business(400, 400, "支付方式不存在或未启用"));
     };
-
-    match canonical {
-        "AlipayF2F" => {
-            map.insert(
-                "app_id".to_string(),
-                field(
-                    "string",
-                    "支付宝APPID",
-                    "支付宝开放平台应用的APPID",
-                    cfg,
-                    "app_id",
-                ),
-            );
-            map.insert(
-                "private_key".to_string(),
-                field(
-                    "text",
-                    "支付宝私钥",
-                    "应用私钥，用于签名",
-                    cfg,
-                    "private_key",
-                ),
-            );
-            map.insert(
-                "public_key".to_string(),
-                field(
-                    "text",
-                    "支付宝公钥",
-                    "支付宝公钥，用于验签",
-                    cfg,
-                    "public_key",
-                ),
-            );
-            map.insert(
-                "product_name".to_string(),
-                field(
-                    "string",
-                    "自定义商品名称",
-                    "将会体现在支付宝账单中",
-                    cfg,
-                    "product_name",
-                ),
-            );
-        }
-        "EPay" => {
-            map.insert(
-                "url".to_string(),
-                field(
-                    "string",
-                    "支付网关地址",
-                    "请填写完整的支付网关地址，包括协议（http或https）",
-                    cfg,
-                    "url",
-                ),
-            );
-            map.insert(
-                "pid".to_string(),
-                field("string", "商户ID", "请填写商户ID", cfg, "pid"),
-            );
-            map.insert(
-                "key".to_string(),
-                field("string", "通信密钥", "请填写通信密钥", cfg, "key"),
-            );
-            map.insert(
-                "type".to_string(),
-                field(
-                    "string",
-                    "支付类型",
-                    "支付类型，如: alipay, wxpay, qqpay 等，可自定义",
-                    cfg,
-                    "type",
-                ),
-            );
-        }
-        "Stripe" => {
-            map.insert(
-                "stripe_sk_live".to_string(),
-                field(
-                    "string",
-                    "Stripe Secret Key",
-                    "Stripe 服务端密钥 (sk_live_...)",
-                    cfg,
-                    "stripe_sk_live",
-                ),
-            );
-            map.insert(
-                "stripe_pk_live".to_string(),
-                field(
-                    "string",
-                    "Stripe Publishable Key",
-                    "Stripe 前端公钥 (pk_live_...)",
-                    cfg,
-                    "stripe_pk_live",
-                ),
-            );
-            map.insert(
-                "stripe_webhook_key".to_string(),
-                field(
-                    "string",
-                    "Webhook Signing Secret",
-                    "Stripe Webhook 签名密钥 (whsec_...)",
-                    cfg,
-                    "stripe_webhook_key",
-                ),
-            );
-            map.insert(
-                "currency".to_string(),
-                field(
-                    "string",
-                    "结算货币",
-                    "例如 cny / usd / hkd",
-                    cfg,
-                    "currency",
-                ),
-            );
-        }
-        "BTCPay" => {
-            map.insert(
-                "btcpay_url".to_string(),
-                field(
-                    "string",
-                    "API接口所在网址",
-                    "包含最后的斜杠，例如：https://your-btcpay.com/",
-                    cfg,
-                    "btcpay_url",
-                ),
-            );
-            map.insert(
-                "btcpay_storeId".to_string(),
-                field(
-                    "string",
-                    "Store ID",
-                    "BTCPay商店标识符",
-                    cfg,
-                    "btcpay_storeId",
-                ),
-            );
-            map.insert(
-                "btcpay_api_key".to_string(),
-                field(
-                    "string",
-                    "API KEY",
-                    "个人设置中的API KEY(非商店设置中的)",
-                    cfg,
-                    "btcpay_api_key",
-                ),
-            );
-            map.insert(
-                "btcpay_webhook_key".to_string(),
-                field(
-                    "string",
-                    "WEBHOOK KEY",
-                    "Webhook通知密钥",
-                    cfg,
-                    "btcpay_webhook_key",
-                ),
-            );
-        }
-        "Coinbase" => {
-            map.insert(
-                "coinbase_url".to_string(),
-                field(
-                    "string",
-                    "接口地址",
-                    "Coinbase Commerce API地址",
-                    cfg,
-                    "coinbase_url",
-                ),
-            );
-            map.insert(
-                "coinbase_api_key".to_string(),
-                field(
-                    "string",
-                    "API KEY",
-                    "Coinbase Commerce API密钥",
-                    cfg,
-                    "coinbase_api_key",
-                ),
-            );
-            map.insert(
-                "coinbase_webhook_key".to_string(),
-                field(
-                    "string",
-                    "WEBHOOK KEY",
-                    "Webhook签名验证密钥",
-                    cfg,
-                    "coinbase_webhook_key",
-                ),
-            );
-        }
-        "CoinPayments" => {
-            map.insert(
-                "coinpayments_merchant_id".to_string(),
-                field(
-                    "string",
-                    "Merchant ID",
-                    "商户 ID",
-                    cfg,
-                    "coinpayments_merchant_id",
-                ),
-            );
-            map.insert(
-                "coinpayments_ipn_secret".to_string(),
-                field(
-                    "string",
-                    "IPN Secret",
-                    "通知密钥",
-                    cfg,
-                    "coinpayments_ipn_secret",
-                ),
-            );
-            map.insert(
-                "coinpayments_currency".to_string(),
-                field(
-                    "string",
-                    "货币代码",
-                    "大写货币代码",
-                    cfg,
-                    "coinpayments_currency",
-                ),
-            );
-        }
-        "MGate" => {
-            map.insert(
-                "mgate_url".to_string(),
-                field(
-                    "string",
-                    "API地址",
-                    "MGate支付网关API地址",
-                    cfg,
-                    "mgate_url",
-                ),
-            );
-            map.insert(
-                "mgate_app_id".to_string(),
-                field("string", "APP ID", "MGate应用标识符", cfg, "mgate_app_id"),
-            );
-            map.insert(
-                "mgate_app_secret".to_string(),
-                field(
-                    "string",
-                    "App Secret",
-                    "MGate应用密钥",
-                    cfg,
-                    "mgate_app_secret",
-                ),
-            );
-            map.insert(
-                "mgate_source_currency".to_string(),
-                field(
-                    "string",
-                    "源货币",
-                    "默认CNY，源货币类型",
-                    cfg,
-                    "mgate_source_currency",
-                ),
-            );
-        }
-        _ => {
-            return Err(AppError::business(400, 400, "支付方式不存在或未启用"));
-        }
-    }
-
-    Ok(map)
+    let registry = crate::payments::PaymentGatewayRegistry::with_default_client()?;
+    let form = registry.render_form(canonical, cfg)?;
+    Ok(form
+        .into_iter()
+        .map(|(key, f)| {
+            (
+                key,
+                PaymentFormFieldDto {
+                    field_type: f.field_type,
+                    label: f.label,
+                    placeholder: f.placeholder,
+                    description: f.description,
+                    value: f.value.unwrap_or_else(|| Value::String(String::new())),
+                    options: f.options,
+                },
+            )
+        })
+        .collect())
 }
 
 /// Typed manifest config schema for a payment driver, derived from the
@@ -724,9 +460,14 @@ mod tests {
             keys,
             [
                 "currency",
+                // Round-6 V3: driver-only keys now reach the schema
+                // through the single-source derivation.
+                "payment_method_types",
+                "stripe_api_base",
                 "stripe_pk_live",
                 "stripe_sk_live",
                 "stripe_webhook_key",
+                "webhook_tolerance_secs",
                 // Meta keys from the builtin default config (see above).
                 "enabled",
                 "display_name",

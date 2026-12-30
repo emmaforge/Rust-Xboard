@@ -7,9 +7,8 @@
  * end to end: every value that reaches the backend is an integer unix
  * second, so a saved value reads back exactly (no date-only truncation).
  *
- * All conversions use the browser's local timezone, matching the original
- * admin and the rest of this panel (which formats stored unix seconds in
- * local time).
+ * L21: all conversions use Asia/Shanghai (UTC+8 fixed), matching the
+ * panel's Beijing display rule regardless of browser timezone.
  */
 
 export interface DateTimeRangePreset {
@@ -40,28 +39,30 @@ function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }
 
-/** Unix seconds -> "YYYY-MM-DD HH:mm:ss" (local time), '' when empty. */
+const BJ = 8 * 3600;
+function bj(sec: number) {
+  const d = new Date((sec + BJ) * 1000);
+  return { y: d.getUTCFullYear(), mo: d.getUTCMonth() + 1, da: d.getUTCDate(),
+           h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds() };
+}
+
+/** Unix seconds -> "YYYY-MM-DD HH:mm:ss" (Beijing), '' when empty. */
 export function formatDateTimeSec(sec: number | null | undefined): string {
   if (sec === null || sec === undefined || !Number.isFinite(sec) || sec <= 0) return '';
-  const d = new Date(sec * 1000);
-  return (
-    `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ` +
-    `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
-  );
+  const b = bj(sec);
+  return `${b.y}-${pad2(b.mo)}-${pad2(b.da)} ${pad2(b.h)}:${pad2(b.mi)}:${pad2(b.s)}`;
 }
 
-/** Unix seconds -> "YYYY-MM-DD" (local time), '' when empty. */
 export function formatDatePart(sec: number | null | undefined): string {
   if (sec === null || sec === undefined || !Number.isFinite(sec) || sec <= 0) return '';
-  const d = new Date(sec * 1000);
-  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  const b = bj(sec);
+  return `${b.y}-${pad2(b.mo)}-${pad2(b.da)}`;
 }
 
-/** Unix seconds -> "HH:mm:ss" (local time), '' when empty. */
 export function formatTimeSec(sec: number | null | undefined): string {
   if (sec === null || sec === undefined || !Number.isFinite(sec) || sec <= 0) return '';
-  const d = new Date(sec * 1000);
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  const b = bj(sec);
+  return `${pad2(b.h)}:${pad2(b.mi)}:${pad2(b.s)}`;
 }
 
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -85,29 +86,23 @@ export function combineDateTime(dateStr: string, timeStr: string): number | null
   if (month < 1 || month > 12 || day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 59) {
     return null;
   }
-  const date = new Date(year, month - 1, day, hh, mm, ss);
-  // Reject overflow the Date constructor silently normalises (e.g. Feb 30).
-  if (
-    date.getFullYear() !== year ||
-    date.getMonth() !== month - 1 ||
-    date.getDate() !== day
-  ) {
+  const ms = Date.UTC(year, month - 1, day, hh, mm, ss);
+  const check = new Date(ms);
+  if (check.getUTCFullYear() !== year || check.getUTCMonth() !== month - 1 || check.getUTCDate() !== day) {
     return null;
   }
-  return Math.floor(date.getTime() / 1000);
+  return Math.floor(ms / 1000) - BJ;
 }
 
 /** Unix seconds -> seconds since local midnight (time-of-day component). */
 export function timeOfDaySec(sec: number): number {
-  const d = new Date(sec * 1000);
-  return d.getHours() * 3600 + d.getMinutes() * 60 + d.getSeconds();
+  const b = bj(sec);
+  return b.h * 3600 + b.mi * 60 + b.s;
 }
 
 /** Unix seconds -> unix seconds of local midnight on the same day. */
 export function startOfDaySec(sec: number): number {
-  const d = new Date(sec * 1000);
-  d.setHours(0, 0, 0, 0);
-  return Math.floor(d.getTime() / 1000);
+  return Math.floor((sec + BJ) / 86400) * 86400 - BJ;
 }
 
 /** Add whole calendar days, preserving time-of-day. */
@@ -120,13 +115,10 @@ export function addDaysSec(sec: number, days: number): number {
  * the last day of the target month (e.g. Jan 31 + 1 month -> Feb 28/29).
  */
 export function addMonthsSec(sec: number, months: number): number {
-  const d = new Date(sec * 1000);
-  const day = d.getDate();
-  const target = new Date(d.getFullYear(), d.getMonth() + months, 1);
-  const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate();
-  target.setDate(Math.min(day, lastDay));
-  target.setHours(d.getHours(), d.getMinutes(), d.getSeconds(), 0);
-  return Math.floor(target.getTime() / 1000);
+  const b = bj(sec);
+  const lastDay = new Date(Date.UTC(b.y, b.mo - 1 + months + 1, 0)).getUTCDate();
+  const ms = Date.UTC(b.y, b.mo - 1 + months, Math.min(b.da, lastDay), b.h, b.mi, b.s);
+  return Math.floor(ms / 1000) - BJ;
 }
 
 /**

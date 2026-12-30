@@ -14,10 +14,9 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
-import { QRCodeSVG } from 'qrcode.react';
+import { SafeQrCode } from '@/components/SafeQrCode';
 import { useEffect, useMemo, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import { Markdown } from '@/components/Markdown';
 import { apiClient, type Schemas, unwrapEnvelope, unwrapRaw } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/controls';
@@ -36,10 +35,12 @@ import {
   formatDate,
 } from '@/lib/format';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { QueryError } from '@/components/ui/query-state';
+import { isSafeImageUrl } from '@/lib/safeUrl';
 import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
 
-const SEEN_NOTICE_STORAGE_KEY = 'xboard_seen_notice_id';
+const SEEN_NOTICE_STORAGE_KEY = 'xboard_seen_notice_ids';
 
 const CLIENT_TARGETS: readonly { id: ClientSchemeTarget; label: string; platform: string }[] = [
   { id: 'clash', label: 'Clash', platform: 'Windows / macOS / Android' },
@@ -93,18 +94,22 @@ export function DashboardPage() {
 
   // Auto-popup unread latest announcement once per notice ID
   useEffect(() => {
-    const latest = notices[0];
-    if (!latest) return;
+    // Seen notices are scoped per account email so identity switches on
+    // a shared browser do not hide/show another user's announcements.
+    const email = subQuery.data?.email;
+    if (!email || notices.length === 0) return;
     try {
-      const seenId = window.localStorage.getItem(SEEN_NOTICE_STORAGE_KEY);
-      if (seenId !== String(latest.id)) {
-        setActiveNotice(latest);
-        window.localStorage.setItem(SEEN_NOTICE_STORAGE_KEY, String(latest.id));
-      }
+      const raw = window.localStorage.getItem(SEEN_NOTICE_STORAGE_KEY);
+      const parsed: unknown = raw ? JSON.parse(raw) : {};
+      const seen: Record<string, number[]> =
+        typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, number[]>) : {};
+      const mine = Array.isArray(seen[email]) ? seen[email] : [];
+      const unread = notices.filter((n) => !mine.includes(n.id));
+      if (unread.length > 0) setActiveNotice(unread[0] ?? null);
     } catch {
       // ignore storage failure
     }
-  }, [notices]);
+  }, [notices, subQuery.data?.email]);
 
   const handleCopySubUrl = async (url: string) => {
     if (await copyTextToClipboard(url)) {
@@ -118,10 +123,16 @@ export function DashboardPage() {
 
   const sub = subQuery.data;
   const hasPlan = Boolean(sub?.plan_id);
-  const usedBytes = sub ? sub.u + sub.d : 0;
+  const usedBytes = sub ? Math.max(0, sub.u) + Math.max(0, sub.d) : 0;
   const totalBytes = sub?.transfer_enable ?? 0;
+  const unlimitedTraffic = hasPlan && totalBytes === 0;
   const remainingBytes = Math.max(0, totalBytes - usedBytes);
   const usedPercent = totalBytes > 0 ? Math.min(100, (usedBytes / totalBytes) * 100) : 0;
+  const isExpired =
+    sub?.expired_at !== null &&
+    sub?.expired_at !== undefined &&
+    sub.expired_at > 0 &&
+    sub.expired_at * 1000 <= Date.now();
 
   const progressTone =
     usedPercent >= 92 ? 'bg-danger' : usedPercent >= 78 ? 'bg-warning' : 'bg-brand';
@@ -130,7 +141,10 @@ export function DashboardPage() {
   const openTickets = statQuery.data?.[1] ?? 0;
   const invitedUsers = statQuery.data?.[2] ?? 0;
 
-  const trafficLogs = useMemo(() => (trafficQuery.data ?? []).slice(0, 10), [trafficQuery.data]);
+  const trafficLogs = useMemo(
+    () => [...(trafficQuery.data ?? [])].sort((a, b) => b.record_at - a.record_at).slice(0, 10),
+    [trafficQuery.data],
+  );
   const maxDailyTraffic = useMemo(() => {
     let peak = 1;
     for (const item of trafficLogs) {
@@ -157,7 +171,9 @@ export function DashboardPage() {
       </div>
 
       {/* Subscription Quota & Quick Import Stage */}
-      {subQuery.isLoading ? (
+      {subQuery.isError && !sub ? (
+        <QueryError onRetry={() => void subQuery.refetch()} />
+      ) : subQuery.isLoading ? (
         <div className="xb-surface rounded-2xl p-8 text-sm text-secondary">
           {t('common.loading')}
         </div>
@@ -200,6 +216,11 @@ export function DashboardPage() {
                 <p className="text-xs font-medium text-secondary">{t('dash.expireAt')}</p>
                 <p className="mt-1 text-sm font-semibold text-foreground tabular-nums">
                   {sub.expired_at ? formatDate(sub.expired_at) : t('dash.permanent')}
+                  {isExpired && (
+                    <span className="ms-2 rounded-md bg-danger/15 px-2 py-0.5 text-xs font-medium text-danger">
+                      {t('dash.expired')}
+                    </span>
+                  )}
                 </p>
                 {sub.reset_day !== null && sub.reset_day !== undefined && sub.reset_day > 0 && (
                   <p className="mt-0.5 text-xs font-medium text-brand tabular-nums">
@@ -218,7 +239,7 @@ export function DashboardPage() {
                   dir="ltr"
                   className="inline-block font-display text-3xl sm:text-4xl font-bold tracking-tight text-foreground tabular-nums"
                 >
-                  {formatBytes(remainingBytes)}
+                  {unlimitedTraffic ? t('dash.unlimitedTraffic') : formatBytes(remainingBytes)}
                 </span>
               </div>
 
@@ -232,7 +253,7 @@ export function DashboardPage() {
                 <span>
                   {t('dash.usedTraffic', {
                     used: formatBytes(usedBytes),
-                    total: formatBytes(totalBytes),
+                    total: unlimitedTraffic ? t('dash.unlimitedTraffic') : formatBytes(totalBytes),
                   })}
                 </span>
                 <span>
@@ -248,7 +269,7 @@ export function DashboardPage() {
               <div>
                 <span className="text-xs text-secondary">{t('dash.speedLimit')}</span>
                 <p className="mt-0.5 font-semibold text-foreground tabular-nums">
-                  {sub.speed_limit ? (
+                  {sub.speed_limit && sub.speed_limit > 0 ? (
                     <span dir="ltr" className="inline-block">
                       {`${sub.speed_limit} Mbps`}
                     </span>
@@ -260,7 +281,7 @@ export function DashboardPage() {
               <div>
                 <span className="text-xs text-secondary">{t('dash.deviceLimit')}</span>
                 <p className="mt-0.5 font-semibold text-foreground tabular-nums">
-                  {sub.device_limit ? String(sub.device_limit) : t('dash.unlimitedDevices')}
+                  {sub.device_limit && sub.device_limit > 0 ? String(sub.device_limit) : t('dash.unlimitedDevices')}
                 </p>
               </div>
             </div>
@@ -331,6 +352,14 @@ export function DashboardPage() {
         </div>
       )}
 
+      {(statQuery.isError || userInfoQuery.isError) && (
+        <QueryError
+          onRetry={() => {
+            void statQuery.refetch();
+            void userInfoQuery.refetch();
+          }}
+        />
+      )}
       {/* Interactive Stat Strip */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Link
@@ -407,7 +436,9 @@ export function DashboardPage() {
             <h2 className="text-base font-bold text-foreground">{t('dash.announcements')}</h2>
           </div>
 
-          {notices.length === 0 ? (
+          {noticesQuery.isError ? (
+            <QueryError onRetry={() => void noticesQuery.refetch()} />
+          ) : notices.length === 0 ? (
             <p className="py-8 text-center text-sm text-secondary">{t('common.empty')}</p>
           ) : (
             <div className="divide-y divide-border/80">
@@ -440,7 +471,9 @@ export function DashboardPage() {
             {t('dash.trafficLogTitle')}
           </h2>
 
-          {trafficLogs.length === 0 ? (
+          {trafficQuery.isError ? (
+            <QueryError onRetry={() => void trafficQuery.refetch()} />
+          ) : trafficLogs.length === 0 ? (
             <p className="py-8 text-center text-sm text-secondary">{t('common.empty')}</p>
           ) : (
             <div className="overflow-x-auto">
@@ -456,7 +489,7 @@ export function DashboardPage() {
                 <tbody className="divide-y divide-border/75 tabular-nums">
                   {trafficLogs.map((log, idx) => {
                     const daySum = log.u + log.d;
-                    const ratio = Math.max(4, Math.round((daySum / maxDailyTraffic) * 100));
+                    const ratio = daySum <= 0 ? 0 : Math.max(4, Math.round((daySum / maxDailyTraffic) * 100));
                     return (
                       <tr
                         key={`${log.record_at}-${log.server_rate}-${idx}`}
@@ -498,7 +531,7 @@ export function DashboardPage() {
           {sub?.subscribe_url && (
             <div className="flex flex-col items-center gap-4 py-2">
               <div className="rounded-2xl border border-border bg-white p-3.5 shadow-xs">
-                <QRCodeSVG value={sub.subscribe_url} size={208} level="M" />
+                <SafeQrCode value={sub.subscribe_url} size={208} level="M" />
               </div>
               <p
                 dir="ltr"
@@ -515,7 +548,25 @@ export function DashboardPage() {
       <Dialog
         open={activeNotice !== null}
         onOpenChange={(open) => {
-          if (!open) setActiveNotice(null);
+          if (!open) {
+            const email = subQuery.data?.email;
+            if (email && activeNotice) {
+              try {
+                const raw = window.localStorage.getItem(SEEN_NOTICE_STORAGE_KEY);
+                const parsed: unknown = raw ? JSON.parse(raw) : {};
+                const seen: Record<string, number[]> =
+                  typeof parsed === 'object' && parsed !== null
+                    ? (parsed as Record<string, number[]>)
+                    : {};
+                const mine = Array.isArray(seen[email]) ? seen[email] : [];
+                seen[email] = Array.from(new Set([...mine, activeNotice.id])).slice(-200);
+                window.localStorage.setItem(SEEN_NOTICE_STORAGE_KEY, JSON.stringify(seen));
+              } catch {
+                // ignore storage failure
+              }
+            }
+            setActiveNotice(null);
+          }
         }}
       >
         <DialogContent className="max-w-xl max-h-[85dvh] overflow-y-auto">
@@ -527,15 +578,16 @@ export function DashboardPage() {
                   {formatDate(activeNotice.created_at)}
                 </DialogDescription>
               </DialogHeader>
-              {activeNotice.img_url && (
+              {isSafeImageUrl(activeNotice.img_url) && (
                 <img
                   src={activeNotice.img_url}
                   alt={activeNotice.title}
                   className="max-h-56 w-full rounded-xl object-cover border border-border"
+                  referrerPolicy="no-referrer"
                 />
               )}
               <div className="xb-markdown text-sm">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeNotice.content}</ReactMarkdown>
+                <Markdown>{activeNotice.content}</Markdown>
               </div>
             </>
           )}

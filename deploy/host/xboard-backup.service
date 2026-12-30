@@ -1,0 +1,43 @@
+# xboard-rust scheduled backup (H13) — see xboard-backup.sh header.
+[Unit]
+Description=xboard-rust database backup
+After=network-online.target postgresql.service
+OnFailure=xboard-backup-failure.service
+
+[Service]
+Type=oneshot
+User=xboard
+Group=xboard
+WorkingDirectory=/opt/xboard-rust
+Environment="XBOARD_INSTALL_ROOT=/opt/xboard-rust"
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# Off-site copy example (uncomment + adapt; $1 dump, $2 config tarball;
+# sidecar calls repeat the sidecar in $2, duplicate copy is harmless).
+# NOTE the sandbox below: ProtectHome=true hides ~/.config/rclone and
+# ProtectSystem=strict + ReadWritePaths only allow writes under
+# data/. Put the rclone config under /opt/xboard-rust/data/ and pass
+# --config, and add any local destination to ReadWritePaths via a
+# drop-in (systemctl edit xboard-backup), e.g.:
+# Environment="BACKUP_OFFSITE_CMD=rclone --config /opt/xboard-rust/data/rclone.conf copy \"$1\" remote:xboard-backups/ && rclone --config /opt/xboard-rust/data/rclone.conf copy \"$2\" remote:xboard-backups/"
+# Round-7 F7-P2-5: bound the whole run (tar/offsite included), not
+# just pg_dump; a hung off-site command must not swallow later
+# timer firings forever. BACKUP_DIR overrides need a matching
+# ReadWritePaths drop-in (ProtectSystem=strict below), e.g.:
+#   [Service]
+#   Environment="BACKUP_DIR=/srv/xboard-backups"
+#   ReadWritePaths=/opt/xboard-rust/data /srv/xboard-backups
+TimeoutStartSec=2h
+ExecStart=/opt/xboard-rust/bin/xboard-backup.sh
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/xboard-rust/data
+PrivateTmp=true
+ProtectHome=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+AmbientCapabilities=

@@ -5,13 +5,12 @@ use std::time::Duration;
 
 use moka::future::Cache;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::PgPool;
 use utoipa::ToSchema;
 
 use crate::error::AppResult;
 use crate::models::{Plan, PlanPeriod};
-use crate::security::frontend_url;
 use crate::services::DEFAULT_EMAIL_WHITELIST_SUFFIXES;
 use crate::settings::SettingService;
 
@@ -49,7 +48,6 @@ pub struct GuestCommConfig {
     pub captcha_type: String,
     pub recaptcha_site_key: Option<String>,
     pub recaptcha_v3_site_key: Option<String>,
-    pub recaptcha_v3_score_threshold: Value,
     pub turnstile_site_key: Option<String>,
     pub app_description: Option<String>,
     /// Site name from the admin "站点基础" `app_name` setting (default
@@ -66,7 +64,6 @@ pub struct GuestCommConfig {
     /// Empty/absent means "use the PC URL"; when both are empty the
     /// login page keeps only its gradient.
     pub frontend_background_url_mobile: Option<String>,
-    pub app_url: Option<String>,
     pub logo: Option<String>,
     /// Backward-compatibility alias for `is_captcha`
     pub is_recaptcha: u8,
@@ -98,7 +95,13 @@ pub struct PublicPlanDto {
     pub onetime_price: Option<i64>,
     pub reset_price: Option<i64>,
     pub capacity_limit: Option<CapacityLimitDisplay>,
-    /// Traffic quota displayed in GB (converted from DB bytes if stored in bytes >= 1 GiB)
+    /// L20: remaining slots (limit − active subscribers) when known;
+    /// `capacity_limit` above is the TOTAL limit (legacy shape).
+    pub capacity_remaining: Option<i64>,
+    /// Traffic quota in GB integer (NOT bytes; round-5 U5 — the
+    /// frontend rendered this as bytes and showed "100 B" for a
+    /// 100 GB plan). Dashboard subscription transfer_enable IS
+    /// bytes; the two must not be unified.
     pub transfer_enable: i64,
     pub speed_limit: Option<i32>,
     pub device_limit: Option<i32>,
@@ -289,12 +292,6 @@ impl GuestService {
             .get_string("captcha_type", "recaptcha")
             .await?;
 
-        let threshold = self
-            .settings
-            .get("recaptcha_v3_score_threshold")
-            .await?
-            .unwrap_or_else(|| json!("0.5"));
-
         Ok(GuestCommConfig {
             tos_url: self.settings.get_opt_string("tos_url").await?,
             is_email_verify,
@@ -309,7 +306,6 @@ impl GuestService {
                 .settings
                 .get_opt_string("recaptcha_v3_site_key")
                 .await?,
-            recaptcha_v3_score_threshold: threshold,
             turnstile_site_key: self.settings.get_opt_string("turnstile_site_key").await?,
             app_description: self.settings.get_opt_string("app_description").await?,
             app_name: self.settings.get_string("app_name", "XBoard").await?,
@@ -321,11 +317,6 @@ impl GuestService {
                 .settings
                 .get_opt_string("frontend_background_url_mobile")
                 .await?,
-            app_url: self
-                .settings
-                .get_opt_string("app_url")
-                .await?
-                .map(|s| frontend_url(&s)),
             logo: self.settings.get_opt_string("logo").await?,
             is_recaptcha: is_captcha,
         })
@@ -350,7 +341,11 @@ impl GuestService {
             {
                 continue;
             }
-            out.push(format_public_plan(&plan, system_reset_method));
+            out.push(format_public_plan_with_active(
+                &plan,
+                system_reset_method,
+                Some(active_users),
+            ));
         }
 
         if let Some(ref cache) = self.plan_cache {
@@ -369,11 +364,21 @@ fn reset_method_label(method: Option<i16>, system_default: i16) -> &'static str 
         2 => "Never",
         3 => "First Day of Year",
         4 => "Yearly",
+        // Round-30 C30-P2-4 (`round30_reset_daily`).
+        5 => "Daily",
         _ => "Monthly",
     }
 }
 
 pub fn format_public_plan(plan: &Plan, system_reset_method: i16) -> PublicPlanDto {
+    format_public_plan_with_active(plan, system_reset_method, None)
+}
+
+pub fn format_public_plan_with_active(
+    plan: &Plan,
+    system_reset_method: i16,
+    active_users: Option<i64>,
+) -> PublicPlanDto {
     let display_gb = plan_transfer_to_display_gb(plan.transfer_enable);
     let speed_str = plan
         .speed_limit
@@ -415,6 +420,10 @@ pub fn format_public_plan(plan: &Plan, system_reset_method: i16) -> PublicPlanDt
         onetime_price: plan.price_for_period(PlanPeriod::Onetime),
         reset_price: plan.price_for_period(PlanPeriod::ResetTraffic),
         capacity_limit,
+        capacity_remaining: match (plan.capacity_limit, active_users) {
+            (Some(limit), Some(active)) => Some((i64::from(limit) - active).max(0)),
+            _ => None,
+        },
         transfer_enable: display_gb,
         speed_limit: plan.speed_limit,
         device_limit: plan.device_limit,

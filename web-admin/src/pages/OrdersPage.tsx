@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Eye, Plus, Search, XCircle } from 'lucide-react';
-import { type FormEvent, useMemo, useState } from 'react';
+import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ApiRequestError,
   adminPathParams,
@@ -9,6 +9,7 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
+import { PageHero } from '@/components/layout/PageHero';
 import { Switch } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import {
@@ -38,6 +39,7 @@ const ORDER_STATUS_LABELS: Record<number, string> = {
   2: 'orders.k003',
   3: 'orders.k004',
   4: 'orders.k005',
+  5: 'orders.k051',
 };
 
 const ORDER_TYPE_LABELS: Record<number, string> = {
@@ -56,6 +58,14 @@ export function OrdersPage() {
   const [tradeNoSearch, setTradeNoSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [commissionOnly, setCommissionOnly] = useState(false);
+  const [armedAction, setArmedAction] = useState<string | null>(null);
+  // Round-8 C8-P2-2: armed confirm expires (a stale armed row
+  // must not fire on a much later click).
+  useEffect(() => {
+    if (!armedAction) return;
+    const timer = setTimeout(() => setArmedAction(null), 5000);
+    return () => clearTimeout(timer);
+  }, [armedAction]);
 
   const [detailId, setDetailId] = useState<number | null>(null);
   const [assignOpen, setAssignOpen] = useState(false);
@@ -63,6 +73,9 @@ export function OrdersPage() {
   const [assignPlanId, setAssignPlanId] = useState('');
   const [assignPeriod, setAssignPeriod] = useState('month_price');
   const [assignTotalYuan, setAssignTotalYuan] = useState('0');
+  // C16-P2-4 (`round16_dialog_session`): each assign dialog
+  // opening is a session; an old success cannot close a new one.
+  const assignSessionRef = useRef(0);
 
   const filters = useMemo(() => {
     const arr: Schemas['FilterItem'][] = [];
@@ -171,8 +184,13 @@ export function OrdersPage() {
   });
 
   const assignMutation = useMutation({
-    mutationFn: async () => {
-      const cents = parseYuanToCents(assignTotalYuan) ?? 0;
+    mutationFn: async (_session: number) => {
+      // Round-8 C8-P1-4: never silently coerce bad/negative input
+      // to a free (0) assignment.
+      const cents = parseYuanToCents(assignTotalYuan);
+      if (cents === null || cents < 0 || !assignPlanId || !assignEmail.trim()) {
+        throw new ApiRequestError(t('orders.k014'));
+      }
       return unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/order/assign', {
           params: { path: adminPathParams() },
@@ -185,8 +203,8 @@ export function OrdersPage() {
         }),
       );
     },
-    onSuccess: (tradeNo) => {
-      setAssignOpen(false);
+    onSuccess: (tradeNo, session) => {
+      if (assignSessionRef.current === session) setAssignOpen(false);
       invalidate();
       toast.success(t('orders.k044', { v0: tradeNo }));
     },
@@ -195,8 +213,8 @@ export function OrdersPage() {
 
   const handleAssignSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!assignEmail.trim() || !assignPlanId) return;
-    assignMutation.mutate();
+    if (assignMutation.isPending || !assignEmail.trim() || !assignPlanId) return;
+    assignMutation.mutate(assignSessionRef.current);
   };
 
   const columns = useMemo<ColumnDef<Schemas['AdminOrderItemDto']>[]>(
@@ -205,7 +223,7 @@ export function OrdersPage() {
         accessorKey: 'trade_no',
         header: t('orders.k015'),
         cell: ({ row }) => (
-          <span className="font-mono text-xs font-medium text-foreground">
+          <span className="font-mono text-sm font-semibold text-foreground">
             {row.original.trade_no}
           </span>
         ),
@@ -215,22 +233,22 @@ export function OrdersPage() {
         header: t('orders.k016'),
         cell: ({ row }) =>
           row.original.user_email ? (
-            <div className="text-xs">
-              <span className="font-medium text-foreground">{row.original.user_email}</span>
-              <span className="block font-mono text-[11px] text-secondary">
+            <div className="text-sm">
+              <span className="font-semibold text-foreground">{row.original.user_email}</span>
+              <span className="mt-0.5 block font-mono text-[13px] font-medium text-secondary">
                 #{row.original.user_id}
               </span>
             </div>
           ) : (
-            <span className="font-mono text-xs">#{row.original.user_id}</span>
+            <span className="font-mono text-sm font-medium">#{row.original.user_id}</span>
           ),
       },
       {
         id: 'plan',
         header: t('orders.k017'),
         cell: ({ row }) => (
-          <div className="text-xs">
-            <span className="font-medium text-foreground">
+          <div className="text-sm">
+            <span className="font-semibold text-foreground">
               {row.original.type === 5
                 ? t('orders.k048')
                 : (row.original.plan?.name ?? `#${row.original.plan_id}`)}
@@ -252,7 +270,7 @@ export function OrdersPage() {
         accessorKey: 'total_amount',
         header: t('orders.k018'),
         cell: ({ row }) => (
-          <span className="font-semibold text-foreground">
+          <span className="text-base font-[750] text-foreground tabular-nums">
             {formatCents(row.original.total_amount)}
           </span>
         ),
@@ -262,27 +280,29 @@ export function OrdersPage() {
         header: t('orders.k019'),
         cell: ({ row }) =>
           row.original.commission_balance > 0 ? (
-            <div className="flex items-center gap-1.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2 text-sm">
               <span className="text-success font-medium">
                 {formatCents(row.original.commission_balance)}
               </span>
               {row.original.status === 3 && row.original.commission_status === 0 && (
                 <button
                   type="button"
-                  onClick={() =>
+                  disabled={updateCommissionMutation.isPending}
+                  onClick={() => {
+                    if (updateCommissionMutation.isPending) return;
                     updateCommissionMutation.mutate({
                       tradeNo: row.original.trade_no,
                       status: 1,
-                    })
-                  }
-                  className="rounded bg-brand-soft px-1.5 py-0.5 text-[10px] text-brand hover:underline cursor-pointer"
+                    });
+                  }}
+                  className="inline-flex min-h-11 items-center rounded-full bg-brand-soft px-3 text-[13px] font-semibold text-brand hover:underline cursor-pointer"
                 >
                   {t('orders.k047')}
                 </button>
               )}
             </div>
           ) : (
-            <span className="text-xs text-muted">—</span>
+            <span className="text-sm font-medium text-secondary">—</span>
           ),
       },
       {
@@ -291,7 +311,7 @@ export function OrdersPage() {
         cell: ({ row }) => (
           <span
             className={cn(
-              'inline-flex rounded px-2 py-0.5 text-xs font-medium',
+              'inline-flex min-h-8 items-center rounded-full px-3 text-[13px] font-semibold',
               row.original.status === 3
                 ? 'bg-success/15 text-success'
                 : row.original.status === 0
@@ -309,7 +329,7 @@ export function OrdersPage() {
         accessorKey: 'created_at',
         header: t('orders.k020'),
         cell: ({ row }) => (
-          <span className="text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
+          <span className="text-sm font-medium text-secondary tabular-nums">{formatDateTime(row.original.created_at)}</span>
         ),
       },
       {
@@ -321,10 +341,11 @@ export function OrdersPage() {
               type="button"
               variant="ghost"
               size="icon"
+              className="h-11 w-11"
               onClick={() => setDetailId(row.original.id)}
               title={t('orders.k021')}
             >
-              <Eye className="h-3.5 w-3.5" />
+              <Eye className="h-4.5 w-4.5" />
             </Button>
             {row.original.status === 0 && (
               <>
@@ -332,19 +353,23 @@ export function OrdersPage() {
                   type="button"
                   variant="ghost"
                   size="icon"
-                  onClick={() => markPaidMutation.mutate(row.original.trade_no)}
+                  className="h-11 w-11"
+                  disabled={markPaidMutation.isPending || cancelMutation.isPending}
+                  onClick={() => { const k = `paid-${row.original.trade_no}`; if (armedAction === k) { setArmedAction(null); markPaidMutation.mutate(row.original.trade_no); } else setArmedAction(k); }}
                   title={t('orders.k022')}
                 >
-                  <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+                  <CheckCircle2 className="h-4.5 w-4.5 text-success" />
                 </Button>
                 <Button
                   type="button"
                   variant="ghost"
                   size="icon"
-                  onClick={() => cancelMutation.mutate(row.original.trade_no)}
+                  className="h-11 w-11"
+                  disabled={markPaidMutation.isPending || cancelMutation.isPending}
+                  onClick={() => { const k = `cancel-${row.original.trade_no}`; if (armedAction === k) { setArmedAction(null); cancelMutation.mutate(row.original.trade_no); } else setArmedAction(k); }}
                   title={t('orders.k023')}
                 >
-                  <XCircle className="h-3.5 w-3.5 text-danger" />
+                  <XCircle className="h-4.5 w-4.5 text-danger" />
                 </Button>
               </>
             )}
@@ -352,69 +377,96 @@ export function OrdersPage() {
         ),
       },
     ],
-    [cancelMutation, markPaidMutation, updateCommissionMutation],
+    [armedAction, cancelMutation, markPaidMutation, updateCommissionMutation],
   );
 
+  const pageOrders = ordersQuery.data?.data ?? [];
+  const pageLedger = [
+    { label: t('orders.k024'), value: String(ordersQuery.data?.total ?? 0) },
+    { label: `${t('orders.k001')} (${t('operator.thisPage')})`, value: String(pageOrders.filter((o) => o.status === 0).length) },
+    { label: `${t('orders.k004')} (${t('operator.thisPage')})`, value: String(pageOrders.filter((o) => o.status === 3).length) },
+    {
+      label: t('operator.completedAmount'),
+      value: formatCents(pageOrders.filter((o) => o.status === 3).reduce((sum, o) => sum + o.total_amount, 0)),
+    },
+  ];
+  const pageCount = Math.max(1, Math.ceil((ordersQuery.data?.total ?? 0) / 15));
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="text-xl font-semibold text-foreground">{t('orders.k024')}</h1>
-          <p className="text-xs text-secondary">
-            {t('orders.k046')}
-          </p>
+    <div className="space-y-6">
+      <PageHero
+        title={t('orders.k024')}
+        description={t('orders.k046')}
+        statValue={ordersQuery.data?.total ?? 0}
+        statLabel={t('orders.k024')}
+        actions={
+          <Button type="button" disabled={assignMutation.isPending} onClick={() => { if (assignMutation.isPending) return; assignSessionRef.current += 1; setAssignOpen(true); }}>
+            <Plus className="h-4 w-4" />
+            <span>{t('orders.k025')}</span>
+          </Button>
+        }
+      />
+
+      {/* Ledger summary (this page only) + filters, one account-book panel */}
+      <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
+        <div className="grid grid-cols-2 divide-border max-lg:gap-px lg:grid-cols-4 lg:divide-x">
+          {pageLedger.map((cell, i) => (
+            <div key={cell.label} className={`px-6 py-6 ${i === 3 ? 'bg-subtle/45' : ''}`}>
+              <p className="font-display text-[2rem] leading-none font-[750] tracking-[-0.02em] text-foreground tabular-nums">
+                {cell.value}
+              </p>
+              <p className="mt-2 text-sm font-semibold text-secondary">{cell.label}</p>
+            </div>
+          ))}
         </div>
-
-        <Button type="button" onClick={() => setAssignOpen(true)}>
-          <Plus className="h-4 w-4" />
-          <span>{t('orders.k025')}</span>
-        </Button>
-      </div>
-
-      {/* Filters */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative w-64">
-            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
-            <Input
-              placeholder={t('orders.k026')}
-              value={tradeNoSearch}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-5 py-4">
+          <p className="text-sm font-semibold text-secondary tabular-nums">
+            {t('dataTable.k002')} {ordersQuery.data?.total ?? 0}{' '}
+            {t('dataTable.k003', { v0: page, v1: pageCount })}
+          </p>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative w-72 max-w-full">
+              <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4.5 w-4.5 -translate-y-1/2 text-secondary" />
+              <Input
+                placeholder={t('orders.k026')}
+                value={tradeNoSearch}
+                onChange={(e) => {
+                  setTradeNoSearch(e.target.value);
+                  setPage(1);
+                }}
+                className="min-h-11 pl-10 font-mono text-sm"
+              />
+            </div>
+            <Select
+              className="min-h-11 w-40"
+              value={statusFilter}
               onChange={(e) => {
-                setTradeNoSearch(e.target.value);
+                setStatusFilter(e.target.value);
                 setPage(1);
               }}
-              className="pl-9 font-mono text-xs"
-            />
+            >
+              <option value="ALL">{t('orders.k027')}</option>
+              <option value="0">{t('orders.k001')}</option>
+              <option value="1">{t('orders.k002')}</option>
+              <option value="3">{t('orders.k004')}</option>
+              <option value="2">{t('orders.k003')}</option>
+              <option value="5">{t('orders.k051')}</option>
+            </Select>
+            <label className="inline-flex min-h-11 cursor-pointer items-center gap-2.5 rounded-xl border border-border px-3.5 text-sm font-semibold">
+              <Switch
+                checked={commissionOnly}
+                onCheckedChange={(v) => {
+                  setCommissionOnly(v);
+                  setPage(1);
+                }}
+              />
+              <span>{t('orders.k028')}</span>
+            </label>
           </div>
-
-          <Select
-            className="w-36"
-            value={statusFilter}
-            onChange={(e) => {
-              setStatusFilter(e.target.value);
-              setPage(1);
-            }}
-          >
-            <option value="ALL">{t('orders.k027')}</option>
-            <option value="0">{t('orders.k001')}</option>
-            <option value="1">{t('orders.k002')}</option>
-            <option value="3">{t('orders.k004')}</option>
-            <option value="2">{t('orders.k003')}</option>
-          </Select>
         </div>
+      </section>
 
-        <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
-          <Switch
-            checked={commissionOnly}
-            onCheckedChange={(v) => {
-              setCommissionOnly(v);
-              setPage(1);
-            }}
-          />
-          <span>{t('orders.k028')}</span>
-        </label>
-      </div>
-
+      {armedAction && <p role="alert" className="text-sm font-semibold text-warning">{t('operator.confirmAgain')}</p>}
       <DataTable
         columns={columns}
         data={ordersQuery.data?.data ?? []}
@@ -446,57 +498,57 @@ export function OrdersPage() {
             <p className="py-6 text-sm text-secondary">{t('orders.k030')}</p>
           ) : (
             <div className="mt-5 space-y-4 text-sm tabular-nums">
-              <div className="grid grid-cols-2 gap-3 rounded-xl border border-border bg-subtle/30 p-4">
-                <div>
-                  <span className="text-xs text-secondary">{t('orders.k031')}</span>
-                  <p className="mt-0.5 text-lg font-semibold text-foreground">
+              <div className="grid grid-cols-2 gap-x-5 gap-y-5 rounded-[1.25rem] border border-border bg-surface p-5">
+                <div className="col-span-2 -m-5 mb-0 rounded-t-[1.25rem] bg-foreground px-5 py-6 text-background">
+                  <span className="text-sm font-semibold opacity-75">{t('orders.k031')}</span>
+                  <p className="mt-1 font-display text-4xl leading-none font-[750] tracking-[-0.02em]">
                     {formatCents(detailQuery.data.total_amount)}
                   </p>
                 </div>
                 <div>
-                  <span className="text-xs text-secondary">{t('orders.k032')}</span>
+                  <span className="text-sm font-semibold text-secondary">{t('orders.k032')}</span>
                   <p className="mt-0.5 font-medium text-foreground">
                     {t(ORDER_STATUS_LABELS[detailQuery.data.status])}
                   </p>
                 </div>
                 <div>
-                  <span className="text-xs text-secondary">{t('orders.k033')}</span>
+                  <span className="text-sm font-semibold text-secondary">{t('orders.k033')}</span>
                   <p className="mt-0.5 text-foreground">
                     {formatCents(detailQuery.data.discount_amount)}
                   </p>
                 </div>
                 <div>
-                  <span className="text-xs text-secondary">{t('orders.k034')}</span>
+                  <span className="text-sm font-semibold text-secondary">{t('orders.k034')}</span>
                   <p className="mt-0.5 text-foreground">
                     {formatCents(detailQuery.data.balance_amount)}
                   </p>
                 </div>
                 <div>
-                  <span className="text-xs text-secondary">{t('orders.k035')}</span>
+                  <span className="text-sm font-semibold text-secondary">{t('orders.k035')}</span>
                   <p className="mt-0.5 text-foreground">
                     {formatCents(detailQuery.data.surplus_amount)}
                   </p>
                 </div>
                 <div>
-                  <span className="text-xs text-secondary">{t('orders.k049')}</span>
+                  <span className="text-sm font-semibold text-secondary">{t('orders.k049')}</span>
                   <p className="mt-0.5 break-all text-foreground">
                     {detailQuery.data.user_email ?? '—'}
-                    <span className="ml-1 font-mono text-[11px] text-secondary">
+                    <span className="ml-1 font-mono text-[13px] font-medium text-secondary">
                       #{detailQuery.data.user_id}
                     </span>
                   </p>
                 </div>
                 {(detailQuery.data.invite_user as { email?: string } | null)?.email ? (
                   <div>
-                    <span className="text-xs text-secondary">{t('orders.k050')}</span>
+                    <span className="text-sm font-semibold text-secondary">{t('orders.k050')}</span>
                     <p className="mt-0.5 break-all text-foreground">
                       {(detailQuery.data.invite_user as { email?: string }).email}
                     </p>
                   </div>
                 ) : null}
                 <div>
-                  <span className="text-xs text-secondary">{t('orders.k036')}</span>
-                  <p className="mt-0.5 font-mono text-xs text-foreground">
+                  <span className="text-sm font-semibold text-secondary">{t('orders.k036')}</span>
+                  <p className="mt-1 font-mono text-sm font-medium break-all text-foreground">
                     {detailQuery.data.callback_no ?? '—'}
                   </p>
                 </div>
@@ -507,7 +559,7 @@ export function OrdersPage() {
       </Dialog>
 
       {/* Manual Assign Order Modal */}
-      <Dialog open={assignOpen} onOpenChange={setAssignOpen}>
+      <Dialog open={assignOpen} onOpenChange={(o) => { if (!o && assignMutation.isPending) return; if (!o) assignSessionRef.current += 1; setAssignOpen(o); }}>
         <DialogContent className="max-w-md" disableOverlayDismiss>
           <DialogHeader>
             <DialogTitle>{t('orders.k037')}</DialogTitle>
@@ -515,6 +567,8 @@ export function OrdersPage() {
           </DialogHeader>
 
           <form onSubmit={handleAssignSubmit} className="space-y-4">
+            {/* C16-P2-3 (`round16_dialog_input_disable`) */}
+            <fieldset disabled={assignMutation.isPending} className="space-y-4 min-w-0">
             <div className="space-y-1.5">
               <Label>{t('orders.k039')}</Label>
               <Input
@@ -565,13 +619,14 @@ export function OrdersPage() {
             </div>
 
             <div className="flex justify-end gap-2">
-              <Button type="button" variant="outline" onClick={() => setAssignOpen(false)}>
+              <Button type="button" variant="outline" disabled={assignMutation.isPending} onClick={() => { if (!assignMutation.isPending) { assignSessionRef.current += 1; setAssignOpen(false); } }}>
                 {t('users.k091')}
               </Button>
               <Button type="submit" disabled={assignMutation.isPending}>
                 {t('orders.k045')}
               </Button>
             </div>
+            </fieldset>
           </form>
         </DialogContent>
       </Dialog>

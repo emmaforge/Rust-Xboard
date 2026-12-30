@@ -489,9 +489,11 @@ impl TelegramSuiteConfig {
     /// Parse a comma/whitespace-separated chat-id list (original splits
     /// on `[\s,;]+`); invalid entries are dropped.
     pub fn chat_id_list(raw: &str) -> Vec<i64> {
+        // E7-P2-27: dedup, first-seen order.
+        let mut seen = std::collections::HashSet::new();
         raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
             .filter_map(|s| s.parse::<i64>().ok())
-            .filter(|v| *v != 0)
+            .filter(|v| *v != 0 && seen.insert(*v))
             .collect()
     }
 
@@ -646,6 +648,12 @@ const REWARD_UNIT_MB: &str = "mb";
 /// Best-effort: any failure leaves the values as-is and the next load
 /// retries; a failed migration never breaks config loading.
 pub async fn migrate_reward_units_to_mb(settings: &SettingService) {
+    // E7-P2-8: serialize concurrent loaders in-process and
+    // re-check the marker inside the lock (two loaders could both
+    // read GB values and double-multiply). Multi-instance still
+    // relies on the single save_batch; noted in round-7 report.
+    static MIGRATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = MIGRATE_LOCK.lock().await;
     let marker = settings
         .get_opt_string(REWARD_UNIT_MARKER_KEY)
         .await
@@ -729,13 +737,12 @@ pub async fn load_config(settings: &SettingService) -> TelegramSuiteConfig {
                     _ => dflt,
                 }
             }
-            _ => settings
-                .get_string(&key, "")
-                .await
-                .ok()
-                .filter(|s| !s.is_empty())
-                .map(|s| json!(s))
-                .unwrap_or_else(|| default_value(def.key)),
+            // R7/E-M28: a stored empty string is a deliberate clear
+            // (e.g. security_mail_html) — only an ABSENT key defaults.
+            _ => match settings.get_opt_string(&key).await {
+                Ok(Some(s)) => json!(s),
+                _ => default_value(def.key),
+            },
         };
         map.insert(def.key.to_string(), value);
     }
@@ -748,6 +755,23 @@ pub async fn save_config(
     settings: &SettingService,
     values: &serde_json::Map<String, Value>,
 ) -> AppResult<Vec<String>> {
+    // R7/E-M26/E-M28: cross-field reward range check against the
+    // effective (stored-or-incoming) values.
+    let current = load_config(settings).await;
+    let eff_min = values
+        .get("checkin_reward_min")
+        .and_then(Value::as_f64)
+        .unwrap_or(current.checkin_reward_min);
+    let eff_max = values
+        .get("checkin_reward_max")
+        .and_then(Value::as_f64)
+        .unwrap_or(current.checkin_reward_max);
+    if eff_min > eff_max {
+        return Err(AppError::validation("签到奖励最小值不能大于最大值"));
+    }
+    // R7/E-M28: one atomic save_batch instead of per-key writes that
+    // could leave a half-applied config on failure.
+    let mut entries: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
     let mut saved = Vec::new();
     for (key, raw) in values {
         let Some(def) = config_def(key) else { continue };
@@ -759,11 +783,13 @@ pub async fn save_config(
             ConfigKind::Number => valid,
             _ => valid,
         };
-        settings
-            .set(&setting_key(key), stored)
-            .await
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("保存配置 {key} 失败：{e}")))?;
+        entries.insert(setting_key(key), stored);
         saved.push(key.clone());
+    }
+    if !entries.is_empty() {
+        settings.save_batch(&entries).await.map_err(|e| {
+            AppError::Internal(anyhow::anyhow!("保存 Telegram Suite 配置失败：{e}"))
+        })?;
     }
     Ok(saved)
 }
@@ -795,6 +821,13 @@ pub fn validate_restore(payload: &Value) -> Result<serde_json::Map<String, Value
             return Err(format!("配置项 {key} 的值无效。"));
         };
         out.insert(key.clone(), valid);
+    }
+    if let (Some(min), Some(max)) = (
+        out.get("checkin_reward_min").and_then(Value::as_f64),
+        out.get("checkin_reward_max").and_then(Value::as_f64),
+    ) && min > max
+    {
+        return Err("签到奖励最小值不能大于最大值。".to_string());
     }
     Ok(out)
 }

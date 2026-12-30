@@ -23,21 +23,29 @@ are skipped with a NOTICE; re-run the seed after those migrations land
 to backfill them. The script never creates or alters tables.
 
 Deterministic: random.seed is fixed, so every run produces the same data.
-Test users all share password "Test123456" stored as legacy md5
-(password_algo='md5'); the panel transparently re-hashes to Argon2id
+Test users share a RANDOM per-run password (M59; SEED_PASSWORD env
+overrides) stored as legacy md5 (password_algo='md5'); the password
+is written to seed-credentials.txt (0600, gitignored) next to this
+script -- never commit it. The panel re-hashes to Argon2id
 on first login, exactly like a migrated legacy account.
 """
 
 import hashlib
 import json
+import os
 import random
+import secrets
+import string
 import uuid
 
 random.seed(20261208)
 
 GB = 1024 ** 3
 SEED_MARKER = "staging-2026-12-08"
-TEST_PASSWORD = "Test123456"
+# M59: random per-run password (SEED_PASSWORD overrides).
+TEST_PASSWORD = os.environ.get("SEED_PASSWORD") or "".join(
+    secrets.choice(string.ascii_letters + string.digits) for _ in range(20)
+)
 PASSWORD_MD5 = hashlib.md5(TEST_PASSWORD.encode()).hexdigest()
 
 
@@ -283,17 +291,21 @@ CLEANUP.append("-- Delete this seed run (idempotent; safe to run on its own).")
 # below: they look up test-user ids from v2_user, so once the users are
 # gone they match nothing and orphaned log rows pile up on every re-run
 # (found 2026-12-08: 22 orphaned v2_subscribe_log rows after a re-seed).
-CLEANUP.append("DO $$ BEGIN IF to_regclass('public.v2_subscribe_log') IS NOT NULL THEN DELETE FROM v2_subscribe_log WHERE user_id IN (SELECT id FROM v2_user WHERE email LIKE 'test%@example.com'); END IF; END $$;")
-CLEANUP.append("DO $$ BEGIN IF to_regclass('public.v2_subscribe_abuse') IS NOT NULL THEN DELETE FROM v2_subscribe_abuse WHERE user_id IN (SELECT id FROM v2_user WHERE email LIKE 'test%@example.com'); END IF; END $$;")
-CLEANUP.append("DO $$ BEGIN IF to_regclass('public.v2_user_login_log') IS NOT NULL THEN DELETE FROM v2_user_login_log WHERE email LIKE 'test%@example.com'; END IF; END $$;")
-CLEANUP.append("DELETE FROM v2_stat_user WHERE user_id IN (SELECT id FROM v2_user WHERE email LIKE 'test%@example.com');")
-CLEANUP.append("DELETE FROM v2_stat_server WHERE server_id IN (SELECT id FROM v2_server WHERE name LIKE 'test-node-%');")
-CLEANUP.append("DELETE FROM v2_stat WHERE record_type = 'd' AND record_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - INTERVAL '35 days';")
-CLEANUP.append("DELETE FROM v2_order WHERE trade_no LIKE 'TEST-%';")
+CLEANUP.append("DO $$ BEGIN IF to_regclass('public.v2_subscribe_log') IS NOT NULL THEN DELETE FROM v2_subscribe_log WHERE user_id IN (SELECT id FROM v2_user WHERE email LIKE 'test%@example.com' AND remarks LIKE '[test data]%'); END IF; END $$;")
+CLEANUP.append("DO $$ BEGIN IF to_regclass('public.v2_subscribe_abuse') IS NOT NULL THEN DELETE FROM v2_subscribe_abuse WHERE user_id IN (SELECT id FROM v2_user WHERE email LIKE 'test%@example.com' AND remarks LIKE '[test data]%'); END IF; END $$;")
+CLEANUP.append("DO $$ BEGIN IF to_regclass('public.v2_user_login_log') IS NOT NULL THEN DELETE FROM v2_user_login_log WHERE email LIKE 'test%@example.com' AND (ip LIKE '203.0.113.%' OR ip LIKE '198.51.100.%'); END IF; END $$;")
+CLEANUP.append("DELETE FROM v2_stat_user WHERE user_id IN (SELECT id FROM v2_user WHERE email LIKE 'test%@example.com' AND remarks LIKE '[test data]%');")
+CLEANUP.append("DELETE FROM v2_stat_server WHERE server_id IN (SELECT id FROM v2_server WHERE name LIKE 'test-node-%' AND (host LIKE '203.0.113.%' OR host LIKE '198.51.100.%'));")
+# F-M27: v2_stat daily rows are shared aggregates with no seed marker;
+# the old cleanup deleted 35 days of REAL statistics. Never delete
+# them: the seed INSERT uses ON CONFLICT DO NOTHING on the
+# (record_type, record_at) unique key, so re-seeding cannot duplicate.
+CLEANUP.append("-- v2_stat: intentionally NOT deleted (shared daily aggregates, no seed marker).")
+CLEANUP.append("DELETE FROM v2_order WHERE trade_no LIKE 'TEST-%' AND user_id IN (SELECT id FROM v2_user WHERE email LIKE 'test%@example.com' AND remarks LIKE '[test data]%');")
 CLEANUP.append("DELETE FROM v2_admin_audit_log WHERE request_data->>'seed' = 'staging-2026-12-08';")
-CLEANUP.append("DELETE FROM v2_user WHERE email LIKE 'test%@example.com';")
-CLEANUP.append("DELETE FROM v2_server WHERE name LIKE 'test-node-%';")
-CLEANUP.append("DELETE FROM v2_plan WHERE name LIKE 'test-plan-%';")
+CLEANUP.append("DELETE FROM v2_user WHERE email LIKE 'test%@example.com' AND remarks LIKE '[test data]%';")
+CLEANUP.append("DELETE FROM v2_server WHERE name LIKE 'test-node-%' AND (host LIKE '203.0.113.%' OR host LIKE '198.51.100.%');")
+CLEANUP.append("DELETE FROM v2_plan WHERE name LIKE 'test-plan-%' AND content LIKE '[test data]%';")
 
 out.append("-- 0. Remove any previous seed run (idempotency).")
 out.extend(CLEANUP)
@@ -336,7 +348,7 @@ out.append(
 )
 out.append("")
 
-out.append("-- 3. Users (20). Password for all: Test123456 (legacy md5, re-hashed on first login).")
+out.append("-- 3. Users (20). Random per-run password (see seed-credentials.txt; legacy md5, re-hashed on first login).")
 vals = []
 for u in users:
     if u["expired"] is None:
@@ -419,7 +431,8 @@ out.append(
     "INSERT INTO v2_stat (record_at, record_type, order_count, order_total,"
     " commission_count, commission_total, paid_count, paid_total,"
     " register_count, invite_count, transfer_used_total) VALUES\n"
-    + ",\n".join(vals) + ";"
+    + ",\n".join(vals)
+    + "\nON CONFLICT (record_type, record_at) DO NOTHING;"
 )
 out.append("")
 
@@ -623,6 +636,12 @@ cleanup_sql = "\n".join(
 
 with open("seed.sql", "w", encoding="utf-8") as f:
     f.write(seed_sql)
+# M59: credentials file 0600 (gitignored), never printed to stdout logs.
+_fd = os.open("seed-credentials.txt", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(_fd, "w", encoding="utf-8") as f:
+    f.write("staging seed test users: test01..test20@example.com\n")
+    f.write(f"password: {TEST_PASSWORD}\n")
+os.chmod("seed-credentials.txt", 0o600)
 with open("cleanup.sql", "w", encoding="utf-8") as f:
     f.write(cleanup_sql)
 

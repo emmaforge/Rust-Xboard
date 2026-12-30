@@ -537,6 +537,17 @@ pub fn sanitize_conf_token(raw: &str) -> String {
         .to_string()
 }
 
+/// L36: node-name variant — also strips `= # [ ]`, which break Surge-style
+/// `name = type, ...` line structure / section headers.
+pub fn sanitize_conf_name(raw: &str) -> String {
+    sanitize_conf_token(raw)
+        .chars()
+        .filter(|c| !matches!(c, '=' | '#' | '[' | ']'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// Validates and extracts a bare hostname/IP from `subscribe_domain`, rejecting commas, whitespace, or rule-injection payloads (`M15`).
 pub fn sanitize_subscribe_domain(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -799,7 +810,14 @@ pub fn parse_vless_encryption_parts(enc: &str) -> Result<Option<VlessEncryptionP
 /// outputs rather than emitted without their encryption (F-03/F-04). Loon is the
 /// exception: it decomposes the string into its discrete `encryption-*` parameters.
 pub fn is_vless_pq_encryption(s: &Value) -> bool {
-    extract_vless_encryption(s).starts_with("mlkem768x25519plus")
+    // R8: case variants count; enabled-but-empty is a broken PQ
+    // config — treat as PQ so unsupported clients exclude it
+    // instead of receiving a silently unencrypted node.
+    if !json_bool(s, "/encryption/enabled") {
+        return false;
+    }
+    let enc = extract_vless_encryption(s);
+    enc == "none" || enc.to_ascii_lowercase().starts_with("mlkem768x25519plus")
 }
 
 /// Reports whether a node is TCP transport with an HTTP camouflage header
@@ -853,6 +871,45 @@ pub fn extract_xhttp_extra(s: &Value) -> Option<&Value> {
     }
 }
 
+/// R8: deep-strip private material keys from a raw xhttp `extra`
+/// blob before it is copied into a subscription.
+pub fn sanitize_xhttp_extra(extra: &Value) -> Value {
+    fn walk(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => Value::Object(
+                map.iter()
+                    .filter(|(k, _)| {
+                        !matches!(
+                            k.to_ascii_lowercase().as_str(),
+                            "private-key"
+                                | "privatekey"
+                                | "private_key"
+                                | "certificate"
+                                | "key"
+                                | "privkey"
+                                | "secret"
+                                | "decryption"
+                                | "authorization"
+                        )
+                    })
+                    .map(|(k, val)| (k.clone(), walk(val)))
+                    .collect(),
+            ),
+            Value::Array(items) => Value::Array(items.iter().map(walk).collect()),
+            other => other.clone(),
+        }
+    }
+    let mut out = walk(extra);
+    // D15-P2-2 consumption defense: stock extra.headers.Host
+    // never ships in subscriptions (top-level host wins).
+    if let Value::Object(map) = &mut out
+        && let Some(Value::Object(headers)) = map.get_mut("headers")
+    {
+        headers.retain(|k, _| !k.trim().eq_ignore_ascii_case("host"));
+    }
+    out
+}
+
 /// Serializes non-empty Xray v26 `finalmask` JSON object into compact JSON for share-link `fm` parameter.
 /// Xray-core parses `finalmask` strictly as `*FinalMask` (struct / JSON object), never an array.
 pub fn extract_finalmask_json(s: &Value) -> Option<String> {
@@ -860,7 +917,10 @@ pub fn extract_finalmask_json(s: &Value) -> Option<String> {
         .get("finalmask")
         .or_else(|| s.pointer("/network_settings/finalmask"))?;
     match fm {
-        Value::Object(map) if !map.is_empty() => serde_json::to_string(fm).ok(),
+        // Round-5 U7: finalmask gets the same private-material scrub.
+        Value::Object(map) if !map.is_empty() => {
+            serde_json::to_string(&sanitize_xhttp_extra(fm)).ok()
+        }
         _ => None,
     }
 }
@@ -929,11 +989,12 @@ fn sanitize_string_headers(val: &Value) -> Option<Map<String, Value>> {
     let obj = val.as_object()?;
     let mut out = Map::new();
     for (k, v) in obj {
-        if k.eq_ignore_ascii_case("host") {
+        if k.trim().eq_ignore_ascii_case("host") {
+            // round16_xhttp_host_trim
             continue;
         }
         if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            out.insert(k.clone(), Value::String(s.to_string()));
+            out.insert(k.trim().to_string(), Value::String(s.to_string()));
         }
     }
     if out.is_empty() { None } else { Some(out) }
@@ -1157,13 +1218,10 @@ pub fn convert_xhttp_download_settings(
         out.insert("alpn".to_string(), json!(alpn));
     }
 
-    for key in [
-        "fingerprint",
-        "server-cert-fingerprint",
-        "name-cert-verify",
-        "certificate",
-        "private-key",
-    ] {
+    // R8: never ship private material to subscribers — a pasted
+    // server-side downloadSettings must not leak its private key
+    // (or certificate) into every subscription.
+    for key in ["fingerprint", "server-cert-fingerprint", "name-cert-verify"] {
         if let Some(v) = map_first_str(map, &[key]) {
             out.insert(key.to_string(), json!(v));
         }
@@ -1272,8 +1330,11 @@ pub fn build_clash_xhttp_opts(s: &Value, use_sni_for_download: bool) -> Map<Stri
             }
         }
 
-        if let Some(headers) = extra_map.get("headers").and_then(sanitize_string_headers) {
-            xhttp_opts.insert("headers".to_string(), Value::Object(headers));
+        if let Some(mut headers) = extra_map.get("headers").and_then(sanitize_string_headers) {
+            headers.retain(|k, _| !k.trim().eq_ignore_ascii_case("host"));
+            if !headers.is_empty() {
+                xhttp_opts.insert("headers".to_string(), Value::Object(headers));
+            }
         }
 
         if let Some(reuse_raw) = map_first(extra_map, &["xmux", "reuse-settings"])
@@ -1291,4 +1352,45 @@ pub fn build_clash_xhttp_opts(s: &Value, use_sni_for_download: bool) -> Map<Stri
     }
 
     xhttp_opts
+}
+
+/// Round-5 U7: single-pass `$placeholder` substitution for line
+/// templates. Sequential `str::replace` re-expanded placeholders
+/// contained in node names/hosts inserted by earlier replacements.
+pub fn replace_placeholders(template: &str, pairs: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        if let Some((key, value)) = pairs.iter().find(|(k, _)| tail.starts_with(k)) {
+            out.push_str(value);
+            rest = &tail[key.len()..];
+        } else {
+            out.push('$');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod round16_tests {
+    use super::*;
+
+    #[test]
+    fn round16_xhttp_host_trim_sanitize() {
+        // D16-P2-3: " Host " must be dropped like "host", and
+        // surviving keys are stored trimmed.
+        let val = serde_json::json!({
+            " Host ": "evil.example.com",
+            "HOST": "evil2.example.com",
+            " X-Custom ": " v ",
+        });
+        let out = sanitize_string_headers(&val).expect("one header survives");
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out.get("X-Custom").and_then(Value::as_str), Some("v"));
+        assert!(!out.keys().any(|k| k.trim().eq_ignore_ascii_case("host")));
+    }
 }

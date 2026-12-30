@@ -1,0 +1,17 @@
+# Log rotation example (M56) -- NOT installed by install.sh. install.sh does NOT install
+# this file; journald rotation is the default. Copy manually only
+# for file-logging deployments. The systemd unit logs to journald, which
+# rotates itself (cap it in /etc/systemd/journald.conf: SystemMaxUse=).
+# This file is for deployments that redirect API/proxy logs to files:
+# install as /etc/logrotate.d/xboard and adjust paths.
+#
+# /opt/xboard-rust/data/logs/*.log {
+#     daily
+#     rotate 14
+#     compress
+#     delaycompress
+#     missingok
+#     notifempty
+#     create 0600 xboard xboard
+#     su xboard xboard
+# }

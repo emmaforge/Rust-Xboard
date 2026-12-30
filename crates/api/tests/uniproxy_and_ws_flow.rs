@@ -716,6 +716,20 @@ async fn live_axum_websocket_auth_full_sync_and_cross_node_device_broadcast_work
     assert_eq!(mf2["data"]["config"]["protocol"], "hysteria");
     assert_eq!(mf2["data"]["config"]["base_config"]["push_interval"], 60);
     assert_eq!(mf3["event"], "sync.users");
+    // Round-10 B10-P2-4: full sync always ends with sync.devices
+    // (empty map clears stale device counts on the node).
+    let mf4: Value = serde_json::from_str(
+        &ws_machine3
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mf4["event"], "sync.devices");
+    assert_eq!(mf4["data"]["users"], json!({}));
 
     // 3. Node #1 reports active device IP -> Machine #3 receives real-time `sync.devices`!
     ws_node1
@@ -742,14 +756,15 @@ async fn live_axum_websocket_auth_full_sync_and_cross_node_device_broadcast_work
         json!(["198.51.100.42"])
     );
 
-    // 4. Invalid WS token receives `{"event":"error","data":{"message":"invalid token"}}`
-    let (mut ws_bad, _) = connect_async(format!("ws://{addr}/ws?token=bad-token&node_id=1"))
-        .await
-        .unwrap();
-    let bad_frame: Value =
-        serde_json::from_str(&ws_bad.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
-    assert_eq!(bad_frame["event"], "error");
-    assert_eq!(bad_frame["data"]["message"], "invalid token");
+    // 4. H02: invalid WS token is rejected BEFORE upgrade with HTTP
+    // 401 (counted by the IP-ban middleware), not a 101 + error frame.
+    let bad = connect_async(format!("ws://{addr}/ws?token=bad-token&node_id=1")).await;
+    match bad {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), 401);
+        }
+        other => panic!("expected HTTP 401 for bad WS token, got {other:?}"),
+    }
 
     server_handle.abort();
 }
