@@ -2640,7 +2640,13 @@ mod tests {
             dir.join("backup").join("v0.3.0").join("db-backup.dump")
         );
         let cmd = build_pg_backup_command("postgres://user:pass@db:5432/xboard", &out);
-        let program = cmd.get_program().to_string_lossy().to_string();
+        // resolve_system_binary returns an absolute path when pg_dump is
+        // installed (CI runners) and the bare name otherwise; assert the
+        // file name, not the exact program string.
+        let program = Path::new(cmd.get_program())
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         assert_eq!(program, "pg_dump");
         let args: Vec<String> = cmd
             .get_args()
