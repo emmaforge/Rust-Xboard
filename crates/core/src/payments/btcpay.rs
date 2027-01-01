@@ -30,6 +30,9 @@ pub fn encode_path_segment(raw: &str) -> String {
     out
 }
 
+pub const PAID_OVER: &str = "btcpay_paid_over";
+pub const PAID_PARTIAL: &str = "btcpay_paid_partial";
+
 /// BTCPay Server payment gateway driver (`plugins-core/Btcpay/Plugin.php`).
 #[derive(Clone)]
 pub struct BtcpayGateway {
@@ -310,19 +313,6 @@ impl PaymentGateway for BtcpayGateway {
                 ));
             }
 
-            // Round-5 U7: PaidPartial must not settle as paid, and
-            // missing currency must not skip comparison.
-            if detail
-                .get("additionalStatus")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case("PaidPartial"))
-            {
-                return Err(AppError::business(
-                    400,
-                    400,
-                    "BTCPay invoice is only partially paid",
-                ));
-            }
             let currency = Some(
                 detail
                     .get("currency")
@@ -362,6 +352,28 @@ impl PaymentGateway for BtcpayGateway {
                 );
             }
 
+            // Invoice amount is the quote. For an explicit discrepancy the
+            // re-fetched invoice supplies a direction but no fiat receipt.
+            let additional = detail
+                .get("additionalStatus")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if let Some(reason) = [("PaidOver", PAID_OVER), ("PaidPartial", PAID_PARTIAL)]
+                .into_iter()
+                .find_map(|(status, reason)| {
+                    additional.eq_ignore_ascii_case(status).then_some(reason)
+                })
+            {
+                return Ok(NotifyOutcome::Reconciliation {
+                    reason: reason.into(),
+                    trade_no: Some(out_trade_no),
+                    callback_no: invoice_id,
+                    amount_cents: 0,
+                    currency,
+                    custom_result: "success".into(),
+                });
+            }
             Ok(NotifyOutcome::Verified(VerifiedNotify {
                 trade_no: out_trade_no,
                 callback_no: invoice_id,

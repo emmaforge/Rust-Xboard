@@ -1,15 +1,14 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Ban, Flame, ShieldAlert, ShieldCheck } from 'lucide-react';
-import { useMemo, useRef, useState } from 'react';
+import { useId, useMemo, useRef, useState } from 'react';
 import {
-  ApiRequestError,
   adminPathParams,
   apiClient,
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
+import { LoadError } from '@/components/LoadError';
 import { Switch, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import {
@@ -22,10 +21,14 @@ import {
 import { Input, Select, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { formatDateTime } from '@/lib/format';
+import { useExclusiveMutation } from '@/lib/use-exclusive-mutation';
 import { useToast } from '@/providers/toast';
-import { t } from '@/i18n';
+import { useT } from '@/i18n';
 
 type EventRow = Schemas['SubscribeRiskEventItemDto'];
+const riskKey = ['admin', 'subscribe-risk'] as const;
+const riskConfigKey = [...riskKey, 'config'] as const;
+type CleanTarget = { days: number; endAt: number };
 // C15-P2-6 (`round15_config_numeric_strict`)
 type RiskForm = Omit<
   Schemas['SubscribeRiskConfigDto'],
@@ -52,29 +55,10 @@ function strictInt(raw: number | string, lo: number, hi: number): number | null 
   return n >= lo && n <= hi ? n : null;
 }
 
-// C16-P2-5 (`round16_raw_snapshot_normalize`): raw-text numeric
-// fields ("5") must compare equal to the converted body (5),
-// otherwise the form never clears after a successful save.
-function sameConfigSnapshot(
-  cur: Record<string, unknown>,
-  body: Record<string, unknown>,
-): boolean {
-  const numericKeys = new Set(['max_unique_ips','ip_window_seconds','ip_block_seconds','max_pulls','rate_window_seconds','rate_block_seconds','burn_delay_seconds']);
-  const keys = new Set([...Object.keys(cur), ...Object.keys(body)]);
-  for (const k of keys) {
-    const a = cur[k];
-    const b = body[k];
-    if (numericKeys.has(k)) {
-      if (String(a).trim() === '' || Number(String(a).trim()) !== b) return false;
-    } else if (JSON.stringify(a) !== JSON.stringify(b)) {
-      return false;
-    }
-  }
-  return true;
-}
 type BurnRow = Schemas['SubscribeRiskBurnItemDto'];
+type Translate = ReturnType<typeof useT>;
 
-function reasonLabel(reason: string): string {
+function reasonLabel(reason: string, t: Translate): string {
   switch (reason) {
     case 'ua_blacklist':
       return t('subscribeRisk.k001');
@@ -93,7 +77,7 @@ function reasonLabel(reason: string): string {
   }
 }
 
-function decisionLabel(decision: string): string {
+function decisionLabel(decision: string, t: Translate): string {
   switch (decision) {
     case 'allow':
       return t('subscribeRisk.k066');
@@ -106,7 +90,7 @@ function decisionLabel(decision: string): string {
   }
 }
 
-function burnStatusLabel(status: string): string {
+function burnStatusLabel(status: string, t: Translate): string {
   switch (status) {
     case 'pending':
       return t('subscribeRisk.k016');
@@ -130,8 +114,10 @@ function dateToEndTs(date: string): number | undefined {
 }
 
 export function SubscribeRiskPage() {
+  const t = useT();
   const toast = useToast();
   const queryClient = useQueryClient();
+  const fieldPrefix = useId();
   const [tab, setTab] = useState<'events' | 'burns' | 'config'>('events');
 
   // --- 风控事件 filters ---
@@ -158,16 +144,15 @@ export function SubscribeRiskPage() {
   // --- 详情抽屉 / 确认框 ---
   const [detailEvent, setDetailEvent] = useState<EventRow | null>(null);
   const [cleanDays, setCleanDays] = useState('30');
-  const [confirmClean, setConfirmClean] = useState(false);
-  // C16-P2-4 (`round16_dialog_session`)
-  const cleanSessionRef = useRef(0);
+  const [cleanTarget, setCleanTarget] = useState<CleanTarget | null>(null);
+  const detailOpener = useRef<HTMLButtonElement | null>(null);
+  const cleanOpener = useRef<HTMLButtonElement | null>(null);
+  const validDays = strictInt(cleanDays, 0, 36500);
 
-  const invalidateRisk = () => {
-    void queryClient.invalidateQueries({ queryKey: ['admin', 'subscribe-risk'] });
-  };
+  const invalidateRisk = () => queryClient.invalidateQueries({ queryKey: riskKey });
 
   const dashboardQuery = useQuery({
-    queryKey: ['admin', 'subscribe-risk', 'dashboard'],
+    queryKey: [...riskKey, 'dashboard'],
     queryFn: async () =>
       unwrapEnvelope(
         await apiClient.GET('/api/v2/{secure_path}/system/subscribe-risk/dashboard', {
@@ -178,8 +163,7 @@ export function SubscribeRiskPage() {
 
   const eventsQuery = useQuery({
     queryKey: [
-      'admin',
-      'subscribe-risk',
+      ...riskKey,
       'events',
       eventsPage,
       eventsKeyword.trim(),
@@ -209,8 +193,7 @@ export function SubscribeRiskPage() {
 
   const burnsQuery = useQuery({
     queryKey: [
-      'admin',
-      'subscribe-risk',
+      ...riskKey,
       'burns',
       burnsPage,
       burnsKeyword.trim(),
@@ -233,7 +216,7 @@ export function SubscribeRiskPage() {
   });
 
   const configQuery = useQuery({
-    queryKey: ['admin', 'subscribe-risk', 'config'],
+    queryKey: riskConfigKey,
     queryFn: async () =>
       unwrapEnvelope(
         await apiClient.GET('/api/v2/{secure_path}/system/subscribe-risk/config', {
@@ -245,73 +228,72 @@ export function SubscribeRiskPage() {
   const [configForm, setConfigForm] = useState<RiskForm | null>(null);
   const config = configForm ?? configQuery.data ?? null;
 
-  const cleanMutation = useMutation({
-    mutationFn: async (vars: { days: number; session: number }) => {
-      const endAt = Math.floor(Date.now() / 1000) - vars.days * 86400;
-      return unwrapEnvelope(
+  const cleanMutation = useExclusiveMutation(
+    async ({ endAt }: CleanTarget) => {
+      const result = unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/system/subscribe-risk/clean-events', {
           params: { path: adminPathParams() },
           body: { start_at: 0, end_at: endAt },
         }),
       );
+      const deleted = (result as { deleted?: unknown }).deleted;
+      if (typeof deleted !== 'number' || !Number.isSafeInteger(deleted) || deleted < 0) {
+        throw new Error('Invalid cleanup count');
+      }
+      return deleted;
     },
-    onSuccess: (data, vars) => {
-      const deleted = (data as unknown as { deleted?: number } | null)?.deleted ?? 0;
+    (deleted, target) => {
       toast.success(t('subscribeRisk.k060', { v0: deleted }));
-      if (cleanSessionRef.current === vars.session) setConfirmClean(false);
-      invalidateRisk();
+      setCleanTarget(cur => cur === target ? null : cur);
+      return invalidateRisk();
     },
-    onError: (err) => {
-      toast.error(err instanceof ApiRequestError ? err.message : t('subscribeRisk.k061'));
-    },
-  });
+    () => t('subscribeRisk.k061'),
+  );
 
-  const cancelBurnMutation = useMutation({
-    mutationFn: async (userId: number) =>
-      unwrapEnvelope(
+  const { isPending: burnPending, mutate: cancelBurn } = useExclusiveMutation(
+    async (userId: number) => {
+      const result = unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/system/subscribe-risk/cancel-burn', {
           params: { path: adminPathParams() },
           body: { user_id: userId },
         }),
-      ),
-    onSuccess: (data) => {
-      const cancelled = (data as unknown as { cancelled?: boolean } | null)?.cancelled;
+      );
+      const cancelled = (result as { cancelled?: unknown }).cancelled;
+      if (typeof cancelled !== 'boolean') throw new Error('Invalid countdown confirmation');
+      return cancelled;
+    },
+    (cancelled) => {
       if (cancelled) {
         toast.success(t('subscribeRisk.k078'));
+      } else {
+        toast.warning(t('subscribeRisk.k089'));
       }
-      invalidateRisk();
+      return invalidateRisk();
     },
-    onError: (err) => {
-      toast.error(err instanceof ApiRequestError ? err.message : t('subscribeRisk.k079'));
-    },
-  });
+    () => t('subscribeRisk.k079'),
+  );
 
-  const saveConfigMutation = useMutation({
-    mutationFn: async (body: Schemas['SubscribeRiskConfigDto']) =>
-      unwrapEnvelope(
+  const saveConfigMutation = useExclusiveMutation(
+    async ({ body }: { body: Schemas['SubscribeRiskConfigDto']; draft: RiskForm | null }) => {
+      const result = unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/system/subscribe-risk/config', {
           params: { path: adminPathParams() },
           body,
         }),
-      ),
-    onSuccess: (_data, body) => {
-      toast.success(t('subscribeRisk.k026'));
-      // Round-14 C14-P2-5: snapshot compare, in-flight edits stay.
-      setConfigForm((cur) =>
-        cur !== null &&
-        sameConfigSnapshot(
-          cur as unknown as Record<string, unknown>,
-          body as unknown as Record<string, unknown>,
-        )
-          ? null
-          : cur,
       );
-      invalidateRisk();
+      if (result !== true) throw new Error('Missing settings confirmation');
     },
-    onError: (err) => {
-      toast.error(err instanceof ApiRequestError ? err.message : t('subscribeRisk.k027'));
+    async (_, { draft }) => {
+      await invalidateRisk();
+      if (queryClient.getQueryState(riskConfigKey)?.status !== 'success') {
+        toast.warning(t('subscribeRisk.k092'));
+        return;
+      }
+      setConfigForm(cur => cur === draft ? null : cur);
+      toast.success(t('subscribeRisk.k026'));
     },
-  });
+    () => t('subscribeRisk.k027'),
+  );
 
   const eventColumns = useMemo<ColumnDef<EventRow>[]>(
     () => [
@@ -319,16 +301,16 @@ export function SubscribeRiskPage() {
         accessorKey: 'created_at',
         header: t('common.time'),
         cell: ({ row }) => (
-          <span className="text-sm text-secondary">{formatDateTime(row.original.created_at)}</span>
+          <span className="text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
         ),
       },
       {
         accessorKey: 'email',
         header: t('loginLogs.k002'),
         cell: ({ row }) => (
-          <span className="text-sm font-medium">
+          <span className="text-xs font-medium">
             {row.original.email ?? '—'}
-            <span className="ml-1 text-secondary">#{row.original.user_id}</span>
+            <span className="ml-1 text-muted">#{row.original.user_id}</span>
           </span>
         ),
       },
@@ -336,14 +318,14 @@ export function SubscribeRiskPage() {
         accessorKey: 'ip',
         header: 'IP',
         cell: ({ row }) => (
-          <span className="font-mono text-sm text-secondary">{row.original.ip ?? '—'}</span>
+          <span className="font-mono text-xs text-secondary">{row.original.ip ?? '—'}</span>
         ),
       },
       {
         accessorKey: 'ip_region',
         header: t('subscribeGuard.k010'),
         cell: ({ row }) => (
-          <span className="text-sm text-secondary">{row.original.ip_region ?? t('common.unknown')}</span>
+          <span className="text-xs text-secondary">{row.original.ip_region ?? t('common.unknown')}</span>
         ),
       },
       {
@@ -353,13 +335,13 @@ export function SubscribeRiskPage() {
           <span
             className={
               row.original.decision === 'deny'
-                ? 'rounded bg-danger/10 px-2 py-0.5 text-sm font-medium text-danger'
+                ? 'rounded bg-danger/10 px-2 py-0.5 text-xs font-medium text-danger'
                 : row.original.decision === 'failed'
-                  ? 'rounded bg-warning/10 px-2.5 py-1 text-sm font-semibold text-warning'
-                  : 'rounded bg-success/10 px-2.5 py-1 text-sm font-semibold text-success'
+                  ? 'rounded bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-600 dark:text-amber-400'
+                  : 'rounded bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400'
             }
           >
-            {decisionLabel(row.original.decision)}
+            {decisionLabel(row.original.decision, t)}
           </span>
         ),
       },
@@ -367,7 +349,7 @@ export function SubscribeRiskPage() {
         accessorKey: 'reason',
         header: t('subscribeRisk.k021'),
         cell: ({ row }) => (
-          <span className="text-sm text-secondary">{reasonLabel(row.original.reason)}</span>
+          <span className="text-xs text-secondary">{reasonLabel(row.original.reason, t)}</span>
         ),
       },
       {
@@ -378,8 +360,10 @@ export function SubscribeRiskPage() {
             <Button
               type="button"
               variant="ghost"
+              size="sm"
               onClick={(e) => {
                 e.stopPropagation();
+                detailOpener.current = e.currentTarget;
                 setDetailEvent(row.original);
               }}
             >
@@ -389,7 +373,7 @@ export function SubscribeRiskPage() {
         ),
       },
     ],
-    [],
+    [t],
   );
 
   const burnColumns = useMemo<ColumnDef<BurnRow>[]>(
@@ -398,9 +382,9 @@ export function SubscribeRiskPage() {
         accessorKey: 'email',
         header: t('loginLogs.k002'),
         cell: ({ row }) => (
-          <span className="text-sm font-medium">
+          <span className="text-xs font-medium">
             {row.original.email ?? '—'}
-            <span className="ml-1 text-secondary">#{row.original.user_id}</span>
+            <span className="ml-1 text-muted">#{row.original.user_id}</span>
           </span>
         ),
       },
@@ -408,7 +392,7 @@ export function SubscribeRiskPage() {
         accessorKey: 'first_success_at',
         header: t('subscribeRisk.k072'),
         cell: ({ row }) => (
-          <span className="text-sm text-secondary">
+          <span className="text-xs text-secondary">
             {formatDateTime(row.original.first_success_at)}
           </span>
         ),
@@ -417,7 +401,7 @@ export function SubscribeRiskPage() {
         accessorKey: 'expires_at',
         header: t('subscribeRisk.k073'),
         cell: ({ row }) => (
-          <span className="text-sm text-secondary">
+          <span className="text-xs text-secondary">
             {formatDateTime(row.original.expires_at)}
           </span>
         ),
@@ -429,13 +413,13 @@ export function SubscribeRiskPage() {
           <span
             className={
               row.original.status === 'pending'
-                ? 'rounded bg-warning/10 px-2.5 py-1 text-sm font-semibold text-warning'
+                ? 'rounded bg-amber-500/10 px-2 py-0.5 text-xs font-medium text-amber-600 dark:text-amber-400'
                 : row.original.status === 'rotated'
-                  ? 'rounded bg-success/10 px-2.5 py-1 text-sm font-semibold text-success'
-                  : 'rounded bg-danger/10 px-2 py-0.5 text-sm font-medium text-danger'
+                  ? 'rounded bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400'
+                  : 'rounded bg-danger/10 px-2 py-0.5 text-xs font-medium text-danger'
             }
           >
-            {burnStatusLabel(row.original.status)}
+            {burnStatusLabel(row.original.status, t)}
           </span>
         ),
       },
@@ -443,7 +427,7 @@ export function SubscribeRiskPage() {
         accessorKey: 'rotated_at',
         header: t('subscribeRisk.k074'),
         cell: ({ row }) => (
-          <span className="text-sm text-secondary">
+          <span className="text-xs text-secondary">
             {row.original.rotated_at ? formatDateTime(row.original.rotated_at) : '—'}
           </span>
         ),
@@ -452,7 +436,7 @@ export function SubscribeRiskPage() {
         accessorKey: 'cancelled_at',
         header: t('subscribeRisk.k075'),
         cell: ({ row }) => (
-          <span className="text-sm text-secondary">
+          <span className="text-xs text-secondary">
             {row.original.cancelled_at ? formatDateTime(row.original.cancelled_at) : '—'}
           </span>
         ),
@@ -466,10 +450,11 @@ export function SubscribeRiskPage() {
               <Button
                 type="button"
                 variant="ghost"
-                disabled={cancelBurnMutation.isPending}
+                size="sm"
+                disabled={burnPending}
                 onClick={(e) => {
                   e.stopPropagation();
-                  cancelBurnMutation.mutate(row.original.user_id);
+                  cancelBurn(row.original.user_id);
                 }}
               >
                 {t('subscribeRisk.k077')}
@@ -479,27 +464,30 @@ export function SubscribeRiskPage() {
         ),
       },
     ],
-    [cancelBurnMutation.isPending],
+    [burnPending, cancelBurn, t],
   );
 
   const d = dashboardQuery.data;
   const statCards = [
-    { label: t('subscribeRisk.k007'), value: d?.today_allowed ?? 0, icon: ShieldCheck, hint: t('subscribeRisk.k008') },
-    { label: t('subscribeRisk.k009'), value: d?.today_blocked ?? 0, icon: Ban, hint: t('subscribeRisk.k010') },
-    { label: t('subscribeRisk.k011'), value: d?.pending_burns ?? 0, icon: Flame, hint: t('subscribeRisk.k012') },
-    { label: t('subscribeRisk.k013'), value: d?.total_events ?? 0, icon: ShieldAlert, hint: t('subscribeRisk.k014') },
+    { label: t('subscribeRisk.k007'), value: d?.today_allowed ?? '—', icon: ShieldCheck, hint: t('subscribeRisk.k008') },
+    { label: t('subscribeRisk.k009'), value: d?.today_blocked ?? '—', icon: Ban, hint: t('subscribeRisk.k010') },
+    { label: t('subscribeRisk.k011'), value: d?.pending_burns ?? '—', icon: Flame, hint: t('subscribeRisk.k012') },
+    { label: t('subscribeRisk.k013'), value: d?.total_events ?? '—', icon: ShieldAlert, hint: t('subscribeRisk.k014') },
   ];
 
   const numField = (
+    key: string,
     label: string,
     value: number | string,
     min: number,
     onChange: (v: string) => void,
   ) => (
     <div>
-      <Label>{label}</Label>
+      <Label htmlFor={fieldPrefix + key}>{label}</Label>
       <Input
+        id={fieldPrefix + key}
         type="number"
+        inputMode="numeric"
         min={min}
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -508,55 +496,33 @@ export function SubscribeRiskPage() {
   );
 
   return (
-    <div className="space-y-6">
-      
-      <PageHero
-        title={t('shell.k020')}
-        description={t('subscribeRisk.k062')}
-        statValue={d?.today_blocked ?? '—'}
-        statLabel={t('subscribeRisk.k009')}
-      />
+    <div className="space-y-5">
+      <div>
+        <h1 className="flex items-center gap-2 text-xl font-semibold text-foreground">
+          <ShieldAlert className="h-5 w-5 text-brand" />
+          {t('shell.k020')}
+        </h1>
+        <p className="mt-1 text-xs text-secondary">{t('subscribeRisk.k062')}</p>
+      </div>
 
-      {/* Shield strip: ruled paper ledger, blocked cell in ink */}
-      <section className="overflow-hidden rounded-[1.25rem] border border-border bg-surface">
-        <div className="grid grid-cols-2 gap-px bg-border lg:grid-cols-4">
-          {statCards.map((card, i) => (
-            <div
-              key={card.label}
-              className={
-                i === 1
-                  ? 'xb-hero-stat p-5 sm:p-6'
-                  : 'bg-surface p-5 sm:p-6'
-              }
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span
-                  className={
-                    i === 1
-                      ? 'xb-hero-stat-label text-sm font-semibold'
-                      : 'text-sm font-semibold text-secondary'
-                  }
-                >
-                  {card.label}
-                </span>
-                <card.icon className={`h-4 w-4 shrink-0 ${i === 1 ? 'text-brand-bright' : 'text-brand'}`} />
+      {dashboardQuery.isError && <LoadError query={dashboardQuery} />}
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        {statCards.map((card) => (
+          <div key={card.label} className="xb-surface rounded-2xl p-5">
+            <div className="flex items-center justify-between text-xs font-medium text-secondary">
+              <span>{card.label}</span>
+              <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-soft text-brand">
+                <card.icon className="h-4 w-4" />
               </div>
-              <div className="mt-3 font-display text-[2.25rem] leading-none font-[750] tabular-nums">
-                {card.value}
-              </div>
-              <p
-                className={
-                  i === 1
-                    ? 'xb-hero-stat-label mt-2 text-sm leading-relaxed'
-                    : 'mt-2 text-sm leading-relaxed text-secondary'
-                }
-              >
-                {card.hint}
-              </p>
             </div>
-          ))}
-        </div>
-      </section>
+            <div className="mt-3 text-2xl font-bold text-foreground tabular-nums">
+              {card.value}
+            </div>
+            <p className="mt-2.5 text-xs text-muted">{card.hint}</p>
+          </div>
+        ))}
+      </div>
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as typeof tab)}>
         <TabsList>
@@ -566,9 +532,11 @@ export function SubscribeRiskPage() {
         </TabsList>
 
         <TabsContent value="events" className="mt-5 space-y-4">
-          <div className="flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
+          <div className="flex flex-wrap items-center gap-3">
             <div className="w-64">
               <Input
+                id={`${fieldPrefix}-event-search`}
+                aria-label={t('subscribeRisk.k019')}
                 placeholder={t('subscribeRisk.k019')}
                 value={eventsKeyword}
                 onChange={(e) => {
@@ -615,7 +583,7 @@ export function SubscribeRiskPage() {
                 setEventsPage(1);
               }}
             />
-            <span className="text-sm text-secondary">{t('subscribeRisk.k063')}</span>
+            <span className="text-xs text-muted">{t('subscribeRisk.k063')}</span>
             <Input
               type="date"
               className="w-40"
@@ -627,21 +595,45 @@ export function SubscribeRiskPage() {
             />
             <div className="ml-auto flex items-center gap-2">
               <Input
+                id={`${fieldPrefix}-event-retention`}
                 className="w-24"
                 value={cleanDays}
-                onChange={(e) => setCleanDays(e.target.value.replace(/[^0-9]/g, ''))}
+                inputMode="numeric"
+                aria-label={t('subscribeRisk.k064')}
+                aria-invalid={validDays === null}
+                aria-describedby={
+                  validDays === null ? `${fieldPrefix}-retention-error` : undefined
+                }
+                onChange={(e) => setCleanDays(e.target.value)}
                 placeholder={t('subscribeRisk.k064')}
               />
+              {validDays === null && (
+                <span id={`${fieldPrefix}-retention-error`} className="text-xs text-danger">
+                  0–36500
+                </span>
+              )}
               <Button
                 type="button"
                 variant="outline"
-                disabled={cleanMutation.isPending}
-                onClick={() => { if (cleanMutation.isPending) return; cleanSessionRef.current += 1; setConfirmClean(true); }}
+                size="sm"
+                disabled={cleanMutation.isPending || validDays === null}
+                onClick={(e) => {
+                  if (cleanMutation.isBusy() || validDays === null) return;
+                  const endAt = Math.floor(Date.now() / 1000) - validDays * 86400;
+                  if (endAt < 0) {
+                    toast.warning(t('subscribeRisk.k090'));
+                    return;
+                  }
+                  cleanOpener.current = e.currentTarget;
+                  setCleanTarget({ days: validDays, endAt });
+                }}
               >
                 {t('subscribeRisk.k056')}
               </Button>
             </div>
           </div>
+          {eventsQuery.isError && <LoadError query={eventsQuery} />}
+          {(!eventsQuery.isError || eventsQuery.data) && (
           <DataTable
             columns={eventColumns}
             data={eventsQuery.data?.data ?? []}
@@ -653,10 +645,11 @@ export function SubscribeRiskPage() {
               onPageChange: setEventsPage,
             }}
           />
+          )}
         </TabsContent>
 
         <TabsContent value="burns" className="mt-5 space-y-4">
-          <div className="flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
+          <div className="flex flex-wrap items-center gap-3">
             <div className="w-64">
               <Input
                 placeholder={t('subscribeRisk.k083')}
@@ -681,6 +674,8 @@ export function SubscribeRiskPage() {
               <option value="cancelled">{t('subscribeRisk.k018')}</option>
             </Select>
           </div>
+          {burnsQuery.isError && <LoadError query={burnsQuery} />}
+          {(!burnsQuery.isError || burnsQuery.data) && (
           <DataTable
             columns={burnColumns}
             data={burnsQuery.data?.data ?? []}
@@ -692,29 +687,26 @@ export function SubscribeRiskPage() {
               onPageChange: setBurnsPage,
             }}
           />
+          )}
         </TabsContent>
 
         <TabsContent value="config" className="mt-5">
-          {configQuery.isError ? (
-            <div className="xb-surface max-w-3xl space-y-3 rounded-2xl p-5">
-              <p className="text-sm text-secondary">{t('subscribeRisk.k024')}</p>
-              <Button variant="outline" onClick={() => configQuery.refetch()}>
-                {t('subscribeRisk.k025')}
-              </Button>
-            </div>
-          ) : config === null ? (
-            <p className="text-sm text-secondary">{t('subscribeRisk.k023')}</p>
+          {configQuery.isError && <LoadError query={configQuery} />}
+          {config === null ? (
+            !configQuery.isError && (
+              <p className="text-xs text-muted">{t('subscribeRisk.k023')}</p>
+            )
           ) : (
-            <div className="max-w-4xl space-y-4">
-              <p className="xb-hero-stat rounded-[1.25rem] p-6 text-[0.9375rem] leading-relaxed">
+            <div className="xb-surface max-w-3xl space-y-6 rounded-2xl p-5">
+              <p className="text-xs text-muted">
                 {t('subscribeRisk.k085')}
                 <br />
                 {t('subscribeRisk.k082')}
               </p>
 
               {/* ① IP 限制 */}
-              <section className="space-y-4 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-7">
-                <label className="flex min-h-11 flex-wrap items-center gap-3 text-base font-bold cursor-pointer">
+              <section className="space-y-3 border-t border-border pt-5">
+                <label className="flex items-center gap-2 text-sm font-medium">
                   <Switch
                     checked={config.ip_limit_enabled}
                     onCheckedChange={(v) => setConfigForm({ ...config, ip_limit_enabled: v })}
@@ -722,20 +714,21 @@ export function SubscribeRiskPage() {
                   {t('subscribeRisk.k032')} — {t('subscribeRisk.k033')}
                 </label>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                  {numField(t('subscribeRisk.k035'), config.max_unique_ips, 1, (v) =>
+                  {numField('max-ips', t('subscribeRisk.k035'), config.max_unique_ips, 1, (v) =>
                     setConfigForm({ ...config, max_unique_ips: v }),
                   )}
-                  {numField(t('subscribeRisk.k034'), config.ip_window_seconds, 60, (v) =>
+                  {numField('ip-window', t('subscribeRisk.k034'), config.ip_window_seconds, 60, (v) =>
                     setConfigForm({ ...config, ip_window_seconds: v }),
                   )}
-                  {numField(t('subscribeRisk.k036'), config.ip_block_seconds, 0, (v) =>
+                  {numField('ip-block', t('subscribeRisk.k036'), config.ip_block_seconds, 0, (v) =>
                     setConfigForm({ ...config, ip_block_seconds: v }),
                   )}
                 </div>
-                <p className="text-sm text-secondary">{t('subscribeRisk.k037')}</p>
+                <p className="text-xs text-muted">{t('subscribeRisk.k037')}</p>
                 <div>
-                  <Label>{t('subscribeRisk.k049')}</Label>
+                  <Label htmlFor={`${fieldPrefix}-ip-action`}>{t('subscribeRisk.k049')}</Label>
                   <Select
+                    id={`${fieldPrefix}-ip-action`}
                     className="w-56"
                     value={config.ip_action}
                     onChange={(e) => setConfigForm({ ...config, ip_action: e.target.value })}
@@ -750,8 +743,8 @@ export function SubscribeRiskPage() {
               </section>
 
               {/* ② 频率限制 */}
-              <section className="space-y-4 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-7">
-                <label className="flex min-h-11 flex-wrap items-center gap-3 text-base font-bold cursor-pointer">
+              <section className="space-y-3 border-t border-border pt-5">
+                <label className="flex items-center gap-2 text-sm font-medium">
                   <Switch
                     checked={config.rate_enabled}
                     onCheckedChange={(v) => setConfigForm({ ...config, rate_enabled: v })}
@@ -759,20 +752,21 @@ export function SubscribeRiskPage() {
                   {t('subscribeRisk.k042')} — {t('subscribeRisk.k043')}
                 </label>
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
-                  {numField(t('subscribeRisk.k045'), config.max_pulls, 1, (v) =>
+                  {numField('max-pulls', t('subscribeRisk.k045'), config.max_pulls, 1, (v) =>
                     setConfigForm({ ...config, max_pulls: v }),
                   )}
-                  {numField(t('subscribeRisk.k044'), config.rate_window_seconds, 60, (v) =>
+                  {numField('rate-window', t('subscribeRisk.k044'), config.rate_window_seconds, 60, (v) =>
                     setConfigForm({ ...config, rate_window_seconds: v }),
                   )}
-                  {numField(t('subscribeRisk.k046'), config.rate_block_seconds, 0, (v) =>
+                  {numField('rate-block', t('subscribeRisk.k046'), config.rate_block_seconds, 0, (v) =>
                     setConfigForm({ ...config, rate_block_seconds: v }),
                   )}
                 </div>
-                <p className="text-sm text-secondary">{t('subscribeRisk.k047')}</p>
+                <p className="text-xs text-muted">{t('subscribeRisk.k047')}</p>
                 <div>
-                  <Label>{t('subscribeRisk.k049')}</Label>
+                  <Label htmlFor={`${fieldPrefix}-rate-action`}>{t('subscribeRisk.k049')}</Label>
                   <Select
+                    id={`${fieldPrefix}-rate-action`}
                     className="w-56"
                     value={config.rate_action}
                     onChange={(e) => setConfigForm({ ...config, rate_action: e.target.value })}
@@ -787,8 +781,8 @@ export function SubscribeRiskPage() {
               </section>
 
               {/* ③ UA 黑名单 */}
-              <section className="space-y-4 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-7">
-                <label className="flex min-h-11 flex-wrap items-center gap-3 text-base font-bold cursor-pointer">
+              <section className="space-y-3 border-t border-border pt-5">
+                <label className="flex items-center gap-2 text-sm font-medium">
                   <Switch
                     checked={config.ua_blacklist_enabled}
                     onCheckedChange={(v) =>
@@ -798,18 +792,20 @@ export function SubscribeRiskPage() {
                   {t('subscribeRisk.k028')} — {t('subscribeRisk.k029')}
                 </label>
                 <div>
-                  <Label>{t('subscribeRisk.k031')}</Label>
+                  <Label htmlFor={`${fieldPrefix}-ua-blacklist`}>{t('subscribeRisk.k031')}</Label>
                   <Textarea
+                    id={`${fieldPrefix}-ua-blacklist`}
                     rows={4}
                     value={config.ua_blacklist}
                     onChange={(e) => setConfigForm({ ...config, ua_blacklist: e.target.value })}
                     placeholder={'BadBot\npython-requests'}
                   />
-                  <p className="mt-1 text-sm text-secondary">{t('subscribeRisk.k030')}</p>
+                  <p className="mt-1 text-xs text-muted">{t('subscribeRisk.k030')}</p>
                 </div>
                 <div>
-                  <Label>{t('subscribeRisk.k048')}</Label>
+                  <Label htmlFor={`${fieldPrefix}-ua-action`}>{t('subscribeRisk.k048')}</Label>
                   <Select
+                    id={`${fieldPrefix}-ua-action`}
                     className="w-56"
                     value={config.ua_action}
                     onChange={(e) => setConfigForm({ ...config, ua_action: e.target.value })}
@@ -824,8 +820,8 @@ export function SubscribeRiskPage() {
               </section>
 
               {/* ④ 阅后即焚 */}
-              <section className="space-y-4 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-7">
-                <label className="flex min-h-11 flex-wrap items-center gap-3 text-base font-bold cursor-pointer">
+              <section className="space-y-3 border-t border-border pt-5">
+                <label className="flex items-center gap-2 text-sm font-medium">
                   <Switch
                     checked={config.burn_enabled}
                     onCheckedChange={(v) => setConfigForm({ ...config, burn_enabled: v })}
@@ -833,22 +829,24 @@ export function SubscribeRiskPage() {
                   {t('subscribeRisk.k004')} — {t('subscribeRisk.k039')}
                 </label>
                 <div>
-                  <Label>{t('subscribeRisk.k040')}</Label>
+                  <Label htmlFor={`${fieldPrefix}-burn-delay`}>{t('subscribeRisk.k040')}</Label>
                   <Input
+                    id={`${fieldPrefix}-burn-delay`}
                     type="number"
+                    inputMode="numeric"
                     min={1}
                     value={config.burn_delay_seconds}
                     onChange={(e) =>
                       setConfigForm({ ...config, burn_delay_seconds: e.target.value })
                     }
                   />
-                  <p className="mt-1 text-sm text-secondary">{t('subscribeRisk.k041')}</p>
+                  <p className="mt-1 text-xs text-muted">{t('subscribeRisk.k041')}</p>
                 </div>
               </section>
 
               {/* 通用 */}
-              <section className="space-y-4 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-7">
-                <label className="flex min-h-11 items-center gap-3 text-[0.9375rem] font-semibold cursor-pointer">
+              <section className="space-y-3 border-t border-border pt-5">
+                <label className="flex items-center gap-2 text-xs">
                   <Switch
                     checked={config.exclude_admin}
                     onCheckedChange={(v) => setConfigForm({ ...config, exclude_admin: v })}
@@ -857,7 +855,7 @@ export function SubscribeRiskPage() {
                 </label>
               </section>
 
-              <div className="sticky bottom-4 flex items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
+              <div className="flex items-center gap-3">
                 <Button
                   type="button"
                   onClick={() => {
@@ -888,7 +886,7 @@ export function SubscribeRiskPage() {
                       toast.error(t('settings.k002'));
                       return;
                     }
-                    saveConfigMutation.mutate({
+                    saveConfigMutation.mutate({ draft: configForm, body: {
                       ...config,
                       max_unique_ips: parsed.max_unique_ips as number,
                       ip_window_seconds: parsed.ip_window_seconds as number,
@@ -897,9 +895,9 @@ export function SubscribeRiskPage() {
                       rate_window_seconds: parsed.rate_window_seconds as number,
                       rate_block_seconds: parsed.rate_block_seconds as number,
                       burn_delay_seconds: parsed.burn_delay_seconds as number,
-                    });
+                    } });
                   }}
-                  disabled={saveConfigMutation.isPending}
+                  disabled={saveConfigMutation.isPending || configQuery.isError}
                 >
                   {t('themes.k004')}
                 </Button>
@@ -921,7 +919,15 @@ export function SubscribeRiskPage() {
           if (!open) setDetailEvent(null);
         }}
       >
-        <DrawerContent className="max-w-2xl">
+        <DrawerContent
+          className="max-w-2xl"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            const opener = detailOpener.current;
+            if (opener?.isConnected) opener.focus();
+            else document.getElementById(`${fieldPrefix}-event-search`)?.focus();
+          }}
+        >
           <DialogHeader>
             <DialogTitle>{t('subscribeRisk.k022')}</DialogTitle>
             <DialogDescription>
@@ -930,26 +936,26 @@ export function SubscribeRiskPage() {
           </DialogHeader>
           {detailEvent !== null && (
             <div className="mt-5">
-              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-6 gap-y-3 text-[0.9375rem]">
-                <dt className="text-secondary">{t('common.time')}</dt>
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs">
+                <dt className="text-muted">{t('common.time')}</dt>
                 <dd>{formatDateTime(detailEvent.created_at)}</dd>
-                <dt className="text-secondary">IP</dt>
+                <dt className="text-muted">IP</dt>
                 <dd className="font-mono">{detailEvent.ip ?? '—'}</dd>
-                <dt className="text-secondary">{t('subscribeGuard.k010')}</dt>
+                <dt className="text-muted">{t('subscribeGuard.k010')}</dt>
                 <dd>{detailEvent.ip_region ?? t('common.unknown')}</dd>
-                <dt className="text-secondary">{t('subscribeRisk.k069')}</dt>
-                <dd>{decisionLabel(detailEvent.decision)}</dd>
-                <dt className="text-secondary">{t('subscribeRisk.k021')}</dt>
-                <dd>{reasonLabel(detailEvent.reason)}</dd>
-                <dt className="text-secondary">{t('subscribeRisk.k070')}</dt>
+                <dt className="text-muted">{t('subscribeRisk.k069')}</dt>
+                <dd>{decisionLabel(detailEvent.decision, t)}</dd>
+                <dt className="text-muted">{t('subscribeRisk.k021')}</dt>
+                <dd>{reasonLabel(detailEvent.reason, t)}</dd>
+                <dt className="text-muted">{t('subscribeRisk.k070')}</dt>
                 <dd>{detailEvent.response_status ?? '—'}</dd>
-                <dt className="text-secondary">{t('subscribeRisk.k071')}</dt>
+                <dt className="text-muted">{t('subscribeRisk.k071')}</dt>
                 <dd>
                   {detailEvent.blocked_until
                     ? formatDateTime(detailEvent.blocked_until)
                     : '—'}
                 </dd>
-                <dt className="col-span-2 text-secondary">{t('subscribeGuard.k061')}</dt>
+                <dt className="col-span-2 text-muted">{t('subscribeGuard.k061')}</dt>
                 <dd className="col-span-2 break-all font-mono text-secondary">
                   {detailEvent.user_agent ?? '—'}
                 </dd>
@@ -960,25 +966,41 @@ export function SubscribeRiskPage() {
       </Dialog>
 
       {/* 清理事件确认 */}
-      <Dialog open={confirmClean} onOpenChange={(o) => { if (!o && cleanMutation.isPending) return; if (!o) cleanSessionRef.current += 1; setConfirmClean(o); }}>
-        <DrawerContent className="max-w-md">
+      <Dialog
+        open={cleanTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !cleanMutation.isBusy()) setCleanTarget(null);
+        }}
+      >
+        <DrawerContent
+          className="max-w-md"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            const opener = cleanOpener.current;
+            if (opener?.isConnected && !opener.disabled) opener.focus();
+            else document.getElementById(`${fieldPrefix}-event-retention`)?.focus();
+          }}
+        >
           <DialogHeader>
             <DialogTitle>{t('subscribeRisk.k057')}</DialogTitle>
             <DialogDescription>
-              {t('subscribeRisk.k058', { v0: strictInt(cleanDays, 0, 36500) ?? '—' })}
+              {t('subscribeRisk.k058', { v0: cleanTarget?.days ?? '—' })}
+              {cleanTarget &&
+                ` ${t('subscribeRisk.k091', { v0: formatDateTime(cleanTarget.endAt) })}`}
             </DialogDescription>
           </DialogHeader>
           <div className="mt-5 flex justify-end gap-2">
-            <Button type="button" variant="ghost" disabled={cleanMutation.isPending} onClick={() => { if (!cleanMutation.isPending) { cleanSessionRef.current += 1; setConfirmClean(false); } }}>
+            <Button type="button" variant="ghost" disabled={cleanMutation.isPending} onClick={() => {
+                if (!cleanMutation.isBusy()) setCleanTarget(null);
+              }}>
               {t('users.k091')}
             </Button>
             <Button
               type="button"
               variant="danger"
-              disabled={cleanMutation.isPending || strictInt(cleanDays, 0, 36500) === null}
+              disabled={cleanMutation.isPending || cleanTarget === null}
               onClick={() => {
-                const days = strictInt(cleanDays, 0, 36500);
-                if (days !== null) cleanMutation.mutate({ days, session: cleanSessionRef.current });
+                if (cleanTarget) cleanMutation.mutate(cleanTarget);
               }}
             >
               {t('subscribeRisk.k059')}

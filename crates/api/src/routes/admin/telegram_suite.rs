@@ -51,10 +51,23 @@ fn suite(state: &AppState) -> AppResult<Arc<TelegramSuiteService>> {
     }
 }
 
-fn page_params(current: Option<i64>, page_size: Option<i64>) -> (i64, i64) {
+fn page_params(current: Option<i64>, page_size: Option<i64>) -> (i64, i64, i64) {
     let current = current.unwrap_or(1).max(1);
     let size = page_size.unwrap_or(20).clamp(1, 100);
-    (size, (current - 1) * size)
+    (current, size, (current - 1).saturating_mul(size))
+}
+
+#[test]
+fn telegram_suite_page_offset_respects_bounds() {
+    assert_eq!(page_params(None, None), (1, 20, 0));
+    assert_eq!(page_params(Some(-1), Some(0)), (1, 1, 0));
+    assert_eq!(page_params(Some(3), Some(101)), (3, 100, 200));
+    assert_eq!(page_params(Some(7), Some(25)), (7, 25, 150));
+    assert_eq!(
+        page_params(Some(i64::MAX), Some(1)),
+        (i64::MAX, 1, i64::MAX - 1)
+    );
+    assert_eq!(page_params(Some(i64::MAX), None), (i64::MAX, 20, i64::MAX));
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -119,6 +132,17 @@ pub struct PageDto<T> {
     pub total: i64,
     pub current: i64,
     pub page_size: i64,
+}
+
+impl<T> PageDto<T> {
+    fn new(list: Vec<T>, total: i64, current: i64, page_size: i64) -> Self {
+        Self {
+            list,
+            total,
+            current,
+            page_size,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
@@ -410,7 +434,7 @@ pub async fn telegram_suite_delivery_get(
     Query(query): Query<TelegramSuiteListQuery>,
 ) -> ApiResult<Json<ApiEnvelope<PageDto<DeliveryRow>>>> {
     let svc = suite(&state)?;
-    let (size, offset) = page_params(query.current, query.page_size);
+    let (current, size, offset) = page_params(query.current, query.page_size);
     let (list, total) = delivery_list(
         &svc.pool,
         query.status.as_deref(),
@@ -419,12 +443,9 @@ pub async fn telegram_suite_delivery_get(
         offset,
     )
     .await?;
-    Ok(ApiEnvelope::success(PageDto {
-        list,
-        total,
-        current: query.current.unwrap_or(1).max(1),
-        page_size: size,
-    }))
+    Ok(ApiEnvelope::success(PageDto::new(
+        list, total, current, size,
+    )))
 }
 
 #[utoipa::path(
@@ -445,7 +466,7 @@ pub async fn telegram_suite_delivery_post(
     OptionalFlexibleBody(query): OptionalFlexibleBody<TelegramSuiteListQuery>,
 ) -> ApiResult<Json<ApiEnvelope<PageDto<DeliveryRow>>>> {
     let svc = suite(&state)?;
-    let (size, offset) = page_params(query.current, query.page_size);
+    let (current, size, offset) = page_params(query.current, query.page_size);
     let (list, total) = delivery_list(
         &svc.pool,
         query.status.as_deref(),
@@ -454,12 +475,9 @@ pub async fn telegram_suite_delivery_post(
         offset,
     )
     .await?;
-    Ok(ApiEnvelope::success(PageDto {
-        list,
-        total,
-        current: query.current.unwrap_or(1).max(1),
-        page_size: size,
-    }))
+    Ok(ApiEnvelope::success(PageDto::new(
+        list, total, current, size,
+    )))
 }
 
 #[utoipa::path(
@@ -508,7 +526,7 @@ pub async fn telegram_suite_audit_get(
     Query(query): Query<TelegramSuiteListQuery>,
 ) -> ApiResult<Json<ApiEnvelope<PageDto<AuditRow>>>> {
     let svc = suite(&state)?;
-    let (size, offset) = page_params(query.current, query.page_size);
+    let (current, size, offset) = page_params(query.current, query.page_size);
     let (list, total) = audit_list(
         &svc.pool,
         query.action.as_deref(),
@@ -517,12 +535,9 @@ pub async fn telegram_suite_audit_get(
         offset,
     )
     .await?;
-    Ok(ApiEnvelope::success(PageDto {
-        list,
-        total,
-        current: query.current.unwrap_or(1).max(1),
-        page_size: size,
-    }))
+    Ok(ApiEnvelope::success(PageDto::new(
+        list, total, current, size,
+    )))
 }
 
 #[utoipa::path(
@@ -543,7 +558,7 @@ pub async fn telegram_suite_audit_post(
     OptionalFlexibleBody(query): OptionalFlexibleBody<TelegramSuiteListQuery>,
 ) -> ApiResult<Json<ApiEnvelope<PageDto<AuditRow>>>> {
     let svc = suite(&state)?;
-    let (size, offset) = page_params(query.current, query.page_size);
+    let (current, size, offset) = page_params(query.current, query.page_size);
     let (list, total) = audit_list(
         &svc.pool,
         query.action.as_deref(),
@@ -552,12 +567,9 @@ pub async fn telegram_suite_audit_post(
         offset,
     )
     .await?;
-    Ok(ApiEnvelope::success(PageDto {
-        list,
-        total,
-        current: query.current.unwrap_or(1).max(1),
-        page_size: size,
-    }))
+    Ok(ApiEnvelope::success(PageDto::new(
+        list, total, current, size,
+    )))
 }
 
 #[utoipa::path(
@@ -582,14 +594,11 @@ pub async fn telegram_suite_checkins_get(
     Query(query): Query<TelegramSuiteListQuery>,
 ) -> ApiResult<Json<ApiEnvelope<PageDto<CheckinRow>>>> {
     let svc = suite(&state)?;
-    let (size, offset) = page_params(query.current, query.page_size);
+    let (current, size, offset) = page_params(query.current, query.page_size);
     let (list, total) = checkin_list(&svc.pool, query.user_id, size, offset).await?;
-    Ok(ApiEnvelope::success(PageDto {
-        list,
-        total,
-        current: query.current.unwrap_or(1).max(1),
-        page_size: size,
-    }))
+    Ok(ApiEnvelope::success(PageDto::new(
+        list, total, current, size,
+    )))
 }
 
 #[utoipa::path(
@@ -613,14 +622,11 @@ pub async fn telegram_suite_jackpots_get(
     Query(query): Query<TelegramSuiteListQuery>,
 ) -> ApiResult<Json<ApiEnvelope<PageDto<JackpotRow>>>> {
     let svc = suite(&state)?;
-    let (size, offset) = page_params(query.current, query.page_size);
+    let (current, size, offset) = page_params(query.current, query.page_size);
     let (list, total) = jackpot_list(&svc.pool, size, offset).await?;
-    Ok(ApiEnvelope::success(PageDto {
-        list,
-        total,
-        current: query.current.unwrap_or(1).max(1),
-        page_size: size,
-    }))
+    Ok(ApiEnvelope::success(PageDto::new(
+        list, total, current, size,
+    )))
 }
 
 #[utoipa::path(
@@ -644,14 +650,11 @@ pub async fn telegram_suite_broadcasts_get(
     Query(query): Query<TelegramSuiteListQuery>,
 ) -> ApiResult<Json<ApiEnvelope<PageDto<BroadcastRow>>>> {
     let svc = suite(&state)?;
-    let (size, offset) = page_params(query.current, query.page_size);
+    let (current, size, offset) = page_params(query.current, query.page_size);
     let (list, total) = broadcast_list(&svc.pool, size, offset).await?;
-    Ok(ApiEnvelope::success(PageDto {
-        list,
-        total,
-        current: query.current.unwrap_or(1).max(1),
-        page_size: size,
-    }))
+    Ok(ApiEnvelope::success(PageDto::new(
+        list, total, current, size,
+    )))
 }
 
 #[utoipa::path(
@@ -675,14 +678,11 @@ pub async fn telegram_suite_reports_get(
     Query(query): Query<TelegramSuiteListQuery>,
 ) -> ApiResult<Json<ApiEnvelope<PageDto<ReportRow>>>> {
     let svc = suite(&state)?;
-    let (size, offset) = page_params(query.current, query.page_size);
+    let (current, size, offset) = page_params(query.current, query.page_size);
     let (list, total) = report_list(&svc.pool, size, offset).await?;
-    Ok(ApiEnvelope::success(PageDto {
-        list,
-        total,
-        current: query.current.unwrap_or(1).max(1),
-        page_size: size,
-    }))
+    Ok(ApiEnvelope::success(PageDto::new(
+        list, total, current, size,
+    )))
 }
 
 #[utoipa::path(

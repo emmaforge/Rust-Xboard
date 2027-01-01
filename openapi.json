@@ -232,15 +232,25 @@
           }
         ],
         "requestBody": {
-          "description": "Raw gateway callback payload (form-urlencoded or JSON)",
+          "description": "Send the gateway's original bytes and required headers. Some channels supply their fields in the query string. Verification uses the raw payload specific to each gateway.",
           "content": {
+            "application/json": {
+              "schema": {}
+            },
+            "application/x-www-form-urlencoded": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            },
             "text/plain": {
               "schema": {
                 "type": "string"
               }
             }
-          },
-          "required": true
+          }
         },
         "responses": {
           "200": {
@@ -406,10 +416,16 @@
           "Passport"
         ],
         "summary": "`POST /api/v1/passport/auth/getQuickLoginUrl` — Generate a 60s one-time quick login URL.",
+        "description": "Requires a valid session. Supply the bearer token through Authorization\nor the request body's `auth_data` field. A supplied string takes precedence\nover the header, including an empty string. Missing or invalid credentials return 401.",
         "operationId": "get_quick_login_url",
         "requestBody": {
           "content": {
             "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QuickLoginUrlRequest"
+              }
+            },
+            "application/x-www-form-urlencoded": {
               "schema": {
                 "$ref": "#/components/schemas/QuickLoginUrlRequest"
               }
@@ -431,7 +447,13 @@
           "401": {
             "description": "Missing or expired authorization token"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          },
+          {}
+        ]
       }
     },
     "/api/v1/passport/auth/login": {
@@ -573,7 +595,12 @@
           "401": {
             "description": "Missing or expired authorization token"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/passport/auth/register": {
@@ -774,7 +801,12 @@
           "422": {
             "description": "Validation failed"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/checkLogin": {
@@ -795,7 +827,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/comm/config": {
@@ -816,7 +853,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/comm/getStripePublicKey": {
@@ -847,7 +889,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/coupon/check": {
@@ -881,7 +928,12 @@
           "400": {
             "description": "Coupon invalid, expired, or ineligible"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/getActiveSession": {
@@ -902,7 +954,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/getQuickLoginUrl": {
@@ -933,7 +990,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/getStat": {
@@ -954,7 +1016,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/getSubscribe": {
@@ -975,7 +1042,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/gift-card/check": {
@@ -1006,7 +1078,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/gift-card/detail": {
@@ -1042,7 +1119,12 @@
           "404": {
             "description": "Usage record not found"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/gift-card/history": {
@@ -1085,7 +1167,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/gift-card/redeem": {
@@ -1116,7 +1203,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/gift-card/types": {
@@ -1137,7 +1229,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/info": {
@@ -1161,7 +1258,12 @@
           "403": {
             "description": "Unauthenticated or banned"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/invite/details": {
@@ -1204,7 +1306,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/invite/fetch": {
@@ -1225,7 +1332,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/invite/save": {
@@ -1249,7 +1361,12 @@
           "400": {
             "description": "Maximum invite codes reached"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/knowledge/fetch": {
@@ -1300,7 +1417,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/knowledge/getCategory": {
@@ -1321,7 +1443,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/notice/fetch": {
@@ -1354,7 +1481,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/notice/popup": {
@@ -1375,7 +1507,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/order/cancel": {
@@ -1409,7 +1546,12 @@
           "400": {
             "description": "Only pending orders can be cancelled"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/order/check": {
@@ -1441,7 +1583,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/order/checkout": {
@@ -1475,7 +1622,12 @@
           "400": {
             "description": "Order unavailable or gateway failed"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/order/detail": {
@@ -1507,7 +1659,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/order/fetch": {
@@ -1540,7 +1697,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/order/getPaymentMethod": {
@@ -1561,7 +1723,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/order/save": {
@@ -1595,7 +1762,12 @@
           "400": {
             "description": "Pending order exists, plan unavailable, or coupon invalid"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/order/topup": {
@@ -1630,7 +1802,12 @@
           "400": {
             "description": "Amount out of range or a pending order exists"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/plan/fetch": {
@@ -1663,7 +1840,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/removeActiveSession": {
@@ -1694,7 +1876,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/resetSecurity": {
@@ -1702,11 +1889,11 @@
         "tags": [
           "User"
         ],
-        "summary": "`GET /api/v1/user/resetSecurity` — Regenerate user UUID & subscription token.",
+        "summary": "`GET /api/v1/user/resetSecurity` — Regenerate user UUID & subscription token.\nAn empty URL means the reset succeeded but the subscription URL is unavailable.",
         "operationId": "user_reset_security",
         "responses": {
           "200": {
-            "description": "New subscription URL",
+            "description": "Reset completed. Data contains the new subscription URL or an empty string if unavailable.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1715,7 +1902,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/server/fetch": {
@@ -1739,7 +1931,12 @@
           "304": {
             "description": "Node list unchanged (ETag matched)"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/stat/getTrafficLog": {
@@ -1760,7 +1957,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/telegram/getBotInfo": {
@@ -1781,7 +1983,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/ticket/close": {
@@ -1812,7 +2019,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/ticket/fetch": {
@@ -1845,7 +2057,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/ticket/reply": {
@@ -1876,7 +2093,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/ticket/save": {
@@ -1910,7 +2132,12 @@
           "400": {
             "description": "User already has an open ticket"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/ticket/upload": {
@@ -1925,7 +2152,7 @@
           "content": {
             "multipart/form-data": {
               "schema": {
-                "type": "string"
+                "$ref": "#/components/schemas/TicketImageUploadRequest"
               }
             }
           },
@@ -1948,7 +2175,12 @@
           "403": {
             "description": "Ticket image upload is disabled"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/ticket/withdraw": {
@@ -1982,7 +2214,12 @@
           "422": {
             "description": "Method unsupported or balance below threshold"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/transfer": {
@@ -2019,7 +2256,12 @@
           "422": {
             "description": "Invalid transfer amount"
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v1/user/update": {
@@ -2050,7 +2292,12 @@
               }
             }
           }
-        }
+        },
+        "security": [
+          {
+            "bearer_auth": []
+          }
+        ]
       }
     },
     "/api/v2/{secure_path}/config/fetch": {
@@ -2242,10 +2489,7 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "additionalProperties": {},
-                "propertyNames": {
-                  "type": "string"
-                }
+                "additionalProperties": {}
               }
             }
           },
@@ -2621,11 +2865,16 @@
         },
         "responses": {
           "200": {
-            "description": "Single coupon saved (JSON) or batch coupons CSV download",
+            "description": "Single coupon saved (JSON) or batch coupons CSV attachment",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiEnvelope_bool"
+                }
+              },
+              "text/csv": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -3071,11 +3320,16 @@
         },
         "responses": {
           "200": {
-            "description": "Generated gift card batch metadata (JSON) or CSV download",
+            "description": "Generated gift card batch metadata (JSON) or CSV attachment",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiEnvelope_Value"
+                  "$ref": "#/components/schemas/ApiEnvelope_GiftCardBatchGeneratedDto"
+                }
+              },
+              "text/csv": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -11017,6 +11271,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/ThemeUploadRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Theme installed (multipart/form-data, field `file`, zip ≤ 10 MiB)",
@@ -11282,7 +11546,7 @@
           "content": {
             "multipart/form-data": {
               "schema": {
-                "type": "string"
+                "$ref": "#/components/schemas/TicketImageUploadRequest"
               }
             }
           },
@@ -12486,9 +12750,9 @@
         },
         "responses": {
           "200": {
-            "description": "Exported users CSV",
+            "description": "Exported users CSV attachment",
             "content": {
-              "text/plain": {
+              "text/csv": {
                 "schema": {
                   "type": "string"
                 }
@@ -12632,11 +12896,16 @@
         },
         "responses": {
           "200": {
-            "description": "Generated user(s) JSON or CSV download",
+            "description": "JSON data is true for a single user or an array for a batch; CSV is a download attachment",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiEnvelope_Value"
+                }
+              },
+              "text/csv": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -13344,6 +13613,12 @@
             "format": "double",
             "nullable": true
           },
+          "handling_fee_percent_bps": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Round-25 (`round25_payment_fee_exact`): exact stored\nbps (unclamped) so the admin form displays/carries\nthe true value instead of a clamped percent.",
+            "nullable": true
+          },
           "icon": {
             "type": "string",
             "nullable": true
@@ -13376,31 +13651,26 @@
           },
           "uuid": {
             "type": "string"
-          },
-          "handling_fee_percent_bps": {
-            "type": "integer",
-            "format": "int32",
-            "nullable": true
           }
         }
       },
       "AdminPlanDto": {
         "type": "object",
         "required": [
-          "active_users_count",
-          "created_at",
           "id",
-          "name",
-          "prices",
-          "renew",
-          "sell",
-          "show",
-          "tags",
           "transfer_enable",
           "transfer_enable_bytes",
           "transfer_enable_raw",
-          "updated_at",
-          "users_count"
+          "name",
+          "prices",
+          "sell",
+          "show",
+          "renew",
+          "tags",
+          "users_count",
+          "active_users_count",
+          "created_at",
+          "updated_at"
         ],
         "properties": {
           "active_users_count": {
@@ -13455,9 +13725,6 @@
             "additionalProperties": {
               "type": "integer",
               "format": "int64"
-            },
-            "propertyNames": {
-              "type": "string"
             }
           },
           "renew": {
@@ -14628,9 +14895,6 @@
                 },
                 "value": {}
               }
-            },
-            "propertyNames": {
-              "type": "string"
             }
           },
           "error": {},
@@ -14662,10 +14926,7 @@
             "additionalProperties": {
               "type": "string"
             },
-            "propertyNames": {
-              "type": "integer",
-              "format": "int32"
-            }
+            "description": "Keys are integers written as decimal strings."
           },
           "error": {},
           "message": {
@@ -14994,6 +15255,50 @@
           }
         }
       },
+      "ApiEnvelope_GiftCardBatchGeneratedDto": {
+        "type": "object",
+        "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
+        "required": [
+          "status",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Machine-readable error code; null on success.",
+            "minimum": 0,
+            "nullable": true
+          },
+          "data": {
+            "type": "object",
+            "required": [
+              "batch_id",
+              "count",
+              "message"
+            ],
+            "properties": {
+              "batch_id": {
+                "type": "string"
+              },
+              "count": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          },
+          "error": {},
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
       "ApiEnvelope_GiftCardCheckResponse": {
         "type": "object",
         "description": "Standard JSON response envelope aligned with legacy `App\\Helpers\\ApiResponse`.",
@@ -15163,10 +15468,7 @@
                 "additionalProperties": {
                   "type": "string"
                 },
-                "propertyNames": {
-                  "type": "integer",
-                  "format": "int32"
-                }
+                "description": "Keys are integers written as decimal strings."
               }
             }
           },
@@ -15539,9 +15841,6 @@
                   "items": {
                     "$ref": "#/components/schemas/KnowledgeDto"
                   }
-                },
-                "propertyNames": {
-                  "type": "string"
                 }
               }
             ]
@@ -17826,7 +18125,7 @@
                 "type": "array",
                 "items": {
                   "type": "object",
-                  "description": "One row of `v2_payment_reconciliation` (audit #13): the durable queue of\nverified gateway payments that could not settle an order (amount/currency\nmismatch, late payment after cancel, duplicate payment, stuck PROCESSING\nopen failure, admin-cancelled PROCESSING order). Statuses:\n`pending_refund` (awaiting admin action), `refunded` (money returned),\n`confirmed` (verified as a legitimate payment to keep).",
+                  "description": "One row of `v2_payment_reconciliation` (audit #13): the durable queue of\nverified gateway payments that could not settle an order (amount/currency\nmismatch, late payment after cancel, duplicate payment, stuck PROCESSING\nopen failure, admin-cancelled PROCESSING order). Statuses:\n`pending_refund` (awaiting admin action), `refunded` (money returned),\n`confirmed` (verified as a legitimate payment to keep),\n`superseded` (round-14 A14-P2-3: dead-letter row closed because\nthe order opened/cancelled; same money as another row, excluded\nfrom ledger count and sum alike).",
                   "required": [
                     "id",
                     "order_id",
@@ -19828,7 +20127,7 @@
           },
           "data": {
             "type": "object",
-            "description": "Setup response: QR code (SVG) + manual-entry secret + otpauth URL.\nThe secret is shown exactly here — the server never returns it again.",
+            "description": "Setup or rebind response with an otpauth URL, SVG QR code, and manual-entry secret.\nSetup can return an existing binding after password and current-code verification.\nRebind returns a new pending secret.",
             "required": [
               "otpauth_url",
               "qr_svg",
@@ -20793,6 +21092,12 @@
                   "format": "double",
                   "nullable": true
                 },
+                "handling_fee_percent_bps": {
+                  "type": "integer",
+                  "format": "int32",
+                  "description": "Round-25 (`round25_payment_fee_exact`): exact stored\nbps (unclamped) so the admin form displays/carries\nthe true value instead of a clamped percent.",
+                  "nullable": true
+                },
                 "icon": {
                   "type": "string",
                   "nullable": true
@@ -20858,20 +21163,20 @@
             "items": {
               "type": "object",
               "required": [
-                "active_users_count",
-                "created_at",
                 "id",
-                "name",
-                "prices",
-                "renew",
-                "sell",
-                "show",
-                "tags",
                 "transfer_enable",
                 "transfer_enable_bytes",
                 "transfer_enable_raw",
-                "updated_at",
-                "users_count"
+                "name",
+                "prices",
+                "sell",
+                "show",
+                "renew",
+                "tags",
+                "users_count",
+                "active_users_count",
+                "created_at",
+                "updated_at"
               ],
               "properties": {
                 "active_users_count": {
@@ -20926,9 +21231,6 @@
                   "additionalProperties": {
                     "type": "integer",
                     "format": "int64"
-                  },
-                  "propertyNames": {
-                    "type": "string"
                   }
                 },
                 "renew": {
@@ -23330,6 +23632,26 @@
           }
         }
       },
+      "GiftCardBatchGeneratedDto": {
+        "type": "object",
+        "required": [
+          "batch_id",
+          "count",
+          "message"
+        ],
+        "properties": {
+          "batch_id": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
       "GiftCardCheckResponse": {
         "type": "object",
         "required": [
@@ -24041,10 +24363,7 @@
             "additionalProperties": {
               "type": "string"
             },
-            "propertyNames": {
-              "type": "integer",
-              "format": "int32"
-            }
+            "description": "Keys are integers written as decimal strings."
           }
         }
       },
@@ -24635,9 +24954,6 @@
               "items": {
                 "$ref": "#/components/schemas/KnowledgeDto"
               }
-            },
-            "propertyNames": {
-              "type": "string"
             }
           }
         ]
@@ -25766,7 +26082,7 @@
       },
       "PaymentReconciliationDto": {
         "type": "object",
-        "description": "One row of `v2_payment_reconciliation` (audit #13): the durable queue of\nverified gateway payments that could not settle an order (amount/currency\nmismatch, late payment after cancel, duplicate payment, stuck PROCESSING\nopen failure, admin-cancelled PROCESSING order). Statuses:\n`pending_refund` (awaiting admin action), `refunded` (money returned),\n`confirmed` (verified as a legitimate payment to keep).",
+        "description": "One row of `v2_payment_reconciliation` (audit #13): the durable queue of\nverified gateway payments that could not settle an order (amount/currency\nmismatch, late payment after cancel, duplicate payment, stuck PROCESSING\nopen failure, admin-cancelled PROCESSING order). Statuses:\n`pending_refund` (awaiting admin action), `refunded` (money returned),\n`confirmed` (verified as a legitimate payment to keep),\n`superseded` (round-14 A14-P2-3: dead-letter row closed because\nthe order opened/cancelled; same money as another row, excluded\nfrom ledger count and sum alike).",
         "required": [
           "id",
           "order_id",
@@ -26015,9 +26331,14 @@
           "prices": {
             "type": "object",
             "description": "Period -> price in yuan (a decimal string or JSON number, e.g.\n`\"29.9\"` or `29.9`; normalized to `i64` cents by\n`parse_yuan_value_to_cents`). The value is ALWAYS yuan — an\ninteger is yuan, not cents (`29` means ¥29, i.e. 2900 cents).",
-            "additionalProperties": {},
-            "propertyNames": {
-              "type": "string"
+            "additionalProperties": {}
+          },
+          "prices_verbatim_cents": {
+            "type": "object",
+            "description": "Round-25: unchanged stored price entries carried\nverbatim in cents (unknown period keys, negative\nstored cents). Every entry must match the existing\nplan's stored key+value exactly; edited prices go\nthrough `prices` (yuan) as before.",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64"
             }
           },
           "reset_traffic_method": {
@@ -26044,14 +26365,8 @@
           "transfer_enable_bytes": {
             "type": "integer",
             "format": "int64",
+            "description": "Round-25 (`round25_plan_exact_transfer`): exact\nquota bytes; when present (> 0) it wins over the\nGiB field so a non-whole-GiB stored quota (e.g.\n1.5 GiB from import) survives a rename instead of\nbeing truncated by the GiB round-trip.",
             "nullable": true
-          },
-          "prices_verbatim_cents": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "integer",
-              "format": "int64"
-            }
           }
         }
       },
@@ -28619,10 +28934,7 @@
         "properties": {
           "values": {
             "type": "object",
-            "additionalProperties": {},
-            "propertyNames": {
-              "type": "string"
-            }
+            "additionalProperties": {}
           }
         }
       },
@@ -28848,10 +29160,7 @@
           },
           "select_options": {
             "type": "object",
-            "additionalProperties": {},
-            "propertyNames": {
-              "type": "string"
-            }
+            "additionalProperties": {}
           }
         }
       },
@@ -28932,6 +29241,20 @@
           }
         }
       },
+      "ThemeUploadRequest": {
+        "type": "object",
+        "description": "Theme ZIP upload using the canonical `file` multipart field.",
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary",
+            "description": "One ZIP archive, at most 10 MiB. A named file part is also accepted for compatibility."
+          }
+        }
+      },
       "TicketCloseRequest": {
         "type": "object",
         "required": [
@@ -29009,6 +29332,20 @@
             }
           }
         ]
+      },
+      "TicketImageUploadRequest": {
+        "type": "object",
+        "description": "Multipart image for a new support ticket or a reply.",
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary",
+            "description": "One PNG, JPEG, GIF or WebP image, at most 5 MiB before compression."
+          }
+        }
       },
       "TicketImageUploadResponse": {
         "type": "object",
@@ -29529,7 +29866,7 @@
       },
       "TwoFactorSetupResponse": {
         "type": "object",
-        "description": "Setup response: QR code (SVG) + manual-entry secret + otpauth URL.\nThe secret is shown exactly here — the server never returns it again.",
+        "description": "Setup or rebind response with an otpauth URL, SVG QR code, and manual-entry secret.\nSetup can return an existing binding after password and current-code verification.\nRebind returns a new pending secret.",
         "required": [
           "otpauth_url",
           "qr_svg",

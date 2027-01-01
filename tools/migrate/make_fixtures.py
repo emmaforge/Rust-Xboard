@@ -149,7 +149,7 @@ STAT_USERS = [
 
 def _write_jsonl(path, rows):
     path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
-                    encoding="utf-8")
+                    encoding="utf-8", newline="\n")
 
 
 def _kind_meta(kind, fname, rows, fields, money):
@@ -184,7 +184,7 @@ def main():
         "servers": SERVERS,
     }
     (FIXTURE_DIR / "bundle.json").write_text(
-        json.dumps(small, ensure_ascii=False, indent=2), encoding="utf-8")
+        json.dumps(small, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
     _write_jsonl(FIXTURE_DIR / "users.jsonl", USERS)
     _write_jsonl(FIXTURE_DIR / "orders.jsonl", ORDERS)
     _write_jsonl(FIXTURE_DIR / "stat_users.jsonl", STAT_USERS)
@@ -244,7 +244,7 @@ def main():
         "quarantine": {"file": None, "count": 0, "sha256": None},
     }
     (FIXTURE_DIR / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
     print(f"wrote fixture to {FIXTURE_DIR}")
 
 

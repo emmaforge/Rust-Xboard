@@ -256,11 +256,19 @@ pub async fn token_to_login(
 }
 
 /// `POST /api/v1/passport/auth/getQuickLoginUrl` — Generate a 60s one-time quick login URL.
+///
+/// Requires a valid session. Supply the bearer token through Authorization
+/// or the request body's `auth_data` field. A supplied string takes precedence
+/// over the header, including an empty string. Missing or invalid credentials return 401.
 #[utoipa::path(
     post,
     path = "/api/v1/passport/auth/getQuickLoginUrl",
     tag = "Passport",
-    request_body = QuickLoginUrlRequest,
+    security(("bearer_auth" = []), ()),
+    request_body(content(
+        (QuickLoginUrlRequest = "application/json"),
+        (QuickLoginUrlRequest = "application/x-www-form-urlencoded")
+    )),
     responses(
         (status = 200, description = "Quick login URL generated", body = ApiEnvelope<String>),
         (status = 401, description = "Missing or expired authorization token")
@@ -290,6 +298,7 @@ pub async fn get_quick_login_url(
     post,
     path = "/api/v1/passport/auth/logout",
     tag = "Passport",
+    security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Session revoked", body = ApiEnvelope<bool>),
         (status = 401, description = "Missing or expired authorization token")

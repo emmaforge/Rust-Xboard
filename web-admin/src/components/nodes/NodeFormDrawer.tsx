@@ -1,7 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { Dices, Eye, EyeOff, KeyRound, Plus, Sparkles, X } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useForm, useFieldArray, useWatch } from 'react-hook-form';
 import { z } from 'zod';
 import {
@@ -35,6 +35,7 @@ import { protocolColor } from '@/lib/protocols';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
 import { useMutexPending, type ActionMutex } from '@/lib/use-action-mutex';
+import { useWriteLock } from '@/lib/use-write-lock';
 
 const DEFAULT_ANYTLS_PADDING = [
   'stop=8',
@@ -1538,6 +1539,7 @@ function serializeProtocolSettings(
         enabled: true,
       };
       if (v.muxMaxStreams > 0) next.max_streams = v.muxMaxStreams;
+      else delete next.max_streams;
       target.multiplex = next;
       return target;
     }
@@ -1883,9 +1885,11 @@ function serializeProtocolSettings(
       if ('tls' in base) result.tls = base.tls;
       else delete result.tls;
     }
-    restore('hyVersion', [], 'version', base);
-    restore('tuicVersion', [], 'version', base);
-    restore('socksVersion', [], 'version', base);
+    // Only the visible protocol owns version; hidden defaults must not undo edits.
+    const versionField = { hysteria: 'hyVersion', tuic: 'tuicVersion', socks: 'socksVersion' } as const;
+    if (Object.hasOwn(versionField, v.serverType)) {
+      restore(versionField[v.serverType as keyof typeof versionField], [], 'version', base);
+    }
     restore('hyUpMbps', ['bandwidth'], 'up', existingBw);
     restore('hyDownMbps', ['bandwidth'], 'down', existingBw);
     restore('hyHopInterval', [], 'hop_interval', base);
@@ -2088,6 +2092,17 @@ function serializeProtocolSettings(
       restore('muxMinStreams', mx, 'min_streams', existingMux);
       restore('muxMaxStreams', mx, 'max_streams', existingMux);
       restore('muxPadding', mx, 'padding', existingMux);
+      // Editing limits selects one mode. Restore untouched raw values first,
+      // then remove only the old mode so it cannot invalidate the explicit edit.
+      if (v.serverType !== 'anytls' &&
+          (!untouched('muxMaxConnections') || !untouched('muxMinStreams') || !untouched('muxMaxStreams'))) {
+        const multiplex = readObj(result.multiplex);
+        if (v.muxMinStreams > 0 || v.muxMaxStreams > 0) delete multiplex.max_connections;
+        else {
+          delete multiplex.min_streams;
+          delete multiplex.max_streams;
+        }
+      }
     }
     if (v.muxDropUnknownKeys && result.multiplex && typeof result.multiplex === 'object' && !Array.isArray(result.multiplex)) {
       const allowed = v.serverType === 'anytls'
@@ -2275,9 +2290,50 @@ export function NodeFormDrawer({
 }: NodeFormDrawerProps) {
   const toast = useToast();
   const queryClient = useQueryClient();
+  const formId = useId();
+  const fieldId = (name: string) => `${formId}-${name}`;
+  const { writing, runWrite } = useWriteLock();
+  const runDrawerWrite = (write: () => Promise<unknown>) => {
+    if (actionMutex?.pendingRef.current) return;
+    void runWrite(write);
+  };
 
   const form = useForm<NodeFormValues>({
-    resolver: zodResolver(nodeFormSchemaRefined),
+    resolver: async (values, context, options) => {
+      // Untouched legacy values outside the current protocol's editor must
+      // round-trip. Validate the active fields normally and restore only the
+      // hidden stored numbers after validation, before serialization.
+      const stored = editingNode ? buildDefaultValues(editingNode) : null;
+      const validated = { ...values };
+      const defaults = buildDefaultValues(null);
+      const type = values.serverType;
+      const modeTls = ['vmess', 'vless', 'trojan', 'socks', 'http'].includes(type);
+      const mux = ['vmess', 'vless', 'trojan', 'anytls'].includes(type) && values.muxEnabled;
+      const fields = [
+        ['tlsMode', modeTls],
+        ['realityServerPort', ['vless', 'trojan'].includes(type) && Number(values.tlsMode) === 2],
+        ['hyVersion', type === 'hysteria'],
+        ['hyUpMbps', type === 'hysteria'],
+        ['hyDownMbps', type === 'hysteria'],
+        ['hyHopInterval', type === 'hysteria'],
+        ['tuicVersion', type === 'tuic'],
+        ['socksVersion', type === 'socks'],
+        ['muxMaxConnections', mux && type !== 'anytls'],
+        ['muxMinStreams', mux && type !== 'anytls'],
+        ['muxMaxStreams', mux],
+        ['certHttpPort', values.certMode === 'http'],
+      ] as const;
+      const preserved: Partial<Record<(typeof fields)[number][0], number>> = {};
+      for (const [field, visible] of fields) {
+        if (stored && !visible && values[field] === stored[field]) {
+          preserved[field] = values[field];
+          validated[field] = defaults[field];
+        }
+      }
+      const result = await zodResolver(nodeFormSchemaRefined)(validated, context, options);
+      if (Object.keys(result.errors).length > 0) return { values: {}, errors: result.errors };
+      return { values: { ...result.values, ...preserved } as NodeFormValues, errors: {} };
+    },
     defaultValues: buildDefaultValues(editingNode),
   });
 
@@ -2303,11 +2359,13 @@ export function NodeFormDrawer({
     if (!open) {
       populatedForRef.current = null;
       drawerSessionRef.current += 1;
+      setCertDnsEnvVisible(false);
       return;
     }
     const key = `${drawerSessionRef.current}:${String(editingNode?.id ?? 'new')}`;
     if (populatedForRef.current === key) return;
     populatedForRef.current = key;
+    setCertDnsEnvVisible(false);
     {
       const defaults = buildDefaultValues(editingNode);
       form.reset(defaults);
@@ -2318,6 +2376,7 @@ export function NodeFormDrawer({
   }, [editingNode, form, open]);
 
   const serverType = useWatch({ control: form.control, name: 'serverType' });
+  const parentOptions = allNodes.filter((n) => n.id !== editingNode?.id && n.type === serverType);
   const network = useWatch({ control: form.control, name: 'network' });
   const tcpHeaderType = useWatch({ control: form.control, name: 'tcpHeaderType' });
   const tcpHttpMethod = useWatch({ control: form.control, name: 'tcpHttpMethod' });
@@ -2792,7 +2851,7 @@ export function NodeFormDrawer({
       setVlessencPendingAuth(vlessencAuth);
       setVlessencConfirmOpen(true);
     } else {
-      vlessencMutation.mutate({ auth: vlessencAuth, forKey: drawerIdentity() });
+      runDrawerWrite(() => vlessencMutation.mutateAsync({ auth: vlessencAuth, forKey: drawerIdentity() }));
     }
   };
 
@@ -2877,7 +2936,10 @@ export function NodeFormDrawer({
             }
             return { start, end, rate };
           });
-      const transferEnable = gbStringToBytes(values.transferLimitGb);
+      const transferEnable = editingNode && values.transferLimitGb ===
+        bytesToGbString(editingNode.transfer_enable ?? undefined)
+          ? (editingNode.transfer_enable ?? null)
+          : gbStringToBytes(values.transferLimitGb);
       // TLS certificate config: issuance + renewal live in xbnode; the panel
       // only stores `cert_config` and forwards it with the node config.
       // `dns_env` must be an OBJECT (`map[string]string` in xbnode).
@@ -3043,12 +3105,7 @@ export function NodeFormDrawer({
               : Array.isArray(rateTimeRangesOut) && rateTimeRangesOut.length === 0
                 ? null
                 : (rateTimeRangesOut ?? null),
-            transfer_enable:
-              editingNode &&
-              values.transferLimitGb ===
-                bytesToGbString(editingNode.transfer_enable ?? undefined)
-                ? (editingNode.transfer_enable ?? null)
-                : transferEnable,
+            transfer_enable: transferEnable,
             tags,
             // Round-22 (`round22_nodeform_preserve_top`): the
             // form has no excludes/ips editor; echo the stored
@@ -3165,7 +3222,7 @@ export function NodeFormDrawer({
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (!next && (saveMutation.isPending || generationPending)) return;
+        if (!next && (writing.current || actionMutex?.pendingRef.current || saveMutation.isPending || generationPending)) return;
         onOpenChange(next);
       }}
     >
@@ -3236,7 +3293,9 @@ export function NodeFormDrawer({
         </DialogHeader>
 
         <form
-          onSubmit={form.handleSubmit((vals) => { if (!saveMutation.isPending && !generationPending) saveMutation.mutate({ values: vals, session: drawerSessionRef.current }); })}
+          onSubmit={form.handleSubmit((vals) => {
+            if (!generationPending) runDrawerWrite(() => saveMutation.mutateAsync({ values: vals, session: drawerSessionRef.current }));
+          })}
           className="w-full min-w-0 space-y-8"
         >
           {/* Round-17 C17-P2-1 (`round17_inflight_fieldset`):
@@ -3259,13 +3318,13 @@ export function NodeFormDrawer({
                 implement child-rate inheritance either. */}
             <div className="flex gap-3">
               <div className="min-w-0 flex-[2] space-y-1.5">
-                <Label>{t('nodeForm.k022')}<RequiredMark /></Label>
-                <Input placeholder={t('nodeForm.k023')} {...form.register('name')} />
+                <Label htmlFor={fieldId('name')}>{t('nodeForm.k022')}<RequiredMark /></Label>
+                <Input placeholder={t('nodeForm.k023')} id={fieldId('name')} {...form.register('name')} />
               </div>
               <div className="min-w-0 flex-[1] space-y-1.5">
-                <Label>{t('nodeForm.k028')}</Label>
+                <Label htmlFor={fieldId('rate')}>{t('nodeForm.k028')}</Label>
                 <div className="relative">
-                  <Input placeholder="1.0" className="pr-6 tabular-nums" {...form.register('rate')} />
+                  <Input placeholder="1.0" className="pr-6 tabular-nums" id={fieldId('rate')} {...form.register('rate')} />
                   <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 font-mono text-xs text-muted">x</span>
                 </div>
               </div>
@@ -3295,27 +3354,27 @@ export function NodeFormDrawer({
                   {rateTimeRulesField.fields.map((field, index) => (
                     <div key={field.id} className="grid grid-cols-2 items-end gap-2 sm:grid-cols-[1fr_1fr_1fr_auto]">
                       <div className="min-w-0 space-y-1">
-                        <Label>{t('nodeForm.k170')}</Label>
+                        <Label htmlFor={fieldId(`rateTimeRules.${index}.start`)}>{t('nodeForm.k170')}</Label>
                         <Input
                           type="time"
                           className="tabular-nums"
-                          {...form.register(`rateTimeRules.${index}.start`)}
+                          id={fieldId(`rateTimeRules.${index}.start`)} {...form.register(`rateTimeRules.${index}.start`)}
                         />
                       </div>
                       <div className="min-w-0 space-y-1">
-                        <Label>{t('nodeForm.k171')}</Label>
+                        <Label htmlFor={fieldId(`rateTimeRules.${index}.end`)}>{t('nodeForm.k171')}</Label>
                         <Input
                           type="time"
                           className="tabular-nums"
-                          {...form.register(`rateTimeRules.${index}.end`)}
+                          id={fieldId(`rateTimeRules.${index}.end`)} {...form.register(`rateTimeRules.${index}.end`)}
                         />
                       </div>
                       <div className="min-w-0 space-y-1">
-                        <Label>{t('nodeForm.k172')}</Label>
+                        <Label htmlFor={fieldId(`rateTimeRules.${index}.rate`)}>{t('nodeForm.k172')}</Label>
                         <Input
                           placeholder="2.0"
                           className="tabular-nums"
-                          {...form.register(`rateTimeRules.${index}.rate`)}
+                          id={fieldId(`rateTimeRules.${index}.rate`)} {...form.register(`rateTimeRules.${index}.rate`)}
                         />
                       </div>
                       <Button
@@ -3323,6 +3382,7 @@ export function NodeFormDrawer({
                         variant="ghost"
                         size="icon"
                         onClick={() => rateTimeRulesField.remove(index)}
+                        aria-label={t('common.delete')}
                       >
                         <X className="h-4 w-4" />
                       </Button>
@@ -3344,23 +3404,23 @@ export function NodeFormDrawer({
             </div>
 
             <div className="space-y-1.5">
-              <Label>{t('nodeForm.k174')}</Label>
+              <Label htmlFor={fieldId('transferLimitGb')}>{t('nodeForm.k174')}</Label>
               <Input
                 placeholder="0"
                 className="tabular-nums"
-                {...form.register('transferLimitGb')}
+                id={fieldId('transferLimitGb')} {...form.register('transferLimitGb')}
               />
               <p className="text-[11px] text-secondary">{t('nodeForm.k175')}</p>
             </div>
 
             <div className="space-y-1.5">
-              <Label>{t('nodeForm.k029')}</Label>
-              <Input placeholder="hk-01" {...form.register('code')} />
+              <Label htmlFor={fieldId('code')}>{t('nodeForm.k029')}</Label>
+              <Input placeholder="hk-01" id={fieldId('code')} {...form.register('code')} />
             </div>
 
             <div className="space-y-1.5">
-              <Label>{t('nodeForm.k030')}</Label>
-              <Input placeholder={t('nodeForm.k031')} {...form.register('tagsText')} />
+              <Label htmlFor={fieldId('tagsText')}>{t('nodeForm.k030')}</Label>
+              <Input placeholder={t('nodeForm.k031')} id={fieldId('tagsText')} {...form.register('tagsText')} />
               {dirtyPreservedList.length > 0 && (
                 <p className="text-[11px] text-amber-600 dark:text-amber-400">
                   {t('nodeForm.k242', { v0: dirtyPreservedList.join(', ') })}
@@ -3381,6 +3441,7 @@ export function NodeFormDrawer({
                         key={g.id}
                         type="button"
                         onClick={() => toggleGroup(g.id)}
+                        aria-pressed={active}
                         className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors duration-150 cursor-pointer ${
                           active
                             ? 'bg-brand text-brand-fg'
@@ -3396,8 +3457,8 @@ export function NodeFormDrawer({
             </div>
 
             <div className="space-y-1.5">
-              <Label>{t('nodeForm.k034')}</Label>
-              <Select {...form.register('machineId')}>
+              <Label htmlFor={fieldId('machineId')}>{t('nodeForm.k034')}</Label>
+              <Select id={fieldId('machineId')} {...form.register('machineId')}>
                       {storedOption('machineId', ['', ...machines.map((m) => String(m.id))])}
                 <option value="">{t('nodeForm.k035')}</option>
                 {machines.map((m) => (
@@ -3409,17 +3470,17 @@ export function NodeFormDrawer({
             </div>
 
             <div className="space-y-1.5">
-              <Label>{t('nodeForm.k024')}<RequiredMark /></Label>
-              <Input placeholder="hk1.example.com" {...form.register('host')} />
+              <Label htmlFor={fieldId('host')}>{t('nodeForm.k024')}<RequiredMark /></Label>
+              <Input placeholder="hk1.example.com" id={fieldId('host')} {...form.register('host')} />
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <Label>{t('nodeForm.k025')}<RequiredMark /></Label>
+                <Label htmlFor={fieldId('port')}>{t('nodeForm.k025')}<RequiredMark /></Label>
                 <Input
                   placeholder={t('nodeForm.k026')}
                   className="tabular-nums"
-                  {...form.register('port')}
+                  id={fieldId('port')} {...form.register('port')}
                 />
                 <button
                   type="button"
@@ -3435,23 +3496,21 @@ export function NodeFormDrawer({
                 </button>
               </div>
               <div className="space-y-1.5">
-                <Label>{t('nodeForm.k027')}</Label>
+                <Label htmlFor={fieldId('serverPort')}>{t('nodeForm.k027')}</Label>
                 <Input
                   type="number"
                   className="tabular-nums"
-                  {...form.register('serverPort')}
+                  id={fieldId('serverPort')} {...form.register('serverPort')}
                 />
               </div>
             </div>
 
             <div className="space-y-1.5">
-              <Label>{t('nodeForm.k032')}</Label>
-              <Select {...form.register('parentId')}>
-                      {storedOption('parentId', ['', ...allNodes.map((n) => String(n.id))])}
+              <Label htmlFor={fieldId('parentId')}>{t('nodeForm.k032')}</Label>
+              <Select id={fieldId('parentId')} {...form.register('parentId')}>
+                      {storedOption('parentId', ['', ...parentOptions.map((n) => String(n.id))])}
                 <option value="">{t('nodeForm.k033')}</option>
-                {allNodes
-                  .filter((n) => n.id !== editingNode?.id && n.type === serverType)
-                  .map((n) => (
+                {parentOptions.map((n) => (
                     <option key={n.id} value={String(n.id)}>
                       #{n.id} {n.name}
                     </option>
@@ -3472,6 +3531,7 @@ export function NodeFormDrawer({
                         key={r.id}
                         type="button"
                         onClick={() => toggleRoute(r.id)}
+                        aria-pressed={active}
                         className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors duration-150 cursor-pointer ${
                           active
                             ? 'bg-brand text-brand-fg'
@@ -3500,8 +3560,8 @@ export function NodeFormDrawer({
             {serverType === 'shadowsocks' && (
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k040')}</Label>
-                  <Select {...form.register('ssCipher')}>
+                  <Label htmlFor={fieldId('ssCipher')}>{t('nodeForm.k040')}</Label>
+                  <Select id={fieldId('ssCipher')} {...form.register('ssCipher')}>
                       {storedOption('ssCipher', ['2022-blake3-aes-128-gcm', '2022-blake3-aes-256-gcm', '2022-blake3-chacha20-poly1305', 'aes-128-gcm', 'aes-256-gcm', 'chacha20-ietf-poly1305'])}
                     <option value="2022-blake3-aes-128-gcm">2022-blake3-aes-128-gcm</option>
                     <option value="2022-blake3-aes-256-gcm">2022-blake3-aes-256-gcm</option>
@@ -3515,8 +3575,8 @@ export function NodeFormDrawer({
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k041')}</Label>
-                  <Select {...form.register('ssPlugin')}>
+                  <Label htmlFor={fieldId('ssPlugin')}>{t('nodeForm.k041')}</Label>
+                  <Select id={fieldId('ssPlugin')} {...form.register('ssPlugin')}>
                       {storedOption('ssPlugin', ['', 'obfs', 'v2ray-plugin', 'shadow-tls', 'restls'])}
                     <option value="">{t('nodeForm.k042')}</option>
                     <option value="obfs">simple-obfs</option>
@@ -3528,11 +3588,11 @@ export function NodeFormDrawer({
 
                 {ssPlugin && (
                   <div className="space-y-1.5 sm:col-span-2">
-                    <Label>{t('nodeForm.k043')}</Label>
+                    <Label htmlFor={fieldId('ssPluginOpts')}>{t('nodeForm.k043')}</Label>
                     <Input
                       placeholder="obfs=http;obfs-host=www.bing.com"
                       className="font-mono"
-                      {...form.register('ssPluginOpts')}
+                      id={fieldId('ssPluginOpts')} {...form.register('ssPluginOpts')}
                     />
                   </div>
                 )}
@@ -3544,8 +3604,8 @@ export function NodeFormDrawer({
               <div className="space-y-4">
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div className="space-y-1.5">
-                    <Label>{t('nodeForm.k044')}</Label>
-                    <Select {...form.register('vlessFlow')}>
+                    <Label htmlFor={fieldId('vlessFlow')}>{t('nodeForm.k044')}</Label>
+                    <Select id={fieldId('vlessFlow')} {...form.register('vlessFlow')}>
                       {storedOption('vlessFlow', ['', 'xtls-rprx-vision', 'xtls-rprx-vision-udp443'])}
                       <option value="">{t('nodeForm.k045')}</option>
                       <option value="xtls-rprx-vision" disabled={muxEnabled}>xtls-rprx-vision (TCP + Reality/TLS)</option>
@@ -3574,6 +3634,7 @@ export function NodeFormDrawer({
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-xs font-medium">{t('nodeForm.k125')}</span>
                       <Select
+                        aria-label={t('nodeForm.k125')}
                         value={vlessencAuth}
                         onChange={(e) => setVlessencAuth(e.target.value as 'mlkem768' | 'x25519')}
                       >
@@ -3592,19 +3653,19 @@ export function NodeFormDrawer({
                       </Button>
                     </div>
                     <div className="space-y-1.5">
-                      <Label>{t('nodeForm.k049')}</Label>
+                      <Label htmlFor={fieldId('vlessEncryption')}>{t('nodeForm.k049')}</Label>
                       <Input
                         className="font-mono text-xs"
                         placeholder="mlkem768x25519plus.native.0rtt...."
-                        {...form.register('vlessEncryption')}
+                        id={fieldId('vlessEncryption')} {...form.register('vlessEncryption')}
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <Label>{t('nodeForm.k050')}</Label>
+                      <Label htmlFor={fieldId('vlessDecryption')}>{t('nodeForm.k050')}</Label>
                       <Input
                         className="font-mono text-xs"
                         placeholder="mlkem768x25519plus.native.600s...."
-                        {...form.register('vlessDecryption')}
+                        id={fieldId('vlessDecryption')} {...form.register('vlessDecryption')}
                       />
                     </div>
                   </div>
@@ -3617,8 +3678,8 @@ export function NodeFormDrawer({
               <div className="space-y-3">
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                   <div className="space-y-1.5">
-                    <Label>{t('nodeForm.k051')}</Label>
-                    <Select {...form.register('network')}>
+                    <Label htmlFor={fieldId('network')}>{t('nodeForm.k051')}</Label>
+                    <Select id={fieldId('network')} {...form.register('network')}>
                       {storedOption('network', ['tcp', 'ws', 'grpc', 'h2', 'httpupgrade', 'xhttp'])}
                       <option value="tcp">TCP</option>
                       <option value="ws">WebSocket (WS)</option>
@@ -3638,7 +3699,7 @@ export function NodeFormDrawer({
                     <>
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between gap-2">
-                          <Label>{t('nodeForm.k052')}</Label>
+                          <Label htmlFor={fieldId('wsPath')}>{t('nodeForm.k052')}</Label>
                           <RandomPathButton
                             onGenerate={() =>
                               form.setValue('wsPath', generateTransportPath(), {
@@ -3648,14 +3709,14 @@ export function NodeFormDrawer({
                             }
                           />
                         </div>
-                        <Input placeholder="/assets/a1b2c3d4e5f6" className="font-mono" autoCapitalize="off" autoCorrect="off" spellCheck={false} {...form.register('wsPath')} />
+                        <Input placeholder="/assets/a1b2c3d4e5f6" className="font-mono" autoCapitalize="off" autoCorrect="off" spellCheck={false} id={fieldId('wsPath')} {...form.register('wsPath')} />
                       </div>
                       <div className="space-y-1.5">
-                        <Label>{t('nodeForm.k053')}</Label>
+                        <Label htmlFor={fieldId('wsHost')}>{t('nodeForm.k053')}</Label>
                         <Input
                           placeholder="cdn.example.com"
                           className="font-mono"
-                          autoCapitalize="off" autoCorrect="off" spellCheck={false} {...form.register('wsHost')}
+                          autoCapitalize="off" autoCorrect="off" spellCheck={false} id={fieldId('wsHost')} {...form.register('wsHost')}
                         />
                       </div>
                     </>
@@ -3663,11 +3724,11 @@ export function NodeFormDrawer({
 
                   {network === 'grpc' && (
                     <div className="space-y-1.5 sm:col-span-2">
-                      <Label>gRPC ServiceName</Label>
+                      <Label htmlFor={fieldId('grpcServiceName')}>gRPC ServiceName</Label>
                       <Input
                         placeholder="grpc"
                         className="font-mono"
-                        {...form.register('grpcServiceName')}
+                        id={fieldId('grpcServiceName')} {...form.register('grpcServiceName')}
                       />
                     </div>
                   )}
@@ -3678,8 +3739,8 @@ export function NodeFormDrawer({
                   <div className="space-y-3 rounded-xl border border-border bg-subtle/25 p-4">
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div className="space-y-1.5">
-                        <Label>{t('nodeForm.k216')}</Label>
-                        <Select {...form.register('tcpHeaderType')}>
+                        <Label htmlFor={fieldId('tcpHeaderType')}>{t('nodeForm.k216')}</Label>
+                        <Select id={fieldId('tcpHeaderType')} {...form.register('tcpHeaderType')}>
                           {!['none', 'http'].includes(tcpHeaderType) && (
                             <option value={tcpHeaderType}>
                               {t('nodeForm.k238', { v0: tcpHeaderType })}
@@ -3692,16 +3753,16 @@ export function NodeFormDrawer({
                       {tcpHeaderType === 'http' && (
                         <>
                           <div className="space-y-1.5">
-                            <Label>{t('nodeForm.k217')}</Label>
+                            <Label htmlFor={fieldId('tcpHttpHost')}>{t('nodeForm.k217')}</Label>
                             <Input
                               placeholder="www.example.com"
                               className="font-mono"
-                              autoCapitalize="off" autoCorrect="off" spellCheck={false} {...form.register('tcpHttpHost')}
+                              autoCapitalize="off" autoCorrect="off" spellCheck={false} id={fieldId('tcpHttpHost')} {...form.register('tcpHttpHost')}
                             />
                           </div>
                           <div className="space-y-1.5">
                             <div className="flex items-center justify-between gap-2">
-                              <Label>{t('nodeForm.k218')}</Label>
+                              <Label htmlFor={fieldId('tcpHttpPath')}>{t('nodeForm.k218')}</Label>
                               <RandomPathButton
                                 onGenerate={() =>
                                   form.setValue('tcpHttpPath', generateTransportPath(), {
@@ -3714,12 +3775,12 @@ export function NodeFormDrawer({
                             <Input
                               placeholder="/"
                               className="font-mono"
-                              autoCapitalize="off" autoCorrect="off" spellCheck={false} {...form.register('tcpHttpPath')}
+                              autoCapitalize="off" autoCorrect="off" spellCheck={false} id={fieldId('tcpHttpPath')} {...form.register('tcpHttpPath')}
                             />
                           </div>
                           <div className="space-y-1.5">
-                            <Label>{t('nodeForm.k219')}</Label>
-                            <Select {...form.register('tcpHttpMethod')}>
+                            <Label htmlFor={fieldId('tcpHttpMethod')}>{t('nodeForm.k219')}</Label>
+                            <Select id={fieldId('tcpHttpMethod')} {...form.register('tcpHttpMethod')}>
                               {!['GET', 'POST', 'HEAD'].includes(tcpHttpMethod) && (
                                 <option value={tcpHttpMethod}>
                                   {t('nodeForm.k238', { v0: tcpHttpMethod })}
@@ -3731,8 +3792,8 @@ export function NodeFormDrawer({
                             </Select>
                           </div>
                           <div className="space-y-1.5">
-                            <Label>{t('nodeForm.k220')}</Label>
-                            <Select {...form.register('tcpHttpVersion')}>
+                            <Label htmlFor={fieldId('tcpHttpVersion')}>{t('nodeForm.k220')}</Label>
+                            <Select id={fieldId('tcpHttpVersion')} {...form.register('tcpHttpVersion')}>
                               {!['1.1', '1.0'].includes(tcpHttpVersion) && (
                                 <option value={tcpHttpVersion}>
                                   {t('nodeForm.k238', { v0: tcpHttpVersion })}
@@ -3743,12 +3804,12 @@ export function NodeFormDrawer({
                             </Select>
                           </div>
                           <div className="space-y-1.5 sm:col-span-2">
-                            <Label>{t('nodeForm.k221')}</Label>
+                            <Label htmlFor={fieldId('tcpHttpExtraHeadersText')}>{t('nodeForm.k221')}</Label>
                             <Textarea
                               rows={2}
                               className="font-mono text-xs"
                               placeholder="User-Agent: Mozilla/5.0"
-                              {...form.register('tcpHttpExtraHeadersText')}
+                              id={fieldId('tcpHttpExtraHeadersText')} {...form.register('tcpHttpExtraHeadersText')}
                             />
                             <p className="text-[11px] text-secondary">{t('nodeForm.k222')}</p>
                           </div>
@@ -3785,8 +3846,8 @@ export function NodeFormDrawer({
                 {network === 'xhttp' && (
                   <div className="grid grid-cols-1 gap-3 rounded-xl border border-border bg-subtle/25 p-4 sm:grid-cols-3">
                     <div className="space-y-1.5">
-                      <Label>{t('nodeForm.k054')}</Label>
-                      <Select {...form.register('xhttpMode')}>
+                      <Label htmlFor={fieldId('xhttpMode')}>{t('nodeForm.k054')}</Label>
+                      <Select id={fieldId('xhttpMode')} {...form.register('xhttpMode')}>
                       {storedOption('xhttpMode', ['auto', 'packet-up', 'stream-up', 'stream-one'])}
                         <option value="auto">{t('nodeForm.k055')}</option>
                         <option value="packet-up">{t('nodeForm.k056')}</option>
@@ -3795,12 +3856,12 @@ export function NodeFormDrawer({
                       </Select>
                     </div>
                     <div className="space-y-1.5 sm:col-span-2">
-                      <Label>{t('nodeForm.k059')}</Label>
+                      <Label htmlFor={fieldId('xhttpExtraText')}>{t('nodeForm.k059')}</Label>
                       <Textarea
                         rows={3}
                         className="font-mono text-xs"
                         placeholder='{"noGRPCHeader":true,"xPaddingBytes":"100-1000","scMaxEachPostBytes":1000000}'
-                        {...form.register('xhttpExtraText')}
+                        id={fieldId('xhttpExtraText')} {...form.register('xhttpExtraText')}
                       />
                       <p className="text-[11px] text-secondary">
                         {t('nodeForm.k114')}
@@ -3815,8 +3876,8 @@ export function NodeFormDrawer({
             {supportsTransport && (
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k060')}</Label>
-                  <Select {...form.register('tlsMode')}>
+                  <Label htmlFor={fieldId('tlsMode')}>{t('nodeForm.k060')}</Label>
+                  <Select id={fieldId('tlsMode')} {...form.register('tlsMode')}>
                       {storedOption('tlsMode', ['0', '1', '2'])}
                     {serverType !== 'trojan' && <option value={0}>{t('nodeForm.k061')}</option>}
                     <option value={1}>{t('nodeForm.k062')}</option>
@@ -3827,8 +3888,8 @@ export function NodeFormDrawer({
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k064')}</Label>
-                  <Select {...form.register('utlsFingerprint')}>
+                  <Label htmlFor={fieldId('utlsFingerprint')}>{t('nodeForm.k064')}</Label>
+                  <Select id={fieldId('utlsFingerprint')} {...form.register('utlsFingerprint')}>
                       {storedOption('utlsFingerprint', ['chrome', 'firefox', 'safari', 'ios', 'android', 'edge', '360', 'qq', 'random', 'randomized'])}
                     <option value="chrome">{t('nodeForm.k065')}</option>
                     <option value="firefox">Firefox</option>
@@ -3869,66 +3930,66 @@ export function NodeFormDrawer({
 
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
-                    <Label>{t('nodeForm.k067')}</Label>
+                    <Label htmlFor={fieldId('realityServerName')}>{t('nodeForm.k067')}</Label>
                     <Input
                       placeholder="www.microsoft.com"
-                      {...form.register('realityServerName')}
+                      id={fieldId('realityServerName')} {...form.register('realityServerName')}
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label>{t('nodeForm.k068')}</Label>
+                    <Label htmlFor={fieldId('realityServerPort')}>{t('nodeForm.k068')}</Label>
                     <Input
                       type="number"
                       className="tabular-nums"
-                      {...form.register('realityServerPort')}
+                      id={fieldId('realityServerPort')} {...form.register('realityServerPort')}
                     />
                   </div>
                   <div className="space-y-1.5 sm:col-span-2">
-                    <Label>{t('nodeForm.k069')}</Label>
+                    <Label htmlFor={fieldId('realityPrivateKey')}>{t('nodeForm.k069')}</Label>
                     <Input
                       className="font-mono text-xs"
                       placeholder={t('nodeForm.k070')}
-                      {...form.register('realityPrivateKey')}
+                      id={fieldId('realityPrivateKey')} {...form.register('realityPrivateKey')}
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label>{t('nodeForm.k071')}</Label>
+                    <Label htmlFor={fieldId('realityPublicKey')}>{t('nodeForm.k071')}</Label>
                     <Input
                       className="font-mono text-xs"
                       placeholder={t('nodeForm.k072')}
-                      {...form.register('realityPublicKey')}
+                      id={fieldId('realityPublicKey')} {...form.register('realityPublicKey')}
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label>Short ID (Hex)</Label>
+                    <Label htmlFor={fieldId('realityShortId')}>Short ID (Hex)</Label>
                     <Input
                       className="font-mono text-xs"
                       placeholder={t('nodeForm.k073')}
-                      {...form.register('realityShortId')}
+                      id={fieldId('realityShortId')} {...form.register('realityShortId')}
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label>{t('nodeForm.k074')}</Label>
+                    <Label htmlFor={fieldId('realitySpiderX')}>{t('nodeForm.k074')}</Label>
                     <Input
                       className="font-mono text-xs"
                       placeholder="/"
-                      {...form.register('realitySpiderX')}
+                      id={fieldId('realitySpiderX')} {...form.register('realitySpiderX')}
                     />
                   </div>
                   <div className="space-y-1.5 sm:col-span-2">
-                    <Label>{t('nodeForm.k075')}</Label>
+                    <Label htmlFor={fieldId('realityMldsa65Seed')}>{t('nodeForm.k075')}</Label>
                     <Input
                       className="font-mono text-xs"
                       placeholder={t('nodeForm.k076')}
-                      {...form.register('realityMldsa65Seed')}
+                      id={fieldId('realityMldsa65Seed')} {...form.register('realityMldsa65Seed')}
                     />
                   </div>
                   <div className="space-y-1.5 sm:col-span-2">
-                    <Label>{t('nodeForm.k077')}</Label>
+                    <Label htmlFor={fieldId('realityMldsa65Verify')}>{t('nodeForm.k077')}</Label>
                     <Input
                       className="font-mono text-xs"
                       placeholder={t('nodeForm.k078')}
-                      {...form.register('realityMldsa65Verify')}
+                      id={fieldId('realityMldsa65Verify')} {...form.register('realityMldsa65Verify')}
                     />
                     <p className="text-[11px] text-secondary">
                       {t('nodeForm.k111')}
@@ -3954,24 +4015,24 @@ export function NodeFormDrawer({
               <div className="space-y-4 rounded-xl border border-border bg-subtle/30 p-4">
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <div className="min-w-0 space-y-1.5">
-                    <Label>{t('nodeForm.k079')}</Label>
-                    <Select {...form.register('hyVersion')}>
+                    <Label htmlFor={fieldId('hyVersion')}>{t('nodeForm.k079')}</Label>
+                    <Select id={fieldId('hyVersion')} {...form.register('hyVersion')}>
                       {storedOption('hyVersion', ['2', '1'])}
                       <option value={2}>Hysteria 2</option>
                       <option value={1}>Hysteria 1</option>
                     </Select>
                   </div>
                   <div className="min-w-0 space-y-1.5">
-                    <Label>{t('nodeForm.k080')}</Label>
-                    <Input type="number" placeholder="0" {...form.register('hyUpMbps')} />
+                    <Label htmlFor={fieldId('hyUpMbps')}>{t('nodeForm.k080')}</Label>
+                    <Input type="number" placeholder="0" id={fieldId('hyUpMbps')} {...form.register('hyUpMbps')} />
                   </div>
                   <div className="min-w-0 space-y-1.5">
-                    <Label>{t('nodeForm.k081')}</Label>
-                    <Input type="number" placeholder="0" {...form.register('hyDownMbps')} />
+                    <Label htmlFor={fieldId('hyDownMbps')}>{t('nodeForm.k081')}</Label>
+                    <Input type="number" placeholder="0" id={fieldId('hyDownMbps')} {...form.register('hyDownMbps')} />
                   </div>
                   <div className="min-w-0 space-y-1.5">
-                    <Label>{t('nodeForm.k082')}</Label>
-                    <Input type="number" placeholder="0" {...form.register('hyHopInterval')} />
+                    <Label htmlFor={fieldId('hyHopInterval')}>{t('nodeForm.k082')}</Label>
+                    <Input type="number" placeholder="0" id={fieldId('hyHopInterval')} {...form.register('hyHopInterval')} />
                   </div>
                 </div>
 
@@ -3981,6 +4042,7 @@ export function NodeFormDrawer({
                   </span>
                   <Switch
                     checked={hyObfsOpen}
+                    aria-label={t('nodeForm.k109')}
                     onCheckedChange={(v) => form.setValue('hyObfsOpen', v)}
                   />
                 </div>
@@ -3988,10 +4050,10 @@ export function NodeFormDrawer({
                 {hyObfsOpen && (
                   <div className="flex items-end gap-2">
                     <div className="min-w-0 flex-1 space-y-1.5">
-                      <Label>{t('nodeForm.k083')}</Label>
+                      <Label htmlFor={fieldId('hyObfsPassword')}>{t('nodeForm.k083')}</Label>
                       <Input
                         className="font-mono"
-                        {...form.register('hyObfsPassword')}
+                        id={fieldId('hyObfsPassword')} {...form.register('hyObfsPassword')}
                       />
                     </div>
                     <Button
@@ -4010,16 +4072,16 @@ export function NodeFormDrawer({
             {serverType === 'tuic' && (
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k084')}</Label>
-                  <Select {...form.register('tuicVersion')}>
+                  <Label htmlFor={fieldId('tuicVersion')}>{t('nodeForm.k084')}</Label>
+                  <Select id={fieldId('tuicVersion')} {...form.register('tuicVersion')}>
                       {storedOption('tuicVersion', ['5', '4'])}
                     <option value={5}>TUIC v5</option>
                     <option value={4}>TUIC v4</option>
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k085')}</Label>
-                  <Select {...form.register('tuicCongestion')}>
+                  <Label htmlFor={fieldId('tuicCongestion')}>{t('nodeForm.k085')}</Label>
+                  <Select id={fieldId('tuicCongestion')} {...form.register('tuicCongestion')}>
                       {storedOption('tuicCongestion', ['bbr', 'cubic', 'new_reno'])}
                     <option value="bbr">BBR</option>
                     <option value="cubic">Cubic</option>
@@ -4027,8 +4089,8 @@ export function NodeFormDrawer({
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k086')}</Label>
-                  <Select {...form.register('tuicUdpRelayMode')}>
+                  <Label htmlFor={fieldId('tuicUdpRelayMode')}>{t('nodeForm.k086')}</Label>
+                  <Select id={fieldId('tuicUdpRelayMode')} {...form.register('tuicUdpRelayMode')}>
                       {storedOption('tuicUdpRelayMode', ['native', 'quic'])}
                     <option value="native">Native</option>
                     <option value="quic">QUIC</option>
@@ -4041,7 +4103,7 @@ export function NodeFormDrawer({
             {serverType === 'anytls' && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
-                  <Label>{t('nodeForm.k087')}</Label>
+                  <Label htmlFor={fieldId('anytlsPaddingText')}>{t('nodeForm.k087')}</Label>
                   <button
                     type="button"
                     onClick={() => form.setValue('anytlsPaddingText', DEFAULT_ANYTLS_PADDING)}
@@ -4053,7 +4115,7 @@ export function NodeFormDrawer({
                 <Textarea
                   rows={5}
                   className="font-mono text-xs"
-                  {...form.register('anytlsPaddingText')}
+                  id={fieldId('anytlsPaddingText')} {...form.register('anytlsPaddingText')}
                 />
               </div>
             )}
@@ -4062,23 +4124,24 @@ export function NodeFormDrawer({
             {serverType === 'socks' && (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k181')}</Label>
-                  <Select {...form.register('socksVersion')}>
+                  <Label htmlFor={fieldId('socksVersion')}>{t('nodeForm.k181')}</Label>
+                  <Select id={fieldId('socksVersion')} {...form.register('socksVersion')}>
                       {storedOption('socksVersion', ['5'])}
                     <option value={5}>SOCKS5</option>
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k051')}</Label>
-                  <Select {...form.register('network')}>
+                  <Label htmlFor={fieldId('network')}>{t('nodeForm.k051')}</Label>
+                  <Select id={fieldId('network')} {...form.register('network')}>
                     {storedOption('network', ['tcp', 'ws'])}
                     <option value="tcp">TCP</option>
                     <option value="ws">WebSocket</option>
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k060')}</Label>
+                  <Label htmlFor={fieldId('tlsMode')}>{t('nodeForm.k060')}</Label>
                   <Select
+                    id={fieldId('tlsMode')}
                     value={String(tlsMode)}
                     onChange={(e) => form.setValue('tlsMode', Number(e.target.value))}
                   >
@@ -4094,8 +4157,9 @@ export function NodeFormDrawer({
             {serverType === 'http' && (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k060')}</Label>
+                  <Label htmlFor={fieldId('tlsMode')}>{t('nodeForm.k060')}</Label>
                   <Select
+                    id={fieldId('tlsMode')}
                     value={String(tlsMode)}
                     onChange={(e) => form.setValue('tlsMode', Number(e.target.value))}
                   >
@@ -4111,8 +4175,8 @@ export function NodeFormDrawer({
             {serverType === 'mieru' && (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k188')}</Label>
-                  <Select {...form.register('mieruTransport')}>
+                  <Label htmlFor={fieldId('mieruTransport')}>{t('nodeForm.k188')}</Label>
+                  <Select id={fieldId('mieruTransport')} {...form.register('mieruTransport')}>
                     {!['TCP', 'UDP'].includes(mieruTransport.trim().toUpperCase()) && (
                       <option value={mieruTransport}>
                         {t('nodeForm.k238', { v0: mieruTransport })}
@@ -4123,8 +4187,8 @@ export function NodeFormDrawer({
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k179')}</Label>
-                  <Input placeholder="80,443" {...form.register('mieruTrafficPattern')} />
+                  <Label htmlFor={fieldId('mieruTrafficPattern')}>{t('nodeForm.k179')}</Label>
+                  <Input placeholder="80,443" id={fieldId('mieruTrafficPattern')} {...form.register('mieruTrafficPattern')} />
                   <p className="text-[11px] text-secondary">{t('nodeForm.k180')}</p>
                 </div>
               </div>
@@ -4135,12 +4199,12 @@ export function NodeFormDrawer({
               <div className="space-y-4 rounded-xl border border-border bg-subtle/25 p-4">
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
-                    <Label>TLS SNI (server_name)</Label>
-                    <Input placeholder="node.example.com" {...form.register('tlsServerName')} />
+                    <Label htmlFor={fieldId('tlsServerName')}>TLS SNI (server_name)</Label>
+                    <Input placeholder="node.example.com" id={fieldId('tlsServerName')} {...form.register('tlsServerName')} />
                   </div>
                   <div className="space-y-1.5">
-                    <Label>{t('nodeForm.k088')}</Label>
-                    <Input placeholder="h2,http/1.1" {...form.register('tlsAlpnText')} />
+                    <Label htmlFor={fieldId('tlsAlpnText')}>{t('nodeForm.k088')}</Label>
+                    <Input placeholder="h2,http/1.1" id={fieldId('tlsAlpnText')} {...form.register('tlsAlpnText')} />
                   </div>
                 </div>
 
@@ -4157,6 +4221,7 @@ export function NodeFormDrawer({
                     <div className="flex items-center gap-2">
                       <Switch
                         checked={echEnabled}
+                        aria-label={t('nodeForm.k090')}
                         onCheckedChange={(v) => form.setValue('echEnabled', v)}
                       />
                       <span className="text-xs font-medium">{t('nodeForm.k090')}</span>
@@ -4171,7 +4236,7 @@ export function NodeFormDrawer({
                             toast.error(t('nodeForm.k123'));
                             return;
                           }
-                          echMutation.mutate({ domain, forKey: drawerIdentity() });
+                          runDrawerWrite(() => echMutation.mutateAsync({ domain, forKey: drawerIdentity() }));
                         }}
                       >
                         <Sparkles className="h-3.5 w-3.5 text-brand" />
@@ -4182,11 +4247,11 @@ export function NodeFormDrawer({
                 </div>
 
                 <div className="space-y-1.5">
-                  <Label>{t('nodeForm.k121')}</Label>
+                  <Label htmlFor={fieldId('echPublicName')}>{t('nodeForm.k121')}</Label>
                   <Input
                     className="font-mono text-xs"
                     placeholder="cdn.example.com"
-                    {...form.register('echPublicName')}
+                    id={fieldId('echPublicName')} {...form.register('echPublicName')}
                   />
                   <p className="text-[11px] text-secondary">{t('nodeForm.k122')}</p>
                 </div>
@@ -4194,19 +4259,19 @@ export function NodeFormDrawer({
                 {echEnabled && (
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 pt-1">
                     <div className="space-y-1.5">
-                      <Label>ECH Configs (PEM)</Label>
+                      <Label htmlFor={fieldId('echConfig')}>ECH Configs (PEM)</Label>
                       <Textarea
                         rows={4}
                         className="font-mono text-xs"
-                        {...form.register('echConfig')}
+                        id={fieldId('echConfig')} {...form.register('echConfig')}
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <Label>ECH Private Key (PEM)</Label>
+                      <Label htmlFor={fieldId('echKey')}>ECH Private Key (PEM)</Label>
                       <Textarea
                         rows={4}
                         className="font-mono text-xs"
-                        {...form.register('echKey')}
+                        id={fieldId('echKey')} {...form.register('echKey')}
                       />
                     </div>
                   </div>
@@ -4225,7 +4290,7 @@ export function NodeFormDrawer({
                 </p>
               </div>
               <div className="space-y-1.5">
-                <Label>{t('nodeForm.k092')}</Label>
+                <Label htmlFor={fieldId('finalmaskText')}>{t('nodeForm.k092')}</Label>
                 <Textarea
                   rows={3}
                   className="font-mono text-xs"
@@ -4240,7 +4305,7 @@ export function NodeFormDrawer({
                   readOnly={
                     !SUPPORTED_NODE_PROTOCOLS.some((p) => p.value === serverType)
                   }
-                  {...form.register('finalmaskText')}
+                  id={fieldId('finalmaskText')} {...form.register('finalmaskText')}
                 />
                 {!SUPPORTED_NODE_PROTOCOLS.some((p) => p.value === serverType) && (
                   <p className="text-[11px] text-secondary">{t('nodeForm.k240')}</p>
@@ -4286,7 +4351,7 @@ export function NodeFormDrawer({
               </div>
             )}
             <div className="flex items-center gap-2">
-              <Button type="button" variant="outline" disabled={saveMutation.isPending || generationPending} onClick={() => { if (!saveMutation.isPending && !generationPending) onOpenChange(false); }}>
+              <Button type="button" variant="outline" disabled={saveMutation.isPending || generationPending} onClick={() => { if (!writing.current && !actionMutex?.pendingRef.current && !saveMutation.isPending && !generationPending) onOpenChange(false); }}>
                 {t('users.k091')}
               </Button>
               <Button type="submit" disabled={saveMutation.isPending || generationPending}>
@@ -4315,8 +4380,8 @@ export function NodeFormDrawer({
               <TabsContent value="tls" className="space-y-3">
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
-                    <Label>{t('nodeForm.k137')}</Label>
-                    <Select {...form.register('certMode')}>
+                    <Label htmlFor={fieldId('certMode')}>{t('nodeForm.k137')}</Label>
+                    <Select id={fieldId('certMode')} {...form.register('certMode')}>
                       {!['none', 'http', 'dns', 'self', 'file', 'content'].includes(
                         certMode,
                       ) && (
@@ -4333,22 +4398,22 @@ export function NodeFormDrawer({
                     </Select>
                   </div>
                   <div className="space-y-1.5">
-                    <Label>{t('nodeForm.k143')}</Label>
-                    <Input placeholder="node.example.com" {...form.register('certDomain')} />
+                    <Label htmlFor={fieldId('certDomain')}>{t('nodeForm.k143')}</Label>
+                    <Input placeholder="node.example.com" id={fieldId('certDomain')} {...form.register('certDomain')} />
                   </div>
                   {(certMode === 'http' || certMode === 'dns') && (
                     <>
                       <div className="space-y-1.5">
-                        <Label>{t('nodeForm.k144')}</Label>
-                        <Input placeholder="admin@example.com" {...form.register('certEmail')} />
+                        <Label htmlFor={fieldId('certEmail')}>{t('nodeForm.k144')}</Label>
+                        <Input placeholder="admin@example.com" id={fieldId('certEmail')} {...form.register('certEmail')} />
                       </div>
                       {certMode === 'http' && (
                         <div className="space-y-1.5">
-                          <Label>{t('nodeForm.k145')}</Label>
+                          <Label htmlFor={fieldId('certHttpPort')}>{t('nodeForm.k145')}</Label>
                           <Input
                             type="number"
                             className="tabular-nums"
-                            {...form.register('certHttpPort')}
+                            id={fieldId('certHttpPort')} {...form.register('certHttpPort')}
                           />
                         </div>
                       )}
@@ -4357,8 +4422,8 @@ export function NodeFormDrawer({
                   {certMode === 'dns' && (
                     <>
                       <div className="space-y-1.5">
-                        <Label>{t('nodeForm.k146')}</Label>
-                        <Select {...form.register('certDnsProvider')}>
+                        <Label htmlFor={fieldId('certDnsProvider')}>{t('nodeForm.k146')}</Label>
+                        <Select id={fieldId('certDnsProvider')} {...form.register('certDnsProvider')}>
                           {/* Round-20 C20-P2-1: unknown stored
                               provider shown verbatim, never
                               silently rewritten. */}
@@ -4379,7 +4444,7 @@ export function NodeFormDrawer({
                       </div>
                       <div className="space-y-1.5">
                         <div className="flex items-center justify-between">
-                          <Label>{t('nodeForm.k147')}</Label>
+                          <Label htmlFor={fieldId('certDnsEnv')}>{t('nodeForm.k147')}</Label>
                           <button
                             type="button"
                             aria-label={
@@ -4417,7 +4482,7 @@ export function NodeFormDrawer({
                           placeholder={
                             DNS_PROVIDER_ENV_VARS[certDnsProvider] ?? 'KEY=VALUE'
                           }
-                          {...form.register('certDnsEnv', {
+                          id={fieldId('certDnsEnv')} {...form.register('certDnsEnv', {
                             onChange: (e: React.ChangeEvent<HTMLTextAreaElement>) =>
                               updateCertDnsEnvHasValue(Boolean(e.target.value)),
                           })}
@@ -4428,19 +4493,19 @@ export function NodeFormDrawer({
                   {certMode === 'file' && (
                     <>
                       <div className="space-y-1.5">
-                        <Label>{t('nodeForm.k195')}</Label>
+                        <Label htmlFor={fieldId('certFilePath')}>{t('nodeForm.k195')}</Label>
                         <Input
                           placeholder="/etc/ssl/certs/node.crt"
                           className="font-mono text-xs"
-                          {...form.register('certFilePath')}
+                          id={fieldId('certFilePath')} {...form.register('certFilePath')}
                         />
                       </div>
                       <div className="space-y-1.5">
-                        <Label>{t('nodeForm.k196')}</Label>
+                        <Label htmlFor={fieldId('certKeyPath')}>{t('nodeForm.k196')}</Label>
                         <Input
                           placeholder="/etc/ssl/private/node.key"
                           className="font-mono text-xs"
-                          {...form.register('certKeyPath')}
+                          id={fieldId('certKeyPath')} {...form.register('certKeyPath')}
                         />
                       </div>
                     </>
@@ -4449,21 +4514,21 @@ export function NodeFormDrawer({
                 {certMode === 'content' ? (
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="space-y-1.5">
-                      <Label>{t('nodeForm.k149')}</Label>
+                      <Label htmlFor={fieldId('certContent')}>{t('nodeForm.k149')}</Label>
                       <Textarea
                         rows={4}
                         className="font-mono text-xs"
                         placeholder="-----BEGIN CERTIFICATE-----"
-                        {...form.register('certContent')}
+                        id={fieldId('certContent')} {...form.register('certContent')}
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <Label>{t('nodeForm.k150')}</Label>
+                      <Label htmlFor={fieldId('certKeyContent')}>{t('nodeForm.k150')}</Label>
                       <Textarea
                         rows={4}
                         className="font-mono text-xs"
                         placeholder="-----BEGIN PRIVATE KEY-----"
-                        {...form.register('certKeyContent')}
+                        id={fieldId('certKeyContent')} {...form.register('certKeyContent')}
                       />
                     </div>
                   </div>
@@ -4496,6 +4561,7 @@ export function NodeFormDrawer({
                       </div>
                       <Switch
                         checked={muxEnabled}
+                        aria-label={t('nodeForm.k133')}
                         disabled={visionFlow && !muxEnabled}
                         onCheckedChange={(v) => form.setValue('muxEnabled', v)}
                       />
@@ -4520,8 +4586,8 @@ export function NodeFormDrawer({
                         {serverType !== 'anytls' ? (
                         <>
                         <div className="space-y-1.5">
-                          <Label>{t('nodeForm.k157')}</Label>
-                          <Select {...form.register('muxProtocol')}>
+                          <Label htmlFor={fieldId('muxProtocol')}>{t('nodeForm.k157')}</Label>
+                          <Select id={fieldId('muxProtocol')} {...form.register('muxProtocol')}>
                       {storedOption('muxProtocol', ['yamux', 'smux', 'h2mux'])}
                             <option value="yamux">yamux</option>
                             <option value="smux">smux</option>
@@ -4529,34 +4595,34 @@ export function NodeFormDrawer({
                           </Select>
                         </div>
                         <div className="space-y-1.5">
-                          <Label>{t('nodeForm.k158')}</Label>
+                          <Label htmlFor={fieldId('muxMaxConnections')}>{t('nodeForm.k158')}</Label>
                           <Input
                             type="number"
                             className="tabular-nums"
                             disabled={muxStreamsSet}
-                            {...form.register('muxMaxConnections')}
+                            id={fieldId('muxMaxConnections')} {...form.register('muxMaxConnections')}
                           />
                           {muxStreamsSet && muxMaxConnections > 0 ? (
                             <p className="text-xs text-secondary">{t('nodeForm.k229')}</p>
                           ) : null}
                         </div>
                         <div className="space-y-1.5">
-                          <Label>{t('nodeForm.k186')}</Label>
+                          <Label htmlFor={fieldId('muxMinStreams')}>{t('nodeForm.k186')}</Label>
                           <Input
                             type="number"
                             className="tabular-nums"
-                            {...form.register('muxMinStreams')}
+                            id={fieldId('muxMinStreams')} {...form.register('muxMinStreams')}
                           />
                         </div>
                         </>
                         ) : null}
                         <div className="space-y-1.5">
-                          <Label>{t('nodeForm.k187')}</Label>
+                          <Label htmlFor={fieldId('muxMaxStreams')}>{t('nodeForm.k187')}</Label>
                           <Input
                             type="number"
                             className="tabular-nums"
                             max={serverType === 'anytls' ? 1024 : undefined}
-                            {...form.register('muxMaxStreams')}
+                            id={fieldId('muxMaxStreams')} {...form.register('muxMaxStreams')}
                           />
                           {form.formState.errors.muxMaxStreams ? (
                             <p className="text-xs text-danger">{t('nodeForm.k230')}</p>
@@ -4583,23 +4649,23 @@ export function NodeFormDrawer({
               </TabsContent>
 
               <TabsContent value="outbounds" className="space-y-1.5">
-                <Label>{t('nodeForm.k093')}</Label>
+                <Label htmlFor={fieldId('customOutboundsText')}>{t('nodeForm.k093')}</Label>
                 <Textarea
                   rows={10}
                   className="font-mono text-xs"
                   placeholder='[{"tag":"direct","protocol":"freedom"}]'
-                  {...form.register('customOutboundsText')}
+                  id={fieldId('customOutboundsText')} {...form.register('customOutboundsText')}
                 />
                 <p className="text-[11px] text-secondary">{t('nodeForm.k189')}</p>
               </TabsContent>
 
               <TabsContent value="routes" className="space-y-1.5">
-                <Label>{t('nodeForm.k094')}</Label>
+                <Label htmlFor={fieldId('customRoutesText')}>{t('nodeForm.k094')}</Label>
                 <Textarea
                   rows={10}
                   className="font-mono text-xs"
                   placeholder='[{"type":"field","domain":["geosite:cn"],"outboundTag":"direct"}]'
-                  {...form.register('customRoutesText')}
+                  id={fieldId('customRoutesText')} {...form.register('customRoutesText')}
                 />
                 <p className="text-[11px] text-secondary">{t('nodeForm.k190')}</p>
               </TabsContent>
@@ -4652,7 +4718,7 @@ export function NodeFormDrawer({
                 disabled={vlessencMutation.isPending}
                 onClick={() => {
                   setVlessencConfirmOpen(false);
-                  vlessencMutation.mutate({ auth: vlessencPendingAuth, forKey: drawerIdentity() });
+                  runDrawerWrite(() => vlessencMutation.mutateAsync({ auth: vlessencPendingAuth, forKey: drawerIdentity() }));
                 }}
               >
                 {t('settings.k108')}

@@ -40,7 +40,6 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
 import { Switch } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import {
@@ -196,7 +195,7 @@ function StatusBadge({ machine }: { machine: Schemas['ServerMachineDto'] }) {
   return (
     <span
       className={cn(
-        'inline-flex min-h-8 items-center rounded-full px-3 py-1 text-[13px] font-bold',
+        'inline-flex rounded px-2 py-0.5 text-xs font-medium',
         statusBadgeClass(status),
       )}
     >
@@ -209,7 +208,7 @@ function StatusDot({ status }: { status: MachineStatus }) {
   return (
     <span
       className={cn(
-        'size-3 shrink-0 rounded-full ring-4 ring-subtle',
+        'size-2 shrink-0 rounded-full',
         status === 'online'
           ? 'bg-success'
           : status === 'offline'
@@ -234,17 +233,17 @@ function LoadBar({
 }) {
   const tone = toneFor(value, kind);
   return (
-    <div className="space-y-1.5">
+    <div className="space-y-1">
       <div className="flex items-center justify-between gap-2">
-        <span className="flex items-center gap-1.5 text-xs font-bold tracking-wide text-secondary">
+        <span className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-muted">
           {icon}
           {label}
         </span>
-        <span className="font-mono text-sm font-semibold text-foreground tabular-nums">
+        <span className="font-mono text-[10px] font-medium text-foreground">
           {value.toFixed(0)}%
         </span>
       </div>
-      <div className="h-2 overflow-hidden rounded-full bg-subtle">
+      <div className="h-1.5 overflow-hidden rounded-full bg-subtle">
         <div
           className={cn('h-full rounded-full transition-all', toneBarClass(tone))}
           style={{ width: `${Math.min(100, Math.max(0, value))}%` }}
@@ -254,79 +253,91 @@ function LoadBar({
   );
 }
 
-/** Fleet board: ink panel carrying the same derived fleet stats —
- * total / online / offline / high load / hosted nodes — as one
- * ledger figure with a proportion bar, not five equal chips. */
+/** Overview stat strip (original `j3t`): total / online / offline / high load / hosted nodes. */
 function OverviewStrip({ machines }: { machines: Schemas['ServerMachineDto'][] }) {
   const total = machines.length;
   const online = machines.filter((m) => machineStatusOf(m) === 'online').length;
   const offline = machines.filter((m) => {
-    const status = machineStatusOf(m);
-    return status === 'offline' || status === 'never';
+    const s = machineStatusOf(m);
+    return s === 'offline' || s === 'never';
   }).length;
   const highLoad = machines.filter(isHighLoad).length;
   const hosted = machines.reduce((sum, m) => sum + (m.servers_count ?? 0), 0);
-  const cells = [
-    { key: 'offline', label: t('nodeMachines.k065'), hint: t('nodeMachines.k066'), value: offline },
-    { key: 'highLoad', label: t('nodeMachines.k058'), hint: undefined, value: highLoad },
-    { key: 'hosted', label: t('nodeMachines.k067'), hint: t('nodeMachines.k062', { v0: hosted }), value: hosted },
+  const stats: { key: string; label: string; hint?: string; value: number; tone: string }[] = [
+    {
+      key: 'total',
+      label: t('nodeMachines.k061'),
+      hint: t('nodeMachines.k062', { v0: hosted }),
+      value: total,
+      tone: 'bg-brand/10 text-brand',
+    },
+    {
+      key: 'online',
+      label: t('nodeMachines.k063'),
+      hint: t('nodeMachines.k064'),
+      value: online,
+      tone: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+    },
+    {
+      key: 'offline',
+      label: t('nodeMachines.k065'),
+      hint: t('nodeMachines.k066'),
+      value: offline,
+      tone:
+        offline > 0
+          ? 'bg-red-500/10 text-red-600 dark:text-red-400'
+          : 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400',
+    },
+    {
+      key: 'highLoad',
+      label: t('nodeMachines.k058'),
+      value: highLoad,
+      tone:
+        highLoad > 0
+          ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
+          : 'bg-subtle text-muted',
+    },
+    {
+      key: 'hosted',
+      label: t('nodeMachines.k067'),
+      value: hosted,
+      tone: 'bg-subtle text-muted',
+    },
   ];
   return (
-    <section className="xb-soft-panel overflow-hidden rounded-[1.25rem]">
-      <div className="grid gap-6 p-5 sm:p-8 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
-        <div className="min-w-0">
-          <div className="mb-5 h-1 w-12 rounded-full bg-brand" aria-hidden="true" />
-          <p className="text-sm font-semibold opacity-70">{t('nodeMachines.k063')}</p>
-          <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1">
-            <span className="font-display text-[3rem] leading-none sm:text-[3.5rem] font-[750] tracking-[-0.03em] tabular-nums">
-              {online}
-              <span className="opacity-45"> / {total}</span>
-            </span>
-            <span className="text-base font-semibold opacity-80">{t('nodeMachines.k064')}</span>
-          </div>
-          <div className="mt-6 flex h-2.5 overflow-hidden rounded-full bg-white/12" aria-hidden="true">
-            {total > 0 && (
-              <>
-                <span
-                  className="h-full bg-success-bright"
-                  style={{ width: `${(online / total) * 100}%` }}
-                />
-                <span
-                  className="h-full bg-danger-bright"
-                  style={{ width: `${(offline / total) * 100}%` }}
-                />
-              </>
-            )}
-          </div>
-          <p className="mt-5 text-sm font-medium opacity-70 tabular-nums">
-            {t('nodeMachines.k061')} {total} · {t('nodeMachines.k062', { v0: hosted })}
-          </p>
-        </div>
-        <dl className="grid grid-cols-3 gap-x-10 gap-y-6">
-          {cells.map((cell) => (
-            <div key={cell.key}>
-              <dt className="text-sm font-semibold opacity-70">{cell.label}</dt>
-              <dd
-                className={
-                  cell.key === 'offline' && cell.value > 0
-                    ? 'mt-1.5 font-display text-4xl font-[750] tracking-[-0.02em] text-danger-bright tabular-nums'
-                    : cell.key === 'highLoad' && cell.value > 0
-                      ? 'mt-1.5 font-display text-4xl font-[750] tracking-[-0.02em] text-warning-bright tabular-nums'
-                      : 'mt-1.5 font-display text-4xl font-[750] tracking-[-0.02em] tabular-nums'
-                }
-              >
-                {cell.value}
-              </dd>
-              {cell.hint ? (
-                <p className="mt-1 max-w-36 text-[13px] leading-snug font-medium opacity-60">
-                  {cell.hint}
-                </p>
-              ) : null}
+    <div className="flex flex-wrap items-stretch gap-2 rounded-xl border border-border bg-surface px-3 py-2.5 shadow-sm">
+      {stats.map((s) => (
+        <div
+          key={s.key}
+          className="flex min-w-[130px] flex-1 items-center justify-between gap-3 rounded-lg border border-border bg-subtle/20 px-3 py-2"
+        >
+          <div className="min-w-0">
+            <p className="text-[11px] uppercase tracking-wide text-muted">{s.label}</p>
+            <div className="mt-1 text-xl font-semibold leading-none text-foreground">
+              {s.value}
             </div>
-          ))}
-        </dl>
-      </div>
-    </section>
+            {s.hint ? (
+              <p className="mt-1 truncate text-[11px] text-muted" title={s.hint}>
+                {s.hint}
+              </p>
+            ) : null}
+          </div>
+          <span className={cn('rounded-md px-2 py-1 text-xs font-medium', s.tone)}>
+            {s.key === 'total' ? (
+              <Server className="size-3.5" />
+            ) : s.key === 'online' ? (
+              <Activity className="size-3.5" />
+            ) : s.key === 'offline' ? (
+              <X className="size-3.5" />
+            ) : s.key === 'highLoad' ? (
+              <Cpu className="size-3.5" />
+            ) : (
+              <span className="font-mono text-xs font-semibold">{t('nodeMachines.k067')}</span>
+            )}
+          </span>
+        </div>
+      ))}
+    </div>
   );
 }
 
@@ -449,9 +460,9 @@ function TokenCard({
   const mm = Math.floor(secondsLeft / 60);
   const ss = String(secondsLeft % 60).padStart(2, '0');
   return (
-    <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
-      <div className="flex items-center justify-between border-b border-border px-6 py-4">
-        <h3 className="flex items-center gap-2.5 text-base font-bold text-foreground">
+    <section className="rounded-xl border border-border bg-surface">
+      <div className="flex items-center justify-between border-b border-border px-4 py-3">
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
           <KeyRound className="size-4 text-muted" />
           {t('nodeMachines.k078')}
         </h3>
@@ -478,7 +489,7 @@ function TokenCard({
           </div>
         ) : null}
         <div className="flex gap-2">
-          <Button type="button" variant="outline" size="sm" className="h-11 font-mono text-sm" onClick={show} disabled={loading || resetPending}>
+          <Button type="button" variant="outline" size="sm" className="font-mono text-xs" onClick={show} disabled={loading || resetPending}>
             {loading ? (
               <RefreshCw className="mr-1.5 h-3.5 w-3.5 animate-spin" />
             ) : visible ? (
@@ -492,7 +503,7 @@ function TokenCard({
             type="button"
             variant="outline"
             size="sm"
-            className="h-11 font-mono text-sm"
+            className="font-mono text-xs"
             disabled={resetPending || loading}
             onClick={() => setConfirmReset(true)}
           >
@@ -572,9 +583,9 @@ function InstallCard({ machineId, resetPending }: { machineId: number; resetPend
     }
   };
   return (
-    <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
-      <div className="border-b border-border px-6 py-4">
-        <h3 className="flex items-center gap-2.5 text-base font-bold text-foreground">
+    <section className="rounded-xl border border-border bg-surface">
+      <div className="border-b border-border px-4 py-3">
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
           <Terminal className="size-4 text-muted" />
           {t('nodeMachines.k088')}
         </h3>
@@ -647,9 +658,9 @@ function LoadCard({ machine }: { machine: Schemas['ServerMachineDto'] }) {
   const load = parseLoad(machine.load_status);
   const p = load ? loadPercents(load) : null;
   return (
-    <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
-      <div className="border-b border-border px-6 py-4">
-        <h3 className="flex items-center gap-2.5 text-base font-bold text-foreground">
+    <section className="rounded-xl border border-border bg-surface">
+      <div className="border-b border-border px-4 py-3">
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
           <Activity className="size-4 text-muted" />
           {t('nodeMachines.k068')}
         </h3>
@@ -765,9 +776,9 @@ function HistoryChart({ machineId }: { machineId: number }) {
       return next;
     });
   return (
-    <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
-      <div className="flex items-center justify-between border-b border-border px-6 py-4">
-        <h3 className="flex items-center gap-2.5 text-base font-bold text-foreground">
+    <section className="rounded-xl border border-border bg-surface">
+      <div className="flex items-center justify-between border-b border-border px-4 py-3">
+        <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
           <Activity className="size-4 text-muted" />
           {t('nodeMachines.k074')}
         </h3>
@@ -793,10 +804,10 @@ function HistoryChart({ machineId }: { machineId: number }) {
         {historyQuery.isLoading ? (
           <div className="h-56 w-full animate-pulse rounded-lg bg-subtle/50" />
         ) : data.length === 0 ? (
-          <p className="py-10 text-center text-[15px] font-medium text-secondary">{t('nodeMachines.k076')}</p>
+          <p className="py-10 text-center text-xs text-muted">{t('nodeMachines.k076')}</p>
         ) : (
           <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-semibold">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
               {series.map((s, i) => (
                 <span key={s.key} className="contents">
                   {i === 3 && hasNet ? <span className="text-border">|</span> : null}
@@ -804,12 +815,12 @@ function HistoryChart({ machineId }: { machineId: number }) {
                     type="button"
                     onClick={() => toggle(s.key)}
                     className={cn(
-                      'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 transition-opacity hover:bg-subtle',
+                      'inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 transition-opacity hover:bg-subtle',
                       hidden.has(s.key) ? 'opacity-30 line-through' : 'opacity-100',
                     )}
                   >
-                    <span className="size-3 rounded-full" style={{ backgroundColor: s.color }} />
-                    <span className="text-foreground">{s.label}</span>
+                    <span className="size-2 rounded-full" style={{ backgroundColor: s.color }} />
+                    <span className="text-muted">{s.label}</span>
                   </button>
                 </span>
               ))}
@@ -939,7 +950,7 @@ function AssociatedNodesCard({
   };
 
   return (
-    <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
+    <section className="rounded-xl border border-border bg-surface">
       <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-3">
         <h3 className="text-sm font-semibold text-foreground">{t('nodeMachines.k033')}</h3>
         <div className="flex items-center gap-2">
@@ -949,11 +960,11 @@ function AssociatedNodesCard({
           <span className="rounded border border-border px-2 py-0.5 text-xs font-medium text-secondary">
             {t('nodeMachines.k104', { v0: enabledCount })}
           </span>
-          <Button type="button" variant="ghost" size="sm" className="h-11 gap-1.5 text-sm" disabled={actionPending} onClick={() => { if (!actionPending) onBindOpen(); }}>
+          <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-xs" disabled={actionPending} onClick={() => { if (!actionPending) onBindOpen(); }}>
             <Plus className="size-3.5" />
             {t('nodeMachines.k034')}
           </Button>
-          <Button type="button" variant="ghost" size="sm" className="h-11 gap-1.5 text-sm" disabled={actionPending} onClick={() => { if (!actionPending) onOpenNodeManage(); }}>
+          <Button type="button" variant="ghost" size="sm" className="h-8 gap-1 text-xs" disabled={actionPending} onClick={() => { if (!actionPending) onOpenNodeManage(); }}>
             {t('nodeMachines.k049')}
             <Eye className="size-3.5" />
           </Button>
@@ -993,7 +1004,7 @@ function AssociatedNodesCard({
                       </button>
                     </td>
                     <td className="px-3 py-2">
-                      <span className="inline-flex min-h-7 items-center rounded-full bg-subtle px-2.5 py-0.5 font-mono text-xs font-bold text-secondary">
+                      <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-secondary">
                         {n.type.toUpperCase()}
                       </span>
                     </td>
@@ -1171,7 +1182,7 @@ function BindDialog({
             <Plus className="size-4" />
             {t('nodeMachines.k034')}
           </DialogTitle>
-          <DialogDescription className="h-11 font-mono text-sm">
+          <DialogDescription className="font-mono text-xs">
             {t('nodeMachines.k035', { v0: machine?.name ?? '' })}
           </DialogDescription>
         </DialogHeader>
@@ -1252,11 +1263,11 @@ function BindDialog({
                         <span className="text-muted">#{n.id}</span>
                         {n.name}
                       </span>
-                      <span className="text-sm font-semibold text-foreground">
+                      <span className="font-mono text-[11px] text-muted">
                         {n.host}:{n.port}
                       </span>
                     </span>
-                    <span className="inline-flex min-h-7 shrink-0 items-center rounded-full bg-subtle px-2.5 py-0.5 font-mono text-xs font-bold text-secondary">
+                    <span className="shrink-0 rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-secondary">
                       {n.type.toUpperCase()}
                     </span>
                   </span>
@@ -1270,10 +1281,10 @@ function BindDialog({
             {t('nodeMachines.k040', { v0: selected.size })}
           </span>
           <div className="flex gap-2">
-            <Button type="button" variant="ghost" size="sm" className="h-11 font-mono text-sm" disabled={binding} onClick={() => close()}>
+            <Button type="button" variant="ghost" size="sm" className="h-8 font-mono text-xs" disabled={binding} onClick={() => close()}>
               {t('users.k091')}
             </Button>
-            <Button type="button" size="sm" className="h-11 font-mono text-sm" disabled={binding || selected.size === 0} onClick={bind}>
+            <Button type="button" size="sm" className="h-8 font-mono text-xs" disabled={binding || selected.size === 0} onClick={bind}>
               {binding ? t('nodeMachines.k042') : t('nodeMachines.k041', { v0: selected.size })}
             </Button>
           </div>
@@ -1320,31 +1331,25 @@ function MachineDetailSheet({
     <Dialog open={open} onOpenChange={(o) => { if (!o && actionPending) return; onOpenChange(o); }}>
       <DrawerContent className="max-w-2xl lg:max-w-4xl">
         <div className="space-y-4 pr-2">
-          <div className="space-y-4">
-            {/* Info card: ink masthead for the machine */}
-            <section className="xb-soft-panel overflow-hidden rounded-[1.25rem]">
-              <div className="p-5 sm:p-7">
-                <div className="mb-4 h-1 w-12 rounded-full bg-brand" aria-hidden="true" />
-                <div className="flex items-center gap-3">
-                  <Server className="h-6 w-6 shrink-0 opacity-70" />
-                  <DialogTitle className="font-display text-[1.625rem] sm:text-3xl font-[750] tracking-[-0.02em] break-words">
-                    {machine.name}
-                  </DialogTitle>
-                </div>
-                <div className="mt-6">
+          <div className="flex items-center gap-2">
+            <Server className="h-5 w-5 text-muted" />
+            <DialogTitle className="font-mono text-lg">{machine.name}</DialogTitle>
+          </div>
+          <div className="mt-6 space-y-4">
+            {/* Info card */}
+            <section className="rounded-xl border border-border bg-surface">
+              <div className="px-4 py-4">
                 <div className="flex flex-wrap items-start justify-between gap-4">
                   <div className="space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="inline-flex min-h-8 items-center rounded-full bg-white/8 px-3 py-1 font-mono text-[13px] font-semibold">
+                      <span className="rounded border border-border px-2 py-0.5 font-mono text-xs text-secondary">
                         SID:{machine.id}
                       </span>
                       <StatusBadge machine={machine} />
                       <StatusDot status={cpuTone === 'danger' ? 'offline' : cpuTone === 'warn' ? 'never' : 'online'} />
-                      <span className="font-mono text-sm font-semibold opacity-80 tabular-nums">
-                        CPU {cpuPct.toFixed(0)}%
-                      </span>
+                      <span className="font-mono text-xs text-muted">CPU {cpuPct.toFixed(0)}%</span>
                     </div>
-                    <div className="flex flex-wrap items-center gap-3 text-sm font-medium opacity-75 tabular-nums">
+                    <div className="flex items-center gap-3 text-xs text-muted">
                       <span>
                         {t('nodeMachines.k011')}: {relativeTime(machine.last_seen_at)}
                       </span>
@@ -1354,24 +1359,23 @@ function MachineDetailSheet({
                       </span>
                     </div>
                     {machine.notes ? (
-                      <p className="max-w-[520px] text-[15px] leading-relaxed opacity-85">{machine.notes}</p>
+                      <p className="max-w-[520px] text-sm text-muted">{machine.notes}</p>
                     ) : null}
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    <Button type="button" className="h-11 gap-1.5 px-4" disabled={actionPending} onClick={() => { if (!actionPending) onAddNode(machine); }}>
+                    <Button type="button" size="sm" className="gap-1.5" disabled={actionPending} onClick={() => { if (!actionPending) onAddNode(machine); }}>
                       {t('nodeMachines.k077')}
                       <Plus className="size-4" />
                     </Button>
-                    <Button type="button" variant="outline" className="h-11 gap-1.5 px-4" disabled={actionPending} onClick={() => { if (!actionPending) onOpenNodeManage(machine); }}>
+                    <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={actionPending} onClick={() => { if (!actionPending) onOpenNodeManage(machine); }}>
                       {t('nodeMachines.k049')}
                       <Eye className="size-4" />
                     </Button>
-                    <Button type="button" variant="outline" className="h-11 gap-1.5 px-4" disabled={actionPending} onClick={() => { if (!actionPending) onEdit(machine); }}>
+                    <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={actionPending} onClick={() => { if (!actionPending) onEdit(machine); }}>
                       <Edit3 className="size-4" />
                       {t('nodeMachines.k016')}
                     </Button>
                   </div>
-                </div>
                 </div>
               </div>
             </section>
@@ -1563,23 +1567,23 @@ export function NodeMachinesPage() {
           const status = machineStatusOf(m);
           return (
             <div className="flex min-w-[260px] items-start gap-3">
-              <div className="mt-0.5 rounded-2xl bg-brand-soft p-3">
-                <Server className="h-5 w-5 text-brand" />
+              <div className="mt-0.5 rounded-md border border-border bg-subtle/40 p-2">
+                <Server className="h-4 w-4 text-muted" />
               </div>
               <div className="min-w-0 space-y-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="max-w-[240px] truncate text-base font-bold text-foreground">{m.name}</span>
+                  <span className="max-w-[220px] truncate font-medium text-foreground">{m.name}</span>
                   <StatusDot status={status} />
-                  <span className="inline-flex min-h-7 items-center rounded-full bg-subtle px-2.5 py-0.5 font-mono text-xs font-semibold text-secondary">
+                  <span className="rounded border border-border px-1.5 py-0.5 font-mono text-[10px] text-secondary">
                     SID:{m.id}
                   </span>
                   {isHighLoad(m) ? (
-                    <span className="inline-flex min-h-7 items-center rounded-full bg-warning/10 px-2.5 py-0.5 text-xs font-bold text-warning dark:text-warning-bright">
+                    <span className="rounded border-0 bg-amber-500/10 px-1.5 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400">
                       {t('nodeMachines.k058')}
                     </span>
                   ) : null}
                 </div>
-                <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-secondary tabular-nums">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
                   <StatusBadge machine={m} />
                   <span>•</span>
                   <span>
@@ -1591,7 +1595,7 @@ export function NodeMachinesPage() {
                   </span>
                 </div>
                 {m.notes ? (
-                  <p className="max-w-[420px] truncate text-sm text-secondary">{m.notes}</p>
+                  <p className="max-w-[420px] truncate text-xs text-muted">{m.notes}</p>
                 ) : null}
               </div>
             </div>
@@ -1609,18 +1613,18 @@ export function NodeMachinesPage() {
         cell: ({ row }) => {
           const load = parseLoad(row.original.load_status);
           if (!load) {
-            return <span className="text-sm font-medium text-secondary">{t('nodeMachines.k069')}</span>;
+            return <span className="text-xs text-muted">{t('nodeMachines.k069')}</span>;
           }
           const p = loadPercents(load);
           return (
-            <div className="w-[200px] space-y-2.5">
-              <LoadBar label="CPU" value={p.cpu} kind="cpu" icon={<Cpu className="size-4" />} />
-              <LoadBar label="MEM" value={p.mem} kind="mem" icon={<MemoryStick className="size-4" />} />
-              <div className="flex items-center justify-between text-xs font-semibold text-secondary">
-                <span className="flex items-center gap-1.5">
-                  <HardDrive className="size-4" /> DISK
+            <div className="w-[180px] space-y-2">
+              <LoadBar label="CPU" value={p.cpu} kind="cpu" icon={<Cpu className="size-3" />} />
+              <LoadBar label="MEM" value={p.mem} kind="mem" icon={<MemoryStick className="size-3" />} />
+              <div className="flex items-center justify-between text-[10px] text-muted">
+                <span className="flex items-center gap-1">
+                  <HardDrive className="size-3" /> DISK
                 </span>
-                <span className="font-mono text-sm text-foreground tabular-nums">
+                <span className="font-mono">
                   {formatBytes(load.diskUsed)} / {formatBytes(load.diskTotal)}
                 </span>
               </div>
@@ -1636,8 +1640,8 @@ export function NodeMachinesPage() {
           return (
             <div className="min-w-[140px] space-y-2">
               <div className="flex items-center gap-2">
-                <div className="font-display text-3xl font-[750] text-foreground tabular-nums">{m.servers_count}</div>
-                <div className="text-sm font-medium text-secondary">
+                <div className="font-mono text-base font-semibold text-foreground">{m.servers_count}</div>
+                <div className="text-xs text-muted">
                   {m.servers_count > 0 ? t('nodeMachines.k056') : t('nodeMachines.k057')}
                 </div>
               </div>
@@ -1645,10 +1649,10 @@ export function NodeMachinesPage() {
                 type="button"
                 variant="outline"
                 size="sm"
-                className="h-11 gap-1.5 px-4 text-sm"
+                className="h-7 gap-1.5 px-2 text-xs"
                 onClick={() => setDetailMachine(m)}
               >
-                <Eye className="size-4" />
+                <Eye className="size-3.5" />
                 {t('nodeMachines.k072')}
               </Button>
             </div>
@@ -1662,14 +1666,14 @@ export function NodeMachinesPage() {
           const m = row.original;
           const load = parseLoad(m.load_status);
           return (
-            <div className="space-y-1 text-sm">
-              <div className="font-display text-xl font-[750] text-foreground tabular-nums">{relativeTime(m.last_seen_at)}</div>
-              <div className="font-medium text-secondary tabular-nums">
+            <div className="space-y-1 text-xs">
+              <div className="font-medium text-foreground">{relativeTime(m.last_seen_at)}</div>
+              <div className="text-muted">
                 {load?.updatedAt
                   ? `${t('nodeMachines.k071')}: ${relativeTime(load.updatedAt)}`
                   : t('nodeMachines.k069')}
               </div>
-              <div className="text-[13px] font-medium text-secondary tabular-nums">{formatDateTime(m.last_seen_at)}</div>
+              <div className="text-[11px] text-muted">{formatDateTime(m.last_seen_at)}</div>
             </div>
           );
         },
@@ -1686,33 +1690,33 @@ export function NodeMachinesPage() {
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="h-11 w-11"
+                className="h-8 w-8"
                 onClick={() => setDetailMachine(m)}
                 title={t('nodeMachines.k072')}
               >
-                <Eye className="h-5 w-5" />
+                <Eye className="h-4 w-4" />
               </Button>
               <Button
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="h-11 w-11"
+                className="h-8 w-8"
                 disabled={machinePending}
                 onClick={() => { if (!machinePending) openEdit(m); }}
                 title={t('nodeMachines.k016')}
               >
-                <Edit3 className="h-5 w-5" />
+                <Edit3 className="h-4 w-4" />
               </Button>
               <Button
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="h-11 w-11 text-danger hover:text-danger"
+                className="h-8 w-8 text-danger hover:text-danger"
                 disabled={machinePending}
                 onClick={() => { if (!machinePending) setDeleteMachine(m); }}
                 title={t('nodeMachines.k004')}
               >
-                <Trash2 className="h-5 w-5" />
+                <Trash2 className="h-4 w-4" />
               </Button>
             </div>
           );
@@ -1724,43 +1728,37 @@ export function NodeMachinesPage() {
   );
 
   return (
-    <div className="space-y-6">
-      <PageHero
-        title={t('nodeMachines.k112')}
-        description={t('nodeMachines.k113')}
-        statValue={`${onlineCount} / ${totalCount}`}
-        statLabel={t('nodeMachines.k063')}
-        actions={
-          <Button type="button" disabled={machinePending} onClick={() => { if (!machinePending) openEdit(null); }}>
-            <Plus className="h-4 w-4" />
-            <span>{t('nodeMachines.k015')}</span>
-          </Button>
-        }
-      />
+    <div className="space-y-5">
+      <div className="mb-2 flex items-center justify-between space-y-2">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('nodeMachines.k112')}</h1>
+          <p className="mt-2 text-xs text-muted">{t('nodeMachines.k113')}</p>
+        </div>
+      </div>
 
-      <OverviewStrip machines={machinesQuery.data ?? []} />
-
-      {/* Fleet rail + machine table */}
-      <div className="grid items-start gap-6 xl:grid-cols-[340px_minmax(0,1fr)]">
-        <aside className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
-          <div className="space-y-3 p-5 sm:p-6">
-            <div className="relative w-full">
-              <Search className="pointer-events-none absolute top-1/2 left-3.5 h-5 w-5 -translate-y-1/2 text-muted" />
-              <Input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder={t('nodeMachines.k053')}
-                className={cn(
-                  'h-11 pl-11 text-[15px] font-medium',
-                  filtersActive && 'border-brand/50 ring-1 ring-brand/20',
-                )}
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-2.5">
+      <div className="space-y-3">
+        <OverviewStrip machines={machinesQuery.data ?? []} />
+        {/* Toolbar (original `r3t`) */}
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-2 xl:flex-row xl:items-center xl:justify-between">
+            <div className="flex flex-1 flex-wrap items-center gap-2">
+              <Button type="button" disabled={machinePending} onClick={() => { if (!machinePending) openEdit(null); }}>
+                <Plus className="h-4 w-4" />
+                <span>{t('nodeMachines.k015')}</span>
+              </Button>
+              <div className="relative w-full min-w-[180px] sm:w-[220px] lg:w-[280px]">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
+                <Input
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder={t('nodeMachines.k053')}
+                  className={cn('h-9 pl-9', filtersActive && 'border-brand/50 ring-1 ring-brand/20')}
+                />
+              </div>
               <Select
                 value={statusFilter}
                 onChange={(e) => setStatusFilter(e.target.value)}
-                className="h-11 w-full text-sm font-medium"
+                className="h-9 w-36 text-xs"
                 aria-label={t('nodeMachines.k054')}
               >
                 <option value="ALL">{t('nodeMachines.k054')}</option>
@@ -1772,7 +1770,7 @@ export function NodeMachinesPage() {
               <Select
                 value={nodeFilter}
                 onChange={(e) => setNodeFilter(e.target.value)}
-                className="h-11 w-full text-sm font-medium"
+                className="h-9 w-36 text-xs"
                 aria-label={t('nodeMachines.k055')}
               >
                 <option value="ALL">{t('nodeMachines.k055')}</option>
@@ -1780,74 +1778,36 @@ export function NodeMachinesPage() {
                 <option value="idle_nodes">{t('nodeMachines.k057')}</option>
                 <option value="high_load">{t('nodeMachines.k058')}</option>
               </Select>
+              {filtersActive && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  className="h-9 px-2 lg:px-3"
+                  onClick={() => {
+                    setSearch('');
+                    setStatusFilter('ALL');
+                    setNodeFilter('ALL');
+                  }}
+                >
+                  {t('nodeMachines.k059')}
+                  <X className="ml-2 h-4 w-4" />
+                </Button>
+              )}
             </div>
-            {filtersActive && (
-              <Button
-                type="button"
-                variant="ghost"
-                className="h-11 w-full px-3 text-sm"
-                onClick={() => {
-                  setSearch('');
-                  setStatusFilter('ALL');
-                  setNodeFilter('ALL');
-                }}
-              >
-                {t('nodeMachines.k059')}
-                <X className="ml-2 h-4 w-4" />
-              </Button>
-            )}
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <span className="inline-flex min-h-9 items-center rounded-full bg-subtle px-3.5 py-1.5 font-mono text-sm font-semibold text-foreground tabular-nums">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted">
+              <span className="rounded-md border border-border bg-subtle/40 px-2.5 py-1 font-mono">
                 {t('nodeMachines.k051')}: {onlineCount}/{totalCount}
               </span>
-              <span className="inline-flex min-h-9 items-center rounded-full bg-subtle px-3.5 py-1.5 font-mono text-sm font-semibold text-foreground tabular-nums">
+              <span className="rounded-md border border-border bg-subtle/40 px-2.5 py-1 font-mono">
                 {t('nodeMachines.k058')}: {highLoadCount}
               </span>
             </div>
-            <p className="text-sm leading-relaxed font-medium text-secondary">
-              {t('nodeMachines.k060')}
-            </p>
           </div>
-
-          <div className="border-t border-border">
-            {filteredMachines.length === 0 ? (
-              <p className="px-5 py-6 text-[15px] font-medium text-secondary sm:px-6">
-                {t('common.noRecords')}
-              </p>
-            ) : (
-              filteredMachines.map((m) => {
-                const load = parseLoad(m.load_status);
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => setDetailMachine(m)}
-                    className="flex min-h-16 w-full cursor-pointer items-center gap-3.5 border-b border-border px-5 py-3.5 text-left transition-colors last:border-b-0 hover:bg-subtle/50 sm:px-6"
-                  >
-                    <StatusDot status={machineStatusOf(m)} />
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[15px] font-bold text-foreground">
-                        {m.name}
-                      </span>
-                      <span className="mt-0.5 block text-[13px] font-medium text-secondary tabular-nums">
-                        {t('nodeMachines.k011')}: {relativeTime(m.last_seen_at)} ·{' '}
-                        {t('nodeMachines.k067')}: {m.servers_count}
-                      </span>
-                    </span>
-                    {load ? (
-                      <span className="shrink-0 font-mono text-sm font-semibold text-secondary tabular-nums">
-                        CPU {load.cpu.toFixed(0)}%
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })
-            )}
-          </div>
-        </aside>
-
-        <DataTable columns={columns} data={filteredMachines} isLoading={machinesQuery.isLoading} />
+          <p className="text-xs text-muted">{t('nodeMachines.k060')}</p>
+        </div>
       </div>
+
+      <DataTable columns={columns} data={filteredMachines} isLoading={machinesQuery.isLoading} />
 
       {/* Create / Edit Machine Dialog (original `n3t`) */}
       <Dialog
@@ -1869,11 +1829,11 @@ export function NodeMachinesPage() {
           </DialogHeader>
           {createdCreds && createdCreds.session === editSessionRef.current ? (
             <div className="space-y-4">
-              <p className="text-sm leading-relaxed font-medium text-secondary">{t('nodeMachines.k087')}</p>
+              <p className="text-xs text-muted">{t('nodeMachines.k087')}</p>
               <div className="space-y-1.5">
                 <Label>{t('nodeMachines.k078')}</Label>
                 <div className="flex items-center gap-2">
-                  <Input readOnly value={createdCreds.token} className="h-11 font-mono text-sm" />
+                  <Input readOnly value={createdCreds.token} className="font-mono text-xs" />
                   <Button type="button" variant="outline" onClick={() => void handleCopy(createdCreds.token, t('nodeMachines.k085'))}>
                     <Copy className="h-3.5 w-3.5" />
                   </Button>
@@ -1881,7 +1841,7 @@ export function NodeMachinesPage() {
               </div>
               <div className="space-y-1.5">
                 <Label>{t('nodeMachines.k088')}</Label>
-                <pre className="whitespace-pre-wrap break-all rounded-2xl border border-border bg-subtle p-4 font-mono text-sm leading-relaxed text-foreground">
+                <pre className="whitespace-pre-wrap break-all rounded-lg border border-border bg-subtle p-3 font-mono text-xs text-foreground">
                   {createdCreds.command}
                 </pre>
                 <Button type="button" className="w-full" onClick={() => void handleCopy(createdCreds.command, t('nodeMachines.k091'))}>
@@ -1907,17 +1867,17 @@ export function NodeMachinesPage() {
               {/* Round-17 C17-P2-1: freeze while saving. */}
               <fieldset disabled={machinePending} className="min-w-0 space-y-4">
               <div className="space-y-1.5">
-                <Label className="text-sm font-semibold text-foreground">{t('nodeMachines.k007')}</Label>
-                <Input placeholder={t('nodeMachines.k110')} {...form.register('name')} className="h-11 w-full text-[15px] font-medium" />
+                <Label className="font-mono text-[11px] text-muted">{t('nodeMachines.k007')}</Label>
+                <Input placeholder={t('nodeMachines.k110')} {...form.register('name')} className="w-full font-mono text-xs" />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-sm font-semibold text-foreground">{t('nodeMachines.k018')}</Label>
-                <Textarea rows={3} placeholder={t('nodeMachines.k111')} {...form.register('notes')} className="w-full resize-none text-[15px] font-medium" />
+                <Label className="font-mono text-[11px] text-muted">{t('nodeMachines.k018')}</Label>
+                <Textarea rows={3} placeholder={t('nodeMachines.k111')} {...form.register('notes')} className="w-full resize-none font-mono text-xs" />
               </div>
               <div className="flex flex-row items-center justify-between rounded-lg border border-border p-3">
                 <div className="space-y-0.5">
-                  <Label className="text-sm font-semibold text-foreground">{t('nodeMachines.k020')}</Label>
-                  <p className="text-sm font-medium text-secondary">{t('nodeMachines.k109')}</p>
+                  <Label className="font-mono text-[11px]">{t('nodeMachines.k020')}</Label>
+                  <p className="font-mono text-[10px] text-muted">{t('nodeMachines.k109')}</p>
                 </div>
                 <Switch
                   checked={form.watch('isActive')}
@@ -1925,10 +1885,10 @@ export function NodeMachinesPage() {
                 />
               </div>
               <div className="flex flex-row items-center justify-end gap-3 border-t border-border bg-subtle/20 px-2 py-4">
-                <Button type="button" variant="ghost" className="h-11 px-5 text-sm" disabled={machinePending} onClick={() => { if (!machinePending) setEditOpen(false); }}>
+                <Button type="button" variant="ghost" className="h-9 px-4 font-mono text-xs" disabled={machinePending} onClick={() => { if (!machinePending) setEditOpen(false); }}>
                   {t('users.k091')}
                 </Button>
-                <Button type="submit" disabled={machinePending} className="h-11 px-5 text-sm">
+                <Button type="submit" disabled={machinePending} className="h-9 px-4 font-mono text-xs">
                   {t('nodeGroups.k014')}
                 </Button>
               </div>

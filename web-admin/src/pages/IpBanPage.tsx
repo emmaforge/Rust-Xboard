@@ -1,10 +1,9 @@
 import { formatDateTime, parseStrictNonNegativeInt } from '@/lib/format';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Save } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ApiRequestError, adminPathParams, apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
 import { Switch } from '@/components/ui/controls';
 import { Input, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -12,6 +11,7 @@ import { useToast } from '@/providers/toast';
 import { QueryError } from '@/components/ui/query-state';
 import { t } from '@/i18n';
 import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
+import { useExclusiveMutation } from '@/lib/use-exclusive-mutation';
 
 type ConfigRecord = Record<string, unknown>;
 
@@ -42,6 +42,7 @@ function asBool(val: unknown, fallback = false): boolean {
 export function IpBanPage() {
   const toast = useToast();
   const queryClient = useQueryClient();
+  const fieldId = useId();
   const [formState, setFormState] = useState<Record<string, unknown>>({});
   const dirtyKeysRef = useRef<Set<string>>(new Set());
   const formStateRef = useRef<Record<string, unknown>>({});
@@ -88,8 +89,8 @@ export function IpBanPage() {
     setFormState((prev) => ({ ...prev, [key]: value }));
   };
 
-  const saveMutation = useMutation({
-    mutationFn: async () => {
+  const saveMutation = useExclusiveMutation(
+    async (_: void) => {
       // Round-14 C14-P2-5: snapshot submitted values; onSuccess
       // clears only keys not edited again while saving.
       const snapshot = { ...formStateRef.current };
@@ -101,7 +102,7 @@ export function IpBanPage() {
       // Empty/invalid/out-of-range aborts and keeps the typed
       // value in place for correction.
       const num = (key: string, max: number) => {
-        const raw = formState[key];
+        const raw = snapshot[key];
         const n = parseStrictNonNegativeInt(
           typeof raw === 'number' ? String(raw) : asStr(raw),
         );
@@ -116,7 +117,7 @@ export function IpBanPage() {
       // never rewritten by an adjacent edit.
       const dirty = dirtyKeysRef.current;
       if (dirty.has('ip_ban_enable')) {
-        payload.ip_ban_enable = asBool(formState.ip_ban_enable, false);
+        payload.ip_ban_enable = asBool(snapshot.ip_ban_enable, false);
       }
       if (dirty.has('ip_ban_probe_threshold')) {
         payload.ip_ban_probe_threshold = num('ip_ban_probe_threshold', 10000);
@@ -134,7 +135,7 @@ export function IpBanPage() {
         payload.ip_ban_minutes = num('ip_ban_minutes', 43200);
       }
       if (dirty.has('ip_ban_whitelist')) {
-        payload.ip_ban_whitelist = asStr(formState.ip_ban_whitelist);
+        payload.ip_ban_whitelist = asStr(snapshot.ip_ban_whitelist);
       }
       await unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/config/save', {
@@ -144,7 +145,7 @@ export function IpBanPage() {
       );
       return snapshot;
     },
-    onSuccess: (snapshot) => {
+    (snapshot) => {
       for (const k of [...dirtyKeysRef.current]) {
         if (JSON.stringify(formStateRef.current[k]) === JSON.stringify(snapshot[k])) {
           dirtyKeysRef.current.delete(k);
@@ -153,10 +154,8 @@ export function IpBanPage() {
       void queryClient.invalidateQueries({ queryKey: ['admin', 'config'] });
       toast.success(t('settings.k001'));
     },
-    onError: (err) => {
-      toast.error(err instanceof ApiRequestError ? err.message : t('settings.k002'));
-    },
-  });
+    () => t('settings.k002'),
+  );
 
   // Round-26 C26-P2-1 form5: dirty stored shapes are
   // listed loudly (display shows defaults; untouched
@@ -181,133 +180,121 @@ export function IpBanPage() {
       );
     })
     .map((k) => `${k}=${JSON.stringify(formState[k])}`);
-  const whitelistCount = asStr(formState.ip_ban_whitelist)
-    .split(/[\n,]/)
-    .map((v) => v.trim())
-    .filter(Boolean).length;
-  const shieldStrip = [
-    { label: t('settings.k189'), value: asStr(formState.ip_ban_probe_threshold, '30') },
-    { label: t('settings.k191'), value: asStr(formState.ip_ban_login_threshold, '20') },
-    { label: t('settings.k221'), value: asStr(formState.ip_ban_node_key_threshold, '30') },
-    { label: t('settings.k193'), value: asStr(formState.ip_ban_window_minutes, '10') },
-    { label: t('settings.k195'), value: asStr(formState.ip_ban_minutes, '60') },
-    { label: t('settings.k197'), value: String(whitelistCount) },
-  ];
 
   return (
-    <div className="space-y-6">
-      <PageHero title={t('shell.k030')} description={t('settings.k188')} />
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-xl font-semibold text-foreground">{t('shell.k030')}</h1>
+        <p className="text-xs text-secondary">{t('settings.k188')}</p>
+      </div>
+      {configQuery.isError ? (
+        <QueryError onRetry={() => void configQuery.refetch()} />
+      ) : configQuery.isPending ? (
+        <p role="status" className="text-sm text-secondary">{t('common.loading')}</p>
+      ) : null}
       {dirtyIpBanList.length > 0 && (
         <p className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-300">
           {t('settings.k236', { v0: dirtyIpBanList.join(', ') })}
         </p>
       )}
 
-      {/* Shield status strip: live thresholds from the loaded form */}
-      <section className="xb-hero-stat overflow-hidden rounded-[1.25rem]">
-        <div className="grid grid-cols-2 gap-px bg-white/10 sm:grid-cols-3 xl:grid-cols-6">
-          {shieldStrip.map((cell) => (
-            <div key={cell.label} className="xb-hero-stat p-5 sm:p-6">
-              <div className="font-display text-[2rem] leading-none font-[750] tabular-nums">
-                {cell.value}
-              </div>
-              <div className="xb-hero-stat-label mt-2 text-sm font-semibold">{cell.label}</div>
-            </div>
-          ))}
+      <fieldset className="rounded-xl border border-border bg-surface p-6 space-y-5" disabled={!configQuery.data}>
+        <div className="space-y-1">
+          <h3 id={`${fieldId}-guard`} className="text-sm font-semibold">{t('settings.k187')}</h3>
         </div>
-      </section>
-
-      <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_440px]">
-      <div className="space-y-6 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-7">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border pb-5">
-          <h3 className="text-xl font-bold tracking-[-0.01em]">{t('settings.k187')}</h3>
         <Switch
+          aria-labelledby={`${fieldId}-guard`}
           checked={asBool(formState.ip_ban_enable, false)}
           onCheckedChange={(v) => setField('ip_ban_enable', v)}
         />
-        </div>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="space-y-1.5">
-            <Label>{t('settings.k189')}</Label>
+            <Label htmlFor={`${fieldId}-probe`}>{t('settings.k189')}</Label>
             <Input
+              id={`${fieldId}-probe`}
+              aria-describedby={`${fieldId}-probe-help`}
               type="number"
               min={1}
-              className="font-display text-xl font-[750] tabular-nums"
               value={asStr(formState.ip_ban_probe_threshold, '30')}
               onChange={(e) => setField('ip_ban_probe_threshold', e.target.value)}
             />
-            <p className="text-sm leading-relaxed text-secondary">{t('settings.k190')}</p>
+            <p id={`${fieldId}-probe-help`} className="text-xs text-muted">{t('settings.k190')}</p>
           </div>
           <div className="space-y-1.5">
-            <Label>{t('settings.k191')}</Label>
+            <Label htmlFor={`${fieldId}-login`}>{t('settings.k191')}</Label>
             <Input
+              id={`${fieldId}-login`}
+              aria-describedby={`${fieldId}-login-help`}
               type="number"
               min={1}
-              className="font-display text-xl font-[750] tabular-nums"
               value={asStr(formState.ip_ban_login_threshold, '20')}
               onChange={(e) => setField('ip_ban_login_threshold', e.target.value)}
             />
-            <p className="text-sm leading-relaxed text-secondary">{t('settings.k192')}</p>
+            <p id={`${fieldId}-login-help`} className="text-xs text-muted">{t('settings.k192')}</p>
           </div>
           <div className="space-y-1.5">
-            <Label>{t('settings.k221')}</Label>
+            <Label htmlFor={`${fieldId}-node`}>{t('settings.k221')}</Label>
             <Input
+              id={`${fieldId}-node`}
+              aria-describedby={`${fieldId}-node-help`}
               type="number"
               min={1}
-              className="font-display text-xl font-[750] tabular-nums"
               value={asStr(formState.ip_ban_node_key_threshold, '30')}
               onChange={(e) => setField('ip_ban_node_key_threshold', e.target.value)}
             />
-            <p className="text-sm leading-relaxed text-secondary">{t('settings.k222')}</p>
+            <p id={`${fieldId}-node-help`} className="text-xs text-muted">{t('settings.k222')}</p>
           </div>
           <div className="space-y-1.5">
-            <Label>{t('settings.k193')}</Label>
+            <Label htmlFor={`${fieldId}-window`}>{t('settings.k193')}</Label>
             <Input
+              id={`${fieldId}-window`}
+              aria-describedby={`${fieldId}-window-help`}
               type="number"
               min={1}
-              className="font-display text-xl font-[750] tabular-nums"
               value={asStr(formState.ip_ban_window_minutes, '10')}
               onChange={(e) => setField('ip_ban_window_minutes', e.target.value)}
             />
-            <p className="text-sm leading-relaxed text-secondary">{t('settings.k194')}</p>
+            <p id={`${fieldId}-window-help`} className="text-xs text-muted">{t('settings.k194')}</p>
           </div>
           <div className="space-y-1.5">
-            <Label>{t('settings.k195')}</Label>
+            <Label htmlFor={`${fieldId}-duration`}>{t('settings.k195')}</Label>
             <Input
+              id={`${fieldId}-duration`}
+              aria-describedby={`${fieldId}-duration-help`}
               type="number"
               min={1}
-              className="font-display text-xl font-[750] tabular-nums"
               value={asStr(formState.ip_ban_minutes, '60')}
               onChange={(e) => setField('ip_ban_minutes', e.target.value)}
             />
-            <p className="text-sm leading-relaxed text-secondary">{t('settings.k196')}</p>
+            <p id={`${fieldId}-duration-help`} className="text-xs text-muted">{t('settings.k196')}</p>
           </div>
         </div>
         <div className="space-y-1.5">
-          <Label>{t('settings.k197')}</Label>
+          <Label htmlFor={`${fieldId}-whitelist`}>{t('settings.k197')}</Label>
           <Textarea
+            id={`${fieldId}-whitelist`}
+            aria-describedby={`${fieldId}-whitelist-help`}
             rows={3}
             placeholder={'203.0.113.7\n198.51.100.0/24'}
             value={asStr(formState.ip_ban_whitelist)}
             onChange={(e) => setField('ip_ban_whitelist', e.target.value)}
           />
-          <p className="text-sm leading-relaxed text-secondary">{t('settings.k198')}</p>
+          <p id={`${fieldId}-whitelist-help`} className="text-xs text-muted">{t('settings.k198')}</p>
         </div>
 
-        <div className="flex justify-end border-t border-border pt-5">
+        <div className="flex justify-end">
           <Button
             type="button"
-            disabled={saveMutation.isPending || configQuery.isLoading}
-            onClick={() => saveMutation.mutate()}
+            disabled={saveMutation.isPending || !configQuery.isSuccess}
+            onClick={() => { if (configQuery.isSuccess) saveMutation.mutate(undefined); }}
           >
             <Save className="h-4 w-4" />
             <span>{t('settings.k046')}</span>
           </Button>
         </div>
-      </div>
+      </fieldset>
 
       <BanLogSection />
-      </div>
     </div>
   );
 }
@@ -345,6 +332,7 @@ function reasonText(e: BanEntry): string {
 function BanLogSection() {
   const toast = useToast();
   const queryClient = useQueryClient();
+  const fieldId = useId();
   const [ip, setIp] = useState('');
   const [note, setNote] = useState('');
   const [minutes, setMinutes] = useState('60');
@@ -403,41 +391,56 @@ function BanLogSection() {
     banMutation.isPending,
     unbanMutation.isPending,
   ]);
+  const runBanAction = async (action: () => Promise<unknown>) => {
+    // Acquire before dispatch, including if the next click is in the same event turn.
+    if (banPending || banMutex.pending) return;
+    banMutex.register('submit', true);
+    try {
+      await action();
+    } catch {
+      // The mutation already reports the error.
+    } finally {
+      banMutex.register('submit', false);
+    }
+  };
 
   const list = listQuery.data?.list ?? [];
 
   return (
-    <div className="space-y-5 rounded-[1.25rem] border border-border bg-surface p-6 xl:sticky xl:top-24">
+    <div className="rounded-xl border border-border bg-surface p-6 space-y-5">
       <div className="flex items-center justify-between">
         <div className="space-y-1">
-          <h3 className="text-xl font-bold tracking-[-0.01em]">{t('settings.k200')}</h3>
-          <p className="text-sm leading-relaxed text-secondary">{t('settings.k201')}</p>
+          <h3 className="text-sm font-semibold">{t('settings.k200')}</h3>
+          <p className="text-xs text-muted">{t('settings.k201')}</p>
         </div>
-        <Button type="button" variant="outline" onClick={() => void listQuery.refetch()}>
+        <Button type="button" variant="outline" disabled={listQuery.isFetching} onClick={() => void listQuery.refetch()}>
           {t('settings.k220')}
         </Button>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 rounded-xl bg-subtle/50 p-4">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-[2fr_2fr_1fr_auto] sm:items-end">
         <div className="space-y-1.5">
-          <Label>{t('settings.k203')}</Label>
+          <Label htmlFor={`${fieldId}-ip`}>{t('settings.k203')}</Label>
           <Input
+            id={`${fieldId}-ip`}
             placeholder={t('settings.k204')}
             value={ip}
             onChange={(e) => setIp(e.target.value)}
           />
         </div>
         <div className="space-y-1.5">
-          <Label>{t('settings.k205')}</Label>
+          <Label htmlFor={`${fieldId}-note`}>{t('settings.k205')}</Label>
           <Input
+            id={`${fieldId}-note`}
             placeholder={t('settings.k215')}
             value={note}
             onChange={(e) => setNote(e.target.value)}
           />
         </div>
         <div className="space-y-1.5">
-          <Label>{t('settings.k206')}</Label>
+          <Label htmlFor={`${fieldId}-minutes`}>{t('settings.k206')}</Label>
           <Input
+            id={`${fieldId}-minutes`}
             type="number"
             min={1}
             value={minutes}
@@ -446,10 +449,9 @@ function BanLogSection() {
         </div>
         <Button
           type="button"
-          className="w-full"
           disabled={banPending || !ip.trim()}
           onClick={() => {
-            if (banPending) return;
+            if (banPending || banMutex.pending) return;
             // Round-12 C12-P2-3: empty/0/negative/fractional
             // minutes error out instead of silently banning 60.
             const mins = parseStrictNonNegativeInt(minutes);
@@ -457,41 +459,39 @@ function BanLogSection() {
               toast.error(t('settings.k235'));
               return;
             }
-            banMutation.mutate({ mins, ip, note });
+            void runBanAction(() => banMutation.mutateAsync({ mins, ip, note }));
           }}
         >
           {t('settings.k207')}
         </Button>
       </div>
 
-      <div className="xb-section-rule">
-        <span className="font-display text-2xl font-[750] tabular-nums">{list.length}</span>
-        <span className="text-sm font-semibold text-secondary">{t('settings.k200')}</span>
-      </div>
       {listQuery.isError ? (
         <QueryError onRetry={() => void listQuery.refetch()} />
+      ) : listQuery.isPending ? (
+        <p role="status" className="text-sm text-muted">{t('common.loading')}</p>
       ) : list.length === 0 ? (
-        <p className="rounded-xl bg-subtle/50 p-5 text-[0.9375rem] text-secondary">{t('settings.k209')}</p>
+        <p className="text-sm text-muted">{t('settings.k209')}</p>
       ) : (
-        <div className="space-y-3">
+        <div className="divide-y divide-border">
           {list.map((e) => (
-            <div key={`${e.ip}-${e.reason}`} className="space-y-2 rounded-xl border border-border border-l-4 border-l-danger/70 p-4">
+            <div key={`${e.ip}-${e.reason}`} className="flex flex-wrap items-center gap-x-4 gap-y-1 py-3">
               <div className="min-w-40">
-                <div className="font-mono text-lg font-bold">{e.ip}</div>
-                <div className="text-sm text-secondary">{reasonText(e)}</div>
+                <div className="text-sm font-semibold">{e.ip}</div>
+                <div className="text-xs text-muted">{reasonText(e)}</div>
               </div>
-              <div className="text-sm text-secondary">
+              <div className="text-xs text-muted">
                 {t('settings.k211')}: {fmtTime(e.banned_at)}
               </div>
-              <div className="text-sm text-secondary">
+              <div className="text-xs text-muted">
                 {t('settings.k212')}: {fmtTime(e.expires_at)}
               </div>
-              <div className="pt-1">
+              <div className="ml-auto">
                 <Button
                   type="button"
                   variant="outline"
                   disabled={banPending}
-                  onClick={() => { if (!banPending) unbanMutation.mutate(e.ip); }}
+                  onClick={() => void runBanAction(() => unbanMutation.mutateAsync(e.ip))}
                 >
                   {t('settings.k208')}
                 </Button>

@@ -1,7 +1,8 @@
+import { useCommConfig } from '@/api/queries';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeftRight, Copy, Landmark, Plus } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
-import { ApiRequestError, apiClient, unwrapEnvelope, unwrapRaw } from '@/api/client';
+import { ApiRequestError, apiClient, unwrapEnvelope, unwrapRaw, unwrapSuccess } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -20,6 +21,7 @@ import { QueryError } from '@/components/ui/query-state';
 import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
 
 const PAGE_SIZE = 10;
+const WITHDRAW_MINIMUM_RE = /^The current required minimum withdrawal commission is (-?[0-9]{1,19})$/;
 
 export function InvitesPage() {
   const { t } = useI18n();
@@ -34,11 +36,7 @@ export function InvitesPage() {
   const [withdrawMethod, setWithdrawMethod] = useState('');
   const [withdrawAccount, setWithdrawAccount] = useState('');
 
-  const commConfigQuery = useQuery({
-    queryKey: ['user', 'comm', 'config'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/comm/config')),
-    staleTime: 120_000,
-  });
+  const commConfigQuery = useCommConfig();
 
   const inviteQuery = useQuery({
     queryKey: ['user', 'invite'],
@@ -57,11 +55,8 @@ export function InvitesPage() {
   });
 
   const withdrawMethods = commConfigQuery.data?.withdraw_methods ?? [];
-  useEffect(() => {
-    if (!withdrawMethod && withdrawMethods[0]) {
-      setWithdrawMethod(withdrawMethods[0]);
-    }
-  }, [withdrawMethod, withdrawMethods]);
+  const withdrawDisabled = commConfigQuery.data?.withdraw_close === 1 || !withdrawMethods.length;
+  const validMethod = !!withdrawMethod && withdrawMethods.includes(withdrawMethod);
 
   const currencySymbol = commConfigQuery.data?.currency_symbol ?? '¥';
   const stat = inviteQuery.data?.stat ?? [0, 0, 0, 0, 0];
@@ -72,7 +67,7 @@ export function InvitesPage() {
   const availableCommissionCents = stat[4] ?? 0;
 
   const generateCodeMutation = useMutation({
-    mutationFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/invite/save')),
+    mutationFn: async () => unwrapSuccess(await apiClient.GET('/api/v1/user/invite/save')),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['user', 'invite'] });
     },
@@ -84,13 +79,12 @@ export function InvitesPage() {
   });
 
   const transferMutation = useMutation({
-    // C15-P2-9 (`round15_snapshot_clear`)
     mutationFn: async (amountInput: string) => {
       const cents = parseYuanToCents(amountInput);
       if (!cents || cents <= 0 || cents > availableCommissionCents) {
         throw new ApiRequestError('The transfer amount parameter is wrong');
       }
-      return unwrapEnvelope(
+      unwrapSuccess(
         await apiClient.POST('/api/v1/user/transfer', {
           body: { transfer_amount: cents },
         }),
@@ -112,7 +106,7 @@ export function InvitesPage() {
 
   const withdrawMutation = useMutation({
     mutationFn: async (vars: { method: string; account: string }) =>
-      unwrapEnvelope(
+      unwrapSuccess(
         await apiClient.POST('/api/v1/user/ticket/withdraw', {
           body: {
             withdraw_method: vars.method,
@@ -121,21 +115,24 @@ export function InvitesPage() {
         }),
       ),
     onSuccess: (_data, vars) => {
-      // C16-P2-3 (`round16_dialog_input_disable`): snapshot
-      // binds account AND method.
       if (withdrawAccount === vars.account && withdrawMethod === vars.method) {
         setWithdrawOpen(false);
+        setWithdrawAccount('');
       }
-      setWithdrawAccount((prev) => (prev === vars.account ? '' : prev));
       void queryClient.invalidateQueries({ queryKey: ['user', 'invite'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'tickets'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'stat'] });
       toast.success(t('invite.withdrawSubmitted'));
     },
     onError: (err) => {
-      toast.error(
-        err instanceof ApiRequestError ? t(err.message) : t('Request failed, please try again later'),
-      );
+      if (!(err instanceof ApiRequestError)) {
+        toast.error(t('Request failed, please try again later'));
+        return;
+      }
+      const minimum = WITHDRAW_MINIMUM_RE.exec(err.message);
+      toast.error(minimum && minimum[0] === err.message
+        ? t('The current required minimum withdrawal commission is :limit', { limit: minimum[1] })
+        : t(err.message));
     },
   });
 
@@ -172,7 +169,7 @@ export function InvitesPage() {
   const handleWithdrawSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (commissionPending) return;
-    if (!withdrawMethod || !withdrawAccount.trim()) return;
+    if (withdrawDisabled || !validMethod || !withdrawAccount.trim()) return;
     if (
       !window.confirm(
         `${t('invite.withdrawBtn')}: ${formatCents(availableCommissionCents, currencySymbol)}`,
@@ -189,8 +186,6 @@ export function InvitesPage() {
   useEffect(() => {
     if (page > totalPages) setPage(totalPages);
   }, [page, totalPages]);
-  const withdrawDisabled =
-    commConfigQuery.data?.withdraw_close === 1 || withdrawMethods.length === 0;
 
   return (
     <div className="space-y-6">
@@ -215,6 +210,7 @@ export function InvitesPage() {
                 toast.error(t('invite.withdrawClosed'));
                 return;
               }
+              if (!withdrawMethod) setWithdrawMethod(withdrawMethods[0] ?? '');
               setWithdrawOpen(true);
             }}
           >
@@ -451,10 +447,11 @@ export function InvitesPage() {
               <Label htmlFor="withdraw-method">{t('invite.withdrawMethod')}</Label>
               <select
                 id="withdraw-method"
-                value={withdrawMethod}
+                value={validMethod ? withdrawMethod : ''}
                 onChange={(e) => setWithdrawMethod(e.target.value)}
                 className="h-10 w-full rounded-lg border border-border bg-surface px-3 text-sm text-foreground focus:border-brand focus:outline-none"
               >
+                {!validMethod && <option disabled value="">{t('invite.withdrawMethod')}</option>}
                 {withdrawMethods.map((method) => (
                   <option key={method} value={method}>
                     {method}
@@ -474,10 +471,11 @@ export function InvitesPage() {
               />
             </div>
 
+            {withdrawDisabled && <p role="alert">{t('invite.withdrawClosed')}</p>}
             <Button
               type="submit"
               className="w-full"
-              disabled={commissionPending || !withdrawAccount.trim()}
+              disabled={commissionPending || withdrawDisabled || !validMethod || !withdrawAccount.trim()}
             >
               {t('common.submit')}
             </Button>

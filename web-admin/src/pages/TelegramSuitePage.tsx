@@ -1,14 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, RefreshCw, Send, Upload } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
+  ApiRequestError,
   adminPathParams,
   apiClient,
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
+import { LoadError } from '@/components/LoadError';
 import { LogCleanupDialog, type LogCleanupRange } from '@/components/LogCleanupDialog';
 import { Switch, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
@@ -25,6 +26,7 @@ import { formatDateTime } from '@/lib/format';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
 import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
+import { useWriteLock } from '@/lib/use-write-lock';
 
 type ConfigItem = Schemas['TelegramSuiteConfigItemDto'];
 type DeliveryRow = Schemas['DeliveryRow'];
@@ -103,10 +105,25 @@ function valueToString(value: unknown): string {
   return '';
 }
 
+function SuiteReadError({ query }: {
+  query: { error: unknown; isFetching: boolean; refetch: () => Promise<unknown> };
+}) {
+  if (query.error instanceof ApiRequestError && query.error.status === 503 && query.error.code === 503) {
+    return <div role="alert" className="flex flex-col items-start gap-2 text-sm text-danger">
+      {t('telegramSuite.notInstalled')}
+      <Button type="button" variant="outline" disabled={query.isFetching} onClick={() => void query.refetch()}>
+        {t('login.k027')}
+      </Button>
+    </div>;
+  }
+  return <LoadError query={query} compact />;
+}
+
 export function TelegramSuitePage() {
   const toast = useToast();
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<TabId>('overview');
+  const { runWrite } = useWriteLock();
 
   // Manual log cleanup: one button per log tab; the dialog is shared and
   // the kind decides which table the backend cleans.
@@ -304,6 +321,11 @@ export function TelegramSuitePage() {
   const [deliveryPage, setDeliveryPage] = useState(1);
   const [deliveryStatus, setDeliveryStatus] = useState('');
   const [detailDelivery, setDetailDelivery] = useState<DeliveryRow | null>(null);
+  const deliveryTriggerId = useRef<string | null>(null);
+  const openDelivery = (row: DeliveryRow) => {
+    deliveryTriggerId.current = `suite-delivery-${row.id}`;
+    setDetailDelivery(row);
+  };
   const deliveryQuery = useQuery({
     queryKey: ['admin', 'telegram-suite', 'delivery', deliveryPage, deliveryStatus],
     queryFn: async () =>
@@ -385,6 +407,11 @@ export function TelegramSuitePage() {
   // --- 报表 ---
   const [reportPage, setReportPage] = useState(1);
   const [detailReport, setDetailReport] = useState<ReportRow | null>(null);
+  const reportTriggerId = useRef<string | null>(null);
+  const openReport = (row: ReportRow) => {
+    reportTriggerId.current = `suite-report-${row.id}`;
+    setDetailReport(row);
+  };
   const reportQuery = useQuery({
     queryKey: ['admin', 'telegram-suite', 'reports', reportPage],
     queryFn: async () =>
@@ -399,7 +426,20 @@ export function TelegramSuitePage() {
   });
 
   const deliveryColumns: ColumnDef<DeliveryRow>[] = [
-    { accessorKey: 'dedupe_key', header: t('telegramSuite.colDedupeKey') },
+    {
+      accessorKey: 'dedupe_key',
+      header: t('telegramSuite.colDedupeKey'),
+      cell: ({ row }) => (
+        <button
+          type="button"
+          id={`suite-delivery-${row.original.id}`}
+          className="text-left text-brand underline-offset-4 hover:underline focus-visible:outline-brand"
+          onClick={() => openDelivery(row.original)}
+        >
+          {row.original.dedupe_key}
+        </button>
+      ),
+    },
     { accessorKey: 'channel', header: t('telegramSuite.colChannel') },
     { accessorKey: 'kind', header: t('telegramSuite.colKind') },
     { accessorKey: 'status', header: t('telegramSuite.colStatus') },
@@ -408,7 +448,7 @@ export function TelegramSuitePage() {
       accessorKey: 'created_at',
       header: t('telegramSuite.colCreatedAt'),
       cell: ({ row }) => (
-        <span className="text-sm text-secondary">{formatDateTime(row.original.created_at)}</span>
+        <span className="text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
       ),
     },
   ];
@@ -421,7 +461,7 @@ export function TelegramSuitePage() {
       accessorKey: 'created_at',
       header: t('telegramSuite.colCreatedAt'),
       cell: ({ row }) => (
-        <span className="text-sm text-secondary">{formatDateTime(row.original.created_at)}</span>
+        <span className="text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
       ),
     },
   ];
@@ -435,7 +475,7 @@ export function TelegramSuitePage() {
       accessorKey: 'created_at',
       header: t('telegramSuite.colCreatedAt'),
       cell: ({ row }) => (
-        <span className="text-sm text-secondary">{formatDateTime(row.original.created_at)}</span>
+        <span className="text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
       ),
     },
   ];
@@ -450,7 +490,7 @@ export function TelegramSuitePage() {
       accessorKey: 'created_at',
       header: t('telegramSuite.colCreatedAt'),
       cell: ({ row }) => (
-        <span className="text-sm text-secondary">{formatDateTime(row.original.created_at)}</span>
+        <span className="text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
       ),
     },
   ];
@@ -466,19 +506,32 @@ export function TelegramSuitePage() {
       accessorKey: 'created_at',
       header: t('telegramSuite.colCreatedAt'),
       cell: ({ row }) => (
-        <span className="text-sm text-secondary">{formatDateTime(row.original.created_at)}</span>
+        <span className="text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
       ),
     },
   ];
 
   const reportColumns: ColumnDef<ReportRow>[] = [
     { accessorKey: 'period_type', header: t('telegramSuite.colPeriodType') },
-    { accessorKey: 'period_key', header: t('telegramSuite.colPeriodKey') },
+    {
+      accessorKey: 'period_key',
+      header: t('telegramSuite.colPeriodKey'),
+      cell: ({ row }) => (
+        <button
+          type="button"
+          id={`suite-report-${row.original.id}`}
+          className="text-left text-brand underline-offset-4 hover:underline focus-visible:outline-brand"
+          onClick={() => openReport(row.original)}
+        >
+          {row.original.period_key}
+        </button>
+      ),
+    },
     {
       accessorKey: 'created_at',
       header: t('telegramSuite.colCreatedAt'),
       cell: ({ row }) => (
-        <span className="text-sm text-secondary">{formatDateTime(row.original.created_at)}</span>
+        <span className="text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
       ),
     },
   ];
@@ -487,16 +540,14 @@ export function TelegramSuitePage() {
   const editedCount = Object.keys(edits).length;
 
   return (
-    <div className="space-y-6">
-      
-      <PageHero
-        title={t('telegramSuite.title')}
-        description={t('telegramSuite.subtitle')}
-        statValue={dashboard?.bound_users ?? '—'}
-        statLabel={t('telegramSuite.boundUsers')}
-        actions={<>
-<div className="flex gap-2">
-          <Button variant="outline" onClick={() => { if (!suitePending) syncCommandsMutation.mutate(); }} disabled={suitePending}>
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-semibold">{t('telegramSuite.title')}</h1>
+          <p className="text-sm text-secondary">{t('telegramSuite.subtitle')}</p>
+        </div>
+        <div className="flex gap-2">
+          <Button variant="outline" onClick={() => void runWrite(() => syncCommandsMutation.mutateAsync())} disabled={suitePending}>
             <Send className="size-4" />
             {t('telegramSuite.syncCommands')}
           </Button>
@@ -505,81 +556,59 @@ export function TelegramSuitePage() {
             {t('common.refresh')}
           </Button>
         </div>
-</>}
-      />
+      </div>
 
-      <Tabs
-        value={tab}
-        onValueChange={(v) => setTab(v as TabId)}
-        className="grid items-start gap-5 lg:grid-cols-[248px_minmax(0,1fr)]"
-      >
-        {/* Console rail: bot sections as a tall left subnav on desktop */}
-        <TabsList className="w-full gap-1 rounded-[1.25rem] p-2 max-lg:[flex-wrap:nowrap_!important] max-lg:[overflow-x:auto] lg:sticky lg:top-24 lg:[display:flex_!important] lg:[flex-direction:column_!important] lg:[align-items:stretch_!important]">
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="overview">{t('telegramSuite.tabOverview')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="config">{t('telegramSuite.tabConfig')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="delivery">{t('telegramSuite.tabDelivery')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="audit">{t('telegramSuite.tabAudit')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="checkins">{t('telegramSuite.tabCheckins')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="jackpots">{t('telegramSuite.tabJackpots')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="broadcasts">{t('telegramSuite.tabBroadcasts')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="reports">{t('telegramSuite.tabReports')}</TabsTrigger>
+      <Tabs value={tab} onValueChange={(v) => setTab(v as TabId)}>
+        <TabsList>
+          <TabsTrigger value="overview">{t('telegramSuite.tabOverview')}</TabsTrigger>
+          <TabsTrigger value="config">{t('telegramSuite.tabConfig')}</TabsTrigger>
+          <TabsTrigger value="delivery">{t('telegramSuite.tabDelivery')}</TabsTrigger>
+          <TabsTrigger value="audit">{t('telegramSuite.tabAudit')}</TabsTrigger>
+          <TabsTrigger value="checkins">{t('telegramSuite.tabCheckins')}</TabsTrigger>
+          <TabsTrigger value="jackpots">{t('telegramSuite.tabJackpots')}</TabsTrigger>
+          <TabsTrigger value="broadcasts">{t('telegramSuite.tabBroadcasts')}</TabsTrigger>
+          <TabsTrigger value="reports">{t('telegramSuite.tabReports')}</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="overview" className="mt-0 min-w-0">
-          {dashboardQuery.isError ? (
-            <p className="text-sm text-danger">{t('telegramSuite.notInstalled')}</p>
-          ) : dashboard === null ? (
-            <p className="text-sm text-secondary">{t('common.loading')}</p>
+        <TabsContent value="overview" className="mt-5">
+          {dashboardQuery.isError && <SuiteReadError query={dashboardQuery} />}
+          {dashboard === null ? (
+            !dashboardQuery.isError && (
+              <p className="text-sm text-secondary">{t('common.loading')}</p>
+            )
           ) : (
-            <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-[1.1fr_1fr_1.3fr]">
-              <div className="xb-hero-stat rounded-[1.25rem] p-6 sm:p-7">
-                <div className="xb-hero-stat-label text-sm font-semibold">{t('telegramSuite.boundUsers')}</div>
-                <div className="mt-3 font-display text-[3rem] leading-none font-[750] tabular-nums">{dashboard.bound_users}</div>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="rounded-xl border border-border bg-surface p-4">
+                <div className="text-xs text-secondary">{t('telegramSuite.boundUsers')}</div>
+                <div className="mt-1 text-2xl font-semibold">{dashboard.bound_users}</div>
               </div>
-              <div className="rounded-[1.25rem] border border-border bg-surface p-6 sm:p-7">
-                <div className="text-sm font-semibold text-secondary">{t('telegramSuite.checkinsToday')}</div>
-                <div className="mt-3 font-display text-[3rem] leading-none font-[750] tabular-nums">{dashboard.checkins_today}</div>
+              <div className="rounded-xl border border-border bg-surface p-4">
+                <div className="text-xs text-secondary">{t('telegramSuite.checkinsToday')}</div>
+                <div className="mt-1 text-2xl font-semibold">{dashboard.checkins_today}</div>
               </div>
-              <div className="rounded-[1.25rem] border border-border bg-surface p-6 sm:p-7 md:col-span-2 xl:col-span-1">
-                <div className="text-sm font-semibold text-secondary">{t('telegramSuite.deliveryByStatus')}</div>
+              <div className="rounded-xl border border-border bg-surface p-4">
+                <div className="text-xs text-secondary">{t('telegramSuite.deliveryByStatus')}</div>
                 <div className="mt-1 space-y-0.5 text-sm">
                   {dashboard.delivery_by_status.length === 0 ? (
                     <span className="text-secondary">—</span>
                   ) : (
                     dashboard.delivery_by_status.map((s) => (
-                      <div key={s.status} className="py-1">
-                        <div className="flex justify-between gap-2">
-                          <span className="font-medium">{s.status}</span>
-                          <span className="font-display text-lg font-[750] tabular-nums">{s.count}</span>
-                        </div>
-                        <div className="mt-1 h-2 overflow-hidden rounded-full bg-subtle" aria-hidden="true">
-                          <div
-                            className="h-full rounded-full bg-brand"
-                            style={{
-                              width: `${Math.round(
-                                (s.count /
-                                  Math.max(
-                                    1,
-                                    ...dashboard.delivery_by_status.map((x) => x.count),
-                                  )) *
-                                  100,
-                              )}%`,
-                            }}
-                          />
-                        </div>
+                      <div key={s.status} className="flex justify-between gap-2">
+                        <span>{s.status}</span>
+                        <span className="font-medium">{s.count}</span>
                       </div>
                     ))
                   )}
                 </div>
               </div>
-              <div className="rounded-[1.25rem] border border-border bg-surface p-6 sm:p-7 md:col-span-2 xl:col-span-3">
-                <div className="text-sm font-semibold text-secondary">{t('telegramSuite.latestReport')}</div>
-                <div className="mt-2 font-display text-2xl font-[750]">
+              <div className="rounded-xl border border-border bg-surface p-4">
+                <div className="text-xs text-secondary">{t('telegramSuite.latestReport')}</div>
+                <div className="mt-1 text-sm">
                   {dashboard.latest_report
                     ? `${dashboard.latest_report.period_type} ${dashboard.latest_report.period_key}`
                     : '—'}
                 </div>
-                <div className="mt-2 text-sm text-secondary">
+                <div className="mt-2 text-xs text-secondary">
                   {dashboard.latest_broadcast
                     ? `${t('telegramSuite.latestBroadcast')}: ${dashboard.latest_broadcast.status}`
                     : t('telegramSuite.noBroadcast')}
@@ -589,14 +618,17 @@ export function TelegramSuitePage() {
           )}
         </TabsContent>
 
-        <TabsContent value="config" className="mt-0 min-w-0">
-          {configQuery.isError ? (
-            <p className="text-sm text-danger">{t('telegramSuite.notInstalled')}</p>
-          ) : configItems.length === 0 ? (
-            <p className="text-sm text-secondary">{t('common.loading')}</p>
+        <TabsContent value="config" className="mt-5">
+          {configQuery.isError && <SuiteReadError query={configQuery} />}
+          {configItems.length === 0 ? (
+            (!configQuery.isError || configQuery.data) && (
+              <p className="text-sm text-secondary">
+                {configQuery.data ? t('common.noRecords') : t('common.loading')}
+              </p>
+            )
           ) : (
-            <div className="grid items-start gap-4 xl:grid-cols-2">
-              {CONFIG_GROUPS.map((group, groupIndex) => {
+            <div className="space-y-6">
+              {CONFIG_GROUPS.map((group) => {
                 const items = group.keys
                   .map((key) => configItems.find((i) => i.key === key))
                   .filter((i): i is ConfigItem => Boolean(i));
@@ -611,18 +643,13 @@ export function TelegramSuitePage() {
                   ? Boolean(configValue(hostsEnabledItem))
                   : true;
                 return (
-                  <section key={group.title} className="rounded-[1.25rem] border border-border bg-surface p-6">
-                    <h2 className="flex items-baseline gap-3 text-lg font-bold tracking-[-0.01em]">
-                      <span className="font-display text-sm font-[750] text-brand tabular-nums">
-                        {String(groupIndex + 1).padStart(2, '0')}
-                      </span>
-                      {t(group.title)}
-                    </h2>
-                    <div className="mt-2">
+                  <section key={group.title} className="rounded-xl border border-border bg-surface p-4">
+                    <h2 className="text-sm font-semibold">{t(group.title)}</h2>
+                    <div className="mt-3 space-y-4">
                       {items.map((item) => (
-                        <div key={item.key} className="grid gap-2 border-t border-border py-4 first:border-t-0">
+                        <div key={item.key} className="grid gap-1.5">
                           <Label htmlFor={`ts-${item.key}`}>{item.label}</Label>
-                          <p className="text-sm leading-relaxed text-secondary">{item.description}</p>
+                          <p className="text-xs text-secondary">{item.description}</p>
                           {item.kind === 'boolean' ? (
                             <Switch
                               id={`ts-${item.key}`}
@@ -671,10 +698,9 @@ export function TelegramSuitePage() {
                   </section>
                 );
               })}
-              <div className="sticky bottom-4 flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4 xl:col-span-2">
-                <span className="font-display text-2xl font-[750] tabular-nums">{editedCount}</span>
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
-                  onClick={() => { if (!suitePending) saveConfigMutation.mutate(); }}
+                  onClick={() => void runWrite(() => saveConfigMutation.mutateAsync())}
                   disabled={suitePending || editedCount === 0}
                 >
                   {t('telegramSuite.saveConfig', { count: editedCount })}
@@ -684,11 +710,12 @@ export function TelegramSuitePage() {
                   {t('telegramSuite.backup')}
                 </Button>
               </div>
-              <section className="rounded-[1.25rem] border border-border bg-surface p-6 xl:col-span-2">
-                <h2 className="text-lg font-bold tracking-[-0.01em]">{t('telegramSuite.restoreTitle')}</h2>
-                <p className="mt-1 text-sm text-secondary">{t('telegramSuite.restoreHint')}</p>
+              <section className="rounded-xl border border-border bg-surface p-4">
+                <h2 id="suite-restore-title" className="text-sm font-semibold">{t('telegramSuite.restoreTitle')}</h2>
+                <p className="mt-1 text-xs text-secondary">{t('telegramSuite.restoreHint')}</p>
                 <Textarea
-                  className="mt-3 font-mono text-sm"
+                  aria-labelledby="suite-restore-title"
+                  className="mt-3 font-mono text-xs"
                   rows={6}
                   value={restoreText}
                   onChange={(e) => {
@@ -701,7 +728,7 @@ export function TelegramSuitePage() {
                   <Button
                     variant="outline"
                     disabled={!restoreText.trim() || suitePending}
-                    onClick={() => { if (!suitePending) restoreMutation.mutate({ confirm: false, text: restoreText, editsSnapshot: { ...edits } }); }}
+                    onClick={() => void runWrite(() => restoreMutation.mutateAsync({ confirm: false, text: restoreText, editsSnapshot: { ...edits } }))}
                   >
                     <Upload className="size-4" />
                     {t('telegramSuite.restorePreview')}
@@ -709,14 +736,14 @@ export function TelegramSuitePage() {
                   {restorePreview !== null && restorePreview.text === restoreText && restorePreview.changes.length > 0 && (
                     <Button
                       disabled={suitePending}
-                      onClick={() => { if (!suitePending) restoreMutation.mutate({ confirm: true, text: restorePreview.text, editsSnapshot: { ...edits } }); }}
+                      onClick={() => void runWrite(() => restoreMutation.mutateAsync({ confirm: true, text: restorePreview.text, editsSnapshot: { ...edits } }))}
                     >
                       {t('telegramSuite.restoreConfirm', { count: restorePreview.changes.length })}
                     </Button>
                   )}
                 </div>
                 {restorePreview !== null && restorePreview.text === restoreText && restorePreview.changes.length > 0 && (
-                  <ul className="mt-3 space-y-1 rounded-lg bg-subtle p-3 font-mono text-sm">
+                  <ul className="mt-3 space-y-1 rounded-lg bg-subtle p-3 font-mono text-xs">
                     {restorePreview.changes.map((line) => (
                       <li key={line}>{line}</li>
                     ))}
@@ -727,9 +754,10 @@ export function TelegramSuitePage() {
           )}
         </TabsContent>
 
-        <TabsContent value="delivery" className="mt-0 min-w-0">
-          <div className="mb-4 flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
+        <TabsContent value="delivery" className="mt-5">
+          <div className="mb-3 flex flex-wrap gap-2">
             <Input
+              aria-label={t('telegramSuite.filterStatus')}
               className="w-48"
               placeholder={t('telegramSuite.filterStatus')}
               value={deliveryStatus}
@@ -742,24 +770,28 @@ export function TelegramSuitePage() {
               {t('logCleanup.k001')}
             </Button>
           </div>
+          {deliveryQuery.isError && <SuiteReadError query={deliveryQuery} />}
+          {(deliveryQuery.data || !deliveryQuery.isError) && (
           <DataTable
             columns={deliveryColumns}
             data={deliveryQuery.data?.list ?? []}
             isLoading={deliveryQuery.isLoading}
             getRowId={(row) => String(row.id)}
-            onRowClick={setDetailDelivery}
-            pagination={{
+            onRowClick={openDelivery}
+            pagination={deliveryQuery.data ? {
               page: deliveryPage,
               pageSize: 15,
               total: deliveryQuery.data?.total ?? 0,
               onPageChange: setDeliveryPage,
-            }}
+            } : undefined}
           />
+          )}
         </TabsContent>
 
-        <TabsContent value="audit" className="mt-0 min-w-0">
-          <div className="mb-4 flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
+        <TabsContent value="audit" className="mt-5">
+          <div className="mb-3 flex flex-wrap gap-2">
             <Input
+              aria-label={t('telegramSuite.filterAction')}
               className="w-48"
               placeholder={t('telegramSuite.filterAction')}
               value={auditAction}
@@ -772,126 +804,161 @@ export function TelegramSuitePage() {
               {t('logCleanup.k001')}
             </Button>
           </div>
+          {auditQuery.isError && <SuiteReadError query={auditQuery} />}
+          {(auditQuery.data || !auditQuery.isError) && (
           <DataTable
             columns={auditColumns}
             data={auditQuery.data?.list ?? []}
             isLoading={auditQuery.isLoading}
             getRowId={(row) => String(row.id)}
-            pagination={{
+            pagination={auditQuery.data ? {
               page: auditPage,
               pageSize: 15,
               total: auditQuery.data?.total ?? 0,
               onPageChange: setAuditPage,
-            }}
+            } : undefined}
           />
+          )}
         </TabsContent>
 
-        <TabsContent value="checkins" className="mt-0 min-w-0">
-          <div className="mb-4 flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
+        <TabsContent value="checkins" className="mt-5">
+          <div className="mb-3 flex flex-wrap gap-2">
             <Button type="button" variant="outline" onClick={() => setCleanupKind('checkin')}>
               {t('logCleanup.k001')}
             </Button>
           </div>
+          {checkinQuery.isError && <SuiteReadError query={checkinQuery} />}
+          {(checkinQuery.data || !checkinQuery.isError) && (
           <DataTable
             columns={checkinColumns}
             data={checkinQuery.data?.list ?? []}
             isLoading={checkinQuery.isLoading}
             getRowId={(row) => String(row.id)}
-            pagination={{
+            pagination={checkinQuery.data ? {
               page: checkinPage,
               pageSize: 15,
               total: checkinQuery.data?.total ?? 0,
               onPageChange: setCheckinPage,
-            }}
+            } : undefined}
           />
+          )}
         </TabsContent>
 
-        <TabsContent value="jackpots" className="mt-0 min-w-0">
-          <div className="mb-4 flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
+        <TabsContent value="jackpots" className="mt-5">
+          <div className="mb-3 flex flex-wrap gap-2">
             <Button type="button" variant="outline" onClick={() => setCleanupKind('jackpot')}>
               {t('logCleanup.k001')}
             </Button>
           </div>
+          {jackpotQuery.isError && <SuiteReadError query={jackpotQuery} />}
+          {(jackpotQuery.data || !jackpotQuery.isError) && (
           <DataTable
             columns={jackpotColumns}
             data={jackpotQuery.data?.list ?? []}
             isLoading={jackpotQuery.isLoading}
             getRowId={(row) => String(row.id)}
-            pagination={{
+            pagination={jackpotQuery.data ? {
               page: jackpotPage,
               pageSize: 15,
               total: jackpotQuery.data?.total ?? 0,
               onPageChange: setJackpotPage,
-            }}
+            } : undefined}
           />
+          )}
         </TabsContent>
 
-        <TabsContent value="broadcasts" className="mt-0 min-w-0">
-          <div className="mb-4 flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
+        <TabsContent value="broadcasts" className="mt-5">
+          <div className="mb-3 flex flex-wrap gap-2">
             <Button type="button" variant="outline" onClick={() => setCleanupKind('broadcast')}>
               {t('logCleanup.k001')}
             </Button>
           </div>
+          {broadcastQuery.isError && <SuiteReadError query={broadcastQuery} />}
+          {(broadcastQuery.data || !broadcastQuery.isError) && (
           <DataTable
             columns={broadcastColumns}
             data={broadcastQuery.data?.list ?? []}
             isLoading={broadcastQuery.isLoading}
             getRowId={(row) => String(row.id)}
-            pagination={{
+            pagination={broadcastQuery.data ? {
               page: broadcastPage,
               pageSize: 15,
               total: broadcastQuery.data?.total ?? 0,
               onPageChange: setBroadcastPage,
-            }}
+            } : undefined}
           />
+          )}
         </TabsContent>
 
-        <TabsContent value="reports" className="mt-0 min-w-0">
-          <div className="mb-4 flex flex-wrap items-center gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
+        <TabsContent value="reports" className="mt-5">
+          <div className="mb-3 flex flex-wrap gap-2">
             <Button type="button" variant="outline" onClick={() => setCleanupKind('report')}>
               {t('logCleanup.k001')}
             </Button>
           </div>
+          {reportQuery.isError && <SuiteReadError query={reportQuery} />}
+          {(reportQuery.data || !reportQuery.isError) && (
           <DataTable
             columns={reportColumns}
             data={reportQuery.data?.list ?? []}
             isLoading={reportQuery.isLoading}
             getRowId={(row) => String(row.id)}
-            onRowClick={setDetailReport}
-            pagination={{
+            onRowClick={openReport}
+            pagination={reportQuery.data ? {
               page: reportPage,
               pageSize: 15,
               total: reportQuery.data?.total ?? 0,
               onPageChange: setReportPage,
-            }}
+            } : undefined}
           />
+          )}
         </TabsContent>
       </Tabs>
 
       <Dialog open={detailDelivery !== null} onOpenChange={(open) => !open && setDetailDelivery(null)}>
-        <DrawerContent>
+        <DrawerContent
+          onCloseAutoFocus={(event) => {
+            const trigger =
+              deliveryTriggerId.current &&
+              document.getElementById(deliveryTriggerId.current);
+            if (trigger) {
+              event.preventDefault();
+              trigger.focus();
+            }
+          }}
+        >
           <DialogHeader>
             <DialogTitle>{t('telegramSuite.deliveryDetail')}</DialogTitle>
             <DialogDescription>{detailDelivery?.dedupe_key ?? ''}</DialogDescription>
           </DialogHeader>
           {detailDelivery && (
-            <dl className="mt-4 divide-y divide-border text-[0.9375rem]">
-              <div className="flex min-h-11 items-center justify-between gap-4 py-2.5"><dt className="text-secondary">{t('telegramSuite.colChannel')}</dt><dd>{detailDelivery.channel}</dd></div>
-              <div className="flex min-h-11 items-center justify-between gap-4 py-2.5"><dt className="text-secondary">{t('telegramSuite.colKind')}</dt><dd>{detailDelivery.kind}</dd></div>
-              <div className="flex min-h-11 items-center justify-between gap-4 py-2.5"><dt className="text-secondary">{t('telegramSuite.colStatus')}</dt><dd>{detailDelivery.status}</dd></div>
-              <div className="flex min-h-11 items-center justify-between gap-4 py-2.5"><dt className="text-secondary">{t('telegramSuite.colAttempts')}</dt><dd>{detailDelivery.attempts}</dd></div>
-              <div className="flex min-h-11 items-center justify-between gap-4 py-2.5"><dt className="text-secondary">Recipient</dt><dd className="break-all">{detailDelivery.recipient}</dd></div>
+            <dl className="mt-4 space-y-2 text-sm">
+              <div className="flex justify-between gap-4"><dt className="text-secondary">{t('telegramSuite.colChannel')}</dt><dd>{detailDelivery.channel}</dd></div>
+              <div className="flex justify-between gap-4"><dt className="text-secondary">{t('telegramSuite.colKind')}</dt><dd>{detailDelivery.kind}</dd></div>
+              <div className="flex justify-between gap-4"><dt className="text-secondary">{t('telegramSuite.colStatus')}</dt><dd>{detailDelivery.status}</dd></div>
+              <div className="flex justify-between gap-4"><dt className="text-secondary">{t('telegramSuite.colAttempts')}</dt><dd>{detailDelivery.attempts}</dd></div>
+              <div className="flex justify-between gap-4"><dt className="text-secondary">{t('telegramSuite.colRecipient')}</dt><dd className="break-all">{detailDelivery.recipient}</dd></div>
               {detailDelivery.reason && (
-                <div className="flex min-h-11 items-center justify-between gap-4 py-2.5"><dt className="text-secondary">Reason</dt><dd className="break-all">{detailDelivery.reason}</dd></div>
+                <div className="flex justify-between gap-4"><dt className="text-secondary">{t('telegramSuite.colReason')}</dt><dd className="break-all">{detailDelivery.reason}</dd></div>
               )}
-              <div className="flex min-h-11 items-center justify-between gap-4 py-2.5"><dt className="text-secondary">{t('telegramSuite.colCreatedAt')}</dt><dd>{formatDateTime(detailDelivery.created_at)}</dd></div>
+              <div className="flex justify-between gap-4"><dt className="text-secondary">{t('telegramSuite.colCreatedAt')}</dt><dd>{formatDateTime(detailDelivery.created_at)}</dd></div>
             </dl>
           )}
         </DrawerContent>
       </Dialog>
 
       <Dialog open={detailReport !== null} onOpenChange={(open) => !open && setDetailReport(null)}>
-        <DrawerContent>
+        <DrawerContent
+          onCloseAutoFocus={(event) => {
+            const trigger =
+              reportTriggerId.current &&
+              document.getElementById(reportTriggerId.current);
+            if (trigger) {
+              event.preventDefault();
+              trigger.focus();
+            }
+          }}
+        >
           <DialogHeader>
             <DialogTitle>
               {detailReport ? `${detailReport.period_type} ${detailReport.period_key}` : ''}
@@ -901,7 +968,7 @@ export function TelegramSuitePage() {
             </DialogDescription>
           </DialogHeader>
           {detailReport && (
-            <pre className="mt-4 max-h-[60vh] overflow-auto whitespace-pre-wrap rounded-lg bg-subtle p-3 text-sm">
+            <pre className="mt-4 max-h-[60vh] overflow-auto whitespace-pre-wrap rounded-lg bg-subtle p-3 text-xs">
               {detailReport.content}
             </pre>
           )}

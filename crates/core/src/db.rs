@@ -1157,8 +1157,8 @@ pub fn polkit_rule_stale_reason(api_unit: &str) -> Option<String> {
 /// filename order (same-name drop-in in a higher-precedence dir
 /// masks lower ones), `[Service]` only, line continuations and
 /// spaces around `=` tolerated, `Environment=` empty resets,
-/// last assignment wins, `Environment=` overrides
-/// `EnvironmentFile=`, `EnvironmentFile=` empty resets the list.
+/// last assignment wins, `EnvironmentFile=` overrides
+/// `Environment=`, `EnvironmentFile=` empty resets the list.
 /// This covers every real source: hand-edited main unit,
 /// migration.env/.env via the unit's EnvironmentFile chain,
 /// /usr/lib drop-ins. Anything unreadable that systemd (root)
@@ -1238,7 +1238,7 @@ pub fn legacy_migrate_dropin_present() -> bool {
 #[derive(Default)]
 struct SystemdAcceptance {
     /// Last `Environment=` value for the flag, if ever set and
-    /// not reset since. Overrides EnvironmentFile (systemd).
+    /// not reset since. Files take precedence over this setting.
     env: Option<bool>,
     env_files: Vec<(String, bool)>, // (path, optional)
 }
@@ -1325,10 +1325,8 @@ impl SystemdAcceptance {
     }
 
     fn evaluate(&self) -> Option<bool> {
-        if let Some(accepted) = self.env {
-            return Some(accepted);
-        }
-        let mut accepted: Option<bool> = None;
+        // systemd.exec: values read from EnvironmentFile override Environment.
+        let mut accepted = self.env;
         for (file, optional) in &self.env_files {
             // Round-12 F12-P2-4: systemd expands specifiers
             // (%h/%u/...) and requires absolute paths; a literal
@@ -1606,14 +1604,11 @@ fn env_flag(name: &str) -> Option<bool> {
 /// `multi_instance_detected` in admin status, but does NOT fail
 /// closed -- a rolling restart briefly overlaps old+new processes,
 /// and bricking the new one would be worse than the warning.
-static MULTI_INSTANCE_DETECTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-/// Round-9 B9-P2-8: 0=unknown (first check not done), 1=single,
-/// 2=another instance detected.
+// The status and the compatibility boolean share a single state.
 static MULTI_INSTANCE_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 pub fn multi_instance_detected() -> bool {
-    MULTI_INSTANCE_DETECTED.load(std::sync::atomic::Ordering::Relaxed)
+    multi_instance_status() == "detected"
 }
 
 pub fn multi_instance_status() -> &'static str {
@@ -1624,76 +1619,53 @@ pub fn multi_instance_status() -> &'static str {
     }
 }
 
-fn set_multi_instance(detected: bool) {
-    MULTI_INSTANCE_DETECTED.store(detected, std::sync::atomic::Ordering::Relaxed);
-    MULTI_INSTANCE_STATE.store(
-        if detected { 2 } else { 1 },
-        std::sync::atomic::Ordering::Relaxed,
-    );
-}
-
 pub fn spawn_single_instance_guard(pool: PgPool) {
     tokio::spawn(async move {
-        // Round-9 B9-P2-8: dedicated 1-connection pool -- the guard
-        // holds its connection for the process lifetime and must not
-        // eat half of a small business pool.
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with((*pool.connect_options()).clone())
-            .await
-            .unwrap_or(pool);
-        loop {
-            match pool.acquire().await {
-                Ok(mut conn) => {
-                    let locked: Result<bool, _> = sqlx::query_scalar(
-                        "SELECT pg_try_advisory_lock(hashtext('xboard-single-instance'))",
-                    )
-                    .fetch_one(&mut *conn)
-                    .await;
-                    match locked {
-                        Ok(true) => {
-                            set_multi_instance(false);
-                            // Hold the connection (and lock) for the
-                            // process lifetime; ping so a dead conn
-                            // is noticed and the lock re-taken.
-                            loop {
-                                tokio::time::sleep(Duration::from_secs(60)).await;
-                                if sqlx::query_scalar::<_, i32>("SELECT 1")
-                                    .fetch_one(&mut *conn)
-                                    .await
-                                    .is_err()
-                                {
-                                    // Close explicitly: returning a
-                                    // possibly-live session to the pool
-                                    // would keep the advisory lock held
-                                    // by an idle pooled connection and
-                                    // the re-take would false-positive.
-                                    let detached = conn.detach();
-                                    let _ = detached.close().await;
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(false) => {
-                            set_multi_instance(true);
-                            warn!(
-                                "ANOTHER xboard-api instance is already running against this database. Single-instance deployment is required: node sync watermarks/resync/admin notify are process-local and will misbehave across instances. Stop the other instance."
-                            );
-                            tokio::time::sleep(Duration::from_secs(60)).await;
-                        }
-                        Err(err) => {
-                            warn!(%err, "single-instance advisory lock check failed; retrying");
-                            tokio::time::sleep(Duration::from_secs(60)).await;
-                        }
-                    }
+        // Never fall back to holding one of the application's pool slots.
+        let options = pool.connect_options();
+        let guard = async {
+            loop {
+                if let Err(err) = watch_instance_lock(&options).await {
+                    MULTI_INSTANCE_STATE.store(0, std::sync::atomic::Ordering::Relaxed);
+                    warn!(%err, "single-instance check unavailable; retrying");
                 }
-                Err(err) => {
-                    warn!(%err, "single-instance guard could not acquire a connection; retrying");
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
             }
+        };
+        tokio::select! {
+            _ = pool.close_event() => (),
+            _ = guard => (),
         }
+        MULTI_INSTANCE_STATE.store(0, std::sync::atomic::Ordering::Relaxed);
     });
+}
+
+async fn watch_instance_lock(options: &sqlx::postgres::PgConnectOptions) -> anyhow::Result<()> {
+    use tokio::time::timeout;
+    const LIMIT: Duration = Duration::from_secs(30);
+    let mut conn = timeout(LIMIT, sqlx::PgConnection::connect_with(options)).await??;
+    let locked: bool = timeout(
+        LIMIT,
+        sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtext('xboard-single-instance'))")
+            .fetch_one(&mut conn),
+    )
+    .await??;
+    MULTI_INSTANCE_STATE.store(
+        if locked { 1 } else { 2 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if !locked {
+        warn!(
+            "Another xboard-api instance is running. Node sync watermarks, resync and admin notifications require a single instance. Stop the other instance."
+        );
+        return Ok(());
+    }
+    // Dropping this dedicated session releases the advisory lock on
+    // shutdown or ping failure without returning it to the shared pool.
+    loop {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        timeout(LIMIT, conn.ping()).await??;
+    }
 }
 
 /// Applies embedded SQLx migrations from `rust-xboard/migrations`.
@@ -1923,12 +1895,13 @@ pub async fn pg_kv_incr_with_ttl(pool: &PgPool, key: &str, ttl_secs: u64) -> App
             SET value = (
                     CASE
                         WHEN v2_ephemeral_kv.expires_at <= NOW() THEN 1
-                        -- Round-4 T6: length guard before cast so a
-                        -- polluted over-bigint counter resets to 1
-                        -- instead of erroring the caller; saturate
-                        -- at bigint max instead of overflowing.
                         WHEN v2_ephemeral_kv.value ~ '^-?[0-9]{1,18}$'
-                            THEN LEAST(v2_ephemeral_kv.value::bigint + 1, 9223372036854775807)
+                            THEN v2_ephemeral_kv.value::bigint + 1
+                        -- Cast only bounded digits. Saturate before bigint addition.
+                        WHEN v2_ephemeral_kv.value ~ '^-?[0-9]{19}$' THEN
+                            CASE WHEN v2_ephemeral_kv.value::numeric BETWEEN -9223372036854775808 AND 9223372036854775807
+                                THEN LEAST(v2_ephemeral_kv.value::numeric + 1, 9223372036854775807)::bigint
+                                ELSE 1 END
                         ELSE 1
                     END
                 )::text,
@@ -1955,7 +1928,9 @@ pub async fn pg_kv_decr_floor_zero(pool: &PgPool, key: &str) -> AppResult<i64> {
         r#"
         UPDATE v2_ephemeral_kv
         SET value = GREATEST(
-                CASE WHEN value ~ '^-?[0-9]{1,18}$' THEN value::bigint - 1 ELSE 0 END,
+                CASE WHEN value ~ '^[0-9]{1,19}$' THEN
+                    CASE WHEN value::numeric <= 9223372036854775807 THEN value::bigint - 1 ELSE 0 END
+                ELSE 0 END,
                 0
             )::text
         WHERE key = $1 AND expires_at > NOW()
@@ -1980,12 +1955,10 @@ pub async fn pg_kv_set_nx_batch(
     }
     // Round-4 T6: dedupe input keys — ON CONFLICT cannot affect
     // the same row twice in one statement.
-    let mut seen = std::collections::HashSet::new();
-    let unique_keys: Vec<String> = keys
-        .iter()
-        .filter(|k| seen.insert((*k).clone()))
-        .cloned()
-        .collect();
+    // Use one lock order for overlapping batches. Return results in input order.
+    let mut unique_keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    unique_keys.sort_unstable();
+    unique_keys.dedup();
     let ttl = i64::try_from(ttl_secs.max(1)).unwrap_or(i64::MAX) as f64;
     let acquired_keys: Vec<String> = sqlx::query_scalar(
         r#"
@@ -2432,6 +2405,29 @@ polkit.addRule(function(action, subject) {
         assert!(!dropin_text_accepts(
             "[Service]\nEnvironmentFile=/nonexistent/accept.env\n"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn environment_file_precedes_inline_settings_and_reset_restores_them() {
+        let file = std::env::temp_dir().join(format!("xboard-env-{}", uuid::Uuid::new_v4()));
+        for (inline, from_file) in [(0, 1), (1, 0)] {
+            std::fs::write(
+                &file,
+                format!("MIGRATION_ALLOW_UNKNOWN_APPLIED={from_file}"),
+            )
+            .unwrap();
+            let text = format!(
+                "[Service]\nEnvironmentFile={}\nEnvironment=MIGRATION_ALLOW_UNKNOWN_APPLIED={inline}",
+                file.display()
+            );
+            assert_eq!(dropin_text_accepts(&text), from_file == 1);
+            assert_eq!(
+                dropin_text_accepts(&format!("{text}\nEnvironmentFile=")),
+                inline == 1
+            );
+        }
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

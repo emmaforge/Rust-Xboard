@@ -142,12 +142,16 @@ impl JobRunner {
     /// unbounded, then workers drained up to 15s more, blowing
     /// systemd TimeoutStopSec=30 after a 25s serve drain).
     pub async fn shutdown_within(&mut self, budget: std::time::Duration) -> anyhow::Result<()> {
-        let deadline = tokio::time::Instant::now() + budget;
+        let started = tokio::time::Instant::now();
+        let remaining = |seconds| {
+            budget
+                .saturating_sub(started.elapsed())
+                .min(std::time::Duration::from_secs(seconds))
+        };
+        let mut result = Ok(());
         if let Some(mut sched) = self.scheduler.take() {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let sched_budget = remaining.min(std::time::Duration::from_secs(5));
-            match tokio::time::timeout(sched_budget, sched.shutdown()).await {
-                Ok(res) => res?,
+            match tokio::time::timeout(remaining(5), sched.shutdown()).await {
+                Ok(res) => result = res.map_err(Into::into),
                 Err(_) => {
                     tracing::warn!("cron scheduler shutdown exceeded its budget; continuing");
                 }
@@ -155,13 +159,11 @@ impl JobRunner {
         }
         self.dispatcher.take();
         if let Some(pool) = self.worker_pool.take() {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            pool.drain(remaining.min(std::time::Duration::from_secs(15)))
-                .await;
+            pool.drain(remaining(15)).await;
         }
         self.metrics.mark_shutdown();
         info!("xboard-jobs scheduler and worker pool stopped");
-        Ok(())
+        result
     }
 }
 
@@ -759,6 +761,7 @@ mod tests {
     #[derive(Default)]
     struct MockMailTransport {
         sent: Mutex<Vec<(String, String)>>,
+        reject: Mutex<bool>,
     }
 
     impl MailTransport for MockMailTransport {
@@ -771,6 +774,9 @@ mod tests {
             let to = to_email.to_string();
             let subj = subject.to_string();
             Box::pin(async move {
+                if *self.reject.lock().unwrap() {
+                    return Err("451 temporary SMTP failure".into());
+                }
                 self.sent.lock().unwrap().push((to, subj));
                 Ok(())
             })
@@ -1264,6 +1270,8 @@ mod tests {
     #[derive(Default)]
     struct MockMaintenanceStore {
         pending_exceeded: Mutex<Vec<i64>>,
+        claimed_batches: Mutex<Vec<usize>>,
+        acked_batches: Mutex<Vec<usize>>,
         exceeded_users: Mutex<Vec<TrafficExceededUser>>,
         /// User IDs the job acked via `ack_pending_traffic_exceeded_users`
         /// (AJ-L2: asserts the job only acks after a real send).
@@ -1273,6 +1281,8 @@ mod tests {
         traffic_users: Mutex<Vec<RemindUser>>,
         reminded_set: Mutex<HashSet<i64>>,
         reminded_expire_set: Mutex<HashSet<i64>>,
+        fail_mark: Mutex<bool>,
+        fail_clear: Mutex<bool>,
         offline_servers: Mutex<Vec<OfflineServerInfo>>,
         heartbeat_ts: Mutex<Option<i64>>,
         ticket_image_cleanup_calls: Mutex<u64>,
@@ -1287,10 +1297,12 @@ mod tests {
 
         fn pop_pending_traffic_exceeded_users(
             &self,
-            _limit: usize,
+            limit: usize,
         ) -> BoxFuture<'_, AppResult<Vec<i64>>> {
             let mut guard = self.pending_exceeded.lock().unwrap();
-            let ids = std::mem::take(&mut *guard);
+            let count = guard.len().min(limit);
+            let ids: Vec<_> = guard.drain(..count).collect();
+            self.claimed_batches.lock().unwrap().push(ids.len());
             Box::pin(async move { Ok(ids) })
         }
 
@@ -1300,6 +1312,7 @@ mod tests {
             _lease_token: Uuid,
         ) -> BoxFuture<'_, AppResult<u64>> {
             let n = user_ids.len() as u64;
+            self.acked_batches.lock().unwrap().push(user_ids.len());
             self.acked_exceeded
                 .lock()
                 .unwrap()
@@ -1360,11 +1373,17 @@ mod tests {
             user_id: i64,
             _ttl_secs: u64,
         ) -> BoxFuture<'_, AppResult<bool>> {
+            if *self.fail_mark.lock().unwrap() {
+                return Box::pin(async { Err(AppError::validation("mark traffic")) });
+            }
             let inserted = self.reminded_set.lock().unwrap().insert(user_id);
             Box::pin(async move { Ok(inserted) })
         }
 
         fn clear_traffic_reminded(&self, user_id: i64) -> BoxFuture<'_, AppResult<()>> {
+            if *self.fail_clear.lock().unwrap() {
+                return Box::pin(async { Err(AppError::validation("clear traffic")) });
+            }
             self.reminded_set.lock().unwrap().remove(&user_id);
             Box::pin(async { Ok(()) })
         }
@@ -1374,11 +1393,17 @@ mod tests {
             user_id: i64,
             _ttl_secs: u64,
         ) -> BoxFuture<'_, AppResult<bool>> {
+            if *self.fail_mark.lock().unwrap() {
+                return Box::pin(async { Err(AppError::validation("mark expire")) });
+            }
             let inserted = self.reminded_expire_set.lock().unwrap().insert(user_id);
             Box::pin(async move { Ok(inserted) })
         }
 
         fn clear_expire_reminded(&self, user_id: i64) -> BoxFuture<'_, AppResult<()>> {
+            if *self.fail_clear.lock().unwrap() {
+                return Box::pin(async { Err(AppError::validation("clear expire")) });
+            }
             self.reminded_expire_set.lock().unwrap().remove(&user_id);
             Box::pin(async { Ok(()) })
         }
@@ -1440,6 +1465,10 @@ mod tests {
         JobExecutorDeps,
     ) {
         build_harness_inner(SuiteHarness::default())
+    }
+
+    pub(super) fn worker_deps() -> JobExecutorDeps {
+        build_harness().8
     }
 
     /// Suite install/switches for the test harness. Any `Some` field
@@ -1939,6 +1968,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_remind_direct_mark_failure_is_retryable() {
+        let (tasks, _, store, mail, tg, ..) = build_harness();
+        let now = Utc::now();
+        seed_remind_users(&store, now);
+        *store.fail_mark.lock().unwrap() = true;
+        assert!(tasks.run_send_remind(now).await.is_err());
+        assert!(mail.sent.lock().unwrap().is_empty());
+        assert!(tg.messages.lock().unwrap().is_empty());
+        *store.fail_mark.lock().unwrap() = false;
+        let summary = tasks.run_send_remind(now).await.unwrap().unwrap();
+        assert_eq!(
+            (summary.expire_emails_sent, summary.traffic_emails_sent),
+            (1, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn send_remind_direct_smtp_error_releases_marks_unless_other_channel_sent() {
+        for telegram in [false, true] {
+            let (tasks, _, store, mail, tg, ..) = build_harness();
+            let now = Utc::now();
+            seed_remind_users(&store, now);
+            if !telegram {
+                store.expiring_users.lock().unwrap()[0].telegram_id = None;
+                store.traffic_users.lock().unwrap()[0].telegram_id = Some(0);
+            }
+            *mail.reject.lock().unwrap() = true;
+            assert!(tasks.run_send_remind(now).await.is_err());
+            assert_eq!(store.reminded_set.lock().unwrap().contains(&11), telegram);
+            assert_eq!(
+                store.reminded_expire_set.lock().unwrap().contains(&10),
+                telegram
+            );
+            *mail.reject.lock().unwrap() = false;
+            tasks.run_send_remind(now).await.unwrap();
+            assert_eq!(
+                tg.messages.lock().unwrap().len(),
+                if telegram { 2 } else { 0 }
+            );
+            assert_eq!(
+                mail.sent.lock().unwrap().len(),
+                if telegram { 0 } else { 2 }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_remind_direct_clear_errors_are_counted() {
+        let (tasks, _, store, mail, ..) = build_harness();
+        let now = Utc::now();
+        seed_remind_users(&store, now);
+        store.expiring_users.lock().unwrap()[0].telegram_id = None;
+        store.traffic_users.lock().unwrap()[0].telegram_id = None;
+        *mail.reject.lock().unwrap() = true;
+        *store.fail_clear.lock().unwrap() = true;
+        let error = tasks.run_send_remind(now).await.unwrap_err();
+        assert!(error.log_detail().contains("4 enqueue/send failures"));
+    }
+
+    #[tokio::test]
+    async fn send_remind_queue_keeps_beijing_day_templates_and_channels() {
+        let (tasks, _, store, mail, tg, _, _, metrics, deps) = build_harness();
+        let now = "2026-12-31T15:59:00Z".parse::<DateTime<Utc>>().unwrap();
+        seed_remind_users(&store, now);
+        let (dispatcher, pool) = JobDispatcher::spawn(deps, metrics, 16, 1, 1);
+        tasks.set_dispatcher(dispatcher);
+        for (minutes, count) in [(0, 1), (1, 1), (481, 0)] {
+            let s = tasks
+                .run_send_remind(now + Duration::minutes(minutes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                [
+                    s.expire_emails_sent,
+                    s.expire_telegram_sent,
+                    s.traffic_emails_sent,
+                    s.traffic_telegram_sent
+                ],
+                [count; 4]
+            );
+        }
+        pool.join_all().await;
+        let sent = mail.sent.lock().unwrap();
+        assert_eq!(sent.len(), 4);
+        assert_eq!(
+            sent[0],
+            ("exp@example.com".into(), "XBoardTest - 服务即将到期".into())
+        );
+        assert_eq!(
+            sent[1],
+            ("trf@example.com".into(), "XBoardTest - 流量使用提醒".into())
+        );
+        assert_eq!(sent[..2], sent[2..]);
+        let messages = tg.messages.lock().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert!(messages[0].1.contains("24 小时内到期"));
+        assert!(messages[1].1.contains("超过 80%"));
+        assert_eq!(messages[..2], messages[2..]);
+    }
+
+    #[tokio::test]
     async fn send_remind_legacy_sends_all_when_suite_reminders_off() {
         // Suite installed, reminders + reminder mail both off: the
         // suite sends nothing, so the legacy mail + TG reminders must
@@ -2395,15 +2526,23 @@ mod tests {
             maint.pending_exceeded.lock().unwrap().is_empty(),
             "pending queue must be fully emptied"
         );
+        assert_eq!(*maint.claimed_batches.lock().unwrap(), [500, 500, 250]);
+        assert_eq!(*maint.acked_batches.lock().unwrap(), [500, 500, 250]);
+        let mut acked = maint.acked_exceeded.lock().unwrap().clone();
+        acked.sort_unstable();
+        assert_eq!(acked, (1..=1_250).collect::<Vec<_>>());
 
         let mut received_ids = Vec::new();
         while let Ok(raw) = rx.try_recv() {
             let frame: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(frame["event"], "sync.user.delta");
+            assert_eq!(frame["data"]["node_id"], 88);
+            assert_eq!(frame["data"]["action"], "remove");
+            assert_eq!(frame["data"]["users"].as_array().unwrap().len(), 1);
             for u in frame["data"]["users"].as_array().unwrap() {
                 received_ids.push(u["id"].as_i64().unwrap());
             }
         }
-        received_ids.sort_unstable();
         assert_eq!(received_ids, vec![10, 600, 1_249]);
     }
 
@@ -2439,13 +2578,29 @@ mod tests {
             "no ack when no node received the notice — the lease must survive for retry"
         );
 
-        // The same user, once the node connects, is delivered AND acked.
-        let (tx, _rx) = tokio::sync::mpsc::channel(8);
+        // A partial send must not acknowledge the group either.
+        maint.group_servers.lock().unwrap().insert(5, vec![77, 78]);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         registry.register_node(77, 1, tx);
+        maint.pending_exceeded.lock().unwrap().push(909);
+        assert_eq!(tasks.run_check_traffic_exceeded().await.unwrap(), Some(0));
+        assert!(maint.acked_exceeded.lock().unwrap().is_empty());
+        let first: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(first["data"]["users"][0]["id"], 909);
+
+        // Once both nodes connect, the same user is delivered AND acked.
+        let (tx, mut second) = tokio::sync::mpsc::channel(8);
+        registry.register_node(78, 2, tx);
         maint.pending_exceeded.lock().unwrap().push(909);
         let removed = tasks.run_check_traffic_exceeded().await.unwrap().unwrap();
         assert_eq!(removed, 1);
         assert_eq!(*maint.acked_exceeded.lock().unwrap(), vec![909]);
+        for (node, channel) in [(77, &mut rx), (78, &mut second)] {
+            let frame: Value = serde_json::from_str(&channel.try_recv().unwrap()).unwrap();
+            assert_eq!(frame["data"]["node_id"], node);
+            assert_eq!(frame["data"]["action"], "remove");
+            assert_eq!(frame["data"]["users"], first["data"]["users"]);
+        }
 
         // Group 6 has no servers at all: nothing to notify, so the user
         // is acked (nothing would ever deliver it later).

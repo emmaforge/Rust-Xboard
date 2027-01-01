@@ -125,24 +125,13 @@ pub struct PaginatedData<T: Serialize> {
 }
 
 impl<T: Serialize> PaginatedData<T> {
-    // T8: total/current_page sanitised in `new` below.
-    /// F-22: `per_page` is clamped to 1..=200 (all admin list call sites already
-    /// clamp to 200; this is the defensive backstop for any caller that does not)
-    /// and the `last_page` computation uses saturating arithmetic so a huge
-    /// `total` cannot overflow.
     pub fn new(total: i64, current_page: i64, per_page: i64, data: Vec<T>) -> Self {
         let safe_pp = per_page.clamp(1, 200);
-        let last_page = total
-            .max(0)
-            .saturating_add(safe_pp - 1)
-            .checked_div(safe_pp)
-            .unwrap_or(1)
-            .max(1);
         Self {
             total: total.max(0),
             current_page: current_page.max(1),
             per_page: safe_pp,
-            last_page,
+            last_page: crate::services::last_page(total, safe_pp),
             data,
         }
     }
@@ -1512,20 +1501,22 @@ pub fn clawback_balance_math(
     debt: i64,
     deduct: i64,
     restore: i64,
-) -> (i64, i64, i64, i64, i64) {
+) -> crate::error::AppResult<(i64, i64, i64, i64, i64)> {
+    use crate::services::order::{add_cents, credit_balance_math};
     let balance = balance.max(0);
-    let mut debt = debt.max(0);
     let deduct = deduct.max(0);
     let clawed = balance.min(deduct);
     let debt_added = deduct - clawed;
-    debt = debt.saturating_add(debt_added);
-    let mut new_balance = balance - clawed;
-    let restore = restore.max(0);
-    let offset = debt.min(restore);
-    debt -= offset;
-    let restored_net = restore - offset;
-    new_balance = new_balance.saturating_add(restored_net);
-    (new_balance, debt, clawed, debt_added, restored_net)
+    let remaining = balance - clawed;
+    // Net the new debt against this refund first. Both inputs are in
+    // 0..=MAX, so their difference fits even when debt + debt_added does not.
+    let net = restore.max(0) - debt_added;
+    let (balance, debt) = if net < 0 {
+        (remaining, add_cents(debt.max(0), -net)?)
+    } else {
+        credit_balance_math(remaining, debt, net)?
+    };
+    Ok((balance, debt, clawed, debt_added, balance - remaining))
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -2248,20 +2239,29 @@ mod tests {
     fn clawback_balance_math_never_negative_and_offsets_debt() {
         // Balance covers deduction; restore lands in balance.
         assert_eq!(
-            clawback_balance_math(1000, 0, 400, 100),
+            clawback_balance_math(1000, 0, 400, 100).unwrap(),
             (700, 0, 400, 0, 100)
         );
         // Shortfall becomes debt; balance floors at zero.
         assert_eq!(
-            clawback_balance_math(300, 0, 1000, 0),
+            clawback_balance_math(300, 0, 1000, 0).unwrap(),
             (0, 700, 300, 700, 0)
         );
         // Restore offsets existing debt first.
-        assert_eq!(clawback_balance_math(0, 500, 0, 800), (300, 0, 0, 0, 300));
+        assert_eq!(
+            clawback_balance_math(0, 500, 0, 800).unwrap(),
+            (300, 0, 0, 0, 300)
+        );
         // Deduct then restore in one clawback (top-up + balance part).
         assert_eq!(
-            clawback_balance_math(200, 100, 500, 250),
+            clawback_balance_math(200, 100, 500, 250).unwrap(),
             (0, 150, 200, 300, 0)
+        );
+        assert!(clawback_balance_math(0, i64::MAX, 1, 0).is_err());
+        assert!(clawback_balance_math(i64::MAX, 0, 0, 1).is_err());
+        assert_eq!(
+            clawback_balance_math(0, i64::MAX, i64::MAX, i64::MAX).unwrap(),
+            (0, i64::MAX, 0, i64::MAX, 0)
         );
     }
 
@@ -2277,6 +2277,7 @@ mod tests {
         assert_eq!(page.last_page, 10);
 
         let page: PaginatedData<i32> = PaginatedData::new(i64::MAX, 1, 200, vec![]);
+        assert_eq!(page.last_page, 46_116_860_184_273_880);
         assert!(
             page.last_page > 0,
             "huge totals must not overflow last_page"

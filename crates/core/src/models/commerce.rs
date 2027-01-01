@@ -52,6 +52,13 @@ impl Order {
     /// Settlement credits `total_amount` to `user.balance` and must never
     /// open plan entitlements (see `PgOrderStore::open_topup_order_inner`).
     pub const TYPE_TOPUP: i16 = 5;
+
+    /// Order-row amount in cents, including its stored channel fee.
+    /// A matching checkout attempt still takes precedence during settlement.
+    pub fn amount_with_handling(&self) -> i64 {
+        self.total_amount
+            .saturating_add(self.handling_amount.unwrap_or(0))
+    }
 }
 
 /// Payment gateway configuration mapped to `v2_payment`.

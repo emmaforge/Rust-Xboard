@@ -200,8 +200,9 @@ git apply /path/to/Rust-Xboard/docs/patches/xboard-node-v1.13-xray-v26.patch
 > [!IMPORTANT]
 > 本 fork 的生产部署方式是宿主机源码 + systemd（见下），**不提供
 > Docker 部署**（旧 `install.sh` / `docker-compose.yml` / Dockerfile
-> 已移除，请勿再按 Docker 路径部署）。Release 资产附 `SHA256SUMS.txt`
-> 与 Ed25519 签名，下载后请先 `sha256sum -c SHA256SUMS.txt` 校验再使用。
+> 已移除，请勿再按 Docker 路径部署）。使用预编译包前，按对应发布页的说明，
+> 用部署时独立确认的公钥验证 `SHA256SUMS.txt.sig`，再核对下载的架构包。
+> 公钥配置见[自更新运维手册](docs/self-update.md)第 4 节。
 
 在普通 Linux 宿主机上从源码构建、由 systemd 托管（`Restart=always`），PostgreSQL 与 Redis 直接跑在宿主机上，反向代理（Caddy / Nginx）自选。完整步骤、目录布局、环境变量与升级/恢复流程见 **[docs/host-deployment.md](docs/host-deployment.md)**：
 
@@ -216,7 +217,14 @@ sudo bash deploy/host/install.sh
 
 ### 初始化管理员与站点密钥
 
-按宿主机部署指南完成数据库角色创建后，在安装目录执行：
+按[宿主机部署指南](docs/host-deployment.md#53-first-run--xboard-cli-install)准备数据库角色和环境文件。先启动 API，它会等迁移服务成功后再启动。
+
+```bash
+sudo systemctl start xboard-api &&
+  curl -fsS --max-time 10 http://127.0.0.1:7001/api/v1/health
+```
+
+如已调整 `APP_PORT`，将 `7001` 换成实际端口。服务仍在启动时，稍候复查。确认 HTTP 200 且响应含 `"database":"ok"` 后，在交互式终端从安装目录执行下列命令。如果健康检查持续失败，先查看 `xboard-migrate.service` 和 `xboard-api.service` 的日志，暂不执行初始化。
 
 ```bash
 cd /opt/xboard-rust
@@ -255,9 +263,9 @@ Redis 熔断期间的缓存失效标记会同时写入 PostgreSQL `v2_cache_pend
 
 ### 反向代理注意事项（Nginx / Caddy）
 
-若前置 Nginx / Caddy / Cloudflare：
-1. 在 `.env` 中配置 `TRUSTED_PROXIES`（例如 `127.0.0.1/32,172.16.0.0/12`），未配置时后端会主动忽略 `X-Forwarded-For` 以防伪造客户端 IP。
-2. 为 `/ws` 与 `/api/v2/server/ws` 开启 `Upgrade` / `Connection` 透传，保障节点 WebSocket 实时长连接。
+使用 [宿主机部署指南中的 TLS 代理模板](docs/host-deployment.md#7-reverse-proxy--caddy-and-nginx)。应用在未设置 `TRUSTED_PROXIES` 时只信任回环地址 `127.0.0.0/8` 和 `::1/128`，显式设为空时会忽略转发的客户端 IP。代理在其他主机时，只加入实际代理地址；经 Cloudflare 时，按指南配置边缘地址。
+
+保持所有请求路径不变，并为 `/ws` 与 `/api/v2/server/ws` 保留 WebSocket 升级支持。日志应过滤订阅路径、后台路径和认证信息。
 
 ---
 
@@ -328,7 +336,7 @@ xboard-cli migrate-from-v2b --input bundle
 面板内置手动确认式自更新：后台检查 GitHub Releases 并展示新版本，**必须由管理员确认**才会下载、校验（SHA-256 + Ed25519 签名）、备份数据库、替换二进制、跑迁移并重启，健康检查不通过自动回滚，永不自动更新。
 
 - 在 `.env` 设置 `UPDATE_REPO=emmaforge/Rust-Xboard` 启用检查（未设置则报告「未配置」并拒绝更新，绝不默认指向上游仓库）。
-- 签名公钥已编译进源码；`UPDATE_SIGNING_PUBLIC_KEY` 仅作覆盖，显式填错会验证失败关闭。
+- 默认使用编译内公钥。只有需要使用另一个已独立确认的公钥时，才在 `.env` 设置 `UPDATE_SIGNING_PUBLIC_KEY` 和 `UPDATE_ALLOW_SIGNING_KEY_OVERRIDE=1`。启用覆盖后，格式无效的公钥会阻止更新。修改 `.env` 后重启 `xboard-api`。
 - 完整运维手册：[docs/self-update.md](docs/self-update.md)。
 
 ---
@@ -350,7 +358,7 @@ xboard-cli migrate-from-v2b --input bundle
 | `REDIS_NAMESPACE` | 否 | 空 | 缓存、队列、锁和鉴权频道的部署前缀；共享 Redis 时必须按面板区分 |
 | `JWT_SECRET` | **是** | — | `>= 32` 字节高熵随机签名密钥（启动强校验） |
 | `JWT_TTL_SECONDS` | 否 | `604800` | JWT 有效期（秒，范围 `300..=2592000`） |
-| `TRUSTED_PROXIES` | 否 | 空 | 逗号分隔可信反代 CIDR（空则忽略 `X-Forwarded-For`） |
+| `TRUSTED_PROXIES` | 否 | 未设置时为回环地址 | 逗号分隔可信反代 CIDR，显式空值关闭转发客户端 IP 信任 |
 | `CORS_ALLOWED_ORIGINS` | 否 | 空 | 逗号分隔额外允许的跨域前端源 |
 | `MAX_CONCURRENT_REQUESTS` | 否 | `1024` | 进程级全局最大并发请求数（`GlobalConcurrencyLimitLayer`） |
 | `NODE_REPORT_MAX_CONCURRENCY` | 否 | `16` (`pool/2`) | 节点上报与拉取路由共享并发上限 |
@@ -360,7 +368,8 @@ xboard-cli migrate-from-v2b --input bundle
 | `WEB_USER_DIST` / `WEB_ADMIN_DIST` | 否 | `./web-user/dist` 等 | 双端前端静态产物目录路径 |
 | `RUST_LOG` | 否 | `info,xboard_core=info,xboard_api=info` | 结构化日志过滤级别 |
 | `UPDATE_REPO` | 否 | 空 | 自更新的 GitHub 仓库 `owner/repo`（空 = 未配置、拒绝更新） |
-| `UPDATE_SIGNING_PUBLIC_KEY` | 否 | 编译内公钥 | Ed25519 签名公钥覆盖（64 位十六进制；填错验证失败关闭） |
+| `UPDATE_SIGNING_PUBLIC_KEY` | 否 | 编译内公钥 | Ed25519 公钥，64 个十六进制字符。采用不同的公钥需要 `UPDATE_ALLOW_SIGNING_KEY_OVERRIDE=1`。空值回退到编译内公钥 |
+| `UPDATE_ALLOW_SIGNING_KEY_OVERRIDE` | 否 | 关闭 | 设为 `1` 允许替换编译内公钥。仅在已独立确认替换公钥后启用 |
 
 </details>
 
@@ -389,7 +398,6 @@ Rust-Xboard/
 │   ├── jobs/            # 10 项定时任务（PG 分布式锁）与优先级隔离持久化异步工作池
 │   └── api/             # Axum HTTP/WS 路由、限流与并发中间件、预压缩 SPA 托管、OpenAPI 导出与 CLI
 ├── migrations/          # SQLx 渐进式迁移（000001 初始化 ~ 000009 队列索引、去重与一致性加固）
-├── deploy/postgres/     # 01-init-roles.sh（最小权限双角色初始化 + 自动启用 pgvector）
 ├── rules/               # 编译期嵌入的客户端默认分流规则模板
 ├── web-user/            # React 19 + Vite + Tailwind v4 + TanStack 用户端（8 语言含 RTL）
 ├── web-admin/           # React 19 + Vite + Tailwind v4 + TanStack + Recharts 管理后台
@@ -401,7 +409,7 @@ Rust-Xboard/
 │   ├── self-update.md   # 签名自更新运维手册
 │   └── patches/         # Xboard-Node v1.13 适配 Xray-core v26.11.9 补丁
 ├── openapi.json         # 自动导出的 OpenAPI 3.0.3 规范
-├── deploy/host/         # 宿主机部署（systemd unit、install.sh、反代示例）
+├── deploy/host/         # 宿主机部署（systemd、安装脚本、反代模板、PostgreSQL 双角色说明）
 ├── tools/migrate/       # 原版 MySQL 离线转换器与校验工具
 └── LICENSE              # Apache-2.0
 ```
@@ -428,7 +436,7 @@ git push origin v0.3.0
 ### 环境要求
 
 - **Rust**：`1.88+`（Cargo Workspace 使用 Edition 2024）
-- **Node.js**：`22+` 与 **pnpm** `12`
+- **Node.js**：推荐使用 `.nvmrc` 固定的 `22.14.0`。源码构建需要 `22.13.0` 以上的 22.x，或 `23.5.0` 及更新的正式版。**pnpm** 至少为 `12.10.0`，双端固定使用 `12.10.0`。
 - **PostgreSQL**：`16+` / `17` / `18`
 - **Redis**：`7+`（可选，用于高并发读缓存扩展）
 

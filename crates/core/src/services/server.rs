@@ -1067,8 +1067,11 @@ pub fn build_node_config_json_with_format(
 
 /// Extracts integer group IDs from `v2_server.group_ids` (supporting both `[1, 2]` and `["1", "2"]`).
 pub fn extract_server_group_ids(node: &Server) -> Vec<i64> {
-    node.group_ids
-        .0
+    parse_server_group_ids(&node.group_ids.0)
+}
+
+pub(crate) fn parse_server_group_ids(groups: &[Value]) -> Vec<i64> {
+    groups
         .iter()
         .filter_map(|v| match v {
             Value::Number(n) => n.as_i64(),
@@ -2288,7 +2291,7 @@ pub async fn push_user_removal_delta(
 /// their reporting interval) instead of waiting for the next
 /// periodic pull. Nodes that do not know the `refresh` action fall
 /// back to a full user reconcile/pull, so this is safe for legacy
-/// nodes. Returns whether at least one node accepted a frame.
+/// nodes. Returns whether every node accepted every frame.
 async fn push_user_refresh_delta(
     registry: &NodeRegistry,
     server_ids: &[i64],
@@ -2329,18 +2332,16 @@ async fn push_user_delta(
     // (RsNode) ignore `sync.user.delta` frames without it even on a
     // dedicated connection. Additive for nodes that key off the
     // connection instead (xbnode parses it optionally).
-    let sends: Vec<(i64, Value)> = frames
-        .iter()
-        .flat_map(|delta| {
-            server_ids.iter().map(move |&sid| {
-                let mut delta = delta.clone();
-                if let Value::Object(ref mut map) = delta {
-                    map.insert("node_id".to_string(), json!(sid));
-                }
-                (sid, delta)
-            })
+    // Clone only as the bounded stream polls a target. Materializing
+    // frames × nodes up front would duplicate every user for every node.
+    let targets = server_ids.to_vec();
+    let sends = frames.into_iter().flat_map(move |delta| {
+        targets.clone().into_iter().map(move |sid| {
+            let mut payload = delta.clone();
+            payload["node_id"] = json!(sid);
+            (sid, payload)
         })
-        .collect();
+    });
     // R6 P1-28 (B-L5): success means EVERY target accepted (local
     // or outbox). The old any-node fold let callers dedupe/ack
     // while some nodes never got the removal and were never
@@ -2363,6 +2364,8 @@ async fn push_user_delta(
 
 #[derive(Clone)]
 pub struct ServerNodeService {
+    // Only callers hold senders. The periodic worker must not keep itself alive.
+    cleanup_owner: Option<tokio::sync::watch::Sender<()>>,
     settings: SettingService,
     devices: DeviceStateService,
     registry: NodeRegistry,
@@ -2391,6 +2394,20 @@ pub struct ServerNodeService {
     /// pushes from the shortened (10s) reporting interval a
     /// near-quota user triggers.
     near_quota_push_dedupe: Cache<i64, ()>,
+}
+
+struct CleanupRetry {
+    svc: ServerNodeService,
+    node_id: i64,
+    clear: bool,
+}
+
+impl Drop for CleanupRetry {
+    fn drop(&mut self) {
+        self.svc
+            .registry
+            .release_retry_round24(self.node_id, self.clear);
+    }
 }
 
 impl ServerNodeService {
@@ -2431,6 +2448,7 @@ impl ServerNodeService {
             .time_to_live(Duration::from_secs(FAST_CUTOFF_DEDUPE_TTL_SECS))
             .build();
         Self {
+            cleanup_owner: None,
             settings,
             devices,
             registry,
@@ -2453,19 +2471,27 @@ impl ServerNodeService {
         devices: DeviceStateService,
         registry: NodeRegistry,
     ) -> Self {
-        let svc = Self::new(
+        let mut svc = Self::new(
             settings,
             devices,
             registry,
-            Arc::new(PgRedisServerNodeStore::new(db, redis)),
+            Arc::new(PgRedisServerNodeStore::new(db.clone(), redis)),
         );
         // Round-23: periodic obligation drain (5s) so
         // unbind/HTTP obligations consume even with no WS
         // session ticking. Empty take is a cheap lock+drain.
         let drain_svc = svc.clone();
+        let (owner, mut stopped) = tokio::sync::watch::channel(());
+        svc.cleanup_owner = Some(owner);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                // Finish any batch already taken before checking for shutdown.
+                tokio::select! {
+                    biased;
+                    _ = db.close_event() => break,
+                    _ = stopped.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
                 let pending = drain_svc.registry.take_pending_cleanup_round20();
                 if !pending.is_empty() {
                     drain_svc.drain_cleanup_obligations_round23(&pending).await;
@@ -2825,8 +2851,7 @@ impl ServerNodeService {
     /// here from the reported uids filtered through the node's permission
     /// groups — the caller-passed `_reported_count` is NOT trusted (a
     /// compromised node could otherwise inflate the cache with arbitrary
-    /// IDs). `process_traffic_with_batch_id` pre-filters the same way;
-    /// double-filtering is idempotent.
+    /// IDs). Both report formats use this single membership check.
     pub async fn process_traffic_typed<I>(
         &self,
         node: &Server,
@@ -2996,7 +3021,6 @@ impl ServerNodeService {
             return Err(AppError::validation("traffic report exceeds entry limit"));
         }
         let mut typed = Vec::with_capacity(raw_traffic.len());
-        let mut distinct_uids = std::collections::HashSet::with_capacity(raw_traffic.len());
         let mut malformed_entries: u64 = 0;
         for (uid_str, val) in raw_traffic {
             if matches!(
@@ -3019,10 +3043,7 @@ impl ServerNodeService {
                 Some((uid, u, d))
             })();
             match parsed {
-                Some((uid, u, d)) => {
-                    distinct_uids.insert(uid);
-                    typed.push((uid, u, d));
-                }
+                Some(entry) => typed.push(entry),
                 None => malformed_entries += 1,
             }
         }
@@ -3033,21 +3054,9 @@ impl ServerNodeService {
                 "traffic report contained malformed entries (dropped)"
             );
         }
-        // R-L15: count AFTER group filtering. The old code counted every
-        // parseable user ID in the report — including IDs outside the node's
-        // permission groups, whose traffic `commit_traffic_batch` correctly
-        // drops — so a compromised node could inflate the
-        // `SERVER_{TYPE}_ONLINE_USER_{id}` cache with arbitrary IDs.
-        // `filter_user_ids_in_groups` is fail-closed (empty groups -> empty).
-        let node_group_ids = extract_server_group_ids(node);
-        let reported_uids: Vec<i64> = distinct_uids.into_iter().collect();
-        let reported_count = self
-            .store
-            .filter_user_ids_in_groups(&node_group_ids, &reported_uids)
-            .await?
-            .len();
-        self.process_traffic_typed(node, typed, reported_count, batch_id)
-            .await
+        // The typed path counts distinct eligible users (including idle ones)
+        // and handles metric failures independently of traffic accounting.
+        self.process_traffic_typed(node, typed, 0, batch_id).await
     }
 
     /// Processes `GET /UniProxy/alivelist` -> returns `BTreeMap<String, u32>` (`{}` when empty).
@@ -3355,6 +3364,16 @@ impl ServerNodeService {
         }
     }
 
+    fn acquire_cleanup_retry(&self, node_id: i64, clear: bool) -> Option<CleanupRetry> {
+        self.registry
+            .try_acquire_retry_round24(node_id, clear)
+            .then(|| CleanupRetry {
+                svc: self.clone(),
+                node_id,
+                clear,
+            })
+    }
+
     /// Round-23 B23-P2-1 (`round23_http_obligation_trigger`):
     /// bounded retry for resync-only obligations from HTTP
     /// exits (200ms/1s/3s); still failing leaves the
@@ -3368,11 +3387,11 @@ impl ServerNodeService {
         if affected.is_empty() {
             return;
         }
-        if !self.registry.try_acquire_retry_round24(node_id, false) {
+        let Some(retry) = self.acquire_cleanup_retry(node_id, false) else {
             return;
-        }
-        let svc = self.clone();
+        };
         tokio::spawn(async move {
+            let svc = &retry.svc;
             for delay_ms in [200u64, 1000, 3000] {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 if svc
@@ -3392,7 +3411,6 @@ impl ServerNodeService {
                     break;
                 }
             }
-            svc.registry.release_retry_round24(node_id, false);
         });
     }
 
@@ -3413,11 +3431,11 @@ impl ServerNodeService {
         // freshness downgrade).
         recorded_at: std::time::Instant,
     ) {
-        if !self.registry.try_acquire_retry_round24(node_id, true) {
+        let Some(retry) = self.acquire_cleanup_retry(node_id, true) else {
             return;
-        }
-        let svc = self.clone();
+        };
         tokio::spawn(async move {
+            let svc = &retry.svc;
             for delay_ms in [200u64, 1000, 3000] {
                 tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                 if svc
@@ -3469,7 +3487,6 @@ impl ServerNodeService {
                     ClearOutcomeRound21::Failed(_) => {}
                 }
             }
-            svc.registry.release_retry_round24(node_id, true);
         });
     }
 
@@ -4431,6 +4448,83 @@ mod tests {
     use super::*;
     use crate::services::device::normalize_device_ip;
 
+    fn cleanup_service() -> (PgPool, ServerNodeService) {
+        let db = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let redis = RuntimeRedisCache::disabled();
+        let svc = ServerNodeService::from_pg_redis(
+            db.clone(),
+            redis.clone(),
+            SettingService::new(db.clone(), redis),
+            DeviceStateService::new(Arc::new(
+                crate::services::device::InMemoryDeviceStore::default(),
+            )),
+            NodeRegistry::new(),
+        );
+        (db, svc)
+    }
+
+    #[tokio::test]
+    async fn cleanup_worker_drains_while_a_clone_lives_then_releases_store() {
+        let (db, svc) = cleanup_service();
+        let store = Arc::downgrade(svc.store());
+        let other = svc.clone();
+        drop(svc);
+        let registry = other.registry();
+        registry.record_pending_cleanup_round20(7, &[]);
+        // A fresh report supersedes the clear. No database or WS is needed.
+        registry.mark_device_report_round23(7);
+        assert!(registry.has_prepare_gate_obligation_round27(7));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while registry.has_prepare_gate_obligation_round27(7) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("a surviving clone must keep the periodic drain active");
+        drop(other);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while store.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("last service dropped but the worker still owns the store");
+        assert!(!db.is_closed());
+    }
+
+    #[tokio::test]
+    async fn cleanup_worker_releases_store_when_pool_closes() {
+        let (db, svc) = cleanup_service();
+        assert_eq!(Arc::strong_count(svc.store()), 2);
+        db.close().await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while Arc::strong_count(svc.store()) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("pool close must stop the worker even with a live service");
+    }
+
+    #[test]
+    fn cleanup_retry_cancellation_releases_both_slots_before_first_poll() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let registry = runtime.block_on(async {
+            let (svc, registry, _, _) = make_cutoff_service(None);
+            svc.spawn_clear_retry_round23(7, 1, std::time::Instant::now());
+            svc.spawn_resync_retry_round23(7, vec![42], 2);
+            assert!(!registry.try_acquire_retry_round24(7, true));
+            assert!(!registry.try_acquire_retry_round24(7, false));
+            registry
+        });
+        drop(runtime);
+        assert!(registry.try_acquire_retry_round24(7, true));
+        assert!(registry.try_acquire_retry_round24(7, false));
+    }
+
     fn make_sample_node(server_type: &str, settings: Value) -> Server {
         let created = Utc.timestamp_opt(1_700_000_000, 0).single().unwrap();
         Server {
@@ -5382,6 +5476,71 @@ mod tests {
             rx.try_recv().is_err(),
             "duplicate cutoff push must be deduped"
         );
+    }
+
+    #[tokio::test]
+    async fn raw_traffic_pushes_immediate_removal_before_ack() {
+        let (svc, _, store, mut rx) = make_cutoff_service(None);
+        let node = make_sample_node("vless", json!({}));
+        let raw = HashMap::from([
+            ("42".into(), json!([100, 0])),
+            ("node_id".into(), json!(1)),
+            ("43".into(), json!([-1, 0])),
+        ]);
+        assert!(
+            svc.process_traffic_with_batch_id(&node, &raw, Some("raw-report"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.usage.lock().unwrap()[&42], (1050, 0, 1000));
+        let frame: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(frame["event"], "sync.user.delta");
+        assert_eq!(frame["data"]["node_id"], 1);
+        assert_eq!(frame["data"]["action"], "remove");
+        assert_eq!(
+            frame["data"]["users"],
+            json!([{"id":42,"uuid":Uuid::nil()}])
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn cutoff_fanout_chunks_all_users_and_reports_partial_failure() {
+        let registry = NodeRegistry::new();
+        let users: Vec<_> = (1..=501)
+            .map(|id| CutoffUser {
+                id,
+                uuid: Uuid::from_u128(id as u128),
+                group_id: 1,
+            })
+            .collect();
+        let mut receivers = Vec::new();
+        for sid in 1..=20 {
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            registry.register_node(sid, sid as u64, tx);
+            receivers.push((sid, rx));
+        }
+        // Missing node 0 must not short-circuit the remaining deliveries.
+        assert!(!push_user_removal_delta(&registry, &(0..=20).collect::<Vec<_>>(), &users).await);
+        for (sid, mut rx) in receivers {
+            let mut received = Vec::new();
+            for _ in 0..2 {
+                let frame: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+                assert_eq!(frame["event"], "sync.user.delta");
+                assert_eq!(frame["data"]["node_id"], sid);
+                assert_eq!(frame["data"]["action"], "remove");
+                let chunk = frame["data"]["users"].as_array().unwrap();
+                assert!(chunk.len() <= 500);
+                for row in chunk {
+                    let id = row["id"].as_u64().unwrap();
+                    assert_eq!(row["uuid"], Uuid::from_u128(id.into()).to_string());
+                    received.push(id);
+                }
+            }
+            received.sort_unstable();
+            assert_eq!(received, (1..=501).collect::<Vec<_>>());
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[tokio::test]

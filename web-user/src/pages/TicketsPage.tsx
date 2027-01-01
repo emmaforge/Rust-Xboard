@@ -1,3 +1,4 @@
+import { useCommConfig } from '@/api/queries';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { ArrowRight, Plus } from 'lucide-react';
@@ -34,12 +35,7 @@ export function TicketsPage() {
   // C16-P2-4 (`round16_dialog_session`)
   const createSessionRef = useRef(0);
 
-  const commConfigQuery = useQuery({
-    queryKey: ['user', 'comm', 'config'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/comm/config')),
-    staleTime: 120_000,
-  });
-  // Default true until the config loads (backend default is true too).
+  const commConfigQuery = useCommConfig();
   const imageUploadEnabled = commConfigQuery.data?.ticket_image_upload_enable ?? false;
 
   const ticketsQuery = useQuery({
@@ -91,7 +87,7 @@ export function TicketsPage() {
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (createMutation.isPending || !subject.trim() || !message.trim()) return;
+    if (createMutation.isPending || imagesUploading || !subject.trim() || !message.trim()) return;
     createMutation.mutate({
       session: createSessionRef.current,
       subject,

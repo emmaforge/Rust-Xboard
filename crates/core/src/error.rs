@@ -180,6 +180,9 @@ const PAYMENT_MARKERS: &[&str] = &[
     "支付二维码",
     "支付平台",
     "网关",
+    "gateway",
+    "易支付",
+    "当面付",
 ];
 /// Internal-detail markers fuzzed for user/guest audiences (M01 red line:
 /// no payment module names, config keys, entry paths, admin internals).

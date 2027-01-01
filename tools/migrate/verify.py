@@ -102,6 +102,17 @@ CHUNK_SIZE_DEFAULT = 5000
 # sentinel id is a contract violation and fails loudly.
 SENTINEL_PLAN_ID = 0
 SENTINEL_PLAN_NAME = "已删除套餐"
+# Fixed fields in the Rust importer's v2_plan INSERT. The timestamps are
+# supplied by PostgreSQL, so their exact values are not known to the bundle.
+SENTINEL_PLAN_FIELDS = {
+    "id": SENTINEL_PLAN_ID, "name": SENTINEL_PLAN_NAME, "group_id": None,
+    "transfer_enable": 0, "prices": {}, "show": False, "sell": False,
+    "renew": False, "content": "该套餐在原面板已删除；此为迁移占位套餐，不可售卖、不可见。",
+    "tags": [], "speed_limit": None, "device_limit": None, "sort": None,
+    "reset_traffic_method": None, "capacity_limit": None,
+}
+ADMIN_PATH_KEYS = {"secure_path", "frontend_admin_path"}
+GENERATED_SECURE_PATH = re.compile(r"admin-[A-Za-z0-9]{16}")
 
 # Retention grace (seconds). The exporter computes its retention cutoffs
 # at export start (`ctx.now`; `stat_users` excepted — dump-anchored
@@ -2706,13 +2717,9 @@ def _normalize_orphans(manifest):
             "manifest declares orphan orders in both "
             "orphans.orders_missing_plan and "
             "orphan_plan_orders; one spelling only")
-    entries = []
-    if isinstance(orphans, dict):
-        entries = _exporter_entries
-        if entries is None:
-            entries = []
-    elif _step4_entries is not None:
-        entries = _step4_entries
+    entries = _exporter_entries
+    if entries is None or entries == []:
+        entries = _step4_entries if _step4_entries is not None else []
     if not isinstance(entries, list):
         raise BundleError(
             "manifest orphans.orders_missing_plan must be a list")
@@ -2732,11 +2739,13 @@ def _normalize_orphans(manifest):
             raise BundleError(
                 "manifest orphan entry has no integer "
                 "order_id")
+        for key in ("missing_plan_id", "old_plan_id"):
+            if e.get(key) is not None and not _is_int_round22(e[key]):
+                raise BundleError(f"manifest orphan entry {key} must be an integer")
+        if {"missing_plan_id", "old_plan_id"} <= e.keys() and \
+                e["missing_plan_id"] != e["old_plan_id"]:
+            raise BundleError("manifest orphan entry declares conflicting original plans")
         missing = e.get("missing_plan_id", e.get("old_plan_id"))
-        if missing is not None and not _is_int_round22(missing):
-            raise BundleError(
-                "manifest orphan entry missing_plan_id "
-                "must be an integer")
         norm.append({"order_id": e.get("order_id"),
                      "missing_plan_id": missing})
     out = {"orders_missing_plan": norm}
@@ -3906,7 +3915,7 @@ def _decimal_to_bps_round26(value):
     import math
     if not math.isfinite(value):
         return 0
-    x = value * 10000.0
+    x = max(-9.0e18, min(9.0e18, value * 10000.0))
     r = math.floor(x + 0.5) if x >= 0 else math.ceil(x - 0.5)
     return max(-9_000_000_000_000_000_000,
                min(9_000_000_000_000_000_000, int(r)))
@@ -3916,7 +3925,7 @@ def _percent_to_bps_round26(value):
     import math
     if not math.isfinite(value):
         return 0
-    x = value * 100.0
+    x = max(0.0, min(10000.0, value * 100.0))
     r = math.floor(x + 0.5) if x >= 0 else math.ceil(x - 0.5)
     return max(0, min(10000, int(r)))
 
@@ -5914,9 +5923,8 @@ class TargetError(Exception):
 
 
 def _decode_value(raw, typ):
-    """Decode one raw target value (str from psql TSV, or a native
-    sqlite3 value) into a Python value of the declared type."""
-    if raw is None or raw == NULL_SENTINEL:
+    """Decode a target value after resolving SQL NULL at the adapter boundary."""
+    if raw is None:
         return None
     if typ == "int":
         return int(raw)
@@ -5948,12 +5956,12 @@ def _decode_value(raw, typ):
                 # A bad timestamp is not NULL (D-L3): surfacing it as
                 # None could false-pass against a bundle NULL.
                 raise TargetError(f"unparseable target timestamp {s!r}")
-            if dt.tzinfo is None or "T" not in value:
+            if dt.tzinfo is None or "T" not in s:
                 # Round-26: naive/date-only/space forms are
                 # rejected at load; never anchor on them.
                 return None
             epoch = int(dt.timestamp())
-            return epoch if 0 <= epoch <= 4102444800 else None
+            return epoch if 0 <= epoch <= 253402300799 else None
     if typ == "json":
         if isinstance(raw, (dict, list)):
             try:
@@ -5974,7 +5982,9 @@ def _decode_value(raw, typ):
 
 
 def _b64encode_text(sql_expr):
-    return f"COALESCE(encode(convert_to(({sql_expr})::text, 'UTF8'), 'base64'), '{NULL_SENTINEL}')"
+    # PostgreSQL wraps base64 at 76 columns; keep each cell on one psql line.
+    return (f"COALESCE(replace(encode(convert_to(({sql_expr})::text, 'UTF8'), "
+            f"'base64'), chr(10), ''), '{NULL_SENTINEL}')")
 
 
 class PsqlTarget:
@@ -5993,62 +6003,156 @@ class PsqlTarget:
         self._proc = None
 
     @staticmethod
+    def _uri_decode(value):
+        # libpq uses percent escapes, with no form encoding of '+'.
+        from urllib.parse import unquote
+        if re.search(r"%(?![0-9A-Fa-f]{2})", value) or "%00" in value:
+            raise ValueError("invalid percent escape in connection URI")
+        try:
+            return unquote(value, errors="strict")
+        except UnicodeError:
+            raise ValueError("invalid UTF-8 in connection URI") from None
+
+    @staticmethod
+    def _is_postgres_uri(dsn):
+        return dsn.lstrip().lower().startswith(("postgresql://", "postgres://"))
+
+    @staticmethod
+    def _uri_options(dsn):
+        """Return libpq URI options and a URI without either password form."""
+        from urllib.parse import quote, urlencode
+        decode = PsqlTarget._uri_decode
+        if "\x00" in dsn:
+            raise ValueError("connection parameters contain a NUL")
+        scheme, address = dsn.lstrip().split("://", 1)
+        location, _, raw_query = address.partition("?")
+        authority, slash, dbname = location.partition("/")
+        # libpq has no URI fragment and accepts comma-separated hosts, each
+        # with its own optional port. Keep empty positions in both lists.
+        userinfo, at, hosts = authority.rpartition("@")
+        user, colon, password = userinfo.partition(":")
+        values = {}
+        for key, value in (("user", user), ("dbname", dbname)):
+            if value:
+                values[key] = decode(value)
+        if colon:
+            # An explicitly empty password must overwrite any inherited one.
+            values["password"] = decode(password)
+        names, ports = [], []
+        for endpoint in hosts.split(","):
+            if endpoint.startswith("["):
+                host, bracket, suffix = endpoint[1:].partition("]")
+                if not bracket or (suffix and not suffix.startswith(":")):
+                    raise ValueError("invalid bracketed host in connection URI")
+                port = suffix[1:]
+            else:
+                host, _, port = endpoint.partition(":")
+            names.append(decode(host))
+            ports.append(decode(port))
+        for key, entries in (("host", names), ("port", ports)):
+            combined = ",".join(entries)
+            if combined:
+                values[key] = combined
+        safe_query = []
+        for item in raw_query.split("&"):
+            if item:
+                key, _, value = item.partition("=")
+                key, value = decode(key), decode(value)
+                values[key] = value
+                if key != "password":
+                    safe_query.append((key, value))
+        login = quote(decode(user), safe="") + at if user else ""
+        safe = f"{scheme.lower()}://{login}{hosts}{slash}{dbname}"
+        if safe_query:
+            safe += "?" + urlencode(safe_query, quote_via=quote)
+        return values, safe
+
+    @staticmethod
+    def _keyword_options(dsn):
+        """Read libpq keyword parameters in order, keeping each original span."""
+        whitespace = " \t\r\n\v\f"
+        pos, end = 0, len(dsn)
+        options = []
+        while pos < end:
+            if dsn[pos] in whitespace:
+                pos += 1
+                continue
+            start = pos
+            while pos < end and dsn[pos] not in whitespace + "=":
+                pos += 1
+            key = dsn[start:pos]
+            while pos < end and dsn[pos] in whitespace:
+                pos += 1
+            if not key or pos == end or dsn[pos] != "=":
+                raise ValueError("expected a keyword followed by '='")
+            pos += 1
+            while pos < end and dsn[pos] in whitespace:
+                pos += 1
+            quoted = pos < end and dsn[pos] == "'"
+            if quoted:
+                pos += 1
+            value = []
+            while pos < end:
+                char = dsn[pos]
+                if (quoted and char == "'") or (not quoted and char in whitespace):
+                    break
+                pos += 1
+                if char == "\\":
+                    if pos == end:
+                        break
+                    char = dsn[pos]
+                    pos += 1
+                value.append(char)
+            if quoted:
+                if pos == end:
+                    raise ValueError("unterminated quoted connection parameter")
+                pos += 1
+            options.append((key, "".join(value), dsn[start:pos]))
+        return options
+
+    @staticmethod
+    def _strip_keyword_password(options):
+        safe, password = [], None
+        for key, value, original in options:
+            if key == "password":
+                password = value
+            else:
+                safe.append(original)
+        return " ".join(safe), password
+
+    @staticmethod
     def _dsn_env(dsn):
         """-> (env_updates, argv_dsn_or_None). Connection parameters
-        travel via PG* environment variables, never argv (D-M46):
+        normally travel via PG* environment variables (D-M46):
         user/host/db/password in argv are visible in `ps`. Handles
         postgresql:// URLs (percent-decoded user/password, password
         also accepted as a query parameter) and keyword=value DSNs
-        (quoted values with backslash escapes). Unrecognised shapes
-        fall back to passing the DSN on argv with the password
-        stripped by _split_dsn."""
-        from urllib.parse import parse_qsl, unquote, urlsplit
+        (quoted values with backslash escapes). Unmapped options fall
+        back to passing the DSN on argv with its password stripped."""
         env = {}
-        if "://" in dsn:
-            parts = urlsplit(dsn)
-            query = dict(parse_qsl(parts.query))
-            password = unquote(parts.password) if parts.password else None
-            if password is None and query.get("password"):
-                password = query.pop("password")
-            else:
-                query.pop("password", None)
-            if parts.username:
-                env["PGUSER"] = unquote(parts.username)
-            if parts.hostname:
-                env["PGHOST"] = unquote(parts.hostname)
-            if parts.port:
-                env["PGPORT"] = str(parts.port)
-            dbname = unquote(parts.path.lstrip("/"))
-            if dbname:
-                env["PGDATABASE"] = dbname
-            if query.get("sslmode"):
-                env["PGSSLMODE"] = query["sslmode"]
-            if query.get("application_name"):
-                env["PGAPPNAME"] = query["application_name"]
-            if password:
-                env["PGPASSWORD"] = password
-            return env, None
-        # keyword=value DSN
-        tokens = {}
-        pos = 0
-        pattern = re.compile(
-            r"(\w+)\s*=\s*(?:'((?:\\.|[^'])*)'|(\S+))")
-        for m in pattern.finditer(dsn):
-            value = m.group(2) if m.group(2) is not None else m.group(3)
-            if m.group(2) is not None:
-                value = re.sub(r"\\(.)", r"\1", value)
-            tokens[m.group(1)] = value
-            pos = m.end()
+        if PsqlTarget._is_postgres_uri(dsn):
+            values, safe = PsqlTarget._uri_options(dsn)
+            known = {"host": "PGHOST", "hostaddr": "PGHOSTADDR",
+                     "port": "PGPORT", "user": "PGUSER", "dbname": "PGDATABASE",
+                     "password": "PGPASSWORD", "sslmode": "PGSSLMODE",
+                     "application_name": "PGAPPNAME",
+                     "connect_timeout": "PGCONNECT_TIMEOUT", "options": "PGOPTIONS"}
+            if any(key not in known for key in values):
+                if "password" in values:
+                    env["PGPASSWORD"] = values["password"]
+                return env, safe
+            return {known[key]: value for key, value in values.items()}, None
+        if "\x00" in dsn:
+            raise ValueError("connection parameters contain a NUL")
+        options = PsqlTarget._keyword_options(dsn)
         known = {"host": "PGHOST", "port": "PGPORT", "user": "PGUSER",
                  "dbname": "PGDATABASE", "password": "PGPASSWORD",
                  "sslmode": "PGSSLMODE",
                  "application_name": "PGAPPNAME"}
-        if tokens and all(k in known for k in tokens):
-            for k, v in tokens.items():
-                env[known[k]] = v
-            return env, None
-        safe, password = PsqlTarget._split_dsn(dsn)
-        if password:
+        if all(key in known for key, *_ in options):
+            return {known[key]: value for key, value, _ in options}, None
+        safe, password = PsqlTarget._strip_keyword_password(options)
+        if password is not None:
             env["PGPASSWORD"] = password
         return env, safe
 
@@ -6056,56 +6160,33 @@ class PsqlTarget:
     def _split_dsn(dsn):
         """-> (safe_dsn, password_or_None): DSN with the password
         removed (fallback path only; see _dsn_env)."""
-        from urllib.parse import parse_qsl, quote, unquote, urlencode, \
-            urlsplit, urlunsplit
-        if "://" in dsn:
-            parts = urlsplit(dsn)
-            query = dict(parse_qsl(parts.query))
-            password = unquote(parts.password) if parts.password else None
-            if password is None and query.get("password"):
-                password = query["password"]
-            query.pop("password", None)
-            userinfo = ""
-            if parts.username:
-                userinfo = quote(unquote(parts.username), safe="") + "@"
-            hostport = parts.hostname or ""
-            if ":" in hostport:
-                hostport = f"[{hostport}]"
-            if parts.port:
-                hostport += f":{parts.port}"
-            safe = urlunsplit((parts.scheme, userinfo + hostport,
-                               parts.path, urlencode(query), ""))
-            return safe, password
-        match = re.search(
-            r"(?:^|\s)password=(?:'((?:\\.|[^'])*)'|(\S+))", dsn)
-        if match:
-            password = match.group(1) if match.group(1) is not None \
-                else match.group(2)
-            if match.group(1) is not None:
-                password = re.sub(r"\\(.)", r"\1", password)
-            safe = dsn[:match.start()] + dsn[match.end():]
-            return re.sub(r"\s+", " ", safe).strip(), password
-        return dsn, None
+        if PsqlTarget._is_postgres_uri(dsn):
+            values, safe = PsqlTarget._uri_options(dsn)
+            return safe, values.get("password")
+        return PsqlTarget._strip_keyword_password(PsqlTarget._keyword_options(dsn))
 
     _MARKER = "__muse_verify_end__"
 
     def _session(self):
         """One persistent psql process inside a READ ONLY transaction
-        (D-M46): every count/hash/money/sequence query reads the same
-        snapshot, instead of each query seeing a different moment of
-        a live database. statement_timeout bounds each query."""
-        if self._proc is not None and self._proc.poll() is None:
+        (D-M46). Table counts, hashes and money totals share one snapshot.
+        Sequence state is read at its current value outside MVCC.
+        statement_timeout bounds each query."""
+        if self._proc is not None:
+            if self._proc.poll() is not None:
+                raise TargetError("psql session ended unexpectedly")
             return self._proc
         try:
             env_updates, argv_dsn = self._dsn_env(self.dsn)
         except (ValueError, TypeError) as exc:
             raise TargetError(f"invalid DSN: {exc}")
         env = dict(os.environ)
+        env.pop("MIGRATE_VERIFY_DSN", None)
         env.update(env_updates)
         argv = [self.psql]
         if argv_dsn:
-            argv.append(argv_dsn)
-        argv += ["-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\t",
+            argv.extend(("-d", argv_dsn))
+        argv += ["-X", "-w", "-v", "ON_ERROR_STOP=1", "-A", "-t", "-F", "\t",
                  "-P", "pager=off"]
         try:
             self._proc = subprocess.Popen(
@@ -6115,22 +6196,30 @@ class PsqlTarget:
             raise TargetError(
                 "psql not found (set MIGRATE_VERIFY_PSQL or install "
                 "postgresql-client); cannot reach Postgres")
-        self._raw("BEGIN TRANSACTION READ ONLY")
+        self._raw("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         self._raw("SET LOCAL statement_timeout = '120s'")
         return self._proc
 
-    def _raw(self, sql):
+    def _raw(self, sql, *, sensitive=False):
         proc = self._proc
-        proc.stdin.write(sql.rstrip().rstrip(";") + ";\n")
-        proc.stdin.write(f"\\echo {self._MARKER}\n")
-        proc.stdin.flush()
+        try:
+            proc.stdin.write(sql.rstrip().rstrip(";") + ";\n")
+            proc.stdin.write(f"\\echo {self._MARKER}\n")
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            raise TargetError("could not write to the psql session") from None
         rows = []
         while True:
-            line = proc.stdout.readline()
+            try:
+                line = proc.stdout.readline()
+            except (OSError, ValueError):
+                raise TargetError("could not read from the psql session") from None
             if line == "":
+                if sensitive:
+                    raise TargetError("psql session ended while reading settings")
                 raise TargetError(
                     "psql session ended unexpectedly: "
-                    + " ".join(rows[-3:])[:500])
+                    + " ".join(" ".join(row) for row in rows[-3:])[:500])
             line = line.rstrip("\n")
             if line == self._MARKER:
                 return rows
@@ -6138,19 +6227,34 @@ class PsqlTarget:
                 continue
             rows.append(line.split("\t"))
 
-    def _run(self, sql):
+    def _run(self, sql, *, sensitive=False):
         self._session()
-        return self._raw(sql)
+        return self._raw(sql, sensitive=sensitive)
 
     def close(self):
-        if self._proc is not None and self._proc.poll() is None:
-            try:
-                self._proc.stdin.write("ROLLBACK;\n\\q\n")
-                self._proc.stdin.flush()
-                self._proc.wait(timeout=10)
-            except Exception:
-                self._proc.kill()
+        proc = self._proc
         self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                try:
+                    proc.stdin.write("ROLLBACK;\n\\q\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=10)
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=10)
+        finally:
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
 
     @staticmethod
     def _q(name):
@@ -6169,18 +6273,28 @@ class PsqlTarget:
         return f"COALESCE({q}::text, '{NULL_SENTINEL}')"
 
     def _decode_row(self, fields, raw_row):
+        if len(fields) != len(raw_row):
+            raise TargetError("psql returned an unexpected column count")
         out = {}
         for (name, _col, typ), raw in zip(fields, raw_row):
-            if typ in ("str", "json") and raw != NULL_SENTINEL:
+            if raw == NULL_SENTINEL:
+                raw = None
+            elif typ in ("str", "json"):
                 try:
-                    raw = base64.b64decode(raw).decode("utf-8")
+                    raw = base64.b64decode(raw, validate=True).decode("utf-8")
                 except (ValueError, UnicodeDecodeError):
-                    pass
+                    raise TargetError("psql returned an invalid encoded cell") from None
             out[name] = _decode_value(raw, typ)
         return out
 
     def count(self, table):
-        rows = self._run(f"SELECT COUNT(*) FROM {self._q(table)}")
+        sql = f"SELECT COUNT(*) FROM {self._q(table)}"
+        if table == "v2_settings":
+            try:
+                return int(self._run(sql, sensitive=True)[0][0])
+            except (IndexError, OSError, TargetError, ValueError):
+                raise TargetError("could not count target settings") from None
+        rows = self._run(sql)
         return int(rows[0][0])
 
     def plugin_codes(self):
@@ -6208,6 +6322,12 @@ class PsqlTarget:
         order = self._q(id_col)
         sql = (f"SELECT {', '.join(cols)} FROM {self._q(table)}"
                f"{where} ORDER BY {order}")
+        if table == "v2_settings":
+            try:
+                return [self._decode_row(fields, r)
+                        for r in self._run(sql, sensitive=True)]
+            except (OSError, TargetError, ValueError):
+                raise TargetError("could not read target settings") from None
         return [self._decode_row(fields, r) for r in self._run(sql)]
 
     def sequence_ok(self, table, seq):
@@ -6245,7 +6365,8 @@ class PsqlTarget:
 
     def min_ts(self, table, col):
         rows = self._run(
-            f"SELECT EXTRACT(EPOCH FROM MIN({self._q(col)}))::bigint "
+            f"SELECT COALESCE(EXTRACT(EPOCH FROM MIN({self._q(col)}))::bigint::text, "
+            f"'{NULL_SENTINEL}') "
             f"FROM {self._q(table)}")
         v = rows[0][0]
         return None if v in (None, "", NULL_SENTINEL) else int(float(v))
@@ -6260,8 +6381,9 @@ class PsqlTarget:
 
     def order_plan(self, order_id):
         rows = self._run(
-            f"SELECT plan_id FROM {self._q('v2_order')} WHERE id = {int(order_id)}")
-        return None if not rows else int(rows[0][0])
+            f"SELECT COALESCE(plan_id::text, '{NULL_SENTINEL}') "
+            f"FROM {self._q('v2_order')} WHERE id = {int(order_id)}")
+        return None if not rows or rows[0][0] == NULL_SENTINEL else int(rows[0][0])
 
     def orders_with_plan(self, plan_id):
         rows = self._run(
@@ -6308,6 +6430,9 @@ class SqliteTarget:
         except (sqlite3.Error, TypeError, ValueError) as exc:
             raise TargetError(f"sqlite connect {db_path}: {exc}")
         self.conn.row_factory = sqlite3.Row
+
+    def close(self):
+        self.conn.close()
 
     # Round-23 D23-P2-1 (`round23_verify_coverage`): every
     # method wraps sqlite3.Error/OverflowError as TargetError
@@ -6511,6 +6636,8 @@ class Verifier:
         self.target = target
         self.verify_credentials = verify_credentials
         self.checks = []
+        self._orphan_plan_ids = {}
+        self._extra_sentinel_plan = False
 
     def record(self, name, status, detail=""):
         assert status in ("pass", "fail", "skip")
@@ -7160,16 +7287,6 @@ class Verifier:
                     "pass" if declared == _raw_count else "fail",
                     f"manifest={declared} raw_rows={_raw_count} "
                     f"bundle_rows={len(rows)}")
-        if self.target is not None:
-            try:
-                target_count = self.target.count(spec["table"])
-            except TargetError as exc:
-                self.record(f"{kind}.counts.target", "fail", str(exc))
-                return
-            self.record(
-                f"{kind}.counts.bundle_vs_target",
-                "pass" if target_count == len(rows) else "fail",
-                f"bundle_rows={len(rows)} target={target_count}")
         # -- chunk hashes --
         # D-M45: a manifest may EXTEND the hash field set, never shrink
         # it below the built-in spec (a hash over only `id` would pass
@@ -7215,6 +7332,43 @@ class Verifier:
                     + "; using the built-in spec")
                 manifest_kind = dict(manifest_kind, hash_fields=None)
         fields = self._fields_for(kind, manifest_kind)
+        target_settings = None
+        if self.target is not None:
+            extra = (kind == "plans" and self._extra_sentinel_plan)
+            detail = " import_sentinel=1" if extra else ""
+            if kind == "settings":
+                # Check metadata in its actual storage types. In
+                # particular, JSON decoding must not turn text 'null'
+                # into SQL NULL before the generated-row check.
+                storage_fields = {n: t for n, _c, t in spec["fields"]}
+                if any(n in storage_fields and typ != storage_fields[n]
+                       for n, _col, typ in fields):
+                    self.record("settings.hash_fields", "fail",
+                                "built-in settings fields must use their storage types")
+                    fields = [(n, col, storage_fields.get(n, typ))
+                              for n, col, typ in fields]
+                try:
+                    target_settings = self.target.fetch_chunk(
+                        spec["table"], fields, spec["id_col"], None, None)
+                except TargetError:
+                    self.record("settings.counts.target", "fail",
+                                "could not read target settings")
+                    return
+                target_count = len(target_settings)
+                target_settings, extra = self._reconcile_settings(
+                    sorted_rows, target_settings)
+                target_settings = bundle_rows_sorted(kind, target_settings)
+                detail = " generated_secure_path=1" if extra else ""
+            else:
+                try:
+                    target_count = self.target.count(spec["table"])
+                except TargetError as exc:
+                    self.record(f"{kind}.counts.target", "fail", str(exc))
+                    return
+            self.record(
+                f"{kind}.counts.bundle_vs_target",
+                "pass" if target_count == len(rows) + extra else "fail",
+                f"bundle_rows={len(rows)} target={target_count}{detail}")
         if spec["id_col"] != "name":
             n_bad_id = sum(1 for r in rows
                            if r.get("id") is not None
@@ -7318,12 +7472,14 @@ class Verifier:
                         f"{kind}.hash.bundle_vs_manifest.{label}",
                         "pass" if bundle_hash == want else "fail",
                         f"manifest={want[:16]}... computed={bundle_hash[:16]}..."
-                        if bundle_hash != want else "")
+                        if kind != "settings" and bundle_hash != want else "")
                 if self.target is not None:
                     try:
-                        target_rows = self.target.fetch_chunk(
-                            spec["table"], fields, spec["id_col"],
-                            first_id, last_id)
+                        target_rows = target_settings
+                        if target_rows is None:
+                            target_rows = self.target.fetch_chunk(
+                                spec["table"], fields, spec["id_col"],
+                                first_id, last_id)
                     except TargetError as exc:
                         self.record(f"{kind}.hash.target.{label}", "fail",
                                     str(exc))
@@ -7337,16 +7493,31 @@ class Verifier:
                             str(exc))
                         continue
                     target_hash = chunk_hash(target_rows, fields)
+                    matched = target_hash == bundle_hash
+                    if matched:
+                        detail = f"{len(chunk_rows)} rows"
+                    else:
+                        detail = (f"{len(chunk_rows)} bundle rows, "
+                                  f"{len(target_rows)} target rows")
+                        if kind != "settings":
+                            detail = (f"bundle={bundle_hash[:16]}... "
+                                      f"target={target_hash[:16]}... ({detail})")
                     self.record(
                         f"{kind}.hash.bundle_vs_target.{label}",
-                        "pass" if target_hash == bundle_hash else "fail",
-                        f"bundle={bundle_hash[:16]}... "
-                        f"target={target_hash[:16]}... "
-                        f"({len(chunk_rows)} bundle rows, "
-                        f"{len(target_rows)} target rows)"
-                        if target_hash != bundle_hash else
-                        f"{len(chunk_rows)} rows")
+                        "pass" if matched else "fail", detail)
         # -- money --
+        if kind == "settings":
+            # A legacy manifest can extend the money column list for
+            # other kinds. Settings have no money fields, and a parse
+            # error could expose a setting value in the report.
+            meta = manifest_kind or {}
+            if meta.get("money_columns") not in (None, []):
+                self.record("settings.money_columns", "fail",
+                            "settings do not have money columns")
+            if meta.get("source_money") or meta.get("source_money_unparseable"):
+                self.record("settings.money.source", "fail",
+                            "settings do not have source money totals")
+            return
         money_cols = list(spec["money"])
         if manifest_kind is not None and manifest_kind.get("money_columns"):
             raw_money = manifest_kind["money_columns"]
@@ -7423,6 +7594,28 @@ class Verifier:
         except Exception:
             return False
 
+    @staticmethod
+    def _reconcile_settings(bundle_rows, target_rows):
+        """Remove only the one additional row created by app bootstrap."""
+        source_names = [r.get("name") for r in bundle_rows]
+        target_names = [r.get("name") for r in target_rows]
+        if any(not isinstance(n, str) for n in source_names + target_names):
+            return target_rows, False
+        source_keys = set(source_names)
+        if source_keys & ADMIN_PATH_KEYS or len(source_keys) != len(bundle_rows):
+            return target_rows, False
+        target_by_key = dict(zip(target_names, target_rows))
+        if (len(target_by_key) != len(target_rows)
+                or target_by_key.keys() != source_keys | {"secure_path"}):
+            return target_rows, False
+        candidate = target_by_key["secure_path"]
+        value = candidate.get("value")
+        if (not isinstance(value, str) or not GENERATED_SECURE_PATH.fullmatch(value)
+                or any(k not in candidate or candidate[k] is not None
+                       for k in ("group", "type"))):
+            return target_rows, False
+        return [r for r in target_rows if r["name"] != "secure_path"], True
+
     def _adjust_target_rows(self, kind, bundle_rows, target_rows):
         """Apply the importer's documented behaviours so the comparison
         tests the importer, not the spec: (a) a bundle row with no
@@ -7441,6 +7634,9 @@ class Verifier:
         for t in target_rows:
             if not isinstance(t, dict):
                 out.append(t)
+                continue
+            if (kind == "plans" and self._extra_sentinel_plan
+                    and t.get("id") == SENTINEL_PLAN_ID):
                 continue
             key = t.get("name") if KIND_SPECS[kind]["id_col"] == "name" else t.get("id")
             key = canon_json(key) if key is not None else None
@@ -7486,6 +7682,10 @@ class Verifier:
                             _bc, b["id"], 255, {_bc: -1}):
                     t["callback_no"] = _bc
             if kind == "orders":
+                original_plan = self._orphan_plan_ids.get(b.get("id"))
+                if (original_plan is not None and b.get("plan_id") == original_plan
+                        and t.get("plan_id") == SENTINEL_PLAN_ID):
+                    t["plan_id"] = original_plan
                 # (c) a manual-settlement callback_no
                 # (`manual_operation` / `manual_operation-dup-<id>`)
                 # is stored as manual_paid=TRUE and callback_no=NULL on
@@ -7615,15 +7815,17 @@ class Verifier:
             self.record(name, "pass" if n == 0 else "fail",
                         f"{n} violating row(s)" if n else "")
 
-    def check_sentinel(self, manifest):
+    def check_sentinel(self, manifest, kinds=None):
         # Round-24: target errors are a fail record, never a
         # traceback with no report.
+        self._orphan_plan_ids = {}
+        self._extra_sentinel_plan = False
         try:
-            self._check_sentinel_inner(manifest)
+            self._check_sentinel_inner(manifest, kinds)
         except TargetError as exc:
             self.record("sentinel", "fail", str(exc))
 
-    def _check_sentinel_inner(self, manifest):
+    def _check_sentinel_inner(self, manifest, kinds):
         """Orphan-plan sentinel. The sentinel id is the fixed contract
         constant 0 ("已删除套餐") -- the exporter never declares it, the
         importer creates it only when orphan orders exist. The declaration
@@ -7641,20 +7843,20 @@ class Verifier:
                         "manifest sentinel_plan is not a JSON object")
             return
         orphans_raw = manifest.get("orphans") or {}
-        orphans = orphans_raw.get("orders_missing_plan") or [] \
+        orphans = orphans_raw.get("orders_missing_plan", []) \
             if isinstance(orphans_raw, dict) else []
         if not isinstance(orphans, list):
             self.record("sentinel.orphans", "fail",
                         "manifest orphans list is not a list")
-            orphans = []
-        orphans = [e for e in orphans if isinstance(e, dict)]
+            return
         if declared is not None:
             sid = declared.get("id")
+            valid_id = _is_int_round22(sid) and sid == SENTINEL_PLAN_ID
             self.record("sentinel.plan.id",
-                        "pass" if sid == SENTINEL_PLAN_ID else "fail",
+                        "pass" if valid_id else "fail",
                         f"manifest declares sentinel_plan id={sid}; "
                         f"contract is id={SENTINEL_PLAN_ID}"
-                        if sid != SENTINEL_PLAN_ID else f"id={sid}")
+                        if not valid_id else f"id={sid}")
             name = declared.get("name")
             if name is not None:
                 self.record(
@@ -7663,7 +7865,7 @@ class Verifier:
                     f"manifest declares sentinel_plan name={name!r}; "
                     f"contract is {SENTINEL_PLAN_NAME!r}"
                     if name != SENTINEL_PLAN_NAME else f"name={name!r}")
-            if sid != SENTINEL_PLAN_ID:
+            if not valid_id:
                 # A wrong declared id is a contract violation, not a
                 # target problem: fail here and stop -- no target row
                 # under the declared id can satisfy the gate.
@@ -7671,8 +7873,60 @@ class Verifier:
                             f"declared sentinel id={sid} is not the "
                             f"contract id={SENTINEL_PLAN_ID}")
                 return
+            if name is not None and name != SENTINEL_PLAN_NAME:
+                return
         else:
             sid = SENTINEL_PLAN_ID
+        if kinds is None and orphans:
+            self.record("sentinel.orphans.source", "fail",
+                        "cannot verify orphan declarations without the bundle rows")
+            return
+        plans = {r["id"] for r in (kinds or {}).get("plans", [])
+                 if isinstance(r, dict) and _is_int_round22(r.get("id"))}
+        bundle_has_sentinel = sid in plans
+        # Older bundles can carry both the placeholder and the already
+        # remapped order. Verify them as ordinary bundle rows, with no
+        # count allowance or order projection.
+        source_orphans = {}
+        for row in (kinds or {}).get("orders", []):
+            if not isinstance(row, dict):
+                continue
+            oid, pid = row.get("id"), row.get("plan_id")
+            if (_is_int_round22(oid) and _is_int_round22(pid)
+                    and (pid == sid or pid not in plans)):
+                source_orphans[oid] = pid
+        declared_orphans = {}
+        for entry in orphans:
+            if not isinstance(entry, dict):
+                self.record("sentinel.orphan.entry", "fail",
+                            "manifest orphan entry is not an object")
+                return
+            oid, missing_plan = entry.get("order_id"), entry.get("missing_plan_id")
+            if not _is_int_round22(oid) or not _is_int_round22(missing_plan):
+                self.record("sentinel.orphan.entry", "fail",
+                            "manifest orphan entry needs integer order and original plan ids")
+                return
+            if oid in declared_orphans:
+                self.record("sentinel.orphan.entry", "fail",
+                            f"duplicate orphan declaration for order id={oid}")
+                return
+            if (oid not in source_orphans
+                    or (missing_plan in plans and missing_plan != sid)
+                    or (missing_plan != source_orphans[oid]
+                        and not (bundle_has_sentinel and source_orphans[oid] == sid))):
+                self.record("sentinel.orphans.source", "fail",
+                            f"orphan declaration for order id={oid} does not match the bundle")
+                return
+            declared_orphans[oid] = missing_plan
+        # Current exporter bundles enumerate every source orphan.
+        # Older partial bundles may refer to preexisting target plans.
+        # Target counts and hashes still catch undeclared remappings.
+        if (manifest.get("shape") == "exporter-v2"
+                and declared_orphans.keys() != source_orphans.keys()):
+            self.record("sentinel.orphans.source", "fail",
+                        f"{len(source_orphans.keys() - declared_orphans.keys())} "
+                        "bundle order(s) lack an orphan declaration")
+            return
         if self.target is None:
             if not orphans and declared is None:
                 self.record("sentinel", "skip",
@@ -7687,31 +7941,66 @@ class Verifier:
             self.record("sentinel", "skip",
                         "manifest declares no sentinel plan / orphan orders")
             return
-        row = self.target.plan_row(sid)
+        # For a legacy bundle with an already-remapped order, the
+        # supplied plan and order still take the ordinary hash path.
+        project_orders = {oid: original for oid, original in declared_orphans.items()
+                          if source_orphans[oid] != sid}
+        check_generated_plan = not bundle_has_sentinel or bool(project_orders)
+        if not check_generated_plan:
+            row = self.target.plan_row(sid)
+        else:
+            # Read the same fields as the actual INSERT, including NULLs
+            # and JSON containers. Merely hiding a business plan does not
+            # turn it into an import placeholder.
+            spec = KIND_SPECS["plans"]
+            # Compare these timestamps with full precision. The rest
+            # of the report uses the bundle's whole-second format.
+            fields = [(n, c, "str" if typ == "ts" else typ)
+                      for n, c, typ in spec["fields"]]
+            rows = self.target.fetch_chunk(spec["table"], fields,
+                                           spec["id_col"], sid, sid)
+            if len(rows) > 1:
+                self.record("sentinel.plan.exists", "fail",
+                            "more than one target row has the sentinel id")
+                return
+            row = rows[0] if rows else None
         if row is None:
             self.record("sentinel.plan.exists", "fail",
                         f"sentinel plan id={sid} not found in v2_plan")
             return
         self.record("sentinel.plan.exists", "pass", f"id={sid}")
+        not_sellable = row["show"] is False and row["sell"] is False
         self.record("sentinel.plan.not_sellable",
-                    "pass" if (row["show"] is False and row["sell"] is False)
-                    else "fail",
+                    "pass" if not_sellable else "fail",
                     f"show={row['show']} sell={row['sell']} "
                     "(both must be false)")
+        if not not_sellable:
+            return
+        if check_generated_plan:
+            mismatches = [field for field, expected in SENTINEL_PLAN_FIELDS.items()
+                          if row[field] != expected]
+            if (row["created_at"] in (None, "infinity", "-infinity")
+                    or row["created_at"] != row["updated_at"]):
+                mismatches.append("created_at/updated_at")
+            self.record("sentinel.plan.import_fields",
+                        "fail" if mismatches else "pass",
+                        ("unexpected fields: " + ", ".join(mismatches)
+                         if mismatches else "matches the generated placeholder"))
+            if mismatches:
+                return
         bad = []
-        for entry in orphans:
-            oid = entry.get("order_id")
-            if not _is_int_round22(oid):
-                self.record("sentinel.orphan.entry", "fail",
-                            "manifest orphan entry has no "
-                            "integer order_id")
-                continue
+        present_original_plans = set()
+        for oid, missing_plan in declared_orphans.items():
             got = self.target.order_plan(oid)
             if got != sid:
                 bad.append(oid)
-            missing_plan = entry.get("missing_plan_id")
-            if _is_int_round22(missing_plan) and self.target.row_exists(
-                    "v2_plan", missing_plan):
+        for missing_plan in set(declared_orphans.values()) - {sid}:
+            if self.target.row_exists("v2_plan", missing_plan):
+                present_original_plans.add(missing_plan)
+        if present_original_plans:
+            for oid, missing_plan in declared_orphans.items():
+                if missing_plan not in present_original_plans:
+                    continue
                 self.record(f"sentinel.orphan.{oid}.old_plan", "fail",
                             f"old plan id={missing_plan} still exists in "
                             "v2_plan -- this order was not a genuine orphan")
@@ -7724,6 +8013,9 @@ class Verifier:
                     "pass" if n == len(orphans) else "fail",
                     f"orders pointing at sentinel={n}, "
                     f"manifest lists={len(orphans)}")
+        if orphans and not bad and not present_original_plans and n == len(orphans):
+            self._orphan_plan_ids = project_orders
+            self._extra_sentinel_plan = not bundle_has_sentinel
 
     def check_hidden_plans(self, manifest, kinds=None):
         try:
@@ -8113,6 +8405,14 @@ def main(argv=None):
                 print(f"ERROR: {exc}", file=sys.stderr)
                 return 2
 
+    try:
+        return _verify_loaded_bundle(args, bundle_path, manifest, kinds, bundle_info, target)
+    finally:
+        if target is not None:
+            target.close()
+
+
+def _verify_loaded_bundle(args, bundle_path, manifest, kinds, bundle_info, target):
     v = Verifier(target=target,
                  verify_credentials=args.verify_credentials)
     v.check_manifest_integrity(bundle_path, manifest, kinds)
@@ -8122,6 +8422,9 @@ def main(argv=None):
     v.check_stat_users_aggregation(manifest, kinds)
     kinds_meta = (manifest or {}).get("kinds", {})
     manifest_files = (manifest or {}).get("files") or []
+    # Order and plan hashes can use a projection only after the
+    # manifest declarations and the target placeholder are verified.
+    v.check_sentinel(manifest, kinds)
     for kind in sorted(kinds):
         v.check_kind(kind, kinds[kind], kinds_meta.get(kind), manifest_files)
     # Kinds declared in the manifest but absent from the bundle files.
@@ -8139,10 +8442,6 @@ def main(argv=None):
         v.check_hidden_plans(manifest, kinds)
         v.check_dropped(manifest)
         v.check_retention(manifest)
-    # The sentinel declaration is a manifest-only contract check: it runs
-    # with or without a target, so a wrong declared id fails loudly even
-    # in --bundle-only mode. The target-dependent part skips without one.
-    v.check_sentinel(manifest)
     # The admin-override identity check also runs with or without a
     # target (bundle part always; target part only with one).
     v.check_admin_override(manifest, kinds)
@@ -8164,9 +8463,6 @@ def main(argv=None):
               "real Postgres: the psql adapter SQL, sequence state, "
               "TIMESTAMPTZ conversion, jsonb canonicalization, and "
               "Postgres-only constraints.")
-    close = getattr(target, "close", None)
-    if callable(close):
-        close()
     if args.out:
         try:
             Path(args.out).write_text(

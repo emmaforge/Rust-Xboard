@@ -97,9 +97,10 @@ use xboard_core::services::admin::dto::NewAuditLog;
 use xboard_core::services::admin::resolve_audit_action;
 pub use xboard_core::services::update::UpdateState;
 use xboard_core::services::update::{
-    UpdateConfig, UpdateService, UpdateStateRecord, clear_stale_update_lock,
-    current_version as engine_current_version, expected_asset_name, parse_release_version,
-    read_private_file_limited, resolve_system_binary, write_update_state,
+    SHA256SUMS_NAME, SHA256SUMS_SIG_NAME, UpdateConfig, UpdateService, UpdateStateRecord,
+    clear_stale_update_lock, current_version as engine_current_version, expected_asset_name,
+    parse_release_version, read_private_file_limited, read_staged_manifest, resolve_system_binary,
+    validate_tag, write_update_state,
 };
 use xboard_core::settings::SettingService;
 
@@ -323,18 +324,14 @@ fn terminal_apply_overrides_active_round18(
     active_claim_ats: &[Option<chrono::DateTime<Utc>>],
 ) -> Option<UpdateState> {
     let apply = read_apply_state(dir)?;
-    let state = apply.state.as_deref().and_then(parse_state_str)?;
+    let state = apply.parsed_state()?;
     if !matches!(
         state,
         UpdateState::Applied | UpdateState::Failed | UpdateState::RolledBack
     ) {
         return None;
     }
-    let apply_at = apply
-        .updated_at
-        .as_deref()
-        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-        .map(|dt| dt.with_timezone(&Utc))?;
+    let apply_at = apply.recorded_at()?;
     if active_claim_ats
         .iter()
         .all(|at| at.is_some_and(|claim_at| apply_at > claim_at))
@@ -375,7 +372,67 @@ struct DiskUpdateState {
     updated_at: Option<String>,
 }
 
+fn update_time(value: &str) -> Option<chrono::DateTime<Utc>> {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
 impl DiskUpdateState {
+    fn parsed_state(&self) -> Option<UpdateState> {
+        self.state.as_deref().and_then(parse_state_str)
+    }
+
+    fn recorded_at(&self) -> Option<chrono::DateTime<Utc>> {
+        self.updated_at.as_deref().and_then(update_time)
+    }
+
+    // The engine also writes Staged mid-apply, with only an archive in
+    // binaries. A standalone CLI download writes Staged AFTER extraction.
+    // This checks progress only. The CLI still verifies both files and
+    // the signature before every apply.
+    fn completed_download(&self, dir: &std::path::Path) -> bool {
+        if self.parsed_state() != Some(UpdateState::Staged) || self.progress_text().is_some() {
+            return false;
+        }
+        let Some(tag) = self.tag.as_deref().filter(|t| validate_tag(t).is_ok()) else {
+            return false;
+        };
+        let stage = dir.join(tag);
+        let payload = stage.join("payload");
+        if !stage.symlink_metadata().is_ok_and(|m| m.is_dir())
+            || !payload.symlink_metadata().is_ok_and(|m| m.is_dir())
+        {
+            return false;
+        }
+        let Ok(manifest) = read_staged_manifest(&stage) else {
+            return false;
+        };
+        let Ok(asset) = expected_asset_name(tag, std::env::consts::ARCH) else {
+            return false;
+        };
+        let binaries = [payload.join("xboard-api"), payload.join("xboard-cli")];
+        manifest.tag == tag
+            && manifest.staged_dir == stage
+            && manifest.asset_name == asset
+            && manifest.binaries == binaries
+            && self
+                .recorded_at()
+                .zip(update_time(&manifest.verified_at))
+                .is_some_and(|(record, verified)| record >= verified)
+            && binaries
+                .into_iter()
+                .chain([
+                    stage.join(asset),
+                    stage.join(SHA256SUMS_NAME),
+                    stage.join(SHA256SUMS_SIG_NAME),
+                ])
+                .all(|p| {
+                    p.symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() > 0)
+                })
+    }
+
     fn target(&self) -> Option<&str> {
         self.target_version
             .as_deref()
@@ -421,8 +478,21 @@ async fn opt_setting(settings: &SettingService, key: &str) -> Option<String> {
     }
 }
 
+async fn settings_update_state(settings: &SettingService) -> Option<UpdateState> {
+    for key in ["update.state", "update.last_status"] {
+        if let Some(state) = opt_setting(settings, key)
+            .await
+            .and_then(|v| parse_state_str(&v))
+        {
+            return Some(state);
+        }
+    }
+    None
+}
+
 async fn read_status(settings: &SettingService) -> UpdateStatusResponse {
     let dir = update_dir();
+    let instance_status = xboard_core::db::multi_instance_status();
     let mut out = UpdateStatusResponse {
         state: UpdateState::Idle,
         current_version: CURRENT_VERSION.to_string(),
@@ -435,8 +505,8 @@ async fn read_status(settings: &SettingService) -> UpdateStatusResponse {
         // drop-in), not mere marker existence.
         migration_unknown_accepted: xboard_core::db::migrate_allow_unknown_accepted(),
         migration_unknown_legacy_dropin: xboard_core::db::legacy_migrate_dropin_present(),
-        multi_instance_detected: xboard_core::db::multi_instance_detected(),
-        multi_instance_status: xboard_core::db::multi_instance_status().to_string(),
+        multi_instance_detected: instance_status == "detected",
+        multi_instance_status: instance_status.to_string(),
         // Round-10 F10-P1-2: validate the unit name the same way
         // the updater CLI does before checking grants for it.
         polkit_rule_stale: xboard_core::db::polkit_rule_stale_reason(
@@ -446,101 +516,78 @@ async fn read_status(settings: &SettingService) -> UpdateStatusResponse {
         ),
     };
 
-    let mut settings_claim_at: Option<chrono::DateTime<Utc>> = None;
-    let mut disk_claim_at: Option<chrono::DateTime<Utc>> = None;
-    let mut settings_active = false;
-    let mut disk_active = false;
-    // 1. Settings store (`update.*`) — the API/CLI mirror. Engine's
-    // `update.last_status` is a bare state string; B's mirror uses
-    // `update.state` (+ `update.target_tag`, `update.error`,
-    // `update.updated_at`).
-    if let Some(v) = opt_setting(settings, "update.state").await
-        && let Some(s) = parse_state_str(&v)
-    {
-        settings_active = state_is_active(s);
-        out.state = s;
-    } else if let Some(v) = opt_setting(settings, "update.last_status").await
-        && let Some(s) = parse_state_str(&v)
-    {
-        settings_active = state_is_active(s);
-        out.state = s;
-    }
-    if let Some(v) = opt_setting(settings, "update.target_tag").await {
-        out.target_version = Some(v);
-    }
-    if let Some(v) = opt_setting(settings, "update.progress").await {
-        out.progress = Some(v);
-    }
-    if let Some(v) = opt_setting(settings, "update.error").await {
-        out.error = Some(v);
-    }
-    if let Some(v) = opt_setting(settings, "update.backup_path").await {
-        out.backup_path = Some(v);
-    }
-    if let Some(v) = opt_setting(settings, "update.updated_at").await {
-        settings_claim_at = chrono::DateTime::parse_from_rfc3339(&v)
-            .ok()
-            .map(|dt| dt.with_timezone(&Utc));
-        out.updated_at = Some(v);
+    // Claims come from the API. The CLI reports progress and outcomes on disk.
+    out.state = settings_update_state(settings)
+        .await
+        .unwrap_or(UpdateState::Idle);
+    out.target_version = opt_setting(settings, "update.target_tag").await;
+    out.progress = opt_setting(settings, "update.progress").await;
+    out.error = opt_setting(settings, "update.error").await;
+    out.backup_path = opt_setting(settings, "update.backup_path").await;
+    out.updated_at = opt_setting(settings, "update.updated_at").await;
+    let settings_at = out.updated_at.as_deref().and_then(update_time);
+    let mut active_ats = Vec::new();
+    let settings_active = state_is_active(out.state);
+    if settings_active {
+        active_ats.push(settings_at);
     }
 
-    // 2. On-disk CLI state wins when present (it is fresher during apply).
     if let Some(disk) = read_disk_state(&dir) {
-        if let Some(raw) = disk.state.as_deref()
-            && let Some(s) = parse_state_str(raw)
-        {
-            disk_active = state_is_active(s);
-            out.state = s;
+        if let Some(backup) = disk.backup().filter(|v| !v.trim().is_empty()) {
+            out.backup_path = Some(backup.to_owned());
         }
-        if let Some(v) = disk.target()
-            && !v.trim().is_empty()
-        {
-            out.target_version = Some(v.to_string());
-        }
-        if let Some(v) = disk.progress_text()
-            && !v.trim().is_empty()
-        {
-            out.progress = Some(v.to_string());
-        }
-        if let Some(v) = disk.error.as_deref()
-            && !v.trim().is_empty()
-        {
-            out.error = Some(v.to_string());
-        }
-        if let Some(v) = disk.backup()
-            && !v.trim().is_empty()
-        {
-            out.backup_path = Some(v.to_string());
-        }
-        if let Some(v) = disk.updated_at.as_deref()
-            && !v.trim().is_empty()
-        {
-            disk_claim_at = chrono::DateTime::parse_from_rfc3339(v)
-                .ok()
-                .map(|dt| dt.with_timezone(&Utc));
-            out.updated_at = Some(v.to_string());
+        let state = disk.parsed_state();
+        let disk_at = disk.recorded_at();
+        let disk_outcome = disk.completed_download(&dir)
+            || matches!(
+                state,
+                Some(UpdateState::Failed | UpdateState::Applied | UpdateState::RolledBack)
+            );
+        // A new claim can fail before the CLI ever writes to disk. A tie
+        // protects an active claim, but cannot establish a newer failure.
+        let prefer_settings = disk_outcome
+            && settings_at.zip(disk_at).is_some_and(|(claim, previous)| {
+                (settings_active && claim >= previous)
+                    || (out.state == UpdateState::Failed && out.error.is_some() && claim > previous)
+            });
+        if prefer_settings {
+            if settings_active {
+                out.error = None;
+            } else {
+                out.progress = None;
+            }
+        } else {
+            if let Some(state) = state {
+                out.state = state;
+                if state_is_active(state) {
+                    active_ats.push(disk_at);
+                }
+            }
+            // A terminal record owns its own detail. A previous error must
+            // not mask a new failure reported in the engine's detail field.
+            if disk_outcome {
+                out.error = None;
+                out.progress = None;
+            }
+            for (field, value) in [
+                (&mut out.target_version, disk.target()),
+                (&mut out.progress, disk.progress_text()),
+                (&mut out.error, disk.error.as_deref()),
+                (&mut out.updated_at, disk.updated_at.as_deref()),
+            ] {
+                if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                    *field = Some(value.to_owned());
+                }
+            }
         }
     }
-    // Round-18 F18-P2-1: same cross-check as the guard -- an
-    // apply.json terminal record strictly newer than the
-    // active claims wins over a stale Applying mirror, unless
-    // an updater lock is live (a new run is genuinely going).
-    if state_is_active(out.state) && update_lock_state(&dir) != UpdateLockState::Live {
-        // Only ACTIVE sources' claim times gate the override;
-        // an active source with an unparseable time keeps
-        // blocking (None entry), inactive sources do not.
-        let mut active_ats: Vec<Option<chrono::DateTime<Utc>>> = Vec::new();
-        if settings_active {
-            active_ats.push(settings_claim_at);
-        }
-        if disk_active {
-            active_ats.push(disk_claim_at);
-        }
-        if !active_ats.is_empty()
-            && let Some(terminal) = terminal_apply_overrides_active_round18(&dir, &active_ats)
-        {
-            out.state = terminal;
-        }
+    // A terminal apply must be strictly newer than all active claims.
+    // Missing timestamps keep blocking. A live lock always wins.
+    if state_is_active(out.state)
+        && update_lock_state(&dir) != UpdateLockState::Live
+        && let Some(terminal) = terminal_apply_overrides_active_round18(&dir, &active_ats)
+    {
+        out.state = terminal;
     }
 
     // A failed state's `detail`/`progress` doubles as the error text when
@@ -567,7 +614,10 @@ async fn read_status(settings: &SettingService) -> UpdateStatusResponse {
 
 /// Previous version available for rollback: the version recorded when the
 /// update was claimed, else the on-disk backup location.
-async fn previous_version(settings: &SettingService) -> Option<String> {
+async fn previous_version(
+    settings: &SettingService,
+    apply: Option<DiskUpdateState>,
+) -> Option<String> {
     // R3 P1-26: ONE authority order, no fake authority. The CLI's
     // apply.json `previous_version` (recorded by the apply that
     // took the backup, P0-3) wins; the settings claim record is
@@ -577,7 +627,6 @@ async fn previous_version(settings: &SettingService) -> Option<String> {
     // The old code read `current_version` from state.json — a
     // field the shared record never carries — so that branch was
     // dead while claiming apply.json authority.
-    let apply = read_apply_state(&update_dir());
     if let Some(v) = apply
         .as_ref()
         .and_then(|d| d.previous_version.as_deref())
@@ -727,20 +776,11 @@ fn decide_progress(sig: &ProgressSignals) -> ProgressDecision {
 async fn progress_signals(settings: &SettingService) -> ProgressSignals {
     let dir = update_dir();
     let lock = update_lock_state(&dir);
-    let settings_state = match opt_setting(settings, "update.state")
-        .await
-        .and_then(|v| parse_state_str(&v))
-    {
-        Some(s) => Some(s),
-        // Legacy fallback, mirroring `read_status`.
-        None => opt_setting(settings, "update.last_status")
-            .await
-            .and_then(|v| parse_state_str(&v)),
-    };
+    let settings_state = settings_update_state(settings).await;
     let settings_updated_at = opt_setting(settings, "update.updated_at")
         .await
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-        .map(|dt| dt.with_timezone(&Utc));
+        .as_deref()
+        .and_then(update_time);
     let settings_age_secs = settings_updated_at
         .map(|dt| Utc::now().signed_duration_since(dt).num_seconds().max(0) as u64);
     disk_progress_signals_round17(
@@ -764,26 +804,17 @@ fn disk_progress_signals_round17(
     settings_updated_at: Option<chrono::DateTime<Utc>>,
     lock: UpdateLockState,
 ) -> ProgressSignals {
-    let disk = read_disk_state(dir);
-    let disk_state = disk
-        .as_ref()
-        .and_then(|d| d.state.as_deref().and_then(parse_state_str));
-    let disk_updated_at = disk
-        .as_ref()
-        .and_then(|d| d.updated_at.as_deref())
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc));
+    // Exclude only a completed standalone download from the disk guard.
+    // The live lock and any settings claim still block independently.
+    let disk = read_disk_state(dir)
+        .filter(|record| lock != UpdateLockState::Absent || !record.completed_download(dir));
+    let disk_state = disk.as_ref().and_then(DiskUpdateState::parsed_state);
+    let disk_updated_at = disk.as_ref().and_then(DiskUpdateState::recorded_at);
     let disk_age_secs =
         disk_updated_at.map(|dt| Utc::now().signed_duration_since(dt).num_seconds().max(0) as u64);
     let apply = read_apply_state(dir);
-    let apply_state = apply
-        .as_ref()
-        .and_then(|d| d.state.as_deref().and_then(parse_state_str));
-    let apply_updated_at = apply
-        .as_ref()
-        .and_then(|d| d.updated_at.as_deref())
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|dt| dt.with_timezone(&Utc));
+    let apply_state = apply.as_ref().and_then(DiskUpdateState::parsed_state);
+    let apply_updated_at = apply.as_ref().and_then(DiskUpdateState::recorded_at);
     let apply_terminal = matches!(
         apply_state,
         Some(UpdateState::Applied | UpdateState::Failed | UpdateState::RolledBack)
@@ -899,16 +930,11 @@ async fn write_settings_state_with_previous(
             serde_json::Value::String(t.to_string()),
         );
     }
-    if let Some(p) = progress {
+    // Clear the prior run's error or step in the same atomic write.
+    for (key, value) in [("update.progress", progress), ("update.error", error)] {
         entries.insert(
-            "update.progress".to_string(),
-            serde_json::Value::String(p.to_string()),
-        );
-    }
-    if let Some(e) = error {
-        entries.insert(
-            "update.error".to_string(),
-            serde_json::Value::String(e.to_string()),
+            key.to_owned(),
+            serde_json::Value::String(value.unwrap_or_default().to_owned()),
         );
     }
     if let Some(v) = previous_version {
@@ -1360,7 +1386,12 @@ pub async fn update_rollback(
     // too, but the API must not spawn a doomed step that only reports
     // failure after the fact). `canRollback` in the admin UI goes false
     // on the same state.
-    if status.state == UpdateState::RolledBack {
+    // A later download can replace state.json but cannot replenish the
+    // backups described by apply.json. Use one snapshot for both checks.
+    let apply = read_apply_state(&update_dir());
+    if status.state == UpdateState::RolledBack
+        || apply.as_ref().and_then(DiskUpdateState::parsed_state) == Some(UpdateState::RolledBack)
+    {
         return Err(AppError::validation(
             "已经回滚过一次（状态为 rolled_back），没有新的更新可回滚；备份已在上次回滚中消耗",
         )
@@ -1369,7 +1400,7 @@ pub async fn update_rollback(
 
     // Rollback needs a previous binary to restore; it does NOT need the
     // update channel configured.
-    let prev = previous_version(settings).await.ok_or_else(|| {
+    let prev = previous_version(settings, apply).await.ok_or_else(|| {
         AppError::validation("没有可回滚的上一个版本（未找到备份或上一个版本记录）")
     })?;
 

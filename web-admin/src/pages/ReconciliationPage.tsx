@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Scale } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ApiRequestError,
   adminPathParams,
@@ -9,12 +9,21 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import { Input, Select } from '@/components/ui/input';
-import { formatCents, formatDateTime } from '@/lib/format';
+import { formatCents, formatDateTime, parseStrictNonNegativeInt } from '@/lib/format';
 import { useToast } from '@/providers/toast';
-import { t } from '@/i18n';
+import { useT } from '@/i18n';
+
+type PaymentRow = Schemas['PaymentReconciliationDto'];
+
+// Only this reason uses zero to stand for an unknown fiat amount.
+function fiatPending(row: PaymentRow) {
+  return row.reason === 'coin_amount_mismatch' && row.paid_amount === 0;
+}
+
+// Stripe's stored callback keys identify a cumulative intent total or an individual refund.
+const STRIPE_REFUND_KEY = /^(pi_[^:]+)(?::refund:(re_[^:]+))?:gateway_refund(?::more\d+)?$/;
 
 const STATUS_LABELS: Record<string, string> = {
   pending_refund: 'reconciliation.k004',
@@ -23,16 +32,16 @@ const STATUS_LABELS: Record<string, string> = {
   superseded: 'reconciliation.k040',
 };
 
-/** Minimal reconciliation list + handling (audit #13): rows written by the
- *  amount-mismatch and dead-lettered-PROCESSING paths finally have a place
- *  to be reviewed and closed (refunded = money returned, confirmed =
- *  verified legitimate payment to keep). */
 export function ReconciliationPage() {
+  const t = useT();
   const toast = useToast();
   const queryClient = useQueryClient();
 
   const [page, setPage] = useState(1);
   const [statusFilter, setStatusFilter] = useState<string>('pending_refund');
+  const statusSelect = useRef<HTMLSelectElement>(null);
+  const actionId = useId();
+  const panelTriggerId = useRef<string | null>(null);
   const [armed, setArmed] = useState<string | null>(null);
   useEffect(() => {
     if (!armed) return;
@@ -43,22 +52,29 @@ export function ReconciliationPage() {
   // the gateway refund number; clawback additionally requires the
   // explicit platform-refund confirmation checkbox.
   const [panel, setPanel] = useState<{
-    row: Schemas['PaymentReconciliationDto'];
+    row: PaymentRow;
     mode: 'refunded' | 'clawback';
     session: number;
   } | null>(null);
   const panelSessionRef = useRef(0);
+  const panelForm = useRef<HTMLFormElement>(null);
+  // Block a second click even before React renders the pending state.
+  const submitting = useRef(false);
+  const finishSubmission = () => { submitting.current = false; };
   const [gatewayRefundNo, setGatewayRefundNo] = useState('');
   const [refundAmount, setRefundAmount] = useState('');
   const [confirmReturned, setConfirmReturned] = useState(false);
   const [clawbackResult, setClawbackResult] =
     useState<Schemas['OrderClawbackResultDto'] | null>(null);
 
-  const openPanel = (row: Schemas['PaymentReconciliationDto'], mode: 'refunded' | 'clawback') => {
+  const openPanel = (row: PaymentRow, mode: 'refunded' | 'clawback', triggerId: string) => {
+    if (submitting.current) return;
+    setArmed(null);
+    panelTriggerId.current = triggerId;
     panelSessionRef.current += 1;
     setPanel({ row, mode, session: panelSessionRef.current });
     setGatewayRefundNo('');
-    setRefundAmount(String(row.paid_amount));
+    setRefundAmount(row.paid_amount > 0 && Number.isSafeInteger(row.paid_amount) ? String(row.paid_amount) : '');
     setConfirmReturned(false);
     setClawbackResult(null);
   };
@@ -86,22 +102,25 @@ export function ReconciliationPage() {
     }: {
       body: Schemas['PaymentReconciliationUpdateRequest'];
       session?: number;
-    }) =>
-      unwrapEnvelope(
+    }) => {
+      const updated = unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/order/reconciliation/update', {
           params: { path: adminPathParams() },
           body,
         }),
-      ),
+      );
+      if (updated !== true) throw new Error('Reconciliation update was not confirmed');
+    },
     onSuccess: (_data, vars) => {
-      void queryClient.invalidateQueries({ queryKey: ['admin', 'reconciliation'] });
       toast.success(t('reconciliation.k016'));
       setPanel((cur) =>
         cur && vars.session !== undefined && cur.row.id === vars.body.id && cur.session === vars.session
           ? null
           : cur,
       );
+      return queryClient.invalidateQueries({ queryKey: ['admin', 'reconciliation'] });
     },
+    onSettled: finishSubmission,
     onError: (err) =>
       toast.error(err instanceof ApiRequestError ? err.message : t('reconciliation.k017')),
   });
@@ -120,41 +139,52 @@ export function ReconciliationPage() {
         }),
       ),
     onSuccess: (res, vars) => {
-      void queryClient.invalidateQueries({ queryKey: ['admin', 'reconciliation'] });
-      setPanel((cur) => {
-        if (
-          cur &&
-          vars.session !== undefined &&
-          cur.row.id === vars.body.reconciliation_id &&
-          cur.session === vars.session
-        ) {
-          setClawbackResult(res ?? null);
-        }
-        return cur;
-      });
+      if (vars.session === panelSessionRef.current) setClawbackResult(res);
       toast.success(t('reconciliation.k027'));
+      return queryClient.invalidateQueries({ queryKey: ['admin', 'reconciliation'] });
     },
+    onSettled: finishSubmission,
     onError: (err) =>
       toast.error(err instanceof ApiRequestError ? err.message : t('reconciliation.k017')),
   });
 
+  const saving = updateMutation.isPending || clawbackMutation.isPending;
+  useEffect(() => {
+    if (panel) {
+      const form = panelForm.current;
+      form?.querySelector('input')?.focus({ preventScroll: true });
+      form?.scrollIntoView({ block: 'center' });
+      const onKey = (event: KeyboardEvent) => {
+        if (event.key === 'Escape' && !event.defaultPrevented && !submitting.current) {
+          event.preventDefault();
+          setPanel(null);
+        }
+      };
+      document.addEventListener('keydown', onKey);
+      return () => document.removeEventListener('keydown', onKey);
+    }
+    if (saving || !panelTriggerId.current) return;
+    const trigger = document.getElementById(panelTriggerId.current);
+    if (trigger instanceof HTMLButtonElement && !trigger.disabled) trigger.focus();
+    else statusSelect.current?.focus();
+    panelTriggerId.current = null;
+  }, [panel, saving]);
+
   const submitPanel = () => {
-    if (!panel || updateMutation.isPending || clawbackMutation.isPending) return;
+    if (!panel || submitting.current || clawbackResult) return;
     if (!gatewayRefundNo.trim()) {
       toast.error(t('reconciliation.k038'));
       return;
     }
-    const amount =
-      refundAmount.trim() === ''
-        ? null
-        : /^\d+$/.test(refundAmount.trim())
-          ? Number.parseInt(refundAmount.trim(), 10)
-          : Number.NaN;
-    if (amount !== null && !Number.isSafeInteger(amount)) {
-      toast.error(t('reconciliation.k017'));
+    const cents = parseStrictNonNegativeInt(refundAmount);
+    if (cents === null || cents === 0 ||
+        (cents !== undefined && panel.row.paid_amount > 0 && cents > panel.row.paid_amount)) {
+      toast.error(t('reconciliation.invalidRefund'));
       return;
     }
+    const amount = cents ?? null;
     if (panel.mode === 'refunded') {
+      submitting.current = true;
       updateMutation.mutate({
         body: {
           id: panel.row.id,
@@ -169,6 +199,7 @@ export function ReconciliationPage() {
         toast.error(t('reconciliation.k039'));
         return;
       }
+      submitting.current = true;
       clawbackMutation.mutate({
         body: {
           reconciliation_id: panel.row.id,
@@ -182,13 +213,13 @@ export function ReconciliationPage() {
     }
   };
 
-  const columns = useMemo<ColumnDef<Schemas['PaymentReconciliationDto']>[]>(
+  const columns = useMemo<ColumnDef<PaymentRow>[]>(
     () => [
       {
         accessorKey: 'trade_no',
         header: t('reconciliation.k007'),
         cell: ({ row }) => (
-          <div className="text-sm">
+          <div className="text-xs">
             <span className="font-mono font-medium text-foreground">{row.original.trade_no}</span>
             <div className="text-secondary">
               {t('reconciliation.k018')}:{' '}
@@ -200,13 +231,13 @@ export function ReconciliationPage() {
       {
         accessorKey: 'user_id',
         header: t('reconciliation.k008'),
-        cell: ({ row }) => <span className="font-mono text-sm">#{row.original.user_id}</span>,
+        cell: ({ row }) => <span className="font-mono text-xs">#{row.original.user_id}</span>,
       },
       {
         accessorKey: 'reason',
         header: t('reconciliation.k009'),
         cell: ({ row }) => (
-          <div className="text-sm">
+          <div className="text-xs">
             <span className="font-medium text-foreground">{row.original.reason}</span>
             {row.original.notes && (
               <div className="max-w-72 truncate text-secondary" title={row.original.notes}>
@@ -220,8 +251,8 @@ export function ReconciliationPage() {
         accessorKey: 'paid_amount',
         header: t('reconciliation.k010'),
         cell: ({ row }) => (
-          <span className="font-display text-lg font-[750] text-foreground tabular-nums">
-            {formatCents(row.original.paid_amount)}
+          <span className="font-semibold text-foreground tabular-nums">
+            {fiatPending(row.original) ? t('reconciliation.fiatPending') : formatCents(row.original.paid_amount)}
           </span>
         ),
       },
@@ -229,8 +260,8 @@ export function ReconciliationPage() {
         accessorKey: 'status',
         header: t('reconciliation.k011'),
         cell: ({ row }) => (
-          <div className="text-sm">
-            <span className="inline-flex min-h-8 items-center rounded-full border border-border bg-subtle px-3 py-1 text-sm font-semibold text-foreground">
+          <div className="text-xs">
+            <span className="rounded-full bg-subtle px-2 py-0.5 text-[11px] text-muted">
               {STATUS_LABELS[row.original.status]
                 ? t(STATUS_LABELS[row.original.status])
                 : row.original.status}
@@ -256,7 +287,7 @@ export function ReconciliationPage() {
         accessorKey: 'created_at',
         header: t('reconciliation.k012'),
         cell: ({ row }) => (
-          <span className="text-sm text-secondary">{formatDateTime(row.original.created_at)}</span>
+          <span className="whitespace-nowrap text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
         ),
       },
       {
@@ -268,8 +299,10 @@ export function ReconciliationPage() {
               <Button
                 type="button"
                 variant="outline"
-                disabled={updateMutation.isPending || clawbackMutation.isPending}
-                onClick={() => openPanel(row.original, 'refunded')}
+                size="sm"
+                disabled={saving || panel !== null}
+                id={`${actionId}-refund-${row.original.id}`}
+                onClick={(event) => openPanel(row.original, 'refunded', event.currentTarget.id)}
               >
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 <span>{t('reconciliation.k014')}</span>
@@ -277,27 +310,37 @@ export function ReconciliationPage() {
               <Button
                 type="button"
                 variant="outline"
-                disabled={updateMutation.isPending || clawbackMutation.isPending}
-                onClick={() => openPanel(row.original, 'clawback')}
+                size="sm"
+                disabled={saving || panel !== null}
+                id={`${actionId}-clawback-${row.original.id}`}
+                onClick={(event) => openPanel(row.original, 'clawback', event.currentTarget.id)}
               >
                 <span>{t('reconciliation.k020')}</span>
               </Button>
               <Button
                 type="button"
                 variant="outline"
-                disabled={updateMutation.isPending || clawbackMutation.isPending}
-                onClick={() => { if (updateMutation.isPending || clawbackMutation.isPending) return; const k = `${row.original.id}-confirmed`; if (armed === k) { setArmed(null); updateMutation.mutate({ body: { id: row.original.id, status: 'confirmed' } }); } else setArmed(k); }}
+                size="sm"
+                disabled={saving || panel !== null}
+                onClick={() => {
+                  if (submitting.current) return;
+                  const key = `${row.original.id}-confirmed`;
+                  if (armed !== key) return setArmed(key);
+                  setArmed(null);
+                  submitting.current = true;
+                  updateMutation.mutate({ body: { id: row.original.id, status: 'confirmed' } });
+                }}
               >
                 <Scale className="h-3.5 w-3.5" />
                 <span>{armed === `${row.original.id}-confirmed` ? t('operator.confirmAgain') : t('reconciliation.k015')}</span>
               </Button>
             </div>
           ) : (
-            <span className="text-sm text-secondary">—</span>
+            <span className="text-xs text-secondary">—</span>
           ),
       },
     ],
-    [armed, updateMutation, clawbackMutation],
+    [actionId, armed, panel, saving, updateMutation, t],
   );
 
   const rows = listQuery.data?.data ?? [];
@@ -312,18 +355,23 @@ export function ReconciliationPage() {
         r.reason === 'open_failed' &&
         (r.notes ?? '').includes('[superseded:'));
     const inStatus = rows.filter((r) => r.status === status && !isSuperseded(r));
-    // Round-10 A10-P2-4: one gateway refund can leave a cumulative
-    // row plus per-refund rows for the same order; summing rows
-    // double-counts. Gateway rows dedupe at the max (cumulative)
-    // amount; other reasons sum per row.
-    // Round-11 A附带①: dedupe key is (order, payment, reason
-    // class) -- a partial refund plus a later dispute remainder,
-    // or two channels, are separate money and must not collapse
-    // into one max.
     const gatewayMaxByOrder = new Map<string, number>();
+    const stripeByIntent = new Map<string, { cumulative: number; parts: Map<string, number> }>();
     let sum = 0;
+    let pending = 0;
     for (const r of inStatus) {
-      if (r.reason.startsWith('gateway_')) {
+      const stripe = r.reason === 'gateway_refund' && STRIPE_REFUND_KEY.exec(r.callback_no);
+      if (fiatPending(r)) {
+        pending++;
+      } else if (stripe) {
+        const [, intent, refund] = stripe;
+        const key = `${r.order_id}|${r.payment_id ?? ''}|${intent}`;
+        const amounts = stripeByIntent.get(key) ?? { cumulative: 0, parts: new Map<string, number>() };
+        if (refund) amounts.parts.set(refund, Math.max(amounts.parts.get(refund) ?? 0, r.paid_amount));
+        else amounts.cumulative = Math.max(amounts.cumulative, r.paid_amount);
+        stripeByIntent.set(key, amounts);
+      } else if (r.reason.startsWith('gateway_')) {
+        // Keep the existing maximum for other gateway rows, separately by payment and reason.
         const key = `${r.order_id}|${r.payment_id ?? ''}|${r.reason.split(':')[0]}`;
         gatewayMaxByOrder.set(
           key,
@@ -334,55 +382,48 @@ export function ReconciliationPage() {
       }
     }
     for (const v of gatewayMaxByOrder.values()) sum += v;
-    return { status, count: inStatus.length, sum };
+    for (const { cumulative, parts } of stripeByIntent.values()) {
+      let partTotal = 0;
+      for (const amount of parts.values()) partTotal += amount;
+      // Cumulative and individual receipts cover the same money.
+      sum += Math.max(cumulative, partTotal);
+    }
+    return { status, count: inStatus.length, sum, pending };
   });
 
   return (
-    <div className="space-y-6">
-      <PageHero
-        title={t('reconciliation.k001')}
-        description={t('reconciliation.k002')}
-        statValue={listQuery.data?.total ?? '—'}
-        statLabel={t('reconciliation.k001')}
-      />
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-xl font-semibold text-foreground">{t('reconciliation.k001')}</h1>
+        <p className="text-xs text-secondary">{t('reconciliation.k002')}</p>
+      </div>
 
-      {/* Balance ledger head: loaded-page sums by disposition, ruled columns */}
-      <section className="overflow-hidden rounded-[1.25rem] border border-border bg-surface">
-        <div className="grid sm:grid-cols-3 sm:divide-x sm:divide-border">
-          {ledger.map((cell, i) => (
-            <div
-              key={cell.status}
-              className={
-                i === 0
-                  ? 'xb-hero-stat p-6 sm:p-7'
-                  : 'border-t border-border p-6 sm:border-t-0 sm:p-7'
-              }
-            >
-              <div
-                className={
-                  i === 0
-                    ? 'xb-hero-stat-label text-sm font-semibold'
-                    : 'text-sm font-semibold text-secondary'
-                }
-              >
-                {t(STATUS_LABELS[cell.status])}
-                <span className="ml-2 text-xs">({t('operator.thisPage')})</span>
-                <span className="ml-2 tabular-nums">×{cell.count}</span>
-              </div>
-              <div className="mt-2 font-display text-[2rem] leading-none font-[750] tracking-[-0.02em] tabular-nums">
-                {formatCents(cell.sum)}
-              </div>
-            </div>
-          ))}
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-6 py-4">
-          <span className="text-sm font-semibold text-secondary">
-            {t('dataTable.k003', { v0: page, v1: Math.max(1, Math.ceil((listQuery.data?.total ?? 0) / 15)) })}
-          </span>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+        {ledger.map((cell) => (
+          <div key={cell.status} className="rounded-xl border border-border bg-surface p-4">
+            <span className="text-xs text-secondary">
+              {t(STATUS_LABELS[cell.status])}
+              <span className="ml-2">({t('operator.thisPage')})</span>
+              {listQuery.data && <span className="ml-2 tabular-nums">×{cell.count}</span>}
+            </span>
+            <p className="mt-1 text-xl font-semibold tabular-nums">
+              {!listQuery.data || (cell.pending > 0 && cell.pending === cell.count) ? '—' : formatCents(cell.sum)}
+            </p>
+            {cell.pending > 0 && (
+              <p className="mt-1 text-xs text-secondary">{t('reconciliation.pendingCount', { count: cell.pending })}</p>
+            )}
+          </div>
+        ))}
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3">
         <Select
-          className="w-44"
+          ref={statusSelect}
+          aria-label={t('reconciliation.k011')}
+          className="w-36"
           value={statusFilter}
           onChange={(e) => {
+            setArmed(null);
             setStatusFilter(e.target.value);
             setPage(1);
           }}
@@ -393,103 +434,112 @@ export function ReconciliationPage() {
           <option value="confirmed">{t('reconciliation.k006')}</option>
           <option value="superseded">{t('reconciliation.k040')}</option>
         </Select>
-        </div>
-      </section>
-
-      <div className="xb-section-rule">
-        <h2>{t('reconciliation.k001')}</h2>
-        <span className="text-sm font-semibold text-secondary tabular-nums">
-          {listQuery.data?.total ?? 0}
-        </span>
       </div>
 
-      {/* M03 strong notice: recording only, never a gateway refund */}
-      <section className="rounded-[1.25rem] border border-destructive/40 bg-destructive/5 p-5 text-sm font-semibold text-foreground">
+      <section className="rounded-xl border border-destructive/40 bg-destructive/5 p-4 text-xs font-medium text-foreground">
         {t('reconciliation.k019')}
       </section>
 
       {panel && (
-        <section className="space-y-4 rounded-[1.25rem] border border-border bg-surface p-6">
-          <h3 className="text-base font-bold text-foreground">
-            {panel.mode === 'clawback'
-              ? t('reconciliation.k020')
-              : t('reconciliation.k014')}
-            <span className="ml-2 font-mono text-sm font-medium text-secondary">
+        <form
+          ref={panelForm}
+          aria-labelledby={actionId}
+          aria-busy={saving}
+          className="space-y-4 rounded-xl border border-border bg-surface p-5"
+          onSubmit={(event) => {
+            event.preventDefault();
+            submitPanel();
+          }}
+        >
+          <h3 id={actionId} className="scroll-mt-20 text-sm font-semibold text-foreground">
+            {t(panel.mode === 'clawback' ? 'reconciliation.k020' : 'reconciliation.k014')}
+            <span className="ml-2 break-all font-mono text-sm font-medium text-secondary">
               {panel.row.trade_no}
             </span>
           </h3>
-          {/* Round-17 C17-P2-1: money-record fields frozen
-              while the panel mutation is in flight. */}
-          <fieldset
-            disabled={updateMutation.isPending || clawbackMutation.isPending}
-            className="min-w-0 space-y-4"
-          >
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="space-y-1 text-sm">
-              <span className="font-semibold text-secondary">{t('reconciliation.k021')}</span>
-              <Input
-                value={gatewayRefundNo}
-                onChange={(e) => setGatewayRefundNo(e.target.value)}
-              />
-            </label>
-            <label className="space-y-1 text-sm">
-              <span className="font-semibold text-secondary">{t('reconciliation.k022')}</span>
-              <Input
-                value={refundAmount}
-                inputMode="numeric"
-                onChange={(e) => setRefundAmount(e.target.value.replace(/[^0-9]/g, ''))}
-              />
-            </label>
-          </div>
-          {panel.mode === 'clawback' && (
-            <label className="flex items-start gap-2 text-sm text-foreground">
-              <input
-                type="checkbox"
-                className="mt-1"
-                checked={confirmReturned}
-                onChange={(e) => setConfirmReturned(e.target.checked)}
-              />
-              <span>{t('reconciliation.k023')}</span>
-            </label>
-          )}
-          {clawbackResult && (
-            <div className="space-y-1 rounded-xl border border-border bg-subtle p-4 text-sm">
-              <div className="font-semibold">{t('reconciliation.k027')}</div>
-              {clawbackResult.already_done && <div>{t('reconciliation.k028')}</div>}
-              <div>
-                {t('reconciliation.k029')}:{' '}
-                <span className="font-mono">{clawbackResult.entitlement_action}</span>
-              </div>
-              <div>
-                {t('reconciliation.k030')}: {formatCents(clawbackResult.commission_clawed)} ·{' '}
-                {t('reconciliation.k031')}: {formatCents(clawbackResult.commission_debt)}
-              </div>
-              <div>
-                {t('reconciliation.k032')}: {formatCents(clawbackResult.balance_clawed)} ·{' '}
-                {t('reconciliation.k033')}: {formatCents(clawbackResult.balance_debt)} ·{' '}
-                {t('reconciliation.k034')}: {formatCents(clawbackResult.balance_restored)}
-              </div>
+          <fieldset disabled={saving} className="min-w-0 space-y-4">
+            <p className="text-sm text-secondary">
+              {t('reconciliation.k010')}{' '}
+              {fiatPending(panel.row) ? t('reconciliation.fiatPending') : formatCents(panel.row.paid_amount)}
+            </p>
+            {panel.row.notes && <p className="whitespace-pre-wrap break-all text-sm text-secondary">{panel.row.notes}</p>}
+            {fiatPending(panel.row) && (
+              <p className="text-sm font-medium">{t('reconciliation.verifyRefund')}</p>
+            )}
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="space-y-1 text-sm">
+                <span className="font-semibold text-secondary">{t('reconciliation.k021')}</span>
+                <Input
+                  value={gatewayRefundNo}
+                  onChange={(e) => setGatewayRefundNo(e.target.value)}
+                />
+              </label>
+              <label className="space-y-1 text-sm">
+                <span className="font-semibold text-secondary">{t('reconciliation.k022')}</span>
+                <Input
+                  value={refundAmount}
+                  inputMode="numeric"
+                  onChange={(e) => setRefundAmount(e.target.value)}
+                />
+              </label>
             </div>
-          )}
-          <div className="flex flex-wrap gap-2">
-            <Button
-              type="button"
-              disabled={updateMutation.isPending || clawbackMutation.isPending}
-              onClick={submitPanel}
-            >
-              {panel.mode === 'clawback'
-                ? t('reconciliation.k025')
-                : t('reconciliation.k024')}
-            </Button>
-            <Button type="button" variant="outline" disabled={updateMutation.isPending || clawbackMutation.isPending} onClick={() => setPanel(null)}>
-              {t('reconciliation.k026')}
-            </Button>
-          </div>
+            {panel.mode === 'clawback' && (
+              <label className="flex items-start gap-2 text-sm text-foreground">
+                <input
+                  type="checkbox"
+                  className="mt-1"
+                  checked={confirmReturned}
+                  onChange={(e) => setConfirmReturned(e.target.checked)}
+                />
+                <span>{t('reconciliation.k023')}</span>
+              </label>
+            )}
+            {clawbackResult && (
+              <div className="space-y-1 rounded-xl border border-border bg-subtle p-4 text-sm">
+                <div className="font-semibold">{t('reconciliation.k027')}</div>
+                {clawbackResult.already_done && <div>{t('reconciliation.k028')}</div>}
+                <div>
+                  {t('reconciliation.k029')}:{' '}
+                  <span className="font-mono">{clawbackResult.entitlement_action}</span>
+                </div>
+                <div>
+                  {t('reconciliation.k030')}: {formatCents(clawbackResult.commission_clawed)} ·{' '}
+                  {t('reconciliation.k031')}: {formatCents(clawbackResult.commission_debt)}
+                </div>
+                <div>
+                  {t('reconciliation.k032')}: {formatCents(clawbackResult.balance_clawed)} ·{' '}
+                  {t('reconciliation.k033')}: {formatCents(clawbackResult.balance_debt)} ·{' '}
+                  {t('reconciliation.k034')}: {formatCents(clawbackResult.balance_restored)}
+                </div>
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              <Button
+                type="submit"
+                disabled={saving || !!clawbackResult}
+              >
+                {panel.mode === 'clawback'
+                  ? t('reconciliation.k025')
+                  : t('reconciliation.k024')}
+              </Button>
+              <Button type="button" variant="outline" disabled={saving} onClick={() => setPanel(null)}>
+                {t('reconciliation.k026')}
+              </Button>
+            </div>
           </fieldset>
-        </section>
+        </form>
       )}
 
-      <DataTable
+      {listQuery.isError && (
+        <div role="alert" className="flex items-center justify-between gap-3 text-danger">
+          {t('common.loadFailed')}
+          <Button variant="outline" disabled={listQuery.isFetching} onClick={() => void listQuery.refetch()}>
+            {t('login.k027')}
+          </Button>
+        </div>
+      )}
+      {(!listQuery.isError || listQuery.data) && <DataTable
+        getRowId={(row) => String(row.id)}
         columns={columns}
         data={listQuery.data?.data ?? []}
         isLoading={listQuery.isLoading}
@@ -497,9 +547,9 @@ export function ReconciliationPage() {
           page,
           pageSize: 15,
           total: listQuery.data?.total ?? 0,
-          onPageChange: setPage,
+          onPageChange: next => { setArmed(null); setPage(next); },
         }}
-      />
+      />}
     </div>
   );
 }

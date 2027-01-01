@@ -2,17 +2,18 @@
 # xboard-rust scheduled backup (H13, hardened F-M1).
 #
 # Install (host/systemd): deploy/host/install.sh installs this script
-# plus xboard-backup.{service,timer} and enables the timer. Manual:
+# plus all three units below and enables the timer. Manual:
 #   install -m 0755 deploy/host/xboard-backup.sh /opt/xboard-rust/bin/xboard-backup.sh
 #   install -m 0644 deploy/host/xboard-backup.service /etc/systemd/system/
 #   install -m 0644 deploy/host/xboard-backup.timer /etc/systemd/system/
+#   install -m 0644 deploy/host/xboard-backup-failure.service /etc/systemd/system/
 #   systemctl daemon-reload && systemctl enable --now xboard-backup.timer
 #
 # What it does:
 #   * pg_dump (custom format) using the migrator credential from
 #     migration.env (fallback .env DATABASE_URL) -- password via
 #     PGPASSWORD env, never argv. URL parsing is done by python3
-#     (percent-decoding, sslmode query honoured via PGSSLMODE).
+#     (percent-decoding, host/port lists and query overrides for identity and SSL).
 #   * A config tarball next to the dump: .env, migration.env (JWT /
 #     2FA / DB keys -- a bare dump cannot restore a panel without
 #     them), data/themes and data/uploads when present. systemd
@@ -24,32 +25,22 @@
 #     sha256 sidecars for both files.
 #   * Concurrency lock (timer vs manual run), BACKUP_KEEP validated,
 #     disk-space preflight, pg_dump timeout.
-#   * Retention: keep newest BACKUP_KEEP (default 14) backup sets.
-#     Only files matching the strict timestamped name pattern count,
-#     and the set just written is never pruned -- a planted
-#     future-dated file cannot evict real backups.
+#   * Retention: keep newest BACKUP_KEEP (default 14) complete sets.
+#     A set needs both archives and both checksum files to count.
+#     Incomplete pairs have a 24-hour recovery window. If there is
+#     no complete set, keep the newest aged pair for manual recovery.
+#     The current set is never pruned and far-future names do not count.
 #   * Optional off-site copy: BACKUP_OFFSITE_CMD receives the dump
 #     path as $1 and the config tarball as $2; sha256 sidecars are
 #     copied by appending the same command for each sidecar file.
 #     It runs BEFORE retention so a failed off-site copy never loses
 #     the local set to pruning; failure is loud (non-zero exit).
-#     Example (F15-P2-5 `round15_offsite_dual_copy`): copy BOTH
-#     files; for sidecar invocations $2 repeats the sidecar path,
-#     so the second copy is a harmless duplicate:
+#     During each sidecar call, $1 is the sidecar and $2 is still
+#     the config tarball. Example:
 #     BACKUP_OFFSITE_CMD='rclone copy "$1" remote:xboard-backups/ && rclone copy "$2" remote:xboard-backups/'
 #     (the value is eval'd with $1/$2 set -- only ever set it yourself.)
 #
-# Restore (manual, deliberate):
-#   systemctl stop xboard-api
-#   pg_restore --clean --if-exists --single-transaction --exit-on-error \
-#     --no-password -h 127.0.0.1 -U xboard_migrator -d xboard -- <dump>
-#   tar -tzf <config.tar.gz>   # inspect first: reject symlink/hardlink entries
-#   tar --no-same-owner -xzf <config.tar.gz> -C /opt/xboard-rust
-#   chown -R xboard:xboard /opt/xboard-rust/.env /opt/xboard-rust/migration.env \
-#     /opt/xboard-rust/data   # REQUIRED: root extraction leaves root-owned
-#                             # 0600 files the xboard API cannot read/write
-#   systemctl reset-failed xboard-api xboard-migrate.service
-#   systemctl start xboard-api
+# Manual restore procedure: docs/host-deployment.md, §9.
 set -euo pipefail
 umask 077
 
@@ -164,77 +155,36 @@ else
   exit 1
 fi
 
-# Concurrency lock: mkdir is atomic. A stale lock (crashed run) is
-# reported, not silently broken -- check no backup is running, then
-# remove the lock dir by hand.
-LOCK_DIR="${BACKUP_DIR}/.backup.lock"
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  # Round-7 F7-P2-5: a crashed run must not stop backups forever.
-  # The lock records pid+start epoch; reclaim when the pid is dead
-  # or the lock is older than the pg_dump timeout + 1h slack.
-  _lock_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
-  _lock_mtime="$(stat -c %Y "$LOCK_DIR" 2>/dev/null || echo 0)"
-  _now="$(date +%s)"
-  _stale=0
-  # Round-8 F8-P2-5: age applies even when the pid looks alive
-  # (pid reuse by an unrelated process must not block forever).
-  if [ $((_now - _lock_mtime)) -gt $((BACKUP_TIMEOUT_SECS + 3600)) ]; then
-    _stale=1
-  else
-    case "$_lock_pid" in
-      ''|*[!0-9]*) : ;;
-      *) kill -0 "$_lock_pid" 2>/dev/null || _stale=1 ;;
-    esac
-  fi
-  if [ "$_stale" -eq 1 ]; then
-    echo "xboard-backup: reclaiming stale lock ${LOCK_DIR} (pid ${_lock_pid:-unknown})" >&2
-    # Atomic claim: rename the stale lock aside first so two
-    # reclaimers cannot delete each other's fresh lock.
-    _trash="${LOCK_DIR}.stale.$$"
-    if mv "$LOCK_DIR" "$_trash" 2>/dev/null; then
-      rm -rf "$_trash"
-    fi
-    mkdir "$LOCK_DIR" || { echo "xboard-backup: could not take lock ${LOCK_DIR}" >&2; exit 1; }
-  else
-    echo "xboard-backup: another backup is running (lock ${LOCK_DIR}, pid ${_lock_pid:-unknown})" >&2
-    exit 1
-  fi
+# Concurrency lock: every run opens the same inode, which must stay in
+# place. Work processes inherit fd 9 so a killed shell cannot unlock
+# while a dump, copy, or retention command is still running.
+LOCK_FILE="${BACKUP_DIR}/.backup.flock"
+if [ -L "$LOCK_FILE" ] || { [ -e "$LOCK_FILE" ] && [ ! -f "$LOCK_FILE" ]; }; then
+  echo "xboard-backup: lock path is not a regular file: ${LOCK_FILE}" >&2
+  exit 1
 fi
-printf '%s\n' "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
-# Round-10 F10-P2-6: background heartbeat -- a long pg_dump/tar/
-# off-site phase must not let the lock look stale to a second run.
-# Round-11 F11-P2-5: the heartbeat must not outlive a kill -9'd
-# main process (orphan touch kept the lock fresh forever, could
-# keep a successor's lock alive, or touch a plain file into the
-# gap where the lock dir was). Each round re-verifies: main pid
-# alive, lock still a directory, pid file still ours.
-MAIN_PID="$$"
-# Round-12 F12-P2-3: kill -0 + pid-file match is fooled by pid
-# REUSE (main dies, an unrelated long-lived process takes the
-# number, both checks stay true, orphan touches forever). The
-# heartbeat is main's child: once main dies it is reparented
-# and its PPid (read fresh from /proc, $BASHPID is the subshell)
-# no longer equals MAIN_PID, reuse or not.
-( while sleep 300; do
-    _ppid="$(awk '/^PPid:/{print $2}' "/proc/$BASHPID/status" 2>/dev/null || true)"
-    [ "$_ppid" = "$MAIN_PID" ] || exit 0
-    kill -0 "$MAIN_PID" 2>/dev/null || exit 0
-    [ -d "$LOCK_DIR" ] || exit 0
-    [ "$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)" = "$MAIN_PID" ] || exit 0
-    touch "$LOCK_DIR" 2>/dev/null || exit 0
-  done ) &
-HEARTBEAT_PID=$!
-cleanup_lock() {
-  # Kill the heartbeat's sleep child too, not just the shell.
-  pkill -P "$HEARTBEAT_PID" 2>/dev/null || true
-  kill "$HEARTBEAT_PID" 2>/dev/null || true
-  # Only remove our own lock (pid file must still be ours).
-  if [ "$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)" = "$$" ]; then
-    rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
-    rmdir "$LOCK_DIR" 2>/dev/null || true
-  fi
-}
-trap cleanup_lock EXIT
+exec 9<>"$LOCK_FILE"
+_lock_status=0
+python3 -c '
+import fcntl, sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(75)
+' || _lock_status=$?
+case "$_lock_status" in
+  0) ;;
+  75) echo "xboard-backup: another backup holds ${LOCK_FILE}" >&2; exit 1 ;;
+  *) echo "xboard-backup: could not take lock ${LOCK_FILE}" >&2; exit 1 ;;
+esac
+
+# A legacy worker may still be active after the recorded process dies.
+# Only the operator can retire this lock after checking the old workers.
+_legacy_lock="${BACKUP_DIR}/.backup.lock"
+if [ -e "$_legacy_lock" ] || [ -L "$_legacy_lock" ]; then
+  echo "xboard-backup: legacy lock ${_legacy_lock} may be in use; check the old backup and its child processes before removing it" >&2
+  exit 1
+fi
 # Total budget vs unit TimeoutStartSec=2h: deadline 6900s from lock.
 BACKUP_DEADLINE=$(( $(date +%s) + 6900 ))
 remaining_budget() {
@@ -263,7 +213,7 @@ run_bounded() {
   BOUND_SECS="$secs" python3 -c '
 import os, signal, subprocess, sys, time
 try:
-    proc = subprocess.Popen(sys.argv[1:], start_new_session=True)
+    proc = subprocess.Popen(sys.argv[1:], start_new_session=True, pass_fds=(9,))
 except FileNotFoundError:
     print(f"xboard-backup: command not found: {sys.argv[1]}", file=sys.stderr)
     sys.exit(127)
@@ -353,51 +303,122 @@ case "$avail_kib" in
      fi ;;
 esac
 
-STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-# Same-second runs must not overwrite the previous set.
-_tries=0
-while [ -e "${BACKUP_DIR}/xboard-${STAMP}.dump" ] && [ "$_tries" -lt 5 ]; do
-  sleep 1
+set_paths() {
   STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-  _tries=$((_tries + 1))
+  OUT="${BACKUP_DIR}/xboard-${STAMP}.dump"
+  CONFIG_OUT="${BACKUP_DIR}/xboard-${STAMP}-config.tar.gz"
+}
+set_name_in_use() {
+  local path
+  for path in "$OUT" "$CONFIG_OUT" "$OUT.sha256" "$CONFIG_OUT.sha256"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then return 0; fi
+  done
+  return 1
+}
+set_paths
+for ((attempt=0; attempt<5; attempt++)); do
+  set_name_in_use || break
+  sleep 1
+  set_paths
 done
-OUT="${BACKUP_DIR}/xboard-${STAMP}.dump"
-CONFIG_OUT="${BACKUP_DIR}/xboard-${STAMP}-config.tar.gz"
+if set_name_in_use; then
+  echo "xboard-backup: backup set name is still in use: $STAMP" >&2
+  exit 1
+fi
+# GNU mv -n can report success even when it skipped an existing
+# destination. Check that it actually moved the temporary file.
+publish_backup_file() {
+  if ! mv -nT -- "$1" "$2" || [ -e "$1" ]; then
+    echo "xboard-backup: could not publish $2 without overwriting" >&2
+    return 1
+  fi
+}
+cleanup_tmp() {
+  rm -f -- "${TMP:-}" "${CONFIG_TMP:-}" "${_tar_err:-}" \
+    "${_extract_tmp:-}" "${_sha_tmp:-}" || true
+}
+trap cleanup_tmp EXIT
 TMP="$(mktemp "${BACKUP_DIR}/.dump.XXXXXXXX")"
 CONFIG_TMP="$(mktemp "${BACKUP_DIR}/.config.XXXXXXXX")"
-cleanup_tmp() { rm -f "$TMP" "$CONFIG_TMP"; cleanup_lock; }
-trap cleanup_tmp EXIT
 
-# pg_dump with timeout when coreutils timeout exists.
+# pg_dump has its own timeout within the total budget.
 run_pg_dump() {
   python3 - <<'PYEOF'
-import os, subprocess, sys
-from urllib.parse import urlparse, unquote, parse_qs
-u = urlparse(os.environ["DB_URL"])
-if u.scheme not in ("postgres", "postgresql"):
-    print(f"xboard-backup: unsupported database URL scheme {u.scheme!r}", file=sys.stderr)
-    sys.exit(1)
+import os, re, signal, subprocess, sys
+from urllib.parse import unquote
+
+def decode(value):
+    if re.search(r"%(?![0-9a-fA-F]{2})", value):
+        raise ValueError("invalid URL escape")
+    value = unquote(value, errors="strict")
+    if "\x00" in value:
+        raise ValueError("invalid URL value")
+    return value
+
 env = dict(os.environ)
-# The full URL (with password) must not leak into pg_dump's env.
-env.pop("DB_URL", None)
-env.pop("BACKUP_FILE", None)
-if u.password:
-    env["PGPASSWORD"] = unquote(u.password)
-qs = parse_qs(u.query)
-if "sslmode" in qs and qs["sslmode"]:
-    env["PGSSLMODE"] = qs["sslmode"][0]
-dbname = unquote(u.path.lstrip("/"))
-if not dbname or not u.username:
-    print("xboard-backup: database URL missing username or dbname", file=sys.stderr)
+# Keep the complete credential out of the pg_dump environment and argv.
+url = env.pop("DB_URL")
+destination = env.pop("BACKUP_FILE")
+try:
+    scheme, separator, address = url.partition("://")
+    if not separator or scheme.lower() not in ("postgres", "postgresql") or re.search(r"[\x00-\x1f\x7f]", url):
+        raise ValueError("invalid database URL")
+    location, _, query = address.partition("?")
+    authority, _, path = location.partition("/")
+    login, _, hosts = authority.rpartition("@")
+    username, colon, password = login.partition(":")
+    # libpq URLs use percent escapes rather than form encoding. Query
+    # options override authority/path, with the last occurrence taking effect.
+    options = {}
+    for item in filter(None, query.split("&")):
+        key, separator, value = item.partition("=")
+        if not separator:
+            raise ValueError("incomplete database URL option")
+        options[decode(key)] = decode(value)
+    user = options["user"] if "user" in options else decode(username)
+    dbname = options["dbname"] if "dbname" in options else decode(path)
+    if not user or not dbname:
+        raise ValueError("missing database identity")
+    # Split the raw authority before decoding, preserving each host's port slot.
+    names, ports = [], []
+    for endpoint in hosts.split(","):
+        if endpoint.startswith("["):
+            name, bracket, suffix = endpoint[1:].partition("]")
+            if not name or "[" in name or not bracket or (suffix and not suffix.startswith(":")):
+                raise ValueError("invalid bracketed database host")
+            number = suffix[1:]
+        else:
+            name, _, number = endpoint.partition(":")
+            if "[" in name or "]" in name:
+                raise ValueError("invalid bracketed database host")
+        names.append(decode(name) if "host" not in options else "")
+        number = decode(number) if "port" not in options else ""
+        if number and (not re.fullmatch(r"[0-9]+", number) or not 0 <= int(number) <= 65535):
+            raise ValueError("invalid database port")
+        ports.append(number)
+    host = options.get("host", ",".join(names) or "localhost")
+    port = options.get("port", ",".join(ports) or "5432")
+    if len(ports) == 1 and "port" not in options and port.isdigit():
+        # Preserve the existing single-host numeric port normalization.
+        port = str(int(port) or 5432)
+    if colon and "password" not in options:
+        options["password"] = decode(password)
+except ValueError:
+    print("xboard-backup: invalid database URL or missing username/dbname", file=sys.stderr)
     sys.exit(1)
+for key, name in (("password", "PGPASSWORD"), ("sslmode", "PGSSLMODE")):
+    if key in options:
+        env[name] = options[key]
+# Empty host/port use libpq's defaults instead of inherited environment values.
+env.update(PGHOST=host, PGPORT=port)
+# pg_dump treats -d as a connection string when the database name contains
+# '=' or starts with a URI scheme. Quote it as a single libpq value in that case.
+if "=" in dbname or dbname.startswith(("postgresql://", "postgres://")):
+    dbname = "dbname='" + dbname.replace("\\", "\\\\").replace("'", "\\'") + "'"
 cmd = ["pg_dump", "--format=custom", "--no-password",
-       "--host", u.hostname or "localhost",
-       "--port", str(u.port or 5432),
-       "--username", unquote(u.username),
-       "--dbname", dbname,
-       "--file", os.environ["BACKUP_FILE"]]
-import signal
-proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+       "--host", host, "--port", port, "--username", user,
+       "--dbname", dbname, "--file", destination]
+proc = subprocess.Popen(cmd, env=env, start_new_session=True, pass_fds=(9,))
 try:
     sys.exit(proc.wait(timeout=int(os.environ.get("BACKUP_TIMEOUT_SECS", "1800"))))
 except subprocess.TimeoutExpired:
@@ -544,6 +565,7 @@ EOF_LISTING
       _tar_critical_bad="${_tar_critical_bad} ${_item}"
     fi
     rm -f "$_extract_tmp"
+    _extract_tmp=
   done
   if [ -n "$_tar_critical_bad" ]; then
     echo "xboard-backup: config tar critical file(s) differ from live (attempt ${_tar_attempt}):${_tar_critical_bad}" >&2
@@ -553,44 +575,50 @@ EOF_LISTING
   _tar_ok=1
 done
 rm -f "$_tar_err"
+_tar_err=
 if [ "$_tar_ok" -ne 1 ]; then
   echo "xboard-backup: config tar failed (rc=${_tar_rc}) after ${_tar_attempt} attempt(s); refusing to publish an incomplete backup set" >&2
   exit 1
 fi
 chmod 0600 "$CONFIG_TMP"
 # Round-16 F16-P2-7 (`round16_backup_publish_order`): config
-# first, dump last -- the dump is the commit point retention
-# counts. A crash between leaves a lone config (orphan-pruned
-# after 24h), never a lone dump occupying the set name. Sync
-# files before rename and the dir after (`round16_backup_sync`).
+# first, dump second. A crash between leaves a lone config
+# with a 24-hour recovery window. Sync files before rename and
+# the directory after (`round16_backup_sync`).
 sync "$CONFIG_TMP" "$TMP"
-mv -f "$CONFIG_TMP" "$CONFIG_OUT"
-chmod 0600 "$CONFIG_OUT"
+publish_backup_file "$CONFIG_TMP" "$CONFIG_OUT"
+CONFIG_TMP=
 sync "$BACKUP_DIR"
-mv -f "$TMP" "$OUT"
-chmod 0600 "$OUT"
+publish_backup_file "$TMP" "$OUT"
+TMP=
 sync "$BACKUP_DIR"
-trap cleanup_lock EXIT
 
-# Round-13 F13-P2-4: sha failure (incl. budget exhausted)
-# degrades to a warning and the run CONTINUES to off-site +
-# retention. The old set -e form exited here, skipping both
-# and leaving the sha tmp behind; long runs grew local sets
-# without bound. Failure still makes the final exit non-zero.
+# A checksum failure still permits off-site attempts and cleanup.
+# The current set only counts after both checksum files are synced.
 backup_status=0
 for f in "$OUT" "$CONFIG_OUT"; do
-  if command -v sha256sum >/dev/null 2>&1; then
-    _sha_tmp="$(mktemp "${BACKUP_DIR}/.sha256.XXXXXXXX")"
-    if (cd "$BACKUP_DIR" && run_bounded "$(remaining_budget)" sha256sum "$(basename "$f")") > "$_sha_tmp"; then
-      chmod 0600 "$_sha_tmp"
-      mv -f "$_sha_tmp" "${f}.sha256"
-    else
-      echo "xboard-backup: WARNING sha256 sidecar failed for $f; continuing to off-site/retention" >&2
-      rm -f "$_sha_tmp"
-      backup_status=1
-    fi
+  if _sha_tmp="$(mktemp "${BACKUP_DIR}/.sha256.XXXXXXXX")" \
+     && (cd "$BACKUP_DIR" && run_bounded "$(remaining_budget)" sha256sum "$(basename "$f")") > "$_sha_tmp" \
+     && [ -s "$_sha_tmp" ] && chmod 0600 "$_sha_tmp" \
+     && run_bounded "$(remaining_budget)" sync "$_sha_tmp" \
+     && publish_backup_file "$_sha_tmp" "${f}.sha256"; then
+    _sha_tmp=
+  else
+    echo "xboard-backup: WARNING sha256 sidecar failed for $f; continuing to off-site/retention" >&2
+    rm -f -- "${_sha_tmp:-}" || true
+    _sha_tmp=
+    backup_status=1
   fi
 done
+current_set_complete=0
+if [ "$backup_status" -eq 0 ]; then
+  if run_bounded "$(remaining_budget)" sync "$BACKUP_DIR"; then
+    current_set_complete=1
+  else
+    echo "xboard-backup: WARNING could not sync both checksum entries; keeping the prior retention quota" >&2
+    backup_status=1
+  fi
+fi
 echo "xboard-backup: wrote $OUT and $CONFIG_OUT"
 
 # Off-site copy BEFORE retention (F-M1), including sidecars. A
@@ -600,8 +628,7 @@ echo "xboard-backup: wrote $OUT and $CONFIG_OUT"
 offsite_status=0
 if [ -n "${BACKUP_OFFSITE_CMD:-}" ]; then
   echo "xboard-backup: running off-site copy command"
-  # Round-9 F9-P2-6: off-site copy gets its own timeout so a hung
-  # remote cannot hold the lock past the stale threshold.
+  # Bound each off-site call so a hung remote does not block future runs.
   _offsite_timeout="${BACKUP_OFFSITE_TIMEOUT_SECS:-1800}"
   case "$_offsite_timeout" in *[!0-9]*|"") _offsite_timeout=1800 ;; esac
   # Round-10 F10-P2-6: clamp per-call and share the total budget
@@ -614,15 +641,11 @@ if [ -n "${BACKUP_OFFSITE_CMD:-}" ]; then
     [ "$_offsite_timeout" -gt 1800 ] && _offsite_timeout=1800
   fi
   _run_offsite() {
-    local _left _secs _rc
+    local _left _secs
     _left="$(remaining_budget)"
     _secs="$_offsite_timeout"
     [ "$_secs" -gt "$_left" ] && _secs="$_left"
     run_bounded "$_secs" bash -c "$BACKUP_OFFSITE_CMD" _ "$@"
-    _rc=$?
-    # Heartbeat must not swallow the exit code (F10-P1-1).
-    touch "$LOCK_DIR" 2>/dev/null || true
-    return "$_rc"
   }
   if ! _run_offsite "$OUT" "$CONFIG_OUT"; then
     echo "xboard-backup: OFF-SITE COPY FAILED for $OUT" >&2
@@ -636,15 +659,20 @@ if [ -n "${BACKUP_OFFSITE_CMD:-}" ]; then
   done
 fi
 
-# Retention: newest BACKUP_KEEP sets. Only strict-pattern names count
-# (xboard-YYYYMMDDTHHMMSSZ.dump) and the set just written is exempt,
-# so planted future-dated files cannot evict real backups. Sets are
-# pruned whole (dump + config + sidecars).
+# Retention: count only complete sets with strict timestamped names.
+# Preserve the current set and only charge it against the quota if
+# both checksum files were published and synced successfully.
+has_checksum_file() {
+  [ ! -L "$1" ] && [ -f "$1" ] && [ -s "$1" ]
+}
+
 shopt -s nullglob
 # Sets dated more than a day in the future are not counted at all
 # (planted files must not evict real backups; they are left alone).
 future_limit="$(date -u -d '+1 day' +%Y%m%dT%H%M%SZ 2>/dev/null || date -u +%Y%m%dT%H%M%SZ)"
 sets=()
+aged_pairs=()
+newest_aged_pair=
 for f in "$BACKUP_DIR"/xboard-????????T??????Z.dump; do
   base="$(basename "$f")"
   stamp="${base#xboard-}"
@@ -653,8 +681,6 @@ for f in "$BACKUP_DIR"/xboard-????????T??????Z.dump; do
     *[!0-9TZ]*) continue ;;
   esac
   [ "$f" = "$OUT" ] && continue
-  # Round-9 F9-P2-6 + round-10 F10-P2-7: only complete regular
-  # sets count (dump + config, neither a symlink).
   [ -L "$f" ] && continue
   [ -f "$f" ] || continue
   _cfg="${f%.dump}-config.tar.gz"
@@ -679,7 +705,42 @@ for f in "$BACKUP_DIR"/xboard-????????T??????Z.dump; do
     echo "xboard-backup: ignoring future-dated file $f in retention" >&2
     continue
   fi
+  if ! has_checksum_file "${f}.sha256" || ! has_checksum_file "${_cfg}.sha256"; then
+    if [ "$(remaining_budget)" -le 0 ]; then
+      echo "xboard-backup: budget exhausted before incomplete set prune" >&2
+      backup_status=1
+      break
+    fi
+    if ! _partial_mtime="$(stat -c %Y "$f" 2>/dev/null)"; then
+      echo "xboard-backup: cannot stat incomplete backup set $f; keeping it" >&2
+      backup_status=1
+    elif [ $(( $(date +%s) - _partial_mtime )) -ge 86400 ]; then
+      aged_pairs+=("$f")
+      if [[ "$f" > "$newest_aged_pair" ]]; then newest_aged_pair="$f"; fi
+    else
+      echo "xboard-backup: keeping incomplete backup set $f (missing regular, non-empty checksum file)" >&2
+    fi
+    continue
+  fi
   sets+=("$f")
+done
+for f in "${aged_pairs[@]}"; do
+  if [ "$current_set_complete" -eq 0 ] && [ "${#sets[@]}" -eq 0 ] && [ "$f" = "$newest_aged_pair" ]; then
+    echo "xboard-backup: keeping incomplete backup set $f for manual recovery (no complete set)" >&2
+    continue
+  fi
+  if [ "$(remaining_budget)" -le 0 ]; then
+    echo "xboard-backup: budget exhausted during incomplete set prune" >&2
+    backup_status=1
+    break
+  fi
+  _cfg="${f%.dump}-config.tar.gz"
+  if rm -f -- "$f" "${f}.sha256" "$_cfg" "${_cfg}.sha256"; then
+    echo "xboard-backup: pruned incomplete backup set $f (missing checksum file, older than 24h)"
+  else
+    echo "xboard-backup: failed to prune incomplete backup set $f" >&2
+    backup_status=1
+  fi
 done
 if [ "${#sets[@]}" -gt 0 ]; then
   # Name order = time order for the strict pattern.
@@ -697,7 +758,7 @@ if [ "${#sets[@]}" -gt 0 ]; then
     echo "xboard-backup: retention sort failed; skipping prune" >&2
     backup_status=1
   fi
-  keep_others=$((BACKUP_KEEP - 1))
+  keep_others=$((BACKUP_KEEP - current_set_complete))
   idx=0
   for f in "${sorted[@]}"; do
     idx=$((idx + 1))

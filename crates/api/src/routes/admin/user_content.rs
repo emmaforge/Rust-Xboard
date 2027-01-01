@@ -29,6 +29,7 @@ use xboard_core::services::traffic_reset_admin::{
 
 use crate::extractors::{AdminUser, FlexibleBody};
 use crate::response::{ApiEnvelope, ApiResult};
+use crate::routes::TicketImageUploadRequest;
 use crate::routes::admin::{OptionalFlexibleBody, SortIdsRequest, csv_attachment_response};
 use crate::state::AppState;
 
@@ -190,7 +191,7 @@ pub async fn user_update(
     params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
     request_body = AdminUserGenerateRequest,
     responses(
-        (status = 200, description = "Generated user(s) JSON or CSV download", body = ApiEnvelope<Value>)
+        (status = 200, description = "JSON data is true for a single user or an array for a batch; CSV is a download attachment", content((ApiEnvelope<Value> = "application/json"), (String = "text/csv")))
     )
 )]
 pub async fn user_generate(
@@ -218,7 +219,7 @@ pub async fn user_generate(
     params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
     request_body = AdminUserBulkScopeRequest,
     responses(
-        (status = 200, description = "Exported users CSV", body = String)
+        (status = 200, description = "Exported users CSV attachment", body = String, content_type = "text/csv")
     )
 )]
 pub async fn user_dump_csv(
@@ -986,7 +987,7 @@ pub async fn ticket_fetch_post(
     tag = "AdminTicket",
     security(("bearer_auth" = [])),
     params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
-    request_body(content = String, content_type = "multipart/form-data"),
+    request_body(content = TicketImageUploadRequest, content_type = "multipart/form-data"),
     responses(
         (status = 200, description = "Image uploaded", body = ApiEnvelope<TicketImageUploadResponse>),
         (status = 400, description = "Invalid image (type, size, or compression failed)"),

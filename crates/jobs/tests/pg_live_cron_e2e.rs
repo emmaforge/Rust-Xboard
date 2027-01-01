@@ -2,6 +2,9 @@
 //! (`xboard:statistics`, `send:remindMail`, `reset:log`) against a real database
 //! and live local ESMTP endpoint.
 //!
+//! Use only a disposable database. The cron jobs change locks and delete stale data.
+//! Set XBOARD_CRON_TEST_SMTP_PORT to seed a fresh database with synthetic
+//! fixtures for a local, non-forwarding SMTP sink before bootstrapping.
 //! Run explicitly with:
 //! `cargo test -p xboard-jobs --test pg_live_cron_e2e -- --ignored --nocapture`
 
@@ -17,6 +20,45 @@ use xboard_jobs::JobRunner;
 #[ignore = "Requires live PostgreSQL 18 (DATABASE_URL) and local ESMTP server"]
 async fn live_pg18_daily_statistics_remind_mail_and_reset_log_crons() {
     let env_cfg = EnvConfig::from_env().expect("EnvConfig::from_env must succeed");
+    if let Ok(port) = std::env::var("XBOARD_CRON_TEST_SMTP_PORT") {
+        let port: u16 = port.parse().expect("local SMTP sink port");
+        assert_ne!(port, 0);
+        let seed = PgPool::connect(&env_cfg.database_url).await.unwrap();
+        assert!(
+            sqlx::query_scalar::<_, bool>("SELECT to_regclass('v2_user') IS NULL")
+                .fetch_one(&seed)
+                .await
+                .unwrap(),
+            "fixture mode requires a fresh database"
+        );
+        xboard_core::db::run_migrations(&seed).await.unwrap();
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO v2_server_group (id, name) VALUES (5, 'cron');
+            INSERT INTO v2_plan (group_id, transfer_enable, name, prices)
+                VALUES (5, 100, 'cron', '{"monthly":1000}');
+            INSERT INTO v2_server_machine (name, token) VALUES ('cron', gen_random_uuid()::text);
+            INSERT INTO v2_server ("type", name, host, port, server_port)
+                VALUES ('vless','cron','node.example.org','443',443);
+            INSERT INTO v2_user (id, email, password, token, uuid, is_admin) VALUES
+                (1,'admin@e2e.local','dummy',gen_random_uuid()::text,gen_random_uuid(),TRUE),
+                (20,'inviter@e2e.local','dummy',gen_random_uuid()::text,gen_random_uuid(),FALSE);
+            SELECT setval('v2_user_id_seq',20);
+            INSERT INTO v2_settings (name, value) VALUES
+                ('email_host','127.0.0.1'),('email_encryption','none'),
+                ('email_from_address','cron@e2e.local'),('app_url','https://example.org');
+            "#,
+        )
+        .execute(&seed)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO v2_settings (name, value) VALUES ('email_port', $1)")
+            .bind(port.to_string())
+            .execute(&seed)
+            .await
+            .unwrap();
+        seed.close().await;
+    }
     let ctx = CoreContext::bootstrap(env_cfg)
         .await
         .expect("CoreContext::bootstrap must succeed");
@@ -293,7 +335,8 @@ async fn live_pg18_daily_statistics_remind_mail_and_reset_log_crons() {
     // -------------------------------------------------------------------------
     let old_70d = now - Duration::days(70);
     let old_100d = now - Duration::days(100);
-    let old_45d = now - Duration::days(45);
+    let old_load = now - Duration::hours(25);
+    let fresh_load = now - Duration::hours(23);
     let fresh_5d = now - Duration::days(5);
 
     // 4a. v2_stat_user (>60d stale vs 5d fresh)
@@ -340,7 +383,7 @@ async fn live_pg18_daily_statistics_remind_mail_and_reset_log_crons() {
     .await
     .unwrap();
 
-    // 4e. v2_server_machine_load_history (>30d stale vs fresh)
+    // 4e. v2_server_machine_load_history (24h retention)
     let machine_id_opt: Option<i64> =
         sqlx::query_scalar("SELECT id FROM v2_server_machine ORDER BY id ASC LIMIT 1")
             .fetch_optional(&db)
@@ -351,8 +394,8 @@ async fn live_pg18_daily_statistics_remind_mail_and_reset_log_crons() {
             "INSERT INTO v2_server_machine_load_history (machine_id, cpu_bps, mem_total, mem_used, disk_total, disk_used, recorded_at) VALUES ($1, 1500, 1000, 500, 2000, 1000, $2), ($1, 1600, 1000, 500, 2000, 1000, $3)",
         )
         .bind(mid)
-        .bind(old_45d)
-        .bind(fresh_5d)
+        .bind(old_load)
+        .bind(fresh_load)
         .execute(&db)
         .await
         .unwrap();
@@ -415,7 +458,13 @@ async fn live_pg18_daily_statistics_remind_mail_and_reset_log_crons() {
         stale_mail_left, 1,
         "stale v2_mail_log must survive reset:log (never auto-deleted)"
     );
-    if machine_id_opt.is_some() {
+    if let Some(mid) = machine_id_opt {
+        let kept: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM v2_server_machine_load_history WHERE machine_id = $1 AND recorded_at = $2")
+            .bind(mid).bind(fresh_load).fetch_one(&db).await.unwrap();
+        assert_eq!(kept, 1, "23-hour-old load must survive");
+        let removed: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM v2_server_machine_load_history WHERE machine_id = $1 AND recorded_at = $2")
+            .bind(mid).bind(old_load).fetch_one(&db).await.unwrap();
+        assert_eq!(removed, 0, "25-hour-old load must be removed");
         assert!(
             cleanup.machine_load_deleted >= 1,
             "stale v2_server_machine_load_history must be deleted"
@@ -479,6 +528,26 @@ async fn live_pg18_daily_statistics_remind_mail_and_reset_log_crons() {
     // -------------------------------------------------------------------------
     // 5. Clean up all synthetic test rows so PG 18 stays tidy
     // -------------------------------------------------------------------------
+    if let Some(mid) = machine_id_opt {
+        sqlx::query(
+            "DELETE FROM v2_server_machine_load_history WHERE machine_id = $1 AND recorded_at = $2",
+        )
+        .bind(mid)
+        .bind(fresh_load)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    sqlx::query("DELETE FROM v2_stat_user WHERE user_id = $1")
+        .bind(exp_uid)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM v2_gift_card_code WHERE template_id = $1")
+        .bind(tpl_id)
+        .execute(&db)
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM v2_gift_card_template WHERE id = $1")
         .bind(tpl_id)
         .execute(&db)

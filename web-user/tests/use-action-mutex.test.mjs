@@ -1,13 +1,15 @@
 /** C15-P1-1 round15_stable_mutex_handle regression.
- * Shape assertions on both copies + bounded render/register
+ * Shape assertions on the shared implementation and both re-exports + bounded render/register
  * simulation of the stable-identity effect-deps model. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 for (const rel of ['../../web-admin/src/lib/use-action-mutex.ts', '../src/lib/use-action-mutex.ts']) {
-  const src = readFileSync(new URL(rel, import.meta.url), 'utf8');
+  const entry = new URL(rel, import.meta.url);
+  const src = readFileSync(new URL('../../../web-shared/use-action-mutex.ts', entry), 'utf8');
   test(`stable handle shape ${rel}`, () => {
+    assert.equal(readFileSync(entry, 'utf8').trim(), "export * from '../../../web-shared/use-action-mutex.ts';");
     assert.match(src, /round15_stable_mutex_handle/);
     assert.match(src, /handleRef\.current === null/);
     assert.match(src, /return handleRef\.current;/);

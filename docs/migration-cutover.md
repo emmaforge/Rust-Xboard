@@ -40,6 +40,12 @@ the PHP panel if rollback happens (§ Rollback).
 - [ ] Per-gateway `config` compatibility verified (sandbox callback per
       gateway in rehearsal 2, or an explicit user-signed exception for a
       gateway with no sandbox).
+- [ ] Payment handoff rehearsed per gateway: no PHP writer may mutate the
+      snapshot after export; no callback for an unimported order may be sent
+      to Rust. Record the gateway's supported delivery pause/retry window,
+      pending-payment inventory, settlement reconciliation and replay owner.
+      If callbacks cannot be paused/retried and pending payments cannot be
+      drained and reconciled before the final snapshot, this is a no-go.
 - [ ] Node-compat spot check done (Rust panel serving one xbnode node in
       staging — separate workstream, but a cutover gate all the same).
 - [ ] Backups taken and verified restorable (see § Backups): MySQL dump
@@ -54,14 +60,14 @@ the PHP panel if rollback happens (§ Rollback).
 - [ ] Operator has the exact import command: the v2 directory form
       `xboard-cli migrate-from-v2b --input /tmp/migration-bundle`
       (bundle directory, never `.../bundle.json` — the v1 file form
-      silently drops all users/orders; see § Cutover sequence step 3).
+      is rejected for a chunked bundle; see § Cutover sequence step 3).
 
 ## Go / no-go gate (at window start, all must be YES)
 
 1. Every pre-cutover checklist item is checked.
 2. The PHP panel is reachable and its MySQL backup from the last hour
-   restores cleanly on a scratch host (or the backup's `mysqlcheck`
-   passes — record which was done).
+   restores cleanly on a scratch host. `mysqlcheck` against the source
+   does not prove that the dump can be restored.
 3. The bundle tarball the user uploaded matches its `.sha256`
    (§ User-led upload, step 4).
 4. `verify.py --bundle-only` on the uploaded bundle exits 0.
@@ -79,8 +85,10 @@ The user uploads the bundle; nothing about the upload is automated on
 his behalf. These are the exact steps, in order. (The user did them once
 in rehearsal 2, so live is a repeat, not a first time.)
 
-**What he uploads:** two files, produced by the exporter packaging step
-(Step 2 deliverable — the exporter must produce exactly these names):
+**What he uploads:** two files, produced by the exporter packaging step.
+The exporter names them `<out>.tar.gz` and `<out>.tar.gz.sha256`; use
+`--out xboard-migration-bundle-YYYYMMDD-HHMM` to obtain the example names
+below. Keep the original basename because the sidecar names the tarball:
 
 ```
 xboard-migration-bundle-YYYYMMDD-HHMM.tar.gz
@@ -144,9 +152,11 @@ python3 /path/to/rust-xboard-fork/tools/migrate/verify.py \
   --bundle BUNDLE_DIR/xboard-migration-bundle-YYYYMMDD-HHMM --bundle-only
 ```
 
-Expected output of step 4: `Migration verification: PASS (N pass, 0 fail,
-M skip)` — the exact N/M depend on the bundle; **0 fail is the requirement**.
-If it prints FAIL, stop: the bundle is bad (re-export; do not import).
+Expected output of step 4: `Migration verification: PASS_WITH_SKIPS
+(N pass, 0 fail, M skip)` when database checks are intentionally skipped,
+or `PASS` with no skips. The exact N/M depend on the bundle. Require exit 0,
+0 failures and a reviewed skip list; bundle-only checks cannot prove target
+import correctness. If it prints FAIL, stop and diagnose; do not import.
 
 **After the upload:** the user tells the operator "uploaded + verified,
 PASS". The operator takes over from § Cutover sequence step 3. The user
@@ -169,8 +179,10 @@ sudo -u postgres pg_dump -Fc xboard \
   > /root/xboard-migration/pg-pre-cutover-YYYYMMDD-HHMM.dump
 ```
 
-Verify each backup by restoring it on a scratch host (or at minimum by
-`grep -c` row counts + a test load of the schema). Store the bundle
+Verify each backup by restoring its schema and data on an isolated scratch
+host, then checking required objects and representative data. Line counts,
+`mysqlcheck`, or loading only the schema do not prove restore capability.
+Store the bundle
 tarball + `.sha256` + both dumps off-host. Keep all three until the
 rollback deadline passes; only then decommission the PHP panel.
 
@@ -182,10 +194,13 @@ not the clock.
 1. **Announce + freeze (T+0).** Put the PHP panel in maintenance mode
    (Laravel: `php artisan down` inside the panel container — confirm the
    exact command on the live host at rehearsal 1). No new orders, no new
-   payments, no ticket replies, no registrations. This is required:
-   there is no dual-write and no incremental sync, so anything created
-   on the PHP side after the export snapshot is lost unless the window
-   is frozen. Confirm the panel shows the maintenance page.
+   payment sessions, no ticket replies, no registrations. Stop PHP queue
+   workers, schedulers, node-report writers and payment callback settlement
+   writers before the final snapshot. Maintenance mode alone is not proof
+   that these writers stopped. Complete the per-gateway handoff in
+   § In-flight orders / payments and confirm the panel is inaccessible for
+   writes. There is no dual-write or incremental sync: any PHP mutation
+   after the snapshot would otherwise be absent from Rust.
 2. **Final export (T+0).** Export a fresh bundle from the frozen panel
    (same exporter, same snapshot semantics as rehearsal). The user
    uploads it per § User-led upload step and verifies it (`--bundle-only`
@@ -205,13 +220,11 @@ not the clock.
    ```
 
    **Do NOT pass `--input /tmp/migration-bundle/bundle.json`.**
-   That is the v1 single-file form: it reads only `bundle.json`
-   (settings + small tables) and exits success while silently
-   dropping every user and order that lives in the `*.jsonl` chunk
-   files. The CLI now refuses that form on a chunked bundle (R-H3
-   guard: `ensure_v1_input_is_not_chunked_bundle` — it errors out
-   naming the chunked kinds and the directory form to use), but do
-   not rely on the guard: the directory form above is the command.
+   That is the v1 single-file form, which cannot import chunked users and
+   orders. The current CLI refuses it on a chunked bundle (R-H3 guard:
+   `ensure_v1_input_is_not_chunked_bundle`, naming the chunked kinds and
+   directory form). Use the directory command above; older binaries
+   without the guard could silently omit the chunked data.
    Do NOT pass `--overwrite-settings` on the production import
    (production settings are empty; the flag would only matter on a
    re-import, which must not happen live).
@@ -247,12 +260,12 @@ not the clock.
    rehearsal). Confirm: the panel domain serves the Rust panel, the PHP
    panel is no longer reachable through the proxy, and one node
    successfully pulls config from the new panel.
-7. **Bring the PHP panel up read-only (operator).** `php artisan up`,
-   then immediately stop its queue workers / schedulers that could
-   write (orders, traffic, reminders) — the PHP panel must be
-   stopped-but-intact: serving nothing writable, data frozen at the
-   export snapshot. Exact stop commands pinned at rehearsal 1. This is
-   what makes rollback possible.
+7. **Keep the PHP panel frozen (operator).** Leave maintenance mode,
+   queue/scheduler stops and callback/node-report write blocks in place.
+   `php artisan up` does not make Laravel read-only; do not run it merely
+   for inspection. If inspection is needed, use an isolated copy or a
+   separately enforced read-only path verified at rehearsal. Preserve the
+   original data at the snapshot for a possible traffic rollback.
 8. **Monitor (operator, first hours).** Order creation, payment
    webhooks, node traffic reports, error logs. Check every 30 minutes
    for the first 4 hours, then hourly until the rollback deadline.
@@ -261,19 +274,37 @@ not the clock.
 
 ## In-flight orders / payments
 
-- Orders created during the window are impossible by construction
-  (maintenance mode, step 1).
-- The dangerous case is a payment webhook that arrives **after** the
-  export snapshot but **before** DNS cutover, for an order that was
-  pending at snapshot time: the gateway will POST to the old notify
-  URL. Mitigation (decide per gateway at rehearsal 1, record in
-  `GATEWAY_LIST`): either keep the PHP panel's webhook receiver alive
-  (read-only-ish) during the window, or point gateway notify URLs at
-  the new panel before the snapshot and let the Rust panel hold the
-  callbacks for orders it has already imported (pending orders are
-  imported). Test one webhook per gateway in staging.
-- Unpaid pending orders older than the gateway's expiry simply expire —
-  no action needed.
+The current Rust callback path settles an order already in Postgres. It
+has no durable holding queue for an unknown trade number: the order lookup
+returns an error. Do not redirect callbacks for unimported orders to Rust,
+and do not leave a PHP receiver crediting orders after the final snapshot.
+Either action would break the freeze or rely on unimplemented behavior.
+
+Before the final snapshot, execute and record a gateway-specific handoff:
+
+1. Disable new checkout creation. Inventory existing gateway sessions,
+   pending panel orders and recent gateway settlements by trade/callback
+   identity, integer amount and currency. A locally expired order does not
+   prove that the gateway cannot still report a payment.
+2. Use only a delivery-pause/retry facility supported by that gateway and
+   already tested at rehearsal, or drain all in-flight sessions, settle and
+   reconcile them on PHP before stopping every PHP writer. Record the exact
+   gateway commands and maximum retry window; this repository supplies no
+   universal delivery-pause, callback relay or incremental importer.
+3. After writers are stopped, take the final export and reconcile the
+   frozen orders with a private gateway settlement report. Any unsettled
+   or mismatched payment remains a no-go until its disposition is recorded.
+   Gateway payments that occur later must remain recoverable through the
+   rehearsed pause/retry mechanism; otherwise postpone cutover.
+4. Import and verify the bundle, complete smoke tests, then enable delivery
+   to Rust only for imported orders through the rehearsed route. Resume or
+   replay held gateway deliveries using the gateway's supported process,
+   and reconcile their final panel outcomes. Do not mark an order paid from
+   an amount-only match or invent an unverified callback.
+
+Rehearsal must prove no settlement is lost or applied twice across this
+sequence. Gateways without a working handoff remain blocked for live
+cutover. The current document does not claim that this gate has been met.
 
 ## Rollback
 
@@ -374,8 +405,10 @@ staging window — the re-entry itself is only done live, if needed.
    created after cutover legitimately diverges from the bundle, so
    expect the users hash check to SKIP/fail on credential columns; use
    the report from cutover time as the gate record, not a fresh run).
-   Re-run counts-only checks (row counts per kind must be >= the
-   manifest counts, never less).
+   The verifier has no `--counts-only` mode. Use separately reviewed,
+   read-only operational reconciliation with an explicit allowance for
+   documented retention/cleanup; row counts alone do not establish money
+   or state integrity. Preserve the original pre-traffic verify report.
 2. Decommission the PHP panel (stop the container, keep the MySQL dump
    + bundle tarball archived off-host for 90 days).
 3. Delete the bundle tarball from the panel host (`shred -u` or

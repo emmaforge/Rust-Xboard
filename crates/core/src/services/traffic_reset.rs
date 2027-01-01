@@ -157,101 +157,57 @@ pub fn calculate_next_reset_time(
     system_default: i16,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let plan = plan?;
-    let expired_at = user.expired_at?;
-    let method = resolve_reset_method(plan.reset_traffic_method, system_default);
-    if method == RESET_METHOD_NEVER {
-        return None;
-    }
-    // Shanghai wall-clock views of both instants (original ground truth).
-    let now_cst = now.with_timezone(&CST);
-    let exp_cst = expired_at.with_timezone(&CST);
+    let method = resolve_reset_method(plan?.reset_traffic_method, system_default);
+    next_reset_at(method, user.expired_at?, now, false)
+}
 
+/// Shanghai had historical clock changes. The admin calculator advances to
+/// the next period on an ambiguous or missing anchor, the user one returns None.
+pub(super) fn next_reset_at(
+    method: i16,
+    expired_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    skip_missing_anchor: bool,
+) -> Option<DateTime<Utc>> {
+    let local = now.with_timezone(&CST);
+    let year = local.year();
+    let month = local.month();
+    let next_month = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
     match method {
-        RESET_METHOD_FIRST_DAY_MONTH => {
-            let (next_y, next_m) = if now_cst.month() == 12 {
-                (now_cst.year() + 1, 1)
+        RESET_METHOD_FIRST_DAY_MONTH | RESET_METHOD_FIRST_DAY_YEAR => {
+            let (y, m) = if method == RESET_METHOD_FIRST_DAY_MONTH {
+                next_month
             } else {
-                (now_cst.year(), now_cst.month() + 1)
+                (year + 1, 1)
             };
-            CST.with_ymd_and_hms(next_y, next_m, 1, 0, 0, 0)
+            CST.with_ymd_and_hms(y, m, 1, 0, 0, 0)
                 .single()
                 .map(|d| d.with_timezone(&Utc))
         }
-        RESET_METHOD_MONTHLY => {
-            let reset_day = exp_cst.day();
-            let curr_max = days_in_month(now_cst.year(), now_cst.month());
-            let curr_day = reset_day.min(curr_max);
-            let current_target = CST
-                .with_ymd_and_hms(
-                    now_cst.year(),
-                    now_cst.month(),
-                    curr_day,
-                    exp_cst.hour(),
-                    exp_cst.minute(),
-                    exp_cst.second(),
-                )
-                .single()
-                .map(|d| d.with_timezone(&Utc))?;
-            if current_target > now {
-                return Some(current_target);
-            }
-            let (next_y, next_m) = if now_cst.month() == 12 {
-                (now_cst.year() + 1, 1)
-            } else {
-                (now_cst.year(), now_cst.month() + 1)
+        RESET_METHOD_MONTHLY | RESET_METHOD_YEARLY => {
+            let anchor = expired_at.with_timezone(&CST);
+            let at = |y, m| {
+                let day = anchor.day().min(days_in_month(y, m));
+                CST.with_ymd_and_hms(y, m, day, anchor.hour(), anchor.minute(), anchor.second())
+                    .single()
+                    .map(|d| d.with_timezone(&Utc))
             };
-            let next_day = reset_day.min(days_in_month(next_y, next_m));
-            CST.with_ymd_and_hms(
-                next_y,
-                next_m,
-                next_day,
-                exp_cst.hour(),
-                exp_cst.minute(),
-                exp_cst.second(),
-            )
-            .single()
-            .map(|d| d.with_timezone(&Utc))
-        }
-        RESET_METHOD_FIRST_DAY_YEAR => CST
-            .with_ymd_and_hms(now_cst.year() + 1, 1, 1, 0, 0, 0)
-            .single()
-            .map(|d| d.with_timezone(&Utc)),
-        // O-M2: daily was missing here (`_ => None`), so a daily-reset
-        // user got next_reset_at = NULL and the cron never picked them
-        // up. Same rule as the admin calculator: next CST midnight.
-        RESET_METHOD_DAILY => Some(start_of_day_cst(now) + Duration::days(1)),
-        RESET_METHOD_YEARLY => {
-            let reset_month = exp_cst.month();
-            let reset_day = exp_cst.day();
-            let curr_day = reset_day.min(days_in_month(now_cst.year(), reset_month));
-            let current_target = CST
-                .with_ymd_and_hms(
-                    now_cst.year(),
-                    reset_month,
-                    curr_day,
-                    exp_cst.hour(),
-                    exp_cst.minute(),
-                    exp_cst.second(),
-                )
-                .single()
-                .map(|d| d.with_timezone(&Utc))?;
-            if current_target > now {
-                return Some(current_target);
+            let (this_month, (y, m)) = if method == RESET_METHOD_MONTHLY {
+                (month, next_month)
+            } else {
+                (anchor.month(), (year + 1, anchor.month()))
+            };
+            match at(year, this_month) {
+                Some(target) if target > now => Some(target),
+                None if !skip_missing_anchor => None,
+                _ => at(y, m),
             }
-            let next_y = now_cst.year() + 1;
-            let next_day = reset_day.min(days_in_month(next_y, reset_month));
-            CST.with_ymd_and_hms(
-                next_y,
-                reset_month,
-                next_day,
-                exp_cst.hour(),
-                exp_cst.minute(),
-                exp_cst.second(),
-            )
-            .single()
-            .map(|d| d.with_timezone(&Utc))
         }
+        RESET_METHOD_DAILY => start_of_day_cst(now).checked_add_signed(Duration::days(1)),
         _ => None,
     }
 }
@@ -508,12 +464,11 @@ impl TrafficResetService {
             .map(|r| Self::format_log_item(&r.log, r.user_email))
             .collect();
 
-        let last_page = (total.max(0).saturating_add(per_page - 1) / per_page).max(1);
         Ok(TrafficResetLogsResponse {
             data,
             pagination: TrafficResetPaginationDto {
                 current_page: page,
-                last_page,
+                last_page: crate::services::last_page(total, per_page),
                 per_page,
                 total,
             },
@@ -719,30 +674,31 @@ impl TrafficResetService {
 mod tests {
     use super::*;
 
+    fn daily_plan() -> Plan {
+        Plan {
+            id: 10,
+            group_id: None,
+            transfer_enable: 100,
+            name: "daily".to_string(),
+            prices: sqlx::types::Json(std::collections::BTreeMap::new()),
+            sell: true,
+            speed_limit: None,
+            device_limit: None,
+            show: true,
+            sort: None,
+            renew: true,
+            content: None,
+            tags: sqlx::types::Json(Vec::new()),
+            reset_traffic_method: Some(RESET_METHOD_DAILY),
+            capacity_limit: None,
+            force_update: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        }
+    }
+
     #[test]
     fn daily_reset_schedules_next_cst_midnight() {
-        fn daily_plan() -> Plan {
-            Plan {
-                id: 10,
-                group_id: None,
-                transfer_enable: 100,
-                name: "daily".to_string(),
-                prices: sqlx::types::Json(std::collections::BTreeMap::new()),
-                sell: true,
-                speed_limit: None,
-                device_limit: None,
-                show: true,
-                sort: None,
-                renew: true,
-                content: None,
-                tags: sqlx::types::Json(Vec::new()),
-                reset_traffic_method: Some(RESET_METHOD_DAILY),
-                capacity_limit: None,
-                force_update: false,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-            }
-        }
         let user = User {
             expired_at: Some(Utc.with_ymd_and_hms(2027, 1, 15, 12, 0, 0).unwrap()),
             ..Default::default()
@@ -761,6 +717,67 @@ mod tests {
         assert_eq!(
             calculate_next_reset_time(&user, Some(&plan), 1, after_midnight),
             Some(Utc.with_ymd_and_hms(2026, 12, 11, 16, 0, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn reset_calendars_keep_user_and_admin_contracts() {
+        use crate::services::traffic_reset_admin as admin;
+        let mut plan = daily_plan();
+        let now = Utc.with_ymd_and_hms(2028, 2, 29, 13, 0, 0).unwrap();
+        let mut user = User {
+            expired_at: Some(now),
+            ..Default::default()
+        };
+        assert_eq!(calculate_next_reset_time(&user, None, 5, now), None);
+        assert_eq!(reset_type_from_plan(None, 5), "manual");
+        for method in [-1, 0, 1, 2, 3, 4, 5, 6] {
+            for configured in [Some(method), None] {
+                plan.reset_traffic_method = configured;
+                let default = if configured.is_some() { 6 } else { method };
+                assert_eq!(
+                    reset_type_from_plan(Some(&plan), default),
+                    admin::reset_type_from_method(configured, default)
+                );
+                for expiry in [Some(now), None] {
+                    user.expired_at = expiry;
+                    let next = calculate_next_reset_time(&user, Some(&plan), default, now);
+                    assert_eq!(
+                        next,
+                        admin::calculate_next_reset_at(configured, default, expiry, now)
+                    );
+                    assert_eq!(
+                        next.is_some(),
+                        expiry.is_some() && matches!(method, 0 | 1 | 3..=5)
+                    );
+                    assert!(next.is_none_or(|t| t > now));
+                }
+            }
+        }
+        assert_eq!(format_traffic_bytes(1024), "1.00 KB");
+        assert_eq!(admin::format_traffic_bytes(1024), "1 KB");
+        // Shanghai skipped 02:30 on 15 April 1990. The original admin
+        // calendar advances to May, the user calendar reports no date.
+        let april = Utc.with_ymd_and_hms(1990, 4, 1, 0, 0, 0).unwrap();
+        plan.reset_traffic_method = Some(RESET_METHOD_MONTHLY);
+        user.expired_at = Some(
+            CST.with_ymd_and_hms(1990, 5, 15, 2, 30, 0)
+                .unwrap()
+                .with_timezone(&Utc),
+        );
+        assert_eq!(
+            calculate_next_reset_time(&user, Some(&plan), 0, april),
+            None
+        );
+        assert_eq!(
+            admin::calculate_next_reset_at(Some(1), 0, user.expired_at, april),
+            user.expired_at
+        );
+        assert_eq!(admin::days_in_month(i32::MAX, 12), 31);
+        assert_eq!(admin::days_in_month(2028, 2), 29);
+        assert_eq!(
+            admin::calculate_next_reset_at(Some(5), 0, user.expired_at, DateTime::<Utc>::MAX_UTC),
+            None
         );
     }
 

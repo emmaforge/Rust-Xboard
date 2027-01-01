@@ -145,9 +145,9 @@ pub enum NotifyOutcome {
     Verified(VerifiedNotify),
     /// Callback signature is valid, but event/status is non-terminal (e.g., `charge:created`, `InvoiceCreated`, pending IPN).
     Ignored { custom_result: String },
-    /// M03: signature-valid dispute/refund event. Never settles an
-    /// order; the caller records a reconciliation row + admin alert so
-    /// a chargeback/gateway refund is never silently ignored.
+    /// Verified dispute, refund or receipt discrepancy. Never settles an
+    /// order. Record for review and alert admins. For a coin mismatch,
+    /// amount_cents is zero because the fiat value is unknown.
     Reconciliation {
         reason: String,
         trade_no: Option<String>,

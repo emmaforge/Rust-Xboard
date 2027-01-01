@@ -12,6 +12,7 @@ export default defineConfig(({ command }) => ({
   base: command === 'build' ? './' : '/',
   plugins: [react(), tailwindcss()],
   resolve: {
+    dedupe: ['react', 'react-dom'],
     alias: {
       '@': path.resolve(__dirname, './src'),
     },
@@ -40,6 +41,7 @@ export default defineConfig(({ command }) => ({
     },
   },
   server: {
+    fs: { allow: [__dirname, path.resolve(__dirname, '../web-shared')] },
     port: 5174,
     proxy: {
       '/api': {

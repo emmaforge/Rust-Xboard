@@ -8,9 +8,9 @@ use serde_json::{Map, Value, json};
 
 use crate::helpers::{
     b64_std, compare_versions, extract_alpn, first_str, get_reality_fingerprint,
-    get_tls_fingerprint, is_vless_pq_encryption, json_bool, json_i64, json_str,
-    matches_singbox_pattern, normalize_ech, normalize_vless_flow_standard, quic_alpn,
-    subscription_userinfo_value, template_content_key,
+    get_tls_fingerprint, is_vless_pq_encryption, json_bool, json_i64, json_str, normalize_ech,
+    normalize_vless_flow_standard, quic_alpn, singbox_pattern, subscription_userinfo_value,
+    template_content_key,
 };
 use crate::templates::DEFAULT_SINGBOX_JSON;
 use crate::{
@@ -149,15 +149,14 @@ fn resolve_singbox_core_version(client: &ClientInfo) -> Option<String> {
 }
 
 fn inject_outbounds(config: &mut Value, proxies: Vec<Value>) {
-    let all_tags: Vec<String> = proxies
-        .iter()
-        .filter_map(|p| p.get("tag").and_then(Value::as_str).map(ToOwned::to_owned))
-        .collect();
-
     if let Some(Value::Array(outbounds)) = config.get_mut("outbounds") {
+        let all_tags: Vec<&str> = proxies
+            .iter()
+            .filter_map(|p| p.get("tag")?.as_str())
+            .collect();
         let template_tags: Vec<String> = outbounds
             .iter()
-            .filter_map(|o| o.get("tag").and_then(Value::as_str).map(ToOwned::to_owned))
+            .filter_map(|o| o.get("tag")?.as_str().map(str::to_owned))
             .collect();
 
         for outbound in outbounds.iter_mut() {
@@ -173,18 +172,23 @@ fn inject_outbounds(config: &mut Value, proxies: Vec<Value>) {
             let exclude = obj.remove("exclude");
             let fallback = obj.remove("fallback");
 
-            let mut tags = all_tags.clone();
-
-            if let Some(inc_str) = include.as_ref().and_then(Value::as_str)
-                && !inc_str.is_empty()
-            {
-                tags.retain(|t| matches_singbox_pattern(inc_str, t));
-            }
-            if let Some(exc_str) = exclude.as_ref().and_then(Value::as_str)
-                && !exc_str.is_empty()
-            {
-                tags.retain(|t| !matches_singbox_pattern(exc_str, t));
-            }
+            let inc = include
+                .as_ref()
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let include_re = inc.and_then(singbox_pattern);
+            let exclude_re = exclude
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(singbox_pattern);
+            // An invalid nonempty include matches nothing. An invalid exclude excludes nothing.
+            let mut tags: Vec<String> = all_tags
+                .iter()
+                .copied()
+                .filter(|t| inc.is_none() || include_re.as_ref().is_some_and(|re| re.is_match(t)))
+                .filter(|t| !exclude_re.as_ref().is_some_and(|re| re.is_match(t)))
+                .map(str::to_owned)
+                .collect();
 
             if tags.is_empty()
                 && let Some(ref fb) = fallback
@@ -206,11 +210,7 @@ fn inject_outbounds(config: &mut Value, proxies: Vec<Value>) {
     }
 }
 
-fn resolve_fallback(
-    fallback: &Value,
-    all_tags: &[String],
-    template_tags: &[String],
-) -> Vec<String> {
+fn resolve_fallback(fallback: &Value, all_tags: &[&str], template_tags: &[String]) -> Vec<String> {
     let candidates: Vec<&str> = match fallback {
         Value::String(s) => vec![s.as_str()],
         Value::Array(arr) => arr.iter().filter_map(Value::as_str).collect(),
@@ -221,13 +221,17 @@ fn resolve_fallback(
         if cand.is_empty() {
             continue;
         }
-        if all_tags.iter().any(|t| t == cand) || template_tags.iter().any(|t| t == cand) {
+        if all_tags.contains(&cand) || template_tags.iter().any(|t| t == cand) {
             return vec![cand.to_string()];
         }
+        let Some(re) = singbox_pattern(cand) else {
+            continue;
+        };
         let matched: Vec<String> = all_tags
             .iter()
-            .filter(|t| matches_singbox_pattern(cand, t))
-            .cloned()
+            .copied()
+            .filter(|t| re.is_match(t))
+            .map(str::to_owned)
             .collect();
         if !matched.is_empty() {
             return matched;
@@ -967,4 +971,25 @@ fn append_ech(tls: &mut Map<String, Value>, ech_val: Option<&Value>) {
         }
         tls.insert("ech".to_string(), Value::Object(ech));
     }
+}
+
+#[test]
+fn selector_filters_fallbacks_and_order() {
+    let mut config = json!({"outbounds":[
+        {"tag":"direct","type":"direct"},
+        {"type":"selector","outbounds":["direct"],"include":"/hk/i","exclude":"two"},
+        {"type":"urltest","include":"[","fallback":["[","HK two","direct"]},
+        {"type":"selector","include":"missing","fallback":"direct"},
+        {"type":"selector","exclude":"["},
+        {"type":"selector","include":"missing","fallback":"hk|SG"}
+    ]});
+    let nodes = ["HK one", "SG", "HK two"].map(|name| json!({"tag": name}));
+    inject_outbounds(&mut config, nodes.into());
+    let out = &config["outbounds"];
+    assert_eq!(out[1]["outbounds"], json!(["direct", "HK one"]));
+    assert_eq!(out[2]["outbounds"], json!(["HK two"]));
+    assert_eq!(out[3]["outbounds"], json!(["direct"]));
+    assert_eq!(out[4]["outbounds"], json!(["HK one", "SG", "HK two"]));
+    assert_eq!(out[5]["outbounds"], out[4]["outbounds"]);
+    assert_eq!(out[6]["tag"], "HK one");
 }

@@ -7,132 +7,27 @@
 //! `before`, dry-run preview, future-`before` rejection) — no real Bot,
 //! no real Telegram API call.
 //!
-//! The six tables are created with the migration DDL (idempotent) and
-//! the rows this file inserts are deleted at the end of each test.
-//! Assertions are scoped to test rows (marker predicates) and `matched`
-//! deltas are measured against a baseline, so the suite is safe to run
-//! against staging: it never assumes the tables hold only test rows.
-//! The one exception is the "delete all" test, which deletes every row
-//! by design — it only runs with `TEST_DATABASE_DESTRUCTIVE=1` (scratch
-//! database, e.g. CI).
+//! Each test runs in a separate migrated scratch schema. The delete-all
+//! test additionally requires TEST_DATABASE_DESTRUCTIVE=1.
 
-use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use chrono::{Duration as ChronoDuration, Utc};
-use serde_json::{Value, json};
+use serde_json::json;
+#[path = "support/pg.rs"]
+mod pg;
 use sqlx::PgPool;
-use xboard_core::error::AppResult;
 use xboard_core::services::admin::dto::{LogCleanupRange, LogCleanupRequest};
-use xboard_core::services::telegram::{TelegramBotCommand, TelegramBotInfo, TelegramTransport};
+#[path = "support/telegram.rs"]
+mod telegram;
+use telegram::Mock;
 use xboard_core::services::telegram_suite::service::TelegramSuiteService;
 use xboard_core::services::telegram_suite::store::{
-    TelegramSuiteLogKind, count_suite_logs_before, delete_suite_logs_before,
+    self, TelegramSuiteLogKind, count_suite_logs_before, delete_suite_logs_before,
 };
-use xboard_core::settings::{SettingService, SettingStore};
-
-type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-fn pg_pool() -> Option<PgPool> {
-    let url = std::env::var("TEST_DATABASE_URL").ok()?;
-    Some(PgPool::connect_lazy(&url).expect("TEST_DATABASE_URL must be a valid Postgres URL"))
-}
-
-async fn ensure_tables(pool: &PgPool) {
-    // Migration DDL for the six log tables (20261208000006), verbatim.
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS v2_plugin_telegram_suite_delivery (
-            id BIGSERIAL PRIMARY KEY,
-            dedupe_key VARCHAR(191) UNIQUE NOT NULL,
-            channel VARCHAR(12) NOT NULL,
-            recipient VARCHAR(191) NOT NULL,
-            kind VARCHAR(64) NOT NULL,
-            status VARCHAR(16) NOT NULL,
-            reason TEXT,
-            attempts INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await
-    .expect("create delivery table");
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS v2_plugin_telegram_suite_audit (
-            id BIGSERIAL PRIMARY KEY,
-            actor_telegram_id BIGINT,
-            action VARCHAR(64) NOT NULL,
-            target_user_id BIGINT,
-            meta TEXT,
-            created_at INTEGER NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await
-    .expect("create audit table");
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS v2_plugin_telegram_suite_checkin (
-            id BIGSERIAL PRIMARY KEY,
-            user_id BIGINT NOT NULL,
-            checkin_date CHAR(10) NOT NULL,
-            reward_type VARCHAR(20) NOT NULL DEFAULT 'traffic',
-            reward_amount BIGINT NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            CONSTRAINT tg_suite_checkin_user_date_unique UNIQUE (user_id, checkin_date)
-        )",
-    )
-    .execute(pool)
-    .await
-    .expect("create checkin table");
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS v2_plugin_telegram_suite_jackpot (
-            id BIGSERIAL PRIMARY KEY,
-            period_type VARCHAR(8) NOT NULL,
-            period_key VARCHAR(16) NOT NULL,
-            user_id BIGINT NOT NULL,
-            reward_type VARCHAR(8) NOT NULL,
-            reward_amount BIGINT NOT NULL,
-            created_at INTEGER NOT NULL,
-            CONSTRAINT tg_suite_jackpot_period_unique UNIQUE (period_type, period_key)
-        )",
-    )
-    .execute(pool)
-    .await
-    .expect("create jackpot table");
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS v2_plugin_telegram_suite_broadcast (
-            id BIGSERIAL PRIMARY KEY,
-            actor_telegram_id BIGINT NOT NULL,
-            content TEXT NOT NULL,
-            status VARCHAR(16) NOT NULL,
-            cursor_user_id BIGINT NOT NULL DEFAULT 0,
-            total INTEGER NOT NULL DEFAULT 0,
-            queued INTEGER NOT NULL DEFAULT 0,
-            skipped INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await
-    .expect("create broadcast table");
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS v2_plugin_telegram_suite_report (
-            id BIGSERIAL PRIMARY KEY,
-            period_type VARCHAR(8) NOT NULL,
-            period_key VARCHAR(20) NOT NULL,
-            content TEXT NOT NULL,
-            created_at INTEGER NOT NULL,
-            CONSTRAINT tg_suite_report_period_unique UNIQUE (period_type, period_key)
-        )",
-    )
-    .execute(pool)
-    .await
-    .expect("create report table");
-}
+#[path = "support/settings.rs"]
+mod settings;
+use settings::mem_settings;
 
 /// Inserts one old row (100 days) and one new row (now) per kind, all
 /// tagged `test-cleanup-*` so the test can find and remove exactly its
@@ -211,43 +106,6 @@ async fn insert_old_and_new(pool: &PgPool, now: i64) {
     .expect("insert report rows");
 }
 
-/// Removes every row this file inserted (all six kinds).
-async fn remove_test_rows(pool: &PgPool) {
-    let _ = sqlx::query(
-        "DELETE FROM v2_plugin_telegram_suite_delivery
-         WHERE dedupe_key IN ('test-cleanup-old-delivery', 'test-cleanup-new-delivery')",
-    )
-    .execute(pool)
-    .await;
-    let _ = sqlx::query(
-        "DELETE FROM v2_plugin_telegram_suite_audit
-         WHERE action IN ('test_cleanup_old', 'test_cleanup_new')",
-    )
-    .execute(pool)
-    .await;
-    let _ = sqlx::query(
-        "DELETE FROM v2_plugin_telegram_suite_checkin WHERE user_id IN (900001, 900002)",
-    )
-    .execute(pool)
-    .await;
-    let _ = sqlx::query(
-        "DELETE FROM v2_plugin_telegram_suite_jackpot WHERE period_key IN ('test-old', 'test-new')",
-    )
-    .execute(pool)
-    .await;
-    let _ = sqlx::query(
-        "DELETE FROM v2_plugin_telegram_suite_broadcast
-         WHERE content IN ('test-cleanup-old', 'test-cleanup-new')",
-    )
-    .execute(pool)
-    .await;
-    let _ = sqlx::query(
-        "DELETE FROM v2_plugin_telegram_suite_report WHERE period_key IN ('test-old', 'test-new')",
-    )
-    .execute(pool)
-    .await;
-}
-
 /// Test-scoped row counts: the tables may hold real rows (staging), so
 /// assertions count only rows this file inserted, identified by marker.
 /// The store/service functions under test count the whole table — the
@@ -309,142 +167,10 @@ async fn count_test_rows_before(pool: &PgPool, kind: TelegramSuiteLogKind, cutof
     n.max(0) as u64
 }
 
-struct MemStore {
-    rows: Mutex<HashMap<String, Option<String>>>,
-}
-
-impl SettingStore for MemStore {
-    fn load_from_cache(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = AppResult<Option<HashMap<String, String>>>> + Send + '_>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn save_to_cache(
-        &self,
-        _raw: &HashMap<String, String>,
-    ) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn invalidate_cache(&self) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn load_all_from_db(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = AppResult<HashMap<String, Option<String>>>> + Send + '_>> {
-        let m = self.rows.lock().unwrap().clone();
-        Box::pin(async move { Ok(m) })
-    }
-    fn upsert_entries(
-        &self,
-        entries: &[(String, Option<String>)],
-    ) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-        let mut m = self.rows.lock().unwrap();
-        for (k, v) in entries {
-            m.insert(k.clone(), v.clone());
-        }
-        Box::pin(async { Ok(()) })
-    }
-    fn delete_entry(&self, name: &str) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-        self.rows.lock().unwrap().remove(name);
-        Box::pin(async { Ok(()) })
-    }
-}
-
-fn mem_settings(pairs: &[(&str, &str)]) -> SettingService {
-    let rows: HashMap<String, Option<String>> = pairs
-        .iter()
-        .map(|(k, v)| (k.to_string(), Some(v.to_string())))
-        .collect();
-    SettingService::with_store(
-        Arc::new(MemStore {
-            rows: Mutex::new(rows),
-        }),
-        Duration::from_secs(60),
-    )
-}
-
-/// Mock transport: every call succeeds. Nothing here touches the network.
-struct MockTransport;
-
-impl TelegramTransport for MockTransport {
-    fn get_me<'a>(&'a self, _bot_token: &str) -> BoxFuture<'a, AppResult<TelegramBotInfo>> {
-        Box::pin(async {
-            Ok(TelegramBotInfo {
-                id: 1,
-                username: "test_bot".into(),
-                first_name: None,
-            })
-        })
-    }
-
-    fn set_webhook<'a>(
-        &'a self,
-        _bot_token: &str,
-        _webhook_url: &str,
-    ) -> BoxFuture<'a, AppResult<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn set_my_commands<'a>(
-        &'a self,
-        _bot_token: &str,
-        _commands: &'a [TelegramBotCommand],
-    ) -> BoxFuture<'a, AppResult<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn send_message<'a>(
-        &'a self,
-        _bot_token: &str,
-        _chat_id: i64,
-        _text: &'a str,
-        _parse_mode: Option<&'a str>,
-    ) -> BoxFuture<'a, AppResult<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn bot_api<'a>(
-        &'a self,
-        _bot_token: &str,
-        _method: &'a str,
-        _params: Value,
-    ) -> BoxFuture<'a, AppResult<Value>> {
-        Box::pin(async { Ok(json!({"ok": true, "result": true})) })
-    }
-
-    fn approve_chat_join_request<'a>(
-        &'a self,
-        _bot_token: &str,
-        _chat_id: i64,
-        _user_id: i64,
-    ) -> BoxFuture<'a, AppResult<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn decline_chat_join_request<'a>(
-        &'a self,
-        _bot_token: &str,
-        _chat_id: i64,
-        _user_id: i64,
-    ) -> BoxFuture<'a, AppResult<()>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
 fn suite_service(pool: PgPool) -> TelegramSuiteService {
     let settings = mem_settings(&[("telegram_bot_token", "test-token")]);
-    TelegramSuiteService::new(
-        pool,
-        Arc::new(settings),
-        Arc::new(MockTransport),
-        None,
-        None,
-    )
+    TelegramSuiteService::new(pool, Arc::new(settings), Arc::new(Mock(())), None, None)
 }
-
-/// Serializes the tests in this file: they share the six tables and the
-/// "delete all" test would otherwise nuke the other tests' rows.
-static LOG_CLEANUP_TEST_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const ALL_KINDS: [TelegramSuiteLogKind; 6] = [
     TelegramSuiteLogKind::Delivery,
@@ -503,10 +229,9 @@ fn log_cleanup_kind_tables() {
 /// to cover at least the old test row.
 #[tokio::test]
 async fn pg_log_cleanup_store_counts_and_deletes_only_old_rows() {
-    let Some(pool) = pg_pool() else { return };
-    let _guard = LOG_CLEANUP_TEST_MUTEX.lock().await;
-    ensure_tables(&pool).await;
-    remove_test_rows(&pool).await;
+    let Some(pool) = pg::test_pool("test_tg_log_cleanup_1").await else {
+        return;
+    };
     let now = Utc::now().timestamp();
     insert_old_and_new(&pool, now).await;
     let cutoff = now - 30 * 86400;
@@ -520,7 +245,7 @@ async fn pg_log_cleanup_store_counts_and_deletes_only_old_rows() {
             .await
             .unwrap();
         assert!(
-            deleted >= 1,
+            deleted == 1,
             "delete for {kind:?} removes at least the old test row"
         );
         assert_eq!(
@@ -535,7 +260,6 @@ async fn pg_log_cleanup_store_counts_and_deletes_only_old_rows() {
             "fresh test row survives for {kind:?}"
         );
     }
-    remove_test_rows(&pool).await;
 }
 
 /// "Delete all" (`before = None`) empties its own table and leaves the
@@ -545,13 +269,12 @@ async fn pg_log_cleanup_store_counts_and_deletes_only_old_rows() {
 /// earlier ungated run deleted the 6 real delivery rows there.
 #[tokio::test]
 async fn pg_log_cleanup_delete_all_only_touches_its_kind() {
-    if std::env::var("TEST_DATABASE_DESTRUCTIVE").is_err() {
+    if std::env::var("TEST_DATABASE_DESTRUCTIVE").as_deref() != Ok("1") {
         return;
     }
-    let Some(pool) = pg_pool() else { return };
-    let _guard = LOG_CLEANUP_TEST_MUTEX.lock().await;
-    ensure_tables(&pool).await;
-    remove_test_rows(&pool).await;
+    let Some(pool) = pg::test_pool("test_tg_log_cleanup_2").await else {
+        return;
+    };
     let now = Utc::now().timestamp();
     insert_old_and_new(&pool, now).await;
     assert_eq!(
@@ -579,7 +302,6 @@ async fn pg_log_cleanup_delete_all_only_touches_its_kind() {
             "untouched {kind:?}"
         );
     }
-    remove_test_rows(&pool).await;
 }
 
 /// Service layer: dry-run previews without deleting, the 30-day preset
@@ -591,10 +313,9 @@ async fn pg_log_cleanup_delete_all_only_touches_its_kind() {
 /// check the delta from inserting test rows.
 #[tokio::test]
 async fn pg_log_cleanup_service_dry_run_presets_and_future_before() {
-    let Some(pool) = pg_pool() else { return };
-    let _guard = LOG_CLEANUP_TEST_MUTEX.lock().await;
-    ensure_tables(&pool).await;
-    remove_test_rows(&pool).await;
+    let Some(pool) = pg::test_pool("test_tg_log_cleanup_3").await else {
+        return;
+    };
     let svc = suite_service(pool.clone());
     let now = Utc::now();
     let now_unix = now.timestamp();
@@ -709,13 +430,82 @@ async fn pg_log_cleanup_service_dry_run_presets_and_future_before() {
         )
         .await;
     assert!(future.is_err(), "future before must be rejected");
+}
 
-    // Tidy up: the fresh delivery row, the 40d row is already gone.
-    let _ = sqlx::query(
-        "DELETE FROM v2_plugin_telegram_suite_delivery
-         WHERE dedupe_key = 'test-cleanup-40d-delivery'",
-    )
-    .execute(&pool)
-    .await;
-    remove_test_rows(&pool).await;
+#[tokio::test]
+async fn pg_unicode_labels_and_long_keys_roundtrip() {
+    let Some(pool) = pg::test_pool("test_tg_unicode").await else {
+        return;
+    };
+    let prefix = "x".repeat(63);
+    let label = format!("{prefix}中文");
+    let key = "推送".repeat(40);
+    store::audit_insert(&pool, None, &label, None, &json!({}))
+        .await
+        .unwrap();
+    let stored: String = sqlx::query_scalar("SELECT action FROM v2_plugin_telegram_suite_audit")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, prefix);
+    let id = store::delivery_enqueue(&pool, "tg", "1", &label, &key, &json!({}))
+        .await
+        .unwrap()
+        .unwrap();
+    let row = store::delivery_by_key(&pool, &key).await.unwrap().unwrap();
+    assert_eq!((row.id, row.kind), (id, prefix.clone()));
+    assert!(
+        store::delivery_enqueue(&pool, "tg", "1", &label, &key, &json!({}))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let key = format!("{key}-skipped");
+    store::delivery_record_skipped(&pool, "tg", "2", &label, &key, "skip")
+        .await
+        .unwrap();
+    assert_eq!(
+        store::delivery_by_key(&pool, &key)
+            .await
+            .unwrap()
+            .unwrap()
+            .kind,
+        prefix
+    );
+}
+
+#[tokio::test]
+async fn pg_kv_expiry_and_payload_cleanup_errors() {
+    let Some(pool) = pg::test_pool("test_tg_expiry").await else {
+        return;
+    };
+    for raw in ["invalid", "{}", "null", r#"{"expires_at":0}"#] {
+        store::kv_set(&pool, "example", raw).await.unwrap();
+        assert!(
+            store::kv_get_expiring(&pool, "example")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(store::kv_get(&pool, "example").await.unwrap().is_none());
+    }
+    store::kv_set_expiring(&pool, "example", json!({}), i64::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        store::kv_get_expiring(&pool, "example")
+            .await
+            .unwrap()
+            .unwrap()["expires_at"],
+        i64::MAX
+    );
+    sqlx::query("ALTER TABLE v2_plugin_telegram_suite_kv RENAME TO unavailable_kv")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        delete_suite_logs_before(&pool, TelegramSuiteLogKind::Delivery, Some(1))
+            .await
+            .is_err()
+    );
 }

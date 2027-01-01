@@ -59,58 +59,47 @@ pub struct AppState {
     pub core: Option<Arc<CoreContext>>,
 }
 
+// Public service names and missing-service diagnostics stay in sync.
+macro_rules! service_accessors {
+    ($($method:ident => $field:ident: $ty:ident),+ $(,)?) => {
+        $(pub fn $method(&self) -> AppResult<&$ty> {
+            self.$field.as_ref().ok_or_else(|| AppError::Internal(
+                anyhow::anyhow!(concat!(stringify!($ty), " is not initialized"))
+            ))
+        })+
+    };
+}
+
 impl AppState {
     pub fn from_core(core: CoreContext) -> Self {
-        let auth = core.auth.clone();
-        let guest = Some(core.guest.clone());
-        let passport = Some(core.passport.clone());
-        let client = Some(core.client.clone());
-        let server_node = Some(core.server_node.clone());
-        let plan = Some(core.plan.clone());
-        let coupon = Some(core.coupon.clone());
-        let payment = Some(core.payment.clone());
-        let order = Some(core.orders.clone());
-        let gift_card = Some(core.gift_card.clone());
-        let ticket = Some(core.tickets.clone());
-        let user_center = Some(core.user_center.clone());
-        let admin = Some(core.admin.clone());
-        let telegram = Some(core.telegram.clone());
-        let two_factor = Some(Arc::new(core.two_factor.clone()));
-        let static_dirs = StaticSpaDirs {
-            user_dist: PathBuf::from(&core.config.web_user_dist),
-            admin_dist: PathBuf::from(&core.config.web_admin_dist),
-            themes_dir: PathBuf::from(&core.config.themes_dir),
-            uploads_dir: PathBuf::from(&core.config.ticket_uploads_dir),
-        };
-        let trusted_proxies = Arc::new(core.config.trusted_proxies.clone());
-        let cloudflare_proxies = Arc::new(core.config.cloudflare_proxies.clone());
-        let cors_allowed_origins = Arc::new(core.config.cors_allowed_origins.clone());
-        let max_concurrent_requests = core.config.max_concurrent_requests;
-        let node_report_max_concurrency = core.config.node_report_max_concurrency;
-        let heavy_query_max_concurrency = core.config.heavy_query_max_concurrency;
         Self {
-            auth,
-            guest,
-            passport,
-            client,
-            server_node,
-            plan,
-            coupon,
-            payment,
-            order,
-            gift_card,
-            ticket,
-            user_center,
-            admin,
-            telegram,
-            two_factor,
-            static_dirs,
-            trusted_proxies,
-            cloudflare_proxies,
-            cors_allowed_origins,
-            max_concurrent_requests,
-            node_report_max_concurrency,
-            heavy_query_max_concurrency,
+            auth: core.auth.clone(),
+            guest: Some(core.guest.clone()),
+            passport: Some(core.passport.clone()),
+            client: Some(core.client.clone()),
+            server_node: Some(core.server_node.clone()),
+            plan: Some(core.plan.clone()),
+            coupon: Some(core.coupon.clone()),
+            payment: Some(core.payment.clone()),
+            order: Some(core.orders.clone()),
+            gift_card: Some(core.gift_card.clone()),
+            ticket: Some(core.tickets.clone()),
+            user_center: Some(core.user_center.clone()),
+            admin: Some(core.admin.clone()),
+            telegram: Some(core.telegram.clone()),
+            two_factor: Some(Arc::new(core.two_factor.clone())),
+            static_dirs: StaticSpaDirs {
+                user_dist: PathBuf::from(&core.config.web_user_dist),
+                admin_dist: PathBuf::from(&core.config.web_admin_dist),
+                themes_dir: PathBuf::from(&core.config.themes_dir),
+                uploads_dir: PathBuf::from(&core.config.ticket_uploads_dir),
+            },
+            trusted_proxies: Arc::new(core.config.trusted_proxies.clone()),
+            cloudflare_proxies: Arc::new(core.config.cloudflare_proxies.clone()),
+            cors_allowed_origins: Arc::new(core.config.cors_allowed_origins.clone()),
+            max_concurrent_requests: core.config.max_concurrent_requests,
+            node_report_max_concurrency: core.config.node_report_max_concurrency,
+            heavy_query_max_concurrency: core.config.heavy_query_max_concurrency,
             rate_limiter: ApiRateLimiter::default(),
             job_dispatcher: None,
             core: Some(Arc::new(core)),
@@ -273,18 +262,6 @@ impl AppState {
         Self::from_services(auth, None, None)
     }
 
-    pub fn guest_service(&self) -> AppResult<&GuestService> {
-        self.guest
-            .as_ref()
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("GuestService is not initialized")))
-    }
-
-    pub fn passport_service(&self) -> AppResult<&PassportService> {
-        self.passport.as_ref().ok_or_else(|| {
-            AppError::Internal(anyhow::anyhow!("PassportService is not initialized"))
-        })
-    }
-
     pub fn two_factor_service(&self) -> AppResult<&TwoFactorService> {
         self.two_factor.as_deref().ok_or_else(|| {
             AppError::Internal(anyhow::anyhow!("TwoFactorService is not initialized"))
@@ -296,69 +273,19 @@ impl AppState {
         self
     }
 
-    pub fn client_service(&self) -> AppResult<&ClientService> {
-        self.client
-            .as_ref()
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("ClientService is not initialized")))
-    }
-
-    pub fn server_node_service(&self) -> AppResult<&ServerNodeService> {
-        self.server_node.as_ref().ok_or_else(|| {
-            AppError::Internal(anyhow::anyhow!("ServerNodeService is not initialized"))
-        })
-    }
-
-    pub fn plan_service(&self) -> AppResult<&PlanService> {
-        self.plan
-            .as_ref()
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("PlanService is not initialized")))
-    }
-
-    pub fn coupon_service(&self) -> AppResult<&CouponService> {
-        self.coupon
-            .as_ref()
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("CouponService is not initialized")))
-    }
-
-    pub fn payment_service(&self) -> AppResult<&PaymentService> {
-        self.payment
-            .as_ref()
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("PaymentService is not initialized")))
-    }
-
-    pub fn order_service(&self) -> AppResult<&OrderService> {
-        self.order
-            .as_ref()
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("OrderService is not initialized")))
-    }
-
-    pub fn gift_card_service(&self) -> AppResult<&GiftCardService> {
-        self.gift_card.as_ref().ok_or_else(|| {
-            AppError::Internal(anyhow::anyhow!("GiftCardService is not initialized"))
-        })
-    }
-
-    pub fn ticket_service(&self) -> AppResult<&TicketService> {
-        self.ticket
-            .as_ref()
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("TicketService is not initialized")))
-    }
-
-    pub fn user_center_service(&self) -> AppResult<&UserCenterService> {
-        self.user_center.as_ref().ok_or_else(|| {
-            AppError::Internal(anyhow::anyhow!("UserCenterService is not initialized"))
-        })
-    }
-
-    pub fn admin_service(&self) -> AppResult<&AdminService> {
-        self.admin
-            .as_ref()
-            .ok_or_else(|| AppError::Internal(anyhow::anyhow!("AdminService is not initialized")))
-    }
-
-    pub fn telegram_service(&self) -> AppResult<&TelegramService> {
-        self.telegram.as_ref().ok_or_else(|| {
-            AppError::Internal(anyhow::anyhow!("TelegramService is not initialized"))
-        })
+    service_accessors! {
+        guest_service => guest: GuestService,
+        passport_service => passport: PassportService,
+        client_service => client: ClientService,
+        server_node_service => server_node: ServerNodeService,
+        plan_service => plan: PlanService,
+        coupon_service => coupon: CouponService,
+        payment_service => payment: PaymentService,
+        order_service => order: OrderService,
+        gift_card_service => gift_card: GiftCardService,
+        ticket_service => ticket: TicketService,
+        user_center_service => user_center: UserCenterService,
+        admin_service => admin: AdminService,
+        telegram_service => telegram: TelegramService,
     }
 }

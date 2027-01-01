@@ -1,11 +1,20 @@
-/* Admin login page: same unified palette as the console --
-   neutral paper stage, flat surface card, pine accent.
-   Brand top-left, controls top-right, centered card. */
+/* Admin login page: clean gradient stage + centered white card.
+   Same structure as the user login pages (LoginShell): brand top-left,
+   controls top-right, centered card, footer at the bottom. The old
+   50/50 split — dark showcase panel, orbit-line SVG art, headline and
+   description — is gone. No photo, no decoration, nothing extra; the
+   gradients are the same clean ones the user login page shows when no
+   background photo is configured (light blue-grey / dark navy). */
 .admin-login-stage {
   position: relative; isolation: isolate; overflow: hidden; min-height: 100dvh;
   display: flex; flex-direction: column;
   color: var(--fg);
-  background: var(--bg);
+  background: radial-gradient(ellipse at 90% 80%, #08416e 0%, transparent 39%),
+    radial-gradient(ellipse at 32% 65%, #10385b, transparent 58%), #041322;
+}
+:root:not(.dark) .admin-login-stage {
+  background: radial-gradient(ellipse at 25% 64%, #c2e8fa, transparent 63%),
+    linear-gradient(120deg, #f6fbff, #e4f3fc 62%, #d1e8fa);
 }
 
 .admin-login-header { display: flex; align-items: center; justify-content: space-between; padding: clamp(20px, 4vh, 42px) 6.4% 0; }
@@ -14,8 +23,7 @@
 .admin-login-controls { display: flex; align-items: center; gap: .5rem; }
 
 .admin-login-layout { flex: 1; display: flex; justify-content: center; align-items: center; padding: 3vh 6.4%; }
-.admin-login-card { width: 100%; max-width: 26rem; border-radius: 24px; border: 1px solid color-mix(in srgb, var(--fg) 9%, transparent); padding: 2.25rem; background: color-mix(in srgb, var(--surface) 92%, transparent); -webkit-backdrop-filter: saturate(170%) blur(16px); backdrop-filter: saturate(170%) blur(16px); box-shadow: var(--shadow-elevated); }
-@media (prefers-reduced-transparency: reduce) { .admin-login-card { background: var(--surface); -webkit-backdrop-filter: none; backdrop-filter: none; } }
+.admin-login-card { width: 100%; max-width: 26rem; border-radius: 20px; border: 1px solid var(--border); padding: 2rem; background: var(--surface); box-shadow: var(--shadow-elevated); }
 
 /* Footer: extra room below so it never collides with the latency
    monitor pill the user injects at the bottom center of the page
@@ -42,20 +50,6 @@
   .admin-login-footer { padding: 2vh 3% 3.75rem; }
 }
 
-.admin-login-card{
-  border-radius:20px;border:1px solid var(--border);
-  background:var(--surface);box-shadow:0 16px 40px -24px rgba(24,24,20,.35);
-  padding:2.5rem;-webkit-backdrop-filter:none;backdrop-filter:none;
-}
-.admin-login-brand{text-shadow:none}
-.admin-login-footer{color:var(--muted)}
-
-/* detail pass: mobile padding actually applies, brand truncates */
-.admin-login-brand{min-width:0}
-.admin-login-brand span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.admin-login-reveal{width:2.75rem}
-.admin-login-footer{font-size:.875rem;color:var(--secondary)}
-@media (max-width:900px){
-  .admin-login-card{padding:1.5rem;border-radius:1.25rem}
-  .admin-login-header{gap:1rem}
-}
+.admin-login-brand { min-width: 0; }
+.admin-login-brand span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.admin-login-header { gap: 1rem; }

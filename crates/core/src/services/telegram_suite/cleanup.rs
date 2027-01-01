@@ -72,7 +72,7 @@ pub fn compute_delete_at(sent_at: i64, delay_secs: i64) -> i64 {
 /// True when the message is already past the 48-hour delete window
 /// and can never be deleted.
 pub fn is_too_old(now: i64, sent_at: i64) -> bool {
-    now - sent_at > TELEGRAM_DELETE_WINDOW_SECS
+    now.saturating_sub(sent_at) > TELEGRAM_DELETE_WINDOW_SECS
 }
 
 // ---------------------------------------------------------------------------
@@ -191,7 +191,9 @@ pub async fn run_cleanup_with(
     now: i64,
 ) -> AppResult<ChatCleanupSummary> {
     let mut summary = ChatCleanupSummary::default();
-    let pruned = store.prune_stale(now - TELEGRAM_DELETE_WINDOW_SECS).await?;
+    let pruned = store
+        .prune_stale(now.saturating_sub(TELEGRAM_DELETE_WINDOW_SECS))
+        .await?;
     summary.dropped_stale = i64::try_from(pruned).unwrap_or(i64::MAX);
     if pruned > 0 {
         info!(
@@ -200,21 +202,18 @@ pub async fn run_cleanup_with(
         );
     }
     let rows = store.claim_due(now, CLEANUP_BATCH).await?;
+    let mut first_error = None;
     for row in rows {
-        // Belt and braces: prune already removed these, but a row
-        // claimed in the same second could still be over the window.
-        if is_too_old(now, row.sent_at) {
-            let _ = store.delete_row(row.id).await;
-            summary.dropped_stale += 1;
-            continue;
-        }
-        if deleter.delete_message(row.chat_id, row.message_id).await {
-            let _ = store.delete_row(row.id).await;
+        // A failed database delete may leave an exhausted row behind.
+        let result = if is_too_old(now, row.sent_at) {
+            summary.dropped_stale = summary.dropped_stale.saturating_add(1);
+            store.delete_row(row.id).await
+        } else if i64::from(row.attempts) >= CLEANUP_MAX_ATTEMPTS {
+            store.delete_row(row.id).await
+        } else if deleter.delete_message(row.chat_id, row.message_id).await {
             summary.deleted += 1;
+            store.delete_row(row.id).await
         } else {
-            // Group chats (negative chat id) fail most often because
-            // the bot is not an admin or lacks delete permission;
-            // private chats fail when the message is already gone.
             warn!(
                 chat_id = row.chat_id,
                 message_id = row.message_id,
@@ -223,29 +222,29 @@ pub async fn run_cleanup_with(
             );
             summary.failed += 1;
             match store.bump_attempts(row.id).await {
-                Ok(attempts) if i64::from(attempts) >= CLEANUP_MAX_ATTEMPTS => {
-                    let _ = store.delete_row(row.id).await;
-                }
-                Ok(_) => summary.pending_retry += 1,
-                Err(e) => {
-                    // The row stays queued; next run retries it.
-                    warn!(row_id = row.id, error = %e, detail = %e.log_detail(), "chat cleanup: failed to record attempt");
+                Ok(n) if i64::from(n) >= CLEANUP_MAX_ATTEMPTS => store.delete_row(row.id).await,
+                Ok(_) => {
                     summary.pending_retry += 1;
+                    Ok(())
                 }
+                Err(e) => Err(e),
             }
+        };
+        if let Err(e) = result {
+            warn!(row_id = row.id, error = %e, detail = %e.log_detail(), "chat cleanup: database write failed");
+            first_error.get_or_insert(e);
         }
     }
-    Ok(summary)
+    first_error.map_or(Ok(summary), Err)
 }
 
-/// Service entry point: no-op when the switch is off or the delay is
-/// 0; otherwise one [`run_cleanup_with`] pass over the suite pool/bot.
+/// Disabling cleanup discards queued work without deleting messages.
 pub async fn run_chat_cleanup(svc: &TelegramSuiteService) -> AppResult<ChatCleanupSummary> {
     if svc.config().await.chat_cleanup_delay().is_none() {
         // R7/E-M28: switch off must not let rows accumulate forever
-        // and then batch-delete on re-enable. Prune rows already past
-        // the 48h window (no message deletion while off).
-        let pruned = store::cleanup_clear_all(&svc.pool).await.unwrap_or(0);
+        // and then batch-delete on re-enable. Report failures so operators
+        // know when queued work could not be discarded.
+        let pruned = store::cleanup_clear_all(&svc.pool).await?;
         return Ok(ChatCleanupSummary {
             dropped_stale: i64::try_from(pruned).unwrap_or(i64::MAX),
             ..Default::default()
@@ -463,67 +462,7 @@ mod tests {
     }
 
     fn suite_bot(transport: Arc<MockCleanupTransport>, token: &str) -> SuiteBot {
-        use std::collections::HashMap as Map;
-        use std::sync::{Arc, Mutex as StdMutex};
-        use std::time::Duration;
-
-        use crate::settings::{SettingService, SettingStore};
-
-        struct MemStore {
-            rows: StdMutex<Map<String, Option<String>>>,
-        }
-
-        impl SettingStore for MemStore {
-            fn load_from_cache(
-                &self,
-            ) -> Pin<Box<dyn Future<Output = AppResult<Option<Map<String, String>>>> + Send + '_>>
-            {
-                Box::pin(async { Ok(None) })
-            }
-            fn save_to_cache(
-                &self,
-                _raw: &Map<String, String>,
-            ) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn invalidate_cache(&self) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-                Box::pin(async { Ok(()) })
-            }
-            fn load_all_from_db(
-                &self,
-            ) -> Pin<Box<dyn Future<Output = AppResult<Map<String, Option<String>>>> + Send + '_>>
-            {
-                let m = self.rows.lock().unwrap().clone();
-                Box::pin(async move { Ok(m) })
-            }
-            fn upsert_entries(
-                &self,
-                entries: &[(String, Option<String>)],
-            ) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-                let mut m = self.rows.lock().unwrap();
-                for (k, v) in entries {
-                    m.insert(k.clone(), v.clone());
-                }
-                Box::pin(async { Ok(()) })
-            }
-            fn delete_entry(
-                &self,
-                name: &str,
-            ) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-                self.rows.lock().unwrap().remove(name);
-                Box::pin(async { Ok(()) })
-            }
-        }
-
-        let settings = SettingService::with_store(
-            Arc::new(MemStore {
-                rows: StdMutex::new(Map::from([(
-                    "telegram_bot_token".to_string(),
-                    Some(token.to_string()),
-                )])),
-            }),
-            Duration::from_secs(60),
-        );
+        let settings = crate::test_settings::mem_settings(&[("telegram_bot_token", token)]);
         SuiteBot::new(transport, settings)
     }
 
@@ -542,6 +481,8 @@ mod tests {
             compute_delete_at(1_000_000, 999_999),
             1_000_000 + MAX_CHAT_CLEANUP_DELAY_SECS
         );
+        assert!(is_too_old(i64::MAX, i64::MIN));
+        assert!(!is_too_old(i64::MIN, i64::MAX));
         assert!(!is_too_old(1_000_000, 1_000_000 - 100));
         assert!(is_too_old(
             1_000_000,

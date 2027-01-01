@@ -820,22 +820,29 @@ pub async fn execute_confirmed(
             let Some(user) = user else {
                 return Ok(templates::admin_user_gone());
             };
-            let new_token = random_hex_32();
-            sqlx::query("UPDATE v2_user SET token = $2, updated_at = NOW() WHERE id = $1")
+            let mut tx = svc.pool.begin().await?;
+            let updated =
+                sqlx::query("UPDATE v2_user SET token = $2, updated_at = NOW() WHERE id = $1")
+                    .bind(uid)
+                    .bind(random_hex_32())
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+            if updated == 0 {
+                tx.rollback().await?;
+                return Ok(templates::admin_user_gone());
+            }
+            // Publish the new token and clear old risk state together. The
+            // user-row lock also serializes this with first-pull burn arming.
+            sqlx::query("DELETE FROM v2_subscription_risk_burns WHERE user_id = $1")
                 .bind(uid)
-                .bind(&new_token)
-                .execute(&svc.pool)
+                .execute(&mut *tx)
                 .await?;
-            // R7/E-M24: a fresh token must not inherit a pending burn
-            // countdown or stale guard abuse record.
-            let _ = sqlx::query("DELETE FROM v2_subscription_risk_burns WHERE user_id = $1")
+            sqlx::query("DELETE FROM v2_subscribe_abuse WHERE user_id = $1")
                 .bind(uid)
-                .execute(&svc.pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM v2_subscribe_abuse WHERE user_id = $1")
-                .bind(uid)
-                .execute(&svc.pool)
-                .await;
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
             svc.audit(Some(tg), "admin.reset_token", Some(uid), json!({}))
                 .await;
             if let Err(e) = svc

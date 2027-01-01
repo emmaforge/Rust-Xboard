@@ -3,6 +3,7 @@ import { RefreshCw, Search } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { apiClient, unwrapRaw } from '@/api/client';
 import { Button } from '@/components/ui/button';
+import { useListFilter } from '@/lib/use-list-filter';
 import { SegmentedControl } from '@/components/ui/controls';
 import { Input } from '@/components/ui/input';
 import { formatDateTime } from '@/lib/format';
@@ -13,7 +14,6 @@ import { QueryError } from '@/components/ui/query-state';
 
 export function NodesPage() {
   const { t } = useI18n();
-  const [protocolFilter, setProtocolFilter] = useState<string>('__ALL__');
   const [keyword, setKeyword] = useState('');
 
   const nodesQuery = useQuery({
@@ -24,39 +24,29 @@ export function NodesPage() {
 
   const nodes = nodesQuery.data?.data ?? [];
 
-  const protocolOptions = useMemo(() => {
+  const protocols = useMemo(() => {
     const set = new Set<string>();
     for (const node of nodes) {
       if (node.type) set.add(node.type.toUpperCase());
     }
-    const sorted = Array.from(set).sort();
-    if (sorted.length === 0) return [];
-    return [
-      { value: '__ALL__', label: t('common.all') },
-      ...sorted.map((proto) => ({ value: proto, label: proto })),
-    ];
-  }, [nodes, t]);
+    return Array.from(set).sort();
+  }, [nodes]);
+  const { selected: protocolFilter, control: protocolControl } = useListFilter(protocols);
 
   const filteredNodes = useMemo(() => {
     const kw = keyword.trim().toLowerCase();
     return nodes.filter((node) => {
-      if (
-        protocolFilter !== '__ALL__' &&
-        protocolOptions.some((o) => o.value === protocolFilter) &&
-        (node.type ?? '').toUpperCase() !== protocolFilter
-      ) {
-        return false;
-      }
+      if (protocolFilter !== null && (node.type ?? '').toUpperCase() !== protocolFilter) return false;
       if (!kw) return true;
       return (
         (node.name ?? '').toLowerCase().includes(kw) ||
         (node.tags ?? []).some((tag) => (tag ?? '').toLowerCase().includes(kw))
       );
     });
-  }, [keyword, nodes, protocolFilter, protocolOptions]);
+  }, [keyword, nodes, protocolFilter]);
 
   const onlineCount = useMemo(
-    () => nodes.filter((n) => n.is_online === 1).length,
+    () => nodes.reduce((count, n) => count + Number(n.is_online === 1), 0),
     [nodes],
   );
 
@@ -87,13 +77,7 @@ export function NodesPage() {
 
       {/* Filters */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        {protocolOptions.length > 0 ? (
-          <SegmentedControl
-            options={protocolOptions}
-            value={protocolFilter}
-            onChange={setProtocolFilter}
-          />
-        ) : (
+        {protocolControl ? <SegmentedControl {...protocolControl} /> : (
           <div />
         )}
 

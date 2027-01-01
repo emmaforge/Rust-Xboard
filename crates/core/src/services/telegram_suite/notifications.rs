@@ -42,44 +42,10 @@ use crate::services::telegram_suite::templates;
 // ---------------------------------------------------------------------------
 
 pub async fn notify_payment_succeeded(svc: &TelegramSuiteService, order: &Order) -> AppResult<()> {
-    let cfg = svc.config().await;
-    if !cfg.payment_notify {
+    if !svc.config().await.payment_notify {
         return Ok(());
     }
-    let user = store::find_user_by_id(&svc.pool, order.user_id).await?;
-    let Some(user) = user else {
-        return Ok(());
-    };
-    let plan_name = store::find_plan_by_id(&svc.pool, order.plan_id)
-        .await?
-        .map(|p| p.name)
-        .unwrap_or_else(|| "未知套餐".to_string());
-    let payment_name = match order.payment_id {
-        Some(pid) => store::find_payment_name(&svc.pool, pid)
-            .await?
-            .unwrap_or_else(|| "未知".to_string()),
-        None => "未知".to_string(),
-    };
-    let inviter_email = match order.invite_user_id {
-        Some(id) => store::find_user_by_id(&svc.pool, id)
-            .await?
-            .map(|u| u.email),
-        None => None,
-    };
-    let text = templates::payment_notify(
-        "成功收款",
-        order.id,
-        &order.trade_no,
-        &user.email,
-        store::order_type_label(order.order_type),
-        &plan_name,
-        order.total_amount,
-        &payment_name,
-        inviter_email.as_deref(),
-    );
-    svc.notify_admins(&text, &format!("payment:success:{}", order.id), None)
-        .await?;
-    Ok(())
+    queue_order_notice(svc, order, true).await
 }
 
 pub async fn notify_payment_failed(
@@ -99,32 +65,81 @@ pub async fn notify_payment_failed(
 }
 
 pub async fn notify_order_opened(svc: &TelegramSuiteService, order: &Order) -> AppResult<()> {
-    let cfg = svc.config().await;
-    if !cfg.order_notify {
+    if !svc.config().await.order_notify {
         return Ok(());
     }
-    let user = store::find_user_by_id(&svc.pool, order.user_id).await?;
-    let Some(user) = user else {
+    queue_order_notice(svc, order, false).await
+}
+
+async fn queue_order_notice(
+    svc: &TelegramSuiteService,
+    order: &Order,
+    receipt: bool,
+) -> AppResult<()> {
+    let Some(user) = store::find_user_by_id(&svc.pool, order.user_id).await? else {
         return Ok(());
     };
-    let plan_name = store::find_plan_by_id(&svc.pool, order.plan_id)
-        .await?
-        .map(|p| p.name)
-        .unwrap_or_else(|| "未知套餐".to_string());
-    let text = templates::payment_notify(
-        "订单已开通",
+    let topup = order.order_type == Order::TYPE_TOPUP;
+    let plan_name = if topup {
+        "不适用".to_string()
+    } else {
+        store::find_plan_by_id(&svc.pool, order.plan_id)
+            .await?
+            .map(|p| p.name)
+            .unwrap_or_else(|| "未知套餐".to_string())
+    };
+    let (heading, key, channel, inviter) = if receipt {
+        let channel = match order.payment_id {
+            Some(id) => store::find_payment_name(&svc.pool, id).await?,
+            None => None,
+        };
+        let inviter = match order.invite_user_id {
+            Some(id) => store::find_user_by_id(&svc.pool, id)
+                .await?
+                .map(|u| u.email),
+            None => None,
+        };
+        (
+            "成功收款",
+            "payment:success",
+            channel.unwrap_or_else(|| "未知".into()),
+            inviter,
+        )
+    } else {
+        let heading = if topup {
+            "充值已到账"
+        } else {
+            "订单已开通"
+        };
+        (heading, "order:opened", "—".to_string(), None)
+    };
+    let mut text = templates::payment_notify(
+        heading,
         order.id,
         &order.trade_no,
         &user.email,
         store::order_type_label(order.order_type),
         &plan_name,
         order.total_amount,
-        "—",
-        None,
+        &channel,
+        inviter.as_deref(),
     );
-    svc.notify_admins(&text, &format!("order:opened:{}", order.id), None)
-        .await?;
-    Ok(())
+    // Preserve the original principal line. The gateway also collected
+    // the fee from the settled attempt; the balance only receives principal.
+    if receipt && let Some(fee) = order.handling_amount.filter(|&fee| fee != 0) {
+        for (label, cents) in [
+            ("手续费", fee),
+            ("实收", order.total_amount.saturating_add(fee)),
+        ] {
+            text.push('\n');
+            text.push_str(&templates::kv(
+                label,
+                &format!("{} 元", templates::fmt_money(cents)),
+            ));
+        }
+    }
+    svc.notify_admins(&text, &format!("{key}:{}", order.id), None)
+        .await
 }
 
 // ---------------------------------------------------------------------------

@@ -145,16 +145,18 @@ pub fn bytes_to_gb_string(bytes: i64) -> String {
 }
 
 /// Formats cents (`i64`) to yuan string (`1234 -> "12.34"`, `1000 -> "10.00"`).
-pub fn cents_to_yuan_string(cents: i64) -> String {
-    let neg = cents < 0;
-    let abs = cents.unsigned_abs();
-    let whole = abs / 100;
-    let frac = abs % 100;
-    if neg {
-        format!("-{whole}.{frac:02}")
-    } else {
-        format!("{whole}.{frac:02}")
-    }
+pub use crate::payments::format_cents_fixed_2 as cents_to_yuan_string;
+
+fn receipt_amount(principal: i64, handling: Option<i64>) -> String {
+    let amount = cents_to_yuan_string(principal);
+    let Some(fee) = handling.filter(|&n| n != 0) else {
+        return format!("{amount}元");
+    };
+    format!(
+        "{}元（订单金额{amount}元，手续费{}元）",
+        cents_to_yuan_string(principal.saturating_add(fee)),
+        cents_to_yuan_string(fee),
+    )
 }
 
 /// Extracts subscription token from either `?token=<tok>` or the final path segment (`Plugin::extractTokenFromUrl`).
@@ -1050,8 +1052,8 @@ impl TelegramService {
             return Ok(());
         }
         let message = format!(
-            "💰成功收款{}元\n———————————————\n支付接口：{}\n支付渠道：{}\n本站订单：`{}`",
-            cents_to_yuan_string(order.total_amount),
+            "💰成功收款{}\n———————————————\n支付接口：{}\n支付渠道：{}\n本站订单：`{}`",
+            receipt_amount(order.total_amount, order.handling_amount),
             escape_markdown(&payment.payment),
             escape_markdown(&payment.name),
             order.trade_no
@@ -1707,7 +1709,11 @@ impl TelegramService {
         }
 
         let sub_url = self.build_subscribe_url(&user.token).await;
-        let text = format!("🔗 您的订阅链接：\n\n{sub_url}");
+        let text = if sub_url.is_empty() {
+            "暂时无法生成订阅链接，请联系管理员检查订阅地址配置。".to_string()
+        } else {
+            format!("🔗 您的订阅链接：\n\n{sub_url}")
+        };
         let _ = self
             .transport
             .send_message(bot_token, chat_id, &text, Some("markdown"))
@@ -1855,34 +1861,7 @@ impl TelegramService {
     }
 
     async fn build_subscribe_url(&self, token: &str) -> String {
-        let sub_base = self
-            .settings
-            .get_string("subscribe_url", "")
-            .await
-            .unwrap_or_default();
-        let app_base = self
-            .settings
-            .get_string("app_url", "")
-            .await
-            .unwrap_or_default();
-        let app_origin = origin_url(&app_base);
-        let base = sub_base
-            .split(',')
-            .map(str::trim)
-            .find(|s| !s.is_empty())
-            .unwrap_or_else(|| app_origin.trim())
-            .trim_end_matches('/');
-        let sub_path = self
-            .settings
-            .get_string("subscribe_path", "s")
-            .await
-            .unwrap_or_else(|_| "s".to_string());
-        let clean_path = sub_path.trim().trim_matches('/');
-        if clean_path.is_empty() {
-            format!("{base}/api/v1/client/subscribe?token={token}")
-        } else {
-            format!("{base}/{clean_path}/{token}")
-        }
+        crate::services::user::configured_subscribe_url(&self.settings, token).await
     }
 
     async fn plugin_bool(&self, key: &str, default: bool) -> bool {
@@ -1942,6 +1921,16 @@ mod tests {
             None
         );
         assert_eq!(parse_legacy_ticket_reply_id(""), None);
+    }
+
+    #[test]
+    fn payment_receipt_breakdown_keeps_the_original_amount() {
+        assert_eq!(
+            receipt_amount(1000, Some(55)),
+            "10.55元（订单金额10.00元，手续费0.55元）"
+        );
+        assert_eq!(receipt_amount(1000, Some(0)), "10.00元");
+        assert_eq!(receipt_amount(1000, None), "10.00元");
     }
 
     #[test]

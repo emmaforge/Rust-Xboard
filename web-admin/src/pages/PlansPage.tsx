@@ -1,22 +1,20 @@
 import {
   closestCenter,
   DndContext,
-  type DragEndEvent,
   PointerSensor,
   useSensor,
   useSensors,
 } from '@dnd-kit/core';
 import {
-  arrayMove,
   SortableContext,
   useSortable,
-  rectSortingStrategy,
+  verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Edit3, GripVertical, Plus, Trash2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 import {
@@ -27,7 +25,6 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
 import { Switch } from '@/components/ui/controls';
 import {
   Dialog,
@@ -39,15 +36,15 @@ import {
 import { Input, Select, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
-  centsToYuanString,
   formatCents,
   PLAN_PERIOD_KEYS,
   parseStrictNonNegativeInt,
-  parseYuanToCents,
   planPeriodLabel,
 } from '@/lib/format';
+import { preparePrices, priceFields, unknownPrices } from '@/lib/plan-prices';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
+import { useAdminSort } from '@/lib/use-admin-sort';
 import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
 
 const GIB_BYTES = 1073741824n;
@@ -111,7 +108,7 @@ const planFormSchema = z.object({
 
 type PlanFormValues = z.infer<typeof planFormSchema>;
 
-function SortablePlanCard({
+function SortablePlanRow({
   plan,
   quickPending,
   onQuickUpdate,
@@ -128,132 +125,86 @@ function SortablePlanCard({
     id: plan.id,
   });
   const priceEntries = Object.entries(plan.prices);
-  const occupancy =
-    plan.users_count > 0 ? Math.min(100, Math.round((plan.active_users_count / plan.users_count) * 100)) : 0;
-  const toggles: Array<{
-    label: string;
-    checked: boolean;
-    onChange: (v: boolean) => void;
-  }> = [
-    { label: t('plans.k015'), checked: plan.show, onChange: (v) => onQuickUpdate(plan.id, { show: v }) },
-    { label: t('plans.k016'), checked: plan.sell, onChange: (v) => onQuickUpdate(plan.id, { sell: v }) },
-    { label: t('plans.k017'), checked: plan.renew, onChange: (v) => onQuickUpdate(plan.id, { renew: v }) },
-  ];
 
   return (
-    <article
+    <tr
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
-      className={`flex flex-col overflow-hidden rounded-[1.75rem] border bg-surface ${
-        plan.sell ? 'border-brand/50' : 'border-border'
-      } ${isDragging ? 'opacity-70' : ''}`}
+      className={isDragging ? 'bg-subtle opacity-80' : 'hover:bg-subtle/35 transition-colors duration-150'}
     >
-      <div className={`h-1.5 ${plan.sell ? 'bg-brand' : 'bg-subtle'}`} aria-hidden="true" />
-      <div className="flex flex-1 flex-col p-6">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-sm font-semibold text-secondary tabular-nums">
-              #{plan.id} · {plan.group?.name ?? t('plans.k003')}
-            </p>
-            <h2 className="mt-1.5 truncate text-2xl leading-tight font-[750] tracking-[-0.02em] text-foreground">
-              {plan.name}
-            </h2>
+      <td className="px-3 py-3 w-10">
+        <button
+          type="button"
+          aria-label={plan.name}
+          className="text-muted hover:text-foreground cursor-grab active:cursor-grabbing"
+          {...attributes}
+          {...listeners}
+        >
+          <GripVertical className="h-4 w-4" />
+        </button>
+      </td>
+      <td className="px-3 py-3 font-mono text-xs text-secondary">#{plan.id}</td>
+      <td className="px-3 py-3">
+        <div className="font-medium text-foreground">{plan.name}</div>
+        <div className="text-xs text-muted">{plan.group?.name ?? t('plans.k003')}</div>
+        {plan.tags.length > 0 && (
+          <div className="mt-1 flex flex-wrap gap-1">
+            {plan.tags.map(tag => <span className="rounded bg-brand-soft px-1.5 py-0.5 text-[11px] text-brand" key={tag}>{tag}</span>)}
           </div>
-          <button
-            type="button"
-            aria-label={plan.name}
-            className="flex h-11 w-11 shrink-0 cursor-grab items-center justify-center rounded-xl text-secondary hover:bg-subtle hover:text-foreground active:cursor-grabbing"
-            {...attributes}
-            {...listeners}
-          >
-            <GripVertical className="h-5 w-5" />
-          </button>
-        </div>
-
-        <div className="mt-6 flex items-baseline gap-2">
-          <span className="font-display text-[2.75rem] leading-none font-[750] tracking-[-0.03em] text-foreground tabular-nums">
-              {bytesToGibExactString(plan.transfer_enable_bytes ?? plan.transfer_enable * 1073741824)}
-          </span>
-          <span className="text-base font-semibold text-secondary">GB · {t('plans.k012')}</span>
-        </div>
-        {plan.transfer_enable_raw > 0 && plan.transfer_enable_raw < 1048576 && (
-          <p className="mt-2 text-[11px] text-amber-600 dark:text-amber-400">
-            {t('plans.k054', { v0: String(plan.transfer_enable_raw) })}
-          </p>
         )}
-
-        {plan.tags.length > 0 ? (
-          <div className="mt-4 flex flex-wrap gap-1.5">
-            {plan.tags.map((tag) => (
-              <span
-                key={tag}
-                className="rounded-full border border-border bg-subtle/60 px-2.5 py-1 text-[13px] font-semibold text-foreground"
-              >
-                {tag}
-              </span>
-            ))}
+      </td>
+      <td className="px-3 py-3 font-medium text-foreground">
+        {bytesToGibExactString(plan.transfer_enable_bytes ?? plan.transfer_enable * 1073741824)} GB
+        {plan.transfer_enable_raw > 0 && plan.transfer_enable_raw < 1048576 && (
+          <div className="text-[11px] font-normal text-amber-600 dark:text-amber-400">
+            {t('plans.k054', { v0: String(plan.transfer_enable_raw) })}
           </div>
-        ) : null}
-
-        <dl className="mt-6 divide-y divide-border border-y border-border">
-          {priceEntries.length === 0 ? (
-            <div className="flex items-center justify-between py-3 text-[15px]">
-              <dt className="font-medium text-secondary">{t('plans.k013')}</dt>
-              <dd className="font-semibold text-foreground">—</dd>
-            </div>
-          ) : (
-            priceEntries.map(([period, cents]) => (
-              <div key={period} className="flex items-center justify-between gap-4 py-3 text-[15px]">
-                <dt className="font-medium text-secondary">{planPeriodLabel(period)}</dt>
-                <dd className="font-[700] text-foreground tabular-nums">{formatCents(cents)}</dd>
-              </div>
-            ))
-          )}
-        </dl>
-
-        <div className="mt-5">
-          <div className="flex items-baseline justify-between gap-3 text-sm">
-            <span className="font-semibold text-secondary">{t('plans.k014')}</span>
-            <span className="text-foreground tabular-nums">
-              <strong className="text-lg font-[750]">{plan.active_users_count}</strong>
-              <span className="font-medium text-secondary"> / {plan.users_count}</span>
-            </span>
-          </div>
-          <div className="mt-2 h-2 overflow-hidden rounded-full bg-subtle" aria-hidden="true">
-            <div className="h-full rounded-full bg-brand" style={{ width: `${occupancy}%` }} />
-          </div>
-        </div>
-
-        <div className="mt-5 mb-5 divide-y divide-border border-t border-border">
-          {toggles.map((toggle) => (
-            <label
-              key={toggle.label}
-              className="flex min-h-11 cursor-pointer items-center justify-between gap-4 py-1.5 text-[15px] font-semibold text-foreground"
-            >
-              <span>{toggle.label}</span>
-              <Switch checked={toggle.checked} disabled={quickPending} onCheckedChange={toggle.onChange} />
-            </label>
-          ))}
-        </div>
-
-        <div className="mt-auto flex items-center justify-end gap-2 border-t border-border pt-4 [margin-top:auto]">
-          {/* footer pinned to card bottom */}
-          <Button type="button" variant="outline" className="h-11 px-4" onClick={() => onEdit(plan)}>
-            <Edit3 className="h-4 w-4" />
-            <span>{t('common.actions')}</span>
+        )}
+      </td>
+      <td className="px-3 py-3 text-xs text-secondary">
+        {priceEntries.length === 0 ? '—' : priceEntries.map(([period, cents]) => (
+          <div key={period}>{formatCents(cents)} / {planPeriodLabel(period)}</div>
+        ))}
+      </td>
+      <td className="px-3 py-3 text-xs">
+        <span className="font-semibold text-foreground">{plan.active_users_count}</span>
+        <span className="text-muted"> / {plan.users_count}</span>
+      </td>
+      <td className="px-3 py-3">
+        <Switch
+          aria-label={t('plans.k015')}
+          checked={plan.show}
+          disabled={quickPending}
+          onCheckedChange={(v) => onQuickUpdate(plan.id, { show: v })}
+        />
+      </td>
+      <td className="px-3 py-3">
+        <Switch
+          aria-label={t('plans.k016')}
+          checked={plan.sell}
+          disabled={quickPending}
+          onCheckedChange={(v) => onQuickUpdate(plan.id, { sell: v })}
+        />
+      </td>
+      <td className="px-3 py-3">
+        <Switch
+          aria-label={t('plans.k017')}
+          checked={plan.renew}
+          disabled={quickPending}
+          onCheckedChange={(v) => onQuickUpdate(plan.id, { renew: v })}
+        />
+      </td>
+      <td className="px-3 py-3 text-right">
+        <div className="inline-flex items-center gap-1">
+          <Button aria-label={t('common.edit')} title={t('common.edit')} type="button" variant="ghost" size="icon" onClick={() => onEdit(plan)}>
+            <Edit3 className="h-3.5 w-3.5" />
           </Button>
-          <Button aria-label={t('common.delete')} title={t('common.delete')}
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="h-11 w-11"
-            onClick={() => onDelete(plan.id)}
-          >
-            <Trash2 className="h-4.5 w-4.5 text-danger" />
+          <Button aria-label={t('common.delete')} title={t('common.delete')} type="button" variant="ghost" size="icon" onClick={() => onDelete(plan.id)}>
+            <Trash2 className="h-3.5 w-3.5 text-danger" />
           </Button>
         </div>
-      </div>
-    </article>
+      </td>
+    </tr>
   );
 }
 
@@ -261,13 +212,13 @@ export function PlansPage() {
   const toast = useToast();
   const queryClient = useQueryClient();
 
-  const [plans, setPlans] = useState<Schemas['AdminPlanDto'][]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editing, setEditing] = useState<Schemas['AdminPlanDto'] | null>(null);
   const [deletedUnknownPrices, setDeletedUnknownPrices] = useState<Set<string>>(
     new Set(),
   );
 
+  const unknown = unknownPrices(editing?.prices);
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
 
   const form = useForm<PlanFormValues>({
@@ -283,14 +234,7 @@ export function PlansPage() {
       tagsText: '',
       content: '',
       forceUpdate: false,
-      month_price: '',
-      quarter_price: '',
-      half_year_price: '',
-      year_price: '',
-      two_year_price: '',
-      three_year_price: '',
-      onetime_price: '',
-      reset_price: '',
+      ...priceFields(),
     },
   });
 
@@ -314,32 +258,17 @@ export function PlansPage() {
       ),
   });
 
-  useEffect(() => {
-    if (plansQuery.data) setPlans(plansQuery.data);
-  }, [plansQuery.data]);
-
   const invalidate = () => {
     void queryClient.invalidateQueries({ queryKey: ['admin', 'plans'] });
   };
 
-  const sortMutation = useMutation({
-    mutationFn: async (ids: number[]) =>
-      unwrapEnvelope(
-        await apiClient.POST('/api/v2/{secure_path}/plan/sort', {
-          params: { path: adminPathParams() },
-          body: { ids },
-        }),
-      ),
-    onSuccess: (affected) => {
-      invalidate();
-      if (affected === 0) {
-        toast.error(t('plans.k047'));
-        return;
-      }
-      toast.success(t('plans.k004', { count: affected }));
-    },
-    onError: () => invalidate(),
+  const sortMutation = useAdminSort(plansQuery.data, {
+    queryKey: ['admin', 'plans'],
+    resource: 'plan',
+    success: count => t('plans.k004', { count }),
+    empty: t('plans.k047'),
   });
+  const plans = sortMutation.rows;
 
   const quickUpdateMutation = useMutation({
     mutationFn: async ({
@@ -360,67 +289,11 @@ export function PlansPage() {
 
   const saveMutation = useMutation({
     mutationFn: async (values: PlanFormValues) => {
-      // Round-24 C24-P2-1 form3/4 (`round24_dto_untouched_carryback`):
-      // unknown price period keys and alias double-keys
-      // survive a rename; only edited period fields rewrite.
-      const prices: Record<string, unknown> = {};
-      // Round-25 form2: unchanged stored prices (unknown
-      // period keys, negative cents) carry verbatim in
-      // cents; the backend verifies they match the stored
-      // plan exactly. Unknown keys are deletable in the
-      // drawer instead of deadlocking the rename.
-      const pricesVerbatim: Record<string, number> = {};
-      const knownPriceKeys = new Set<string>([
-        ...PLAN_PERIOD_KEYS,
-        'monthly', 'quarterly', 'half_yearly', 'yearly',
-        'two_yearly', 'three_yearly', 'onetime', 'reset_traffic',
-      ]);
-      const legacyOf: Record<string, string> = {
-        month_price: 'monthly', quarter_price: 'quarterly',
-        half_year_price: 'half_yearly', year_price: 'yearly',
-        two_year_price: 'two_yearly',
-        three_year_price: 'three_yearly',
-        onetime_price: 'onetime', reset_price: 'reset_traffic',
-      };
-      if (editing) {
-        for (const [k, v] of Object.entries(editing.prices)) {
-          if (!knownPriceKeys.has(k) && !deletedUnknownPrices.has(k)) {
-            pricesVerbatim[k] = v;
-          }
-        }
+      const result = preparePrices(values, editing?.prices, deletedUnknownPrices);
+      if (result.invalid) {
+        throw new ApiRequestError(t('plans.k045', { v0: planPeriodLabel(result.invalid) }));
       }
-      for (const periodKey of PLAN_PERIOD_KEYS) {
-        const raw = values[periodKey].trim();
-        if (editing) {
-          const canonical = legacyOf[periodKey];
-          const storedKey =
-            canonical in editing.prices
-              ? canonical
-              : periodKey in editing.prices
-                ? periodKey
-                : null;
-          const initialDisplay =
-            storedKey === null
-              ? ''
-              : centsToYuanString(editing.prices[storedKey]);
-          if (raw === initialDisplay) {
-            if (storedKey !== null) {
-              pricesVerbatim[storedKey] = editing.prices[storedKey];
-            }
-            continue;
-          }
-        }
-        if (!raw) {
-          prices[periodKey] = null;
-          continue;
-        }
-        const validatedCents = parseYuanToCents(raw);
-        if (validatedCents === null || validatedCents < 0) {
-          throw new ApiRequestError(t('plans.k045', { v0: planPeriodLabel(periodKey) }));
-        }
-        // Backend `plan/save` normalizes yuan decimal strings into exact integer cents.
-        prices[periodKey] = raw;
-      }
+      const { prices, verbatim: pricesVerbatim } = result;
 
       // Round-10 C10-P1-2: strict limit parse -- "abc" used to
       // become NaN -> JSON null = unlimited (silent widening),
@@ -476,7 +349,7 @@ export function PlansPage() {
               Math.floor(Number(values.transferEnableGb) || 1),
             ),
             transfer_enable_bytes: Number(
-              gibStringToBytesExact(values.transferEnableGb) ?? 0n,
+              exactBytes ?? 0n,
             ),
             prices_verbatim_cents: pricesVerbatim,
             speed_limit: speedLimit ?? null,
@@ -562,87 +435,80 @@ export function PlansPage() {
       tagsText: plan?.tags.join(', ') ?? '',
       content: plan?.content ?? '',
       forceUpdate: plan?.force_update ?? false,
-      month_price: centsToYuanString(plan?.prices.monthly ?? plan?.prices.month_price),
-      quarter_price: centsToYuanString(plan?.prices.quarterly ?? plan?.prices.quarter_price),
-      half_year_price: centsToYuanString(plan?.prices.half_yearly ?? plan?.prices.half_year_price),
-      year_price: centsToYuanString(plan?.prices.yearly ?? plan?.prices.year_price),
-      two_year_price: centsToYuanString(plan?.prices.two_yearly ?? plan?.prices.two_year_price),
-      three_year_price: centsToYuanString(plan?.prices.three_yearly ?? plan?.prices.three_year_price),
-      onetime_price: centsToYuanString(plan?.prices.onetime ?? plan?.prices.onetime_price),
-      reset_price: centsToYuanString(plan?.prices.reset_traffic ?? plan?.prices.reset_price),
+      ...priceFields(plan?.prices),
     });
     setDrawerOpen(true);
   };
 
-  const handleDragEnd = (e: DragEndEvent) => {
-    if (planPending) return;
-    const { active, over } = e;
-    if (!over || active.id === over.id) return;
-    const oldIdx = plans.findIndex((p) => p.id === active.id);
-    const newIdx = plans.findIndex((p) => p.id === over.id);
-    if (oldIdx < 0 || newIdx < 0) return;
-    const next = arrayMove(plans, oldIdx, newIdx);
-    setPlans(next);
-    sortMutation.mutate(next.map((p) => p.id));
-  };
-
   return (
-    <div className="space-y-6">
-      <PageHero
-        title={t('plans.k009')}
-        description={t('plans.k043')}
-        statValue={plans.length}
-        statLabel={t('plans.k009')}
-        actions={
-          <Button type="button" disabled={planPending} onClick={() => openDrawer(null)}>
-            <Plus className="h-4 w-4" />
-            <span>{t('plans.k010')}</span>
-          </Button>
-        }
-      />
-
-      <section className="grid grid-cols-1 divide-y divide-border min-[480px]:grid-cols-3 min-[480px]:divide-x min-[480px]:divide-y-0 overflow-hidden rounded-[1.75rem] border border-border bg-surface">
-        {[
-          { label: t('plans.k016'), value: plans.filter((plan) => plan.sell).length },
-          { label: t('plans.k015'), value: plans.filter((plan) => plan.show).length },
-          {
-            label: t('plans.k014'),
-            value: plans.reduce((sum, plan) => sum + plan.active_users_count, 0),
-          },
-        ].map((cell) => (
-          <div key={cell.label} className="px-5 py-5 sm:px-7">
-            <p className="font-display text-3xl leading-none font-[750] tracking-[-0.02em] text-foreground tabular-nums">
-              {cell.value}
-            </p>
-            <p className="mt-2 text-sm font-semibold text-secondary">{cell.label}</p>
-          </div>
-        ))}
-      </section>
-
-      {plans.length === 0 ? (
-        <div className="rounded-[1.75rem] border border-dashed border-border bg-surface px-6 py-16 text-center text-base font-medium text-secondary">
-          {t('plans.k042')}
+    <div className="space-y-5">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-foreground">{t('plans.k009')}</h1>
+          <p className="text-xs text-secondary">
+            {t('plans.k043')}
+          </p>
         </div>
-      ) : (
-        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-          <SortableContext items={plans.map((p) => p.id)} strategy={rectSortingStrategy}>
-            <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
-              {plans.map((plan) => (
-                <SortablePlanCard
-                  key={plan.id}
-                  plan={plan}
-                  quickPending={planPending}
-                  onQuickUpdate={(id, patch) => {
-                    if (!planPending) quickUpdateMutation.mutate({ id, patch });
-                  }}
-                  onEdit={openDrawer}
-                  onDelete={(id) => { if (!planPending && window.confirm(t('common.confirmDelete'))) dropMutation.mutate(id); }}
-                />
-              ))}
-            </div>
-          </SortableContext>
-        </DndContext>
-      )}
+
+        <Button type="button" disabled={planPending} onClick={() => openDrawer(null)}>
+          <Plus className="h-4 w-4" />
+          <span>{t('plans.k010')}</span>
+        </Button>
+      </div>
+
+      <div className="overflow-hidden rounded-xl border border-border bg-surface">
+        <div className="overflow-x-auto">
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            onDragEnd={event => { if (!planPending) sortMutation.move(event); }}
+          >
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary">
+                  <th className="px-3 py-3 w-10" />
+                  <th className="px-3 py-3">ID</th>
+                  <th className="px-3 py-3">{t('plans.k011')}</th>
+                  <th className="px-3 py-3">{t('plans.k012')}</th>
+                  <th className="px-3 py-3">{t('plans.k013')}</th>
+                  <th className="px-3 py-3">{t('plans.k014')}</th>
+                  <th className="px-3 py-3">{t('plans.k015')}</th>
+                  <th className="px-3 py-3">{t('plans.k016')}</th>
+                  <th className="px-3 py-3">{t('plans.k017')}</th>
+                  <th className="px-3 py-3 text-right">{t('common.actions')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border tabular-nums">
+                {plans.length === 0 ? (
+                  <tr>
+                    <td colSpan={10} className="px-4 py-10 text-center text-secondary">
+                      {t('plans.k042')}
+                    </td>
+                  </tr>
+                ) : (
+                  <SortableContext
+                    items={plans.map((p) => p.id)}
+                    strategy={verticalListSortingStrategy}
+                  >
+                    {plans.map((plan) => (
+                      <SortablePlanRow
+                        key={plan.id}
+                        plan={plan}
+                        quickPending={planPending}
+                        onQuickUpdate={(id, patch) => {
+                          if (!planPending) quickUpdateMutation.mutate({ id, patch });
+                        }}
+                        onEdit={openDrawer}
+                        onDelete={(id) => { if (!planPending && window.confirm(t('common.confirmDelete'))) dropMutation.mutate(id); }}
+                      />
+                    ))}
+                  </SortableContext>
+                )}
+              </tbody>
+            </table>
+          </DndContext>
+        </div>
+      </div>
 
       <Dialog open={drawerOpen} onOpenChange={(o) => { if (!o && saveMutation.isPending) return; setDrawerOpen(o); }}>
         <DrawerContent className="max-w-2xl" disableOverlayDismiss>
@@ -771,7 +637,7 @@ export function PlansPage() {
 
             {/* 8 Period Prices */}
             <div className="space-y-3 border-t border-border pt-4">
-              <h3 className="text-base font-[700] text-foreground">
+              <h3 className="text-xs font-semibold text-foreground">
                 {t('plans.k041')}
               </h3>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -787,68 +653,40 @@ export function PlansPage() {
                   </div>
                 ))}
               </div>
-              {editing &&
-                Object.entries(editing.prices).filter(
-                  ([k]) =>
-                    ![
-                      ...PLAN_PERIOD_KEYS,
-                      'monthly', 'quarterly', 'half_yearly', 'yearly',
-                      'two_yearly', 'three_yearly', 'onetime',
-                      'reset_traffic',
-                    ].includes(k),
-                ).length > 0 && (
-                  <div className="space-y-1.5">
-                    <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                      {t('plans.k049', {
-                        v0: Object.entries(editing.prices)
-                          .filter(
-                            ([k]) =>
-                              ![
-                                ...PLAN_PERIOD_KEYS,
-                                'monthly', 'quarterly', 'half_yearly',
-                                'yearly', 'two_yearly', 'three_yearly',
-                                'onetime', 'reset_traffic',
-                              ].includes(k),
-                          )
-                          .map(([k, v]) => `${k}=${v}`)
-                          .join(', '),
-                      })}
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {Object.keys(editing.prices)
-                        .filter(
-                          (k) =>
-                            ![
-                              ...PLAN_PERIOD_KEYS,
-                              'monthly', 'quarterly', 'half_yearly',
-                              'yearly', 'two_yearly', 'three_yearly',
-                              'onetime', 'reset_traffic',
-                            ].includes(k),
-                        )
-                        .map((k) => (
-                          <Button
-                            key={k}
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() =>
-                              setDeletedUnknownPrices((prev) => {
-                                const next = new Set(prev);
-                                if (next.has(k)) next.delete(k);
-                                else next.add(k);
-                                return next;
-                              })
-                            }
-                          >
-                            {k}:{' '}
-                            {deletedUnknownPrices.has(k)
-                              ? t('plans.k051')
-                              : t('plans.k050')}
-                          </Button>
-                        ))}
-                    </div>
+              {unknown.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-[11px] text-amber-600 dark:text-amber-400">
+                    {t('plans.k049', {
+                      v0: unknown
+                        .map(([k, v]) => `${k}=${v}`)
+                        .join(', '),
+                    })}
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {unknown.map(([k]) => (
+                      <Button
+                        key={k}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() =>
+                          setDeletedUnknownPrices((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(k)) next.delete(k);
+                            else next.add(k);
+                            return next;
+                          })
+                        }
+                      >
+                        {k}:{' '}
+                        {deletedUnknownPrices.has(k)
+                          ? t('plans.k051')
+                          : t('plans.k050')}
+                      </Button>
+                    ))}
                   </div>
-                )}
+                </div>
+              )}
             </div>
 
             <div className="space-y-1.5 border-t border-border pt-4">
@@ -861,7 +699,7 @@ export function PlansPage() {
             </div>
 
             {editing && (
-              <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 p-4 text-sm font-semibold cursor-pointer">
+              <label className="flex items-center gap-2 rounded-lg border border-border bg-subtle/40 p-3 text-xs font-medium cursor-pointer">
                 <Switch
                   checked={form.watch('forceUpdate')}
                   onCheckedChange={(v) => form.setValue('forceUpdate', v)}

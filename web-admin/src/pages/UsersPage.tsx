@@ -12,7 +12,7 @@ import {
   Trash2,
   UserPlus,
 } from 'lucide-react';
-import { type FormEvent, useEffect, useMemo, useState, useRef } from 'react';
+import { type FormEvent, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useMemo, useState, useRef } from 'react';
 import {
   ApiRequestError,
   adminPathParams,
@@ -22,7 +22,6 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
 import { Switch } from '@/components/ui/controls';
 import { type ColumnDef, DataTable, type SortingState } from '@/components/ui/data-table';
 import {
@@ -45,15 +44,19 @@ import {
   formatDateTime,
   giBToBytes,
   parseStrictNonNegativeInt,
-  parseYuanToCents,
   planPeriodLabel,
   unixToDateInput,
 } from '@/lib/format';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { downloadTextFile } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
-import { t } from '@/i18n';
+import { useT } from '@/i18n';
+import { ASSIGN_PERIODS, assignAmount } from '@/lib/plan-prices';
+import { toggleIds, withoutIds } from '@/lib/selection';
 import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
+
+import { assignOrder, ORDER_STATUS_LABELS, ORDER_TYPE_LABELS, refreshOrders } from '@/api/orders';
+import { LoadError } from '@/components/LoadError';
 
 interface FilterRow {
   field: string;
@@ -75,19 +78,6 @@ const FILTERABLE_FIELDS = [
   { value: 'online_count', label: 'users.k105' },
   { value: 'expired_at', label: 'users.k034' },
   { value: 'invite_user.email', label: 'users.k120' },
-] as const;
-
-// Billing periods offered by the assign-order dialog (canonical keys;
-// `PlanPeriod::parse_flexible` also accepts the legacy `*_price` keys).
-const ASSIGN_PERIODS = [
-  'monthly',
-  'quarterly',
-  'half_yearly',
-  'yearly',
-  'two_yearly',
-  'three_yearly',
-  'onetime',
-  'reset_traffic',
 ] as const;
 
 // Quick expiry extensions in the edit-user drawer. A still-valid expiry
@@ -115,29 +105,94 @@ function addExpiryDays(current: string, days: number): string {
 }
 
 const MENU_ITEM_CLS =
-  'flex min-h-11 w-full items-center px-4 py-2 text-left text-[15px] font-medium text-foreground hover:bg-subtle transition-colors';
+  'block w-full px-3.5 py-2 text-left text-xs font-medium text-foreground hover:bg-subtle transition-colors';
 const MENU_DANGER_CLS =
-  'flex min-h-11 w-full items-center px-4 py-2 text-left text-[15px] font-medium text-danger hover:bg-subtle transition-colors';
+  'block w-full px-3.5 py-2 text-left text-xs font-medium text-danger hover:bg-subtle transition-colors';
 
-const ORDER_STATUS_LABELS: Record<number, string> = {
-  0: 'orders.k001',
-  1: 'orders.k002',
-  2: 'orders.k003',
-  3: 'orders.k004',
-  4: 'orders.k005',
+const batchMessages = {
+  ban: ['users.k019', 'users.k021'],
+  unban: ['users.k020', 'users.k021'],
+  destroy: ['users.k022', 'users.k023'],
+  resetSecret: ['users.k024', 'users.k025'],
+  resetTraffic: ['users.k026', 'users.k027'],
 };
 
-const ORDER_TYPE_LABELS: Record<number, string> = {
-  1: 'orders.k006',
-  2: 'orders.k007',
-  3: 'orders.k008',
-  4: 'orders.k009',
-  5: 'orders.k048',
-};
+const detailPageSize = 10;
+
+function UserHistory({ title, email, close, restoreFocus, query, page, setPage, empty, headers, children }: {
+  title: string;
+  email?: string;
+  close: () => void;
+  restoreFocus: (event: Event) => void;
+  query: { data?: { total: number; data: unknown[] }; isError: boolean; isFetching: boolean; refetch: () => Promise<unknown> };
+  page: number;
+  setPage: (page: number) => void;
+  empty: string;
+  headers: string[];
+  children: ReactNode;
+}) {
+  const t = useT();
+  const { data } = query;
+  return (
+    <Dialog open={email !== undefined} onOpenChange={(open) => { if (!open) close(); }}>
+      <DrawerContent className="max-w-2xl" onCloseAutoFocus={restoreFocus}>
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription className="font-mono text-xs">{email}</DialogDescription>
+        </DialogHeader>
+        <div className="mt-5 space-y-3 pb-6">
+          {query.isError ? <LoadError query={query} /> : !data ? (
+            <p className="py-8 text-center text-sm text-secondary">{t('dataTable.k001')}</p>
+          ) : (
+            <>
+              {!data.data.length ? (
+                <p className="py-8 text-center text-sm text-secondary">{empty}</p>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-border text-xs text-secondary">
+                        {headers.map(key => <th key={key} className="px-2 py-2 font-medium">{t(key)}</th>)}
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border/75">{children}</tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+          <div className="flex items-center justify-between text-xs text-secondary">
+            <span>{t('users.k157', { v0: data?.total ?? '—' })}</span>
+            <div className="flex gap-2">
+              <Button variant="outline" size="sm" disabled={page <= 1 || query.isFetching} onClick={() => setPage(page - 1)}>
+                {t('common.prevPage')}
+              </Button>
+              <Button variant="outline" size="sm" disabled={query.isFetching || query.isError || !data || page * detailPageSize >= data.total} onClick={() => setPage(page + 1)}>
+                {t('common.nextPage')}
+              </Button>
+            </div>
+          </div>
+        </div>
+      </DrawerContent>
+    </Dialog>
+  );
+}
 
 export function UsersPage() {
+  const t = useT();
   const toast = useToast();
   const queryClient = useQueryClient();
+  const fieldId = useId();
+  const filterTrigger = useRef<HTMLButtonElement>(null);
+  const userSearch = useRef<HTMLInputElement>(null);
+  const menuPanel = useRef<HTMLDivElement>(null);
+  const rowTriggerId = useRef<string>(null);
+  const restoreMenuFocus = useRef(false);
+  const focusRowTrigger = useCallback(() => {
+    const trigger = rowTriggerId.current && document.getElementById(rowTriggerId.current);
+    (trigger || userSearch.current)?.focus({ preventScroll: true });
+  }, []);
+  const restoreRowFocus = (event: Event) => { event.preventDefault(); focusRowTrigger(); };
 
   const [page, setPage] = useState(1);
   const [sorting, setSorting] = useState<SortingState>([{ id: 'id', desc: true }]);
@@ -153,13 +208,13 @@ export function UsersPage() {
   // with no preview of how many users the filter matched.
   const [filteredConfirm, setFilteredConfirm] = useState<null | 'ban' | 'mail' | 'export'>(null);
   const [confirmAction, setConfirmAction] = useState<null | {
-    kind: 'ban' | 'unban' | 'destroy' | 'resetSecret' | 'resetTraffic';
+    kind: keyof typeof batchMessages;
     ids: number[];
   }>(null);
 
   // Row action menu (single floating menu anchored to the clicked button).
   const [menuAnchor, setMenuAnchor] = useState<{
-    user: Schemas['AdminUserDto'];
+    userId: number;
     x: number;
     y: number;
   } | null>(null);
@@ -169,7 +224,7 @@ export function UsersPage() {
   const [assignUser, setAssignUser] = useState<Schemas['AdminUserDto'] | null>(null);
   const [assignPlanId, setAssignPlanId] = useState('');
   const [assignPeriod, setAssignPeriod] = useState<string>('monthly');
-  const [assignAmountYuan, setAssignAmountYuan] = useState('');
+  const [manualAmount, setManualAmount] = useState<string | null>(null);
 
   // "TA的订单 / 邀请 / 流量记录" drawers.
   const [ordersUser, setOrdersUser] = useState<Schemas['AdminUserDto'] | null>(null);
@@ -267,33 +322,40 @@ export function UsersPage() {
       ),
   });
 
-  const invalidateUsers = () => {
-    void queryClient.invalidateQueries({ queryKey: ['admin', 'users'] });
-  };
+  useEffect(() => {
+    if (!usersQuery.isSuccess || usersQuery.isFetching) return;
+    const lastPage = Math.max(1, Math.ceil(usersQuery.data.total / 15));
+    if (page > lastPage) setPage(lastPage);
+  }, [page, usersQuery.data, usersQuery.isFetching, usersQuery.isSuccess]);
 
-  const pageUsers = useMemo(() => usersQuery.data?.data ?? [], [usersQuery.data]);
+  const invalidateUsers = () => queryClient.invalidateQueries({ queryKey: ['admin', 'users'] });
+
+  const users = usersQuery.isError ? undefined : usersQuery.data;
+  const pageUsers = useMemo(() => users?.data ?? [], [users]);
+  const menuUser = menuAnchor && pageUsers.find(u => u.id === menuAnchor.userId);
+  useEffect(() => {
+    if (menuAnchor && !menuUser) setMenuAnchor(null);
+  }, [menuAnchor, menuUser]);
+  const selection = useMemo(() => new Set(selectedIds), [selectedIds]);
   const allPageSelected =
-    pageUsers.length > 0 && pageUsers.every((u) => selectedIds.includes(u.id));
-  const somePageSelected = pageUsers.some((u) => selectedIds.includes(u.id));
+    pageUsers.length > 0 && pageUsers.every((u) => selection.has(u.id));
+  const somePageSelected = pageUsers.some((u) => selection.has(u.id));
 
-  const toggleSelect = (id: number) =>
+  const toggleSelect = useCallback((id: number) =>
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-    );
+    ), []);
 
-  const toggleSelectPage = () =>
-    setSelectedIds((prev) => {
-      const pageIds = pageUsers.map((u) => u.id);
-      if (pageIds.every((id) => prev.includes(id))) {
-        return prev.filter((id) => !pageIds.includes(id));
-      }
-      return [...prev, ...pageIds.filter((id) => !prev.includes(id))];
-    });
+  const toggleSelectPage = useCallback(() => {
+    const ids = pageUsers.map((u) => u.id);
+    setSelectedIds((prev) => toggleIds(prev, ids));
+  }, [pageUsers]);
 
   const openEditUser = (u: Schemas['AdminUserDto']) => {
     // C15-P2-3 (`round15_users_entry_guard`): no new edit
     // session while a user mutation is in flight.
     if (userMutex.pendingRef.current) return;
+    rowTriggerId.current = `${fieldId}-user-${u.id}`;
     editSessionRef.current += 1;
     setEditingUser(u);
     setEditEmail(u.email);
@@ -377,7 +439,10 @@ export function UsersPage() {
         if (!/^\d+(\.\d+)?$/.test(raw.trim())) invalid();
         const v = Number.parseFloat(raw);
         if (!Number.isFinite(v) || v < 0) invalid();
-        body[key] = giBToBytes(v);
+        const convertedBytes = giBToBytes(v);
+        // Every JS safe integer also fits the backend's signed i64 byte fields.
+        if (!Number.isSafeInteger(convertedBytes) || convertedBytes < 0) invalid();
+        body[key] = convertedBytes;
       };
       gbField(editQuotaGb, u.transfer_enable, 'transfer_enable');
       gbField(editUploadGb, u.u, 'u');
@@ -387,7 +452,9 @@ export function UsersPage() {
         body.plan_id = editPlanId ? Number.parseInt(editPlanId, 10) : null;
       }
       if (editExpireDate !== unixToDateInput(u.expired_at)) {
-        body.expired_at = editExpireDate ? dateInputToUnix(editExpireDate) : null;
+        const expiry = editExpireDate ? dateInputToUnix(editExpireDate) : null;
+        if (editExpireDate && expiry === null) throw new ApiRequestError(t('users.invalidExpiry'));
+        body.expired_at = expiry;
       }
       // Empty (or 0) = unlimited: explicit null clears the limit,
       // but only when the admin actually changed the field.
@@ -429,31 +496,36 @@ export function UsersPage() {
     },
   });
 
-  // Close the floating row menu on Escape.
+  const dismissRowMenu = useCallback(() => {
+    restoreMenuFocus.current = true;
+    setMenuAnchor(null);
+  }, []);
+
+  // Closing the menu can replace the row action button as its column rerenders.
+  useLayoutEffect(() => {
+    if (menuAnchor || !restoreMenuFocus.current) return;
+    restoreMenuFocus.current = false;
+    focusRowTrigger();
+  }, [focusRowTrigger, menuAnchor]);
+
   useEffect(() => {
     if (!menuAnchor) return;
+    menuPanel.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenuAnchor(null);
+      if (e.key === 'Escape' || e.key === 'Tab') {
+        e.preventDefault();
+        dismissRowMenu();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [menuAnchor]);
+  }, [dismissRowMenu, menuAnchor]);
 
-  // Prefill the assign-order amount from the selected plan's price for the
-  // chosen period (prices are cents in `AdminPlanDto.prices`).
-  useEffect(() => {
-    if (!assignUser || !assignPlanId) return;
-    const plan = (plansQuery.data ?? []).find((p) => String(p.id) === assignPlanId);
-    const priceCents = plan?.prices?.[assignPeriod];
-    if (typeof priceCents === 'number') {
-      setAssignAmountYuan((priceCents / 100).toFixed(2));
-    } else {
-      // Round-8 C8-P1-4: period without a price must not keep the
-      // previous period's amount (stale-price assignment).
-      setAssignAmountYuan('');
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [assignPlanId, assignPeriod, assignUser]);
+  // Null follows the plan price as data loads. A manual edit (including
+  // clearing the input) survives refetches until the selection changes.
+  const assignAmountYuan = manualAmount ?? (assignPlanId
+    ? assignAmount(plansQuery.data?.find((p) => String(p.id) === assignPlanId)?.prices, assignPeriod)
+    : '');
 
   const assignOrderMutation = useMutation({
     // C16-P2-3 (`round16_dialog_input_disable`): vars snapshot
@@ -464,23 +536,8 @@ export function UsersPage() {
       planId: string;
       period: string;
       amountYuan: string;
-    }) => {
-      const cents = parseYuanToCents(vars.amountYuan);
-      if (!vars.planId || cents === null || cents < 0) {
-        throw new ApiRequestError(t('users.k137'));
-      }
-      return unwrapEnvelope(
-        await apiClient.POST('/api/v2/{secure_path}/order/assign', {
-          params: { path: adminPathParams() },
-          body: {
-            email: vars.email,
-            plan_id: Number.parseInt(vars.planId, 10),
-            period: vars.period,
-            total_amount: cents,
-          },
-        }),
-      );
-    },
+    }) => assignOrder(vars.email, vars.planId, vars.period, vars.amountYuan, t('users.k137')),
+    onSettled: () => refreshOrders(queryClient),
     onSuccess: (tradeNo, vars) => {
       setAssignUser((cur) => (cur?.id === vars.assignUserId ? null : cur));
       toast.success(t('users.k136', { v0: tradeNo }));
@@ -491,6 +548,11 @@ export function UsersPage() {
   });
 
   const handleCopySubscribeUrl = async (user: Schemas['AdminUserDto']) => {
+    if (usersQuery.isFetching || usersQuery.isError || userMutex.pending) return;
+    if (!user.subscribe_url?.trim()) {
+      toast.error(t('users.linkUnavailable'));
+      return;
+    }
     const ok = await copyTextToClipboard(user.subscribe_url);
     if (ok) {
       toast.success(t('users.k130'));
@@ -509,7 +571,7 @@ export function UsersPage() {
           params: { path: adminPathParams() },
           body: {
             current: ordersPage,
-            page_size: 10,
+            page_size: detailPageSize,
             filter: [{ id: 'user_id', value: ordersUser.id }],
             sort: [{ id: 'created_at', desc: true }],
           },
@@ -529,7 +591,7 @@ export function UsersPage() {
           params: { path: adminPathParams() },
           body: {
             current: invitesPage,
-            page_size: 10,
+            page_size: detailPageSize,
             filter: [{ id: 'invite_user_id', value: invitesUser.id }],
             sort: [{ id: 'id', desc: true }],
           },
@@ -547,7 +609,7 @@ export function UsersPage() {
       return unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/stat/getStatUser', {
           params: { path: adminPathParams() },
-          body: { user_id: trafficUser.id, current: trafficPage, page_size: 10 },
+          body: { user_id: trafficUser.id, current: trafficPage, page_size: detailPageSize },
         }),
       );
     },
@@ -664,8 +726,7 @@ export function UsersPage() {
   // failed ones stay selected for retry, refresh the list, toast a summary.
   const handleBatchResult = (result: Schemas['BatchUserResult'], label: string) => {
     const succeededIds = result.items.filter((i) => i.success).map((i) => i.id);
-    setSelectedIds((prev) => prev.filter((id) => !succeededIds.includes(id)));
-    invalidateUsers();
+    setSelectedIds((prev) => withoutIds(prev, succeededIds));
     if (result.failed === 0) {
       toast.success(t('users.k084', { v0: label, v1: result.succeeded }));
     } else {
@@ -677,61 +738,33 @@ export function UsersPage() {
     }
   };
 
-  const batchSetBannedMutation = useMutation({
-    mutationFn: async ({ ids, banned }: { ids: number[]; banned: boolean }) =>
-      unwrapEnvelope(
-        await apiClient.POST('/api/v2/{secure_path}/user/batchSetBanned', {
-          params: { path: adminPathParams() },
-          body: { ids, banned },
-        }),
-      ),
-    onSuccess: (result, variables) =>
-      handleBatchResult(result, variables.banned ? t('users.k019') : t('users.k020')),
-    onError: (err) => {
-      toast.error(err instanceof ApiRequestError ? err.message : t('users.k021'));
+  const batchMutation = useMutation({
+    mutationFn: async ({ kind, ids }: NonNullable<typeof confirmAction>) => {
+      const params = { path: adminPathParams() };
+      switch (kind) {
+        case 'ban':
+        case 'unban':
+          return unwrapEnvelope(await apiClient.POST('/api/v2/{secure_path}/user/batchSetBanned', {
+            params, body: { ids, banned: kind === 'ban' },
+          }));
+        case 'destroy':
+          return unwrapEnvelope(await apiClient.POST('/api/v2/{secure_path}/user/batchDestroy', {
+            params, body: { ids, confirm_destroy: true },
+          }));
+        case 'resetSecret':
+          return unwrapEnvelope(await apiClient.POST('/api/v2/{secure_path}/user/batchResetSecret', {
+            params, body: { ids },
+          }));
+        case 'resetTraffic':
+          return unwrapEnvelope(await apiClient.POST('/api/v2/{secure_path}/user/batchResetTraffic', {
+            params, body: { ids },
+          }));
+      }
     },
-  });
-
-  const batchDestroyMutation = useMutation({
-    mutationFn: async (ids: number[]) =>
-      unwrapEnvelope(
-        await apiClient.POST('/api/v2/{secure_path}/user/batchDestroy', {
-          params: { path: adminPathParams() },
-          body: { ids, confirm_destroy: true },
-        }),
-      ),
-    onSuccess: (result) => handleBatchResult(result, t('users.k022')),
-    onError: (err) => {
-      toast.error(err instanceof ApiRequestError ? err.message : t('users.k023'));
-    },
-  });
-
-  const batchResetSecretMutation = useMutation({
-    mutationFn: async (ids: number[]) =>
-      unwrapEnvelope(
-        await apiClient.POST('/api/v2/{secure_path}/user/batchResetSecret', {
-          params: { path: adminPathParams() },
-          body: { ids },
-        }),
-      ),
-    onSuccess: (result) => handleBatchResult(result, t('users.k024')),
-    onError: (err) => {
-      toast.error(err instanceof ApiRequestError ? err.message : t('users.k025'));
-    },
-  });
-
-  const batchResetTrafficMutation = useMutation({
-    mutationFn: async (ids: number[]) =>
-      unwrapEnvelope(
-        await apiClient.POST('/api/v2/{secure_path}/user/batchResetTraffic', {
-          params: { path: adminPathParams() },
-          body: { ids },
-        }),
-      ),
-    onSuccess: (result) => handleBatchResult(result, t('users.k026')),
-    onError: (err) => {
-      toast.error(err instanceof ApiRequestError ? err.message : t('users.k027'));
-    },
+    onSuccess: (result, { kind }) => handleBatchResult(result, t(batchMessages[kind][0])),
+    onError: (err, { kind }) =>
+      toast.error(err instanceof ApiRequestError ? err.message : t(batchMessages[kind][1])),
+    onSettled: invalidateUsers,
   });
 
   const userPending = useMutexPendingList(userMutex, 'users', [
@@ -740,26 +773,28 @@ export function UsersPage() {
     assignOrderMutation.isPending,
     sendMailMutation.isPending,
     batchBanMutation.isPending,
-    batchSetBannedMutation.isPending,
-    batchDestroyMutation.isPending,
-    batchResetSecretMutation.isPending,
-    batchResetTrafficMutation.isPending,
+    batchMutation.isPending,
   ]);
-  const batchPending = userPending;
+
+  // Register synchronously. A second click can arrive before React renders isPending.
+  const submit = async (operation: () => Promise<unknown>) => {
+    if (userPending || userMutex.pending || genSavingRef.current) return;
+    userMutex.register('submit', true);
+    try {
+      await operation();
+    } catch {
+      // The mutation's onError or the global mutation cache displays the error.
+    } finally {
+      userMutex.register('submit', false);
+    }
+  };
 
   const runConfirmAction = () => {
-    if (!confirmAction || userPending) return;
-    const { kind, ids } = confirmAction;
-    setConfirmAction(null);
-    if (kind === 'ban' || kind === 'unban') {
-      batchSetBannedMutation.mutate({ ids, banned: kind === 'ban' });
-    } else if (kind === 'destroy') {
-      batchDestroyMutation.mutate(ids);
-    } else if (kind === 'resetSecret') {
-      batchResetSecretMutation.mutate(ids);
-    } else {
-      batchResetTrafficMutation.mutate(ids);
-    }
+    if (!confirmAction) return;
+    void submit(() => {
+      setConfirmAction(null);
+      return batchMutation.mutateAsync(confirmAction);
+    });
   };
 
   const applyAdvancedFilters = () => {
@@ -792,7 +827,7 @@ export function UsersPage() {
         cell: ({ row }) => (
           <input
             type="checkbox"
-            checked={selectedIds.includes(row.original.id)}
+            checked={selection.has(row.original.id)}
             onChange={() => toggleSelect(row.original.id)}
             title={t('users.k104', { v0: row.original.id })}
             className="h-4 w-4 rounded border-border accent-brand cursor-pointer"
@@ -958,9 +993,12 @@ export function UsersPage() {
             variant="ghost"
             size="icon"
             title={t('common.actions')}
+            id={`${fieldId}-user-${row.original.id}`}
+            aria-expanded={menuAnchor?.userId === row.original.id}
             onClick={(e) => {
               const r = e.currentTarget.getBoundingClientRect();
-              setMenuAnchor({ user: row.original, x: r.right, y: r.bottom });
+              rowTriggerId.current = e.currentTarget.id;
+              setMenuAnchor({ userId: row.original.id, x: r.right, y: r.bottom });
             }}
           >
             <MoreHorizontal className="h-4 w-4" />
@@ -970,30 +1008,35 @@ export function UsersPage() {
     ],
     [
       allPageSelected,
+      fieldId,
+      menuAnchor,
       pageUsers,
-      selectedIds,
+      selection,
       somePageSelected,
+      t,
       toggleSelect,
       toggleSelectPage,
     ],
   );
 
   const pageStats = [
-    { label: `${t('operator.online')} (${t('operator.thisPage')})`, value: pageUsers.filter((u) => u.online_count > 0).length, cls: '' },
-    { label: `${t('operator.banned')} (${t('operator.thisPage')})`, value: pageUsers.filter((u) => u.banned).length, cls: 'is-alert' },
-    { label: `${t('operator.overDevice')} (${t('operator.thisPage')})`, value: pageUsers.filter((u) => u.device_limit != null && u.device_limit > 0 && u.online_count > u.device_limit).length, cls: 'is-alert' },
-    { label: `${t('operator.expiring7')} (${t('operator.thisPage')})`, value: pageUsers.filter((u) => { const d = u.expired_at ? daysUntilExpiry(u.expired_at) : null; return d !== null && d >= 0 && d <= 7; }).length, cls: 'is-warn' },
+    { label: t('operator.online'), value: pageUsers.filter((u) => u.online_count > 0).length, cls: '' },
+    { label: t('operator.banned'), value: pageUsers.filter((u) => u.banned).length, cls: 'text-danger' },
+    { label: t('operator.overDevice'), value: pageUsers.filter((u) => u.device_limit != null && u.device_limit > 0 && u.online_count > u.device_limit).length, cls: 'text-danger' },
+    { label: t('operator.expiring7'), value: pageUsers.filter((u) => { const d = u.expired_at ? daysUntilExpiry(u.expired_at) : null; return d !== null && d >= 0 && d <= 7; }).length, cls: 'text-warning' },
   ];
   return (
-    <div className="space-y-4">
-      <PageHero
-        title={t('users.k040')}
-        description={t('users.k101')}
-        statValue={usersQuery.data?.total ?? 0}
-        statLabel={t('users.k040')}
-        actions={
-          <>
-            <Button type="button" variant="outline" size="sm" disabled={userPending} onClick={() => { if (!userPending) setMailOpen(true); }}>
+    <div className="space-y-5">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-xl font-semibold text-foreground">{t('users.k040')}</h1>
+          <p className="text-xs text-secondary">
+            {t('users.k101')}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button type="button" variant="outline" size="sm" disabled={userPending} onClick={() => { if (!userPending) setMailOpen(true); }}>
             <Mail className="h-3.5 w-3.5" />
             <span>{t('users.k041')}</span>
           </Button>
@@ -1017,34 +1060,65 @@ export function UsersPage() {
             <UserPlus className="h-3.5 w-3.5" />
             <span>{t('users.k044')}</span>
           </Button>
-          </>
-        }
-      />
+        </div>
+      </div>
 
-      <div className="xb-operator-strip" aria-label={t('operator.thisPage')}>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4" aria-label={t('operator.thisPage')}>
         {pageStats.map((cell) => (
-          <div key={cell.label} className={cell.value > 0 ? cell.cls : ''}>
-            <b>{cell.value}</b><span>{t('operator.thisPage')} · {cell.label}</span>
+          <div key={cell.label} className="rounded-xl border border-border bg-surface p-4">
+            <span className="text-xs text-secondary">{t('operator.thisPage')} · {cell.label}</span>
+            <p className={`mt-1 text-xl font-semibold tabular-nums ${cell.value > 0 ? cell.cls : ''}`}>
+              {users ? cell.value : '—'}
+            </p>
           </div>
         ))}
       </div>
-      <div className="xb-operator-bar">
-        <div className="relative min-w-56 flex-1 sm:max-w-md">
-          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
-          <Input placeholder={t('users.k045')} value={quickEmail}
-            onChange={(e) => { setQuickEmail(e.target.value); setPage(1); }} className="pl-9" />
+
+      {/* Search & Filter Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="relative w-full sm:w-72">
+          <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
+          <Input
+            ref={userSearch}
+            type="search"
+            aria-label={t('users.k045')}
+            placeholder={t('users.k045')}
+            value={quickEmail}
+            onChange={(e) => {
+              setQuickEmail(e.target.value);
+              setPage(1);
+            }}
+            className="pl-9"
+          />
         </div>
-        <Button type="button" variant="outline" size="sm" disabled={userPending} onClick={() => { if (!userPending) setFilterDrawerOpen(true); }}>
-          <Filter className="h-3.5 w-3.5" /><span>{t('users.k046')}</span>
-        </Button>
-        {appliedFilters.length > 0 && (
-          <Button type="button" variant="ghost" size="sm" onClick={() => setAppliedFilters([])}>
-            {t('users.k100', { v0: appliedFilters.length })}
+
+        <div className="flex items-center gap-2">
+          <span className="hidden text-xs text-secondary lg:inline">{t('operator.clickRowEdit')}</span>
+          {appliedFilters.length > 0 && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => { setAppliedFilters([]); setPage(1); }}
+            >
+              {t('users.k100', { v0: appliedFilters.length })}
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={userPending}
+            onClick={(event) => {
+              if (!userPending) { filterTrigger.current = event.currentTarget; setFilterDrawerOpen(true); }
+            }}
+          >
+            <Filter className="h-3.5 w-3.5" />
+            <span>{t('users.k046')}</span>
           </Button>
-        )}
-        <span className="ml-auto hidden text-xs font-medium text-secondary lg:inline">{t('operator.clickRowEdit')}</span>
+        </div>
       </div>
-      <div className="min-w-0 space-y-4">
+
       {/* Batch Action Bar (appears when rows are selected) */}
       {selectedIds.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-border bg-surface px-4 py-3">
@@ -1056,7 +1130,7 @@ export function UsersPage() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={batchPending}
+              disabled={userPending}
               onClick={() => setConfirmAction({ kind: 'ban', ids: selectedIds })}
             >
               <Ban className="h-3.5 w-3.5" />
@@ -1066,7 +1140,7 @@ export function UsersPage() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={batchPending}
+              disabled={userPending}
               onClick={() => setConfirmAction({ kind: 'unban', ids: selectedIds })}
             >
               <Ban className="h-3.5 w-3.5" />
@@ -1076,7 +1150,7 @@ export function UsersPage() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={batchPending}
+              disabled={userPending}
               onClick={() => setConfirmAction({ kind: 'resetTraffic', ids: selectedIds })}
             >
               <RotateCcw className="h-3.5 w-3.5" />
@@ -1086,7 +1160,7 @@ export function UsersPage() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={batchPending}
+              disabled={userPending}
               onClick={() => setConfirmAction({ kind: 'resetSecret', ids: selectedIds })}
             >
               <KeyRound className="h-3.5 w-3.5" />
@@ -1096,7 +1170,7 @@ export function UsersPage() {
               type="button"
               variant="danger"
               size="sm"
-              disabled={batchPending}
+              disabled={userPending}
               onClick={() => setConfirmAction({ kind: 'destroy', ids: selectedIds })}
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -1114,9 +1188,9 @@ export function UsersPage() {
         </div>
       )}
 
-      <DataTable
+      {usersQuery.isError ? <LoadError query={usersQuery} /> : <DataTable
         columns={columns}
-        data={usersQuery.data?.data ?? []}
+        data={pageUsers}
         isLoading={usersQuery.isLoading}
         sorting={sorting}
         onSortingChange={setSorting}
@@ -1128,12 +1202,13 @@ export function UsersPage() {
           onPageChange: setPage,
         }}
         onRowClick={openEditUser}
-      />
-      </div>
+      />}
 
       {/* Advanced Filter Drawer */}
       <Dialog open={filterDrawerOpen} onOpenChange={setFilterDrawerOpen}>
-        <DrawerContent className="max-w-lg" disableOverlayDismiss>
+        <DrawerContent className="max-w-lg" disableOverlayDismiss onCloseAutoFocus={(event) => {
+          if (filterTrigger.current && !filterTrigger.current.disabled) { event.preventDefault(); filterTrigger.current.focus(); }
+        }}>
           <DialogHeader>
             <DialogTitle>{t('users.k047')}</DialogTitle>
             <DialogDescription>{t('users.k048')}</DialogDescription>
@@ -1144,6 +1219,7 @@ export function UsersPage() {
               <div key={idx} className="flex items-center gap-2">
                 <Select
                   className="w-48 shrink-0"
+                  aria-label={t('users.filterField', { v0: idx + 1 })}
                   value={row.field}
                   onChange={(e) =>
                     setDraftFilters((prev) =>
@@ -1160,6 +1236,7 @@ export function UsersPage() {
                   ))}
                 </Select>
                 <Input
+                  aria-label={t('users.filterValue', { v0: idx + 1 })}
                   placeholder={t('users.k049')}
                   value={row.value}
                   onChange={(e) =>
@@ -1175,6 +1252,7 @@ export function UsersPage() {
                     type="button"
                     variant="ghost"
                     size="icon"
+                    aria-label={t('users.removeFilter', { v0: idx + 1 })}
                     onClick={() =>
                       setDraftFilters((prev) => prev.filter((_, i) => i !== idx))
                     }
@@ -1204,6 +1282,7 @@ export function UsersPage() {
                 onClick={() => {
                   setDraftFilters([{ field: 'email', value: '' }]);
                   setAppliedFilters([]);
+                  setPage(1);
                   setFilterDrawerOpen(false);
                 }}
               >
@@ -1225,7 +1304,7 @@ export function UsersPage() {
           if (!open && !updateUserMutation.isPending) setEditingUser(null);
         }}
       >
-        <DrawerContent className="max-w-xl" disableOverlayDismiss>
+        <DrawerContent className="max-w-xl" disableOverlayDismiss onCloseAutoFocus={restoreRowFocus}>
           {editingUser && (
             <>
               <DialogHeader>
@@ -1241,12 +1320,12 @@ export function UsersPage() {
               >
                 <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                   <div className="space-y-1.5">
-                    <Label>{t('users.k051')}</Label>
-                    <Input value={editEmail} onChange={(e) => setEditEmail(e.target.value)} />
+                    <Label htmlFor={`${fieldId}-051`}>{t('users.k051')}</Label>
+                    <Input id={`${fieldId}-051`} value={editEmail} onChange={(e) => setEditEmail(e.target.value)} />
                   </div>
                   <div className="space-y-1.5">
-                    <Label>{t('users.k052')}</Label>
-                    <Input
+                    <Label htmlFor={`${fieldId}-052`}>{t('users.k052')}</Label>
+                    <Input id={`${fieldId}-052`}
                       type="password"
                       placeholder={t('users.k053')}
                       value={editPassword}
@@ -1255,8 +1334,9 @@ export function UsersPage() {
                   </div>
 
                   <div className="space-y-1.5">
-                    <Label>{t('users.k054')}</Label>
-                    <Select value={editPlanId} onChange={(e) => setEditPlanId(e.target.value)}>
+                    <Label htmlFor={`${fieldId}-054`}>{t('users.k054')}</Label>
+                    {plansQuery.isError && <LoadError query={plansQuery} compact />}
+                    <Select id={`${fieldId}-054`} disabled={!plansQuery.isSuccess} value={editPlanId} onChange={(e) => setEditPlanId(e.target.value)}>
                       <option value="">{t('users.k055')}</option>
                       {(plansQuery.data ?? []).map((p) => (
                         <option key={p.id} value={String(p.id)}>
@@ -1267,8 +1347,8 @@ export function UsersPage() {
                   </div>
 
                   <div className="space-y-1.5">
-                    <Label>{t('users.k056')}</Label>
-                    <Input
+                    <Label htmlFor={`${fieldId}-056`}>{t('users.k056')}</Label>
+                    <Input id={`${fieldId}-056`}
                       type="date"
                       value={editExpireDate}
                       onChange={(e) => setEditExpireDate(e.target.value)}
@@ -1305,8 +1385,8 @@ export function UsersPage() {
                   </div>
 
                   <div className="space-y-1.5">
-                    <Label>{t('users.k057')}</Label>
-                    <Input
+                    <Label htmlFor={`${fieldId}-057`}>{t('users.k057')}</Label>
+                    <Input id={`${fieldId}-057`}
                       type="number"
                       step="0.01"
                       className="tabular-nums"
@@ -1317,8 +1397,8 @@ export function UsersPage() {
 
                   <div className="grid grid-cols-2 gap-2">
                     <div className="space-y-1.5">
-                      <Label>{t('users.k153')}</Label>
-                      <Input
+                      <Label htmlFor={`${fieldId}-153`}>{t('users.k153')}</Label>
+                      <Input id={`${fieldId}-153`}
                         type="number"
                         step="0.01"
                         className="tabular-nums"
@@ -1327,8 +1407,8 @@ export function UsersPage() {
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <Label>{t('users.k154')}</Label>
-                      <Input
+                      <Label htmlFor={`${fieldId}-154`}>{t('users.k154')}</Label>
+                      <Input id={`${fieldId}-154`}
                         type="number"
                         step="0.01"
                         className="tabular-nums"
@@ -1340,8 +1420,8 @@ export function UsersPage() {
 
                   <div className="grid grid-cols-2 gap-2">
                     <div className="space-y-1.5">
-                      <Label>{t('users.k058')}</Label>
-                      <Input
+                      <Label htmlFor={`${fieldId}-058`}>{t('users.k058')}</Label>
+                      <Input id={`${fieldId}-058`}
                         inputMode="decimal"
                         className="tabular-nums"
                         value={editBalanceYuan}
@@ -1349,8 +1429,8 @@ export function UsersPage() {
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <Label>{t('users.k059')}</Label>
-                      <Input
+                      <Label htmlFor={`${fieldId}-059`}>{t('users.k059')}</Label>
+                      <Input id={`${fieldId}-059`}
                         inputMode="decimal"
                         className="tabular-nums"
                         value={editCommYuan}
@@ -1361,8 +1441,8 @@ export function UsersPage() {
 
                   <div className="grid grid-cols-2 gap-2">
                     <div className="space-y-1.5">
-                      <Label>{t('users.k060')}</Label>
-                      <Input
+                      <Label htmlFor={`${fieldId}-060`}>{t('users.k060')}</Label>
+                      <Input id={`${fieldId}-060`}
                         type="number"
                         placeholder={t('users.k061')}
                         value={editCommRate}
@@ -1370,8 +1450,8 @@ export function UsersPage() {
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <Label>{t('users.k062')}</Label>
-                      <Input
+                      <Label htmlFor={`${fieldId}-062`}>{t('users.k062')}</Label>
+                      <Input id={`${fieldId}-062`}
                         type="number"
                         placeholder={t('users.k063')}
                         value={editDiscount}
@@ -1383,7 +1463,7 @@ export function UsersPage() {
                   <div className="grid grid-cols-2 gap-2">
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
-                        <Label>{t('users.k064')}</Label>
+                        <Label htmlFor={`${fieldId}-064`}>{t('users.k064')}</Label>
                         {editSpeedLimit ? (
                           <button
                             type="button"
@@ -1394,7 +1474,7 @@ export function UsersPage() {
                           </button>
                         ) : null}
                       </div>
-                      <Input
+                      <Input id={`${fieldId}-064`}
                         type="number"
                         min="0"
                         placeholder={t('users.k118')}
@@ -1404,7 +1484,7 @@ export function UsersPage() {
                     </div>
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between">
-                        <Label>{t('users.k065')}</Label>
+                        <Label htmlFor={`${fieldId}-065`}>{t('users.k065')}</Label>
                         {editDeviceLimit ? (
                           <button
                             type="button"
@@ -1415,7 +1495,7 @@ export function UsersPage() {
                           </button>
                         ) : null}
                       </div>
-                      <Input
+                      <Input id={`${fieldId}-065`}
                         type="number"
                         min="0"
                         placeholder={t('users.k118')}
@@ -1426,8 +1506,8 @@ export function UsersPage() {
                   </div>
 
                   <div className="space-y-1.5 sm:col-span-2">
-                    <Label>{t('users.k066')}</Label>
-                    <Textarea
+                    <Label htmlFor={`${fieldId}-066`}>{t('users.k066')}</Label>
+                    <Textarea id={`${fieldId}-066`}
                       rows={2}
                       value={editRemarks}
                       onChange={(e) => setEditRemarks(e.target.value)}
@@ -1457,7 +1537,7 @@ export function UsersPage() {
                   <Button
                     type="button"
                     disabled={userPending}
-                    onClick={() => { if (!userPending) updateUserMutation.mutate(editSessionRef.current); }}
+                    onClick={() => { void submit(() => updateUserMutation.mutateAsync(editSessionRef.current)); }}
                   >
                     {t('users.k094')}
                   </Button>
@@ -1486,19 +1566,19 @@ export function UsersPage() {
             <fieldset disabled={genSaving} className="min-w-0 space-y-4">
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>{t('users.k072')}</Label>
-                <Input value={genPrefix} onChange={(e) => setGenPrefix(e.target.value)} />
+                <Label htmlFor={`${fieldId}-072`}>{t('users.k072')}</Label>
+                <Input id={`${fieldId}-072`} value={genPrefix} onChange={(e) => setGenPrefix(e.target.value)} />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('users.k073')}</Label>
-                <Input required value={genSuffix} onChange={(e) => setGenSuffix(e.target.value)} />
+                <Label htmlFor={`${fieldId}-073`}>{t('users.k073')}</Label>
+                <Input id={`${fieldId}-073`} required value={genSuffix} onChange={(e) => setGenSuffix(e.target.value)} />
               </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>{t('users.k074')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-074`}>{t('users.k074')}</Label>
+                <Input id={`${fieldId}-074`}
                   type="number"
                   min={1}
                   max={500}
@@ -1507,8 +1587,9 @@ export function UsersPage() {
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('users.k075')}</Label>
-                <Select value={genPlanId} onChange={(e) => setGenPlanId(e.target.value)}>
+                <Label htmlFor={`${fieldId}-075`}>{t('users.k075')}</Label>
+                {plansQuery.isError && <LoadError query={plansQuery} compact />}
+                <Select id={`${fieldId}-075`} disabled={!plansQuery.isSuccess} value={genPlanId} onChange={(e) => setGenPlanId(e.target.value)}>
                   <option value="">{t('users.k055')}</option>
                   {(plansQuery.data ?? []).map((p) => (
                     <option key={p.id} value={String(p.id)}>
@@ -1541,18 +1622,18 @@ export function UsersPage() {
           <DialogHeader>
             <DialogTitle>{t('users.k078')}</DialogTitle>
             <DialogDescription>
-              {t('users.k093', { v0: usersQuery.data?.total ?? 0 })}
+              {t('users.k093', { v0: users?.total ?? '—' })}
             </DialogDescription>
           </DialogHeader>
 
           <div className="space-y-4">
             <div className="space-y-1.5">
-              <Label>{t('users.k079')}</Label>
-              <Input value={mailSubject} onChange={(e) => setMailSubject(e.target.value)} />
+              <Label htmlFor={`${fieldId}-079`}>{t('users.k079')}</Label>
+              <Input id={`${fieldId}-079`} value={mailSubject} onChange={(e) => setMailSubject(e.target.value)} />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('users.k080')}</Label>
-              <Textarea rows={5} value={mailBody} onChange={(e) => setMailBody(e.target.value)} />
+              <Label htmlFor={`${fieldId}-080`}>{t('users.k080')}</Label>
+              <Textarea id={`${fieldId}-080`} rows={5} value={mailBody} onChange={(e) => setMailBody(e.target.value)} />
             </div>
             <div className="flex justify-end gap-2">
               <Button type="button" variant="outline" onClick={() => setMailOpen(false)}>
@@ -1607,7 +1688,7 @@ export function UsersPage() {
             <Button
               type="button"
               variant={confirmAction?.kind === 'destroy' ? 'danger' : undefined}
-              disabled={batchPending}
+              disabled={userPending}
               onClick={runConfirmAction}
             >
               {t('users.k090')}
@@ -1628,11 +1709,11 @@ export function UsersPage() {
             <DialogTitle>{t('users.k165')}</DialogTitle>
             <DialogDescription>
               {filteredConfirm === 'ban' &&
-                t('users.k161', { v0: usersQuery.data?.total ?? 0 })}
+                t('users.k161', { v0: users?.total ?? '—' })}
               {filteredConfirm === 'export' &&
-                t('users.k162', { v0: usersQuery.data?.total ?? 0 })}
+                t('users.k162', { v0: users?.total ?? '—' })}
               {filteredConfirm === 'mail' &&
-                t('users.k163', { v0: usersQuery.data?.total ?? 0 })}
+                t('users.k163', { v0: users?.total ?? '—' })}
             </DialogDescription>
           </DialogHeader>
           <div className="flex justify-end gap-2">
@@ -1642,14 +1723,15 @@ export function UsersPage() {
             <Button
               type="button"
               variant={filteredConfirm === 'ban' ? 'danger' : undefined}
-              disabled={userPending || usersQuery.isFetching}
+              disabled={userPending || usersQuery.isFetching || !users}
               onClick={() => {
+                if (!users || usersQuery.isFetching) return;
                 const kind = filteredConfirm;
                 setFilteredConfirm(null);
                 if (userPending) return;
-                if (kind === 'ban') batchBanMutation.mutate();
+                if (kind === 'ban') void submit(() => batchBanMutation.mutateAsync());
                 else if (kind === 'export') void handleExportCsv();
-                else if (kind === 'mail') sendMailMutation.mutate({ subject: mailSubject, body: mailBody });
+                else if (kind === 'mail') void submit(() => sendMailMutation.mutateAsync({ subject: mailSubject, body: mailBody }));
               }}
             >
               {t('users.k090')}
@@ -1659,10 +1741,11 @@ export function UsersPage() {
       </Dialog>
 
       {/* Row action menu: the original 9 items, in the original order. */}
-      {menuAnchor && (
-        <div className="fixed inset-0 z-50" onClick={() => setMenuAnchor(null)}>
+      {menuAnchor && menuUser && (
+        <div className="fixed inset-0 z-50" onClick={dismissRowMenu}>
           <div
-            className="absolute w-52 overflow-hidden rounded-xl border border-border bg-surface py-1 shadow-xl"
+            ref={menuPanel}
+            className="absolute max-h-[calc(100dvh-1rem)] w-52 overflow-y-auto overscroll-contain rounded-xl border border-border bg-surface py-1 shadow-xl"
             style={{
               left: Math.max(8, Math.min(menuAnchor.x - 208, window.innerWidth - 216)),
               top: Math.max(8, Math.min(menuAnchor.y + 6, window.innerHeight - 380)),
@@ -1674,7 +1757,7 @@ export function UsersPage() {
               className={MENU_ITEM_CLS}
               disabled={userPending}
               onClick={() => {
-                const u = menuAnchor.user;
+                const u = menuUser;
                 setMenuAnchor(null);
                 openEditUser(u);
               }}
@@ -1686,12 +1769,12 @@ export function UsersPage() {
               className={MENU_ITEM_CLS}
               disabled={userPending}
               onClick={() => {
-                const u = menuAnchor.user;
+                const u = menuUser;
                 setMenuAnchor(null);
                 setAssignUser(u);
                 setAssignPlanId('');
                 setAssignPeriod('monthly');
-                setAssignAmountYuan('');
+                setManualAmount(null);
               }}
             >
               {t('users.k122')}
@@ -1699,10 +1782,10 @@ export function UsersPage() {
             <button
               type="button"
               className={MENU_ITEM_CLS}
+              disabled={userPending || usersQuery.isFetching}
               onClick={() => {
-                const u = menuAnchor.user;
                 setMenuAnchor(null);
-                void handleCopySubscribeUrl(u);
+                void handleCopySubscribeUrl(menuUser);
               }}
             >
               {t('users.k123')}
@@ -1712,7 +1795,7 @@ export function UsersPage() {
               className={MENU_ITEM_CLS}
               disabled={userPending}
               onClick={() => {
-                const u = menuAnchor.user;
+                const u = menuUser;
                 setMenuAnchor(null);
                 setConfirmAction({ kind: 'resetSecret', ids: [u.id] });
               }}
@@ -1723,7 +1806,7 @@ export function UsersPage() {
               type="button"
               className={MENU_ITEM_CLS}
               onClick={() => {
-                const u = menuAnchor.user;
+                const u = menuUser;
                 setMenuAnchor(null);
                 setOrdersPage(1);
                 setOrdersUser(u);
@@ -1735,7 +1818,7 @@ export function UsersPage() {
               type="button"
               className={MENU_ITEM_CLS}
               onClick={() => {
-                const u = menuAnchor.user;
+                const u = menuUser;
                 setMenuAnchor(null);
                 setInvitesPage(1);
                 setInvitesUser(u);
@@ -1747,7 +1830,7 @@ export function UsersPage() {
               type="button"
               className={MENU_ITEM_CLS}
               onClick={() => {
-                const u = menuAnchor.user;
+                const u = menuUser;
                 setMenuAnchor(null);
                 setTrafficPage(1);
                 setTrafficUser(u);
@@ -1760,7 +1843,7 @@ export function UsersPage() {
               className={MENU_ITEM_CLS}
               disabled={userPending}
               onClick={() => {
-                const u = menuAnchor.user;
+                const u = menuUser;
                 setMenuAnchor(null);
                 setConfirmAction({ kind: 'resetTraffic', ids: [u.id] });
               }}
@@ -1772,7 +1855,7 @@ export function UsersPage() {
               className={MENU_DANGER_CLS}
               disabled={userPending}
               onClick={() => {
-                const u = menuAnchor.user;
+                const u = menuUser;
                 setMenuAnchor(null);
                 setConfirmAction({ kind: 'destroy', ids: [u.id] });
               }}
@@ -1790,7 +1873,7 @@ export function UsersPage() {
           if (!open && !assignOrderMutation.isPending) setAssignUser(null);
         }}
       >
-        <DialogContent className="max-w-md" disableOverlayDismiss>
+        <DialogContent className="max-w-md" disableOverlayDismiss onCloseAutoFocus={restoreRowFocus}>
           <DialogHeader>
             <DialogTitle>{t('users.k132')}</DialogTitle>
             <DialogDescription className="font-mono text-xs">
@@ -1800,8 +1883,9 @@ export function UsersPage() {
           {/* C16-P2-3 (`round16_dialog_input_disable`): inputs are disabled while the save is in flight, so success cannot close over newer edits. */}
           <fieldset disabled={assignOrderMutation.isPending} className="space-y-4 min-w-0">
             <div className="space-y-1.5">
-              <Label>{t('users.k133')}</Label>
-              <Select value={assignPlanId} onChange={(e) => setAssignPlanId(e.target.value)}>
+              <Label htmlFor={`${fieldId}-133`}>{t('users.k133')}</Label>
+              {plansQuery.isError && <LoadError query={plansQuery} />}
+              <Select id={`${fieldId}-133`} value={assignPlanId} onChange={(e) => { setAssignPlanId(e.target.value); setManualAmount(null); }}>
                 <option value="">{t('users.k155')}</option>
                 {(plansQuery.data ?? []).map((p) => (
                   <option key={p.id} value={String(p.id)}>
@@ -1811,8 +1895,8 @@ export function UsersPage() {
               </Select>
             </div>
             <div className="space-y-1.5">
-              <Label>{t('users.k134')}</Label>
-              <Select value={assignPeriod} onChange={(e) => setAssignPeriod(e.target.value)}>
+              <Label htmlFor={`${fieldId}-134`}>{t('users.k134')}</Label>
+              <Select id={`${fieldId}-134`} value={assignPeriod} onChange={(e) => { setAssignPeriod(e.target.value); setManualAmount(null); }}>
                 {ASSIGN_PERIODS.map((p) => (
                   <option key={p} value={p}>
                     {planPeriodLabel(p)}
@@ -1821,12 +1905,12 @@ export function UsersPage() {
               </Select>
             </div>
             <div className="space-y-1.5">
-              <Label>{t('users.k135')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-135`}>{t('users.k135')}</Label>
+              <Input id={`${fieldId}-135`}
                 inputMode="decimal"
                 className="tabular-nums"
                 value={assignAmountYuan}
-                onChange={(e) => setAssignAmountYuan(e.target.value)}
+                onChange={(e) => setManualAmount(e.target.value)}
               />
             </div>
             <p className="text-xs text-secondary">{t('users.k158')}</p>
@@ -1836,14 +1920,17 @@ export function UsersPage() {
               </Button>
               <Button
                 type="button"
-                disabled={!assignPlanId || userPending}
-                onClick={() => { if (!userPending && assignUser) assignOrderMutation.mutate({
-                      assignUserId: assignUser.id,
-                      email: assignUser.email,
-                      planId: assignPlanId,
-                      period: assignPeriod,
-                      amountYuan: assignAmountYuan,
-                    }); }}
+                disabled={!assignPlanId || userPending || plansQuery.isError}
+                onClick={() => {
+                  if (!assignUser || plansQuery.isError) return;
+                  void submit(() => assignOrderMutation.mutateAsync({
+                    assignUserId: assignUser.id,
+                    email: assignUser.email,
+                    planId: assignPlanId,
+                    period: assignPeriod,
+                    amountYuan: assignAmountYuan,
+                  }));
+                }}
               >
                 {t('users.k090')}
               </Button>
@@ -1852,238 +1939,96 @@ export function UsersPage() {
         </DialogContent>
       </Dialog>
 
-      {/* "TA的订单" Drawer */}
-      <Dialog
-        open={ordersUser !== null}
-        onOpenChange={(open) => {
-          if (!open) setOrdersUser(null);
-        }}
+      <UserHistory
+        title={t('users.k138')}
+        email={ordersUser?.email}
+        close={() => setOrdersUser(null)}
+        restoreFocus={restoreRowFocus}
+        query={ordersQuery}
+        page={ordersPage}
+        setPage={setOrdersPage}
+        empty={t('users.k146')}
+        headers={['users.k141', 'users.k142', 'users.k143', 'users.k106', 'users.k145']}
       >
-        <DrawerContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{t('users.k138')}</DialogTitle>
-            <DialogDescription className="font-mono text-xs">
-              {ordersUser?.email}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="mt-5 space-y-3 pb-6">
-            {ordersQuery.isLoading ? (
-              <p className="py-8 text-center text-sm text-secondary">{t('dataTable.k001')}</p>
-            ) : (ordersQuery.data?.data ?? []).length === 0 ? (
-              <p className="py-8 text-center text-sm text-secondary">{t('users.k146')}</p>
-            ) : (
-              <table className="w-full text-left text-sm">
-                <thead>
-                  <tr className="border-b border-border text-xs text-secondary">
-                    <th className="px-2 py-2 font-medium">{t('users.k141')}</th>
-                    <th className="px-2 py-2 font-medium">{t('users.k142')}</th>
-                    <th className="px-2 py-2 font-medium">{t('users.k143')}</th>
-                    <th className="px-2 py-2 font-medium">{t('users.k106')}</th>
-                    <th className="px-2 py-2 font-medium">{t('users.k145')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/75">
-                  {(ordersQuery.data?.data ?? []).map((o) => (
-                    <tr key={o.id}>
-                      <td className="px-2 py-2 font-mono text-xs">{o.trade_no}</td>
-                      <td className="px-2 py-2 text-xs">
-                        {o.type === 5
-                          ? t('orders.k048')
-                          : (o.plan?.name ?? `#${o.plan_id}`)}{' '}
-                        <span className="text-secondary">
-                          ({o.type === 5 ? '—' : planPeriodLabel(o.period)} ·{' '}
-                          {ORDER_TYPE_LABELS[o.type]
-                            ? t(ORDER_TYPE_LABELS[o.type])
-                            : o.type}
-                          )
-                        </span>
-                      </td>
-                      <td className="px-2 py-2 text-xs font-semibold">
-                        {formatCents(o.total_amount)}
-                      </td>
-                      <td className="px-2 py-2 text-xs text-secondary">
-                        {ORDER_STATUS_LABELS[o.status]
-                          ? t(ORDER_STATUS_LABELS[o.status])
-                          : o.status}
-                      </td>
-                      <td className="px-2 py-2 text-xs text-secondary">
-                        {formatDate(o.created_at)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-            <div className="flex items-center justify-between text-xs text-secondary">
-              <span>{t('users.k157', { v0: ordersQuery.data?.total ?? 0 })}</span>
-              <div className="flex gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={ordersPage <= 1}
-                  onClick={() => setOrdersPage(ordersPage - 1)}
-                >
-                  {t('common.prevPage')}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={(ordersQuery.data?.data ?? []).length < 10}
-                  onClick={() => setOrdersPage(ordersPage + 1)}
-                >
-                  {t('common.nextPage')}
-                </Button>
-              </div>
-            </div>
-          </div>
-        </DrawerContent>
-      </Dialog>
+        {(ordersQuery.data?.data ?? []).map((o) => (
+          <tr key={o.id}>
+            <td className="px-2 py-2 font-mono text-xs">{o.trade_no}</td>
+            <td className="px-2 py-2 text-xs">
+              {o.type === 5
+                ? t('orders.k048')
+                : (o.plan?.name ?? `#${o.plan_id}`)}{' '}
+              <span className="text-secondary">
+                ({o.type === 5 ? '—' : planPeriodLabel(o.period)} ·{' '}
+                {ORDER_TYPE_LABELS[o.type]
+                  ? t(ORDER_TYPE_LABELS[o.type])
+                  : o.type}
+                )
+              </span>
+            </td>
+            <td className="px-2 py-2 text-xs font-semibold">
+              {formatCents(o.total_amount)}
+            </td>
+            <td className="px-2 py-2 text-xs text-secondary">
+              {ORDER_STATUS_LABELS[o.status]
+                ? t(ORDER_STATUS_LABELS[o.status])
+                : o.status}
+            </td>
+            <td className="px-2 py-2 text-xs text-secondary">
+              {formatDate(o.created_at)}
+            </td>
+          </tr>
+        ))}
+      </UserHistory>
 
-      {/* "TA的邀请" Drawer */}
-      <Dialog
-        open={invitesUser !== null}
-        onOpenChange={(open) => {
-          if (!open) setInvitesUser(null);
-        }}
+      <UserHistory
+        title={t('users.k139')}
+        email={invitesUser?.email}
+        close={() => setInvitesUser(null)}
+        restoreFocus={restoreRowFocus}
+        query={invitesQuery}
+        page={invitesPage}
+        setPage={setInvitesPage}
+        empty={t('users.k147')}
+        headers={['users.k029', 'users.k030', 'users.k034', 'users.k111']}
       >
-        <DrawerContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{t('users.k139')}</DialogTitle>
-            <DialogDescription className="font-mono text-xs">
-              {invitesUser?.email}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="mt-5 space-y-3 pb-6">
-            {invitesQuery.isLoading ? (
-              <p className="py-8 text-center text-sm text-secondary">{t('dataTable.k001')}</p>
-            ) : (invitesQuery.data?.data ?? []).length === 0 ? (
-              <p className="py-8 text-center text-sm text-secondary">{t('users.k147')}</p>
-            ) : (
-              <table className="w-full text-left text-sm">
-                <thead>
-                  <tr className="border-b border-border text-xs text-secondary">
-                    <th className="px-2 py-2 font-medium">{t('users.k029')}</th>
-                    <th className="px-2 py-2 font-medium">{t('users.k030')}</th>
-                    <th className="px-2 py-2 font-medium">{t('users.k034')}</th>
-                    <th className="px-2 py-2 font-medium">{t('users.k111')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/75">
-                  {(invitesQuery.data?.data ?? []).map((u) => (
-                    <tr key={u.id}>
-                      <td className="px-2 py-2 text-xs font-medium">{u.email}</td>
-                      <td className="px-2 py-2 text-xs text-secondary">
-                        {u.plan?.name ?? t('users.k031')}
-                      </td>
-                      <td className="px-2 py-2 text-xs text-secondary">
-                        {u.expired_at ? formatDate(u.expired_at) : t('users.k035')}
-                      </td>
-                      <td className="px-2 py-2 text-xs text-secondary">
-                        {formatDate(u.created_at)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-            <div className="flex items-center justify-between text-xs text-secondary">
-              <span>{t('users.k157', { v0: invitesQuery.data?.total ?? 0 })}</span>
-              <div className="flex gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={invitesPage <= 1}
-                  onClick={() => setInvitesPage(invitesPage - 1)}
-                >
-                  {t('common.prevPage')}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={(invitesQuery.data?.data ?? []).length < 10}
-                  onClick={() => setInvitesPage(invitesPage + 1)}
-                >
-                  {t('common.nextPage')}
-                </Button>
-              </div>
-            </div>
-          </div>
-        </DrawerContent>
-      </Dialog>
+        {(invitesQuery.data?.data ?? []).map((u) => (
+          <tr key={u.id}>
+            <td className="px-2 py-2 text-xs font-medium">{u.email}</td>
+            <td className="px-2 py-2 text-xs text-secondary">
+              {u.plan?.name ?? t('users.k031')}
+            </td>
+            <td className="px-2 py-2 text-xs text-secondary">
+              {u.expired_at ? formatDate(u.expired_at) : t('users.k035')}
+            </td>
+            <td className="px-2 py-2 text-xs text-secondary">
+              {formatDate(u.created_at)}
+            </td>
+          </tr>
+        ))}
+      </UserHistory>
 
-      {/* "TA的流量记录" Drawer */}
-      <Dialog
-        open={trafficUser !== null}
-        onOpenChange={(open) => {
-          if (!open) setTrafficUser(null);
-        }}
+      <UserHistory
+        title={t('users.k140')}
+        email={trafficUser?.email}
+        close={() => setTrafficUser(null)}
+        restoreFocus={restoreRowFocus}
+        query={trafficQuery}
+        page={trafficPage}
+        setPage={setTrafficPage}
+        empty={t('users.k148')}
+        headers={['users.k149', 'users.k150', 'users.k151', 'users.k152']}
       >
-        <DrawerContent className="max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>{t('users.k140')}</DialogTitle>
-            <DialogDescription className="font-mono text-xs">
-              {trafficUser?.email}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="mt-5 space-y-3 pb-6">
-            {trafficQuery.isLoading ? (
-              <p className="py-8 text-center text-sm text-secondary">{t('dataTable.k001')}</p>
-            ) : (trafficQuery.data?.data ?? []).length === 0 ? (
-              <p className="py-8 text-center text-sm text-secondary">{t('users.k148')}</p>
-            ) : (
-              <table className="w-full text-left text-sm">
-                <thead>
-                  <tr className="border-b border-border text-xs text-secondary">
-                    <th className="px-2 py-2 font-medium">{t('users.k149')}</th>
-                    <th className="px-2 py-2 font-medium">{t('users.k150')}</th>
-                    <th className="px-2 py-2 font-medium">{t('users.k151')}</th>
-                    <th className="px-2 py-2 font-medium">{t('users.k152')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border/75">
-                  {(trafficQuery.data?.data ?? []).map((r) => (
-                    <tr key={r.id}>
-                      <td className="px-2 py-2 text-xs">{formatDate(r.record_at)}</td>
-                      <td className="px-2 py-2 text-xs">{formatBytes(r.u)}</td>
-                      <td className="px-2 py-2 text-xs">{formatBytes(r.d)}</td>
-                      <td className="px-2 py-2 text-xs font-semibold">
-                        {formatBytes(r.u + r.d)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-            <div className="flex items-center justify-between text-xs text-secondary">
-              <span>{t('users.k157', { v0: trafficQuery.data?.total ?? 0 })}</span>
-              <div className="flex gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={trafficPage <= 1}
-                  onClick={() => setTrafficPage(trafficPage - 1)}
-                >
-                  {t('common.prevPage')}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={(trafficQuery.data?.data ?? []).length < 10}
-                  onClick={() => setTrafficPage(trafficPage + 1)}
-                >
-                  {t('common.nextPage')}
-                </Button>
-              </div>
-            </div>
-          </div>
-        </DrawerContent>
-      </Dialog>
+        {(trafficQuery.data?.data ?? []).map((r) => (
+          <tr key={r.id}>
+            <td className="px-2 py-2 text-xs">{formatDate(r.record_at)}</td>
+            <td className="px-2 py-2 text-xs">{formatBytes(r.u)}</td>
+            <td className="px-2 py-2 text-xs">{formatBytes(r.d)}</td>
+            <td className="px-2 py-2 text-xs font-semibold">
+              {formatBytes(r.u + r.d)}
+            </td>
+          </tr>
+        ))}
+      </UserHistory>
     </div>
   );
 }

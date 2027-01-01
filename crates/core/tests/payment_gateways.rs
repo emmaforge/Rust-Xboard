@@ -779,21 +779,61 @@ async fn btcpay_coinbase_coinpayments_and_mgate_roundtrip() {
         "sha256={}",
         hmac_sha256_hex(b"btc_wh_secret", btc_body.as_bytes()).unwrap()
     );
-    let btc_verify = btc_gw
-        .verify_notify(
-            &NotifyRequest {
-                headers: HashMap::from([("btcpay-sig".to_string(), btc_sig)]),
-                raw_body: btc_body.into_bytes(),
-                ..Default::default()
-            },
-            &btc_cfg,
-        )
-        .await
-        .unwrap();
+    let req = NotifyRequest {
+        headers: HashMap::from([("btcpay-sig".to_string(), btc_sig)]),
+        raw_body: btc_body.into_bytes(),
+        ..Default::default()
+    };
+    let btc_verify = btc_gw.verify_notify(&req, &btc_cfg).await.unwrap();
     assert!(matches!(
         btc_verify,
         NotifyOutcome::Verified(ref v) if v.trade_no == "ORD-BTC-01" && v.callback_no == "inv_btc_1"
     ));
+
+    // A settled invoice's amount is the quote. The re-fetched additional
+    // status can report a difference even after InvoiceSettled.
+    for (status, reason) in [
+        ("PaidOver", Some("btcpay_paid_over")),
+        ("PaidPartial", Some("btcpay_paid_partial")),
+        (" paidOVER ", Some("btcpay_paid_over")),
+        ("None", None),
+        ("PaidLate", None),
+    ] {
+        let base = spawn_mock_http_server(move |_, _| {
+            (
+                200,
+                json!({
+                    "id":"inv_btc_1","status":"Settled","additionalStatus":status,
+                    "amount":"50.00","currency":"CNY","metadata":{"orderId":"ORD-BTC-01"}
+                })
+                .to_string(),
+            )
+        })
+        .await;
+        let mut cfg = btc_cfg.clone();
+        cfg["btcpay_url"] = json!(base);
+        let result = btc_gw.verify_notify(&req, &cfg).await.unwrap();
+        match (&result, reason) {
+            (
+                NotifyOutcome::Reconciliation {
+                    reason: r,
+                    amount_cents: 0,
+                    callback_no,
+                    trade_no: Some(t),
+                    custom_result,
+                    ..
+                },
+                Some(expected),
+            ) => {
+                assert_eq!(r, expected);
+                assert_eq!(callback_no, "inv_btc_1");
+                assert_eq!(t, "ORD-BTC-01");
+                assert_eq!(custom_result, "success");
+            }
+            (NotifyOutcome::Verified(v), None) => assert_eq!(v.paid_amount_cents, 5000),
+            _ => panic!("{status}: {result:?}"),
+        }
+    }
 
     // 2. Coinbase mock server
     let cb_base = spawn_mock_http_server(|_line, _body| {
@@ -1549,36 +1589,49 @@ async fn ws1b_coinpayments_requires_received_amount() {
         .unwrap();
     assert!(matches!(ok, NotifyOutcome::Verified(_)));
 
-    // B-L-14: over-receipt (overpayment) settles.
-    let (params, cfg) =
-        coinpayments_signed_ipn("100", "15.00", Some("0.00050000"), Some("0.00060000"));
-    assert!(matches!(
-        gw.verify_notify(&coinpayments_ipn_request(params), &cfg)
-            .await
-            .unwrap(),
-        NotifyOutcome::Verified(_)
-    ));
-
-    // B-L-14: partial receipt (received < amount2) must NOT settle, even at
-    // status 100 with amount1 at the full expected value.
-    let (params, cfg) =
-        coinpayments_signed_ipn("100", "15.00", Some("0.00050000"), Some("0.00025000"));
-    assert!(
-        gw.verify_notify(&coinpayments_ipn_request(params), &cfg)
-            .await
-            .is_err(),
-        "partial CoinPayments receipt must not settle"
-    );
-
-    // B-L-14: partial receipt at status 2 must NOT settle either.
-    let (params, cfg) =
-        coinpayments_signed_ipn("2", "15.00", Some("0.00050000"), Some("0.00010000"));
-    assert!(
-        gw.verify_notify(&coinpayments_ipn_request(params), &cfg)
-            .await
-            .is_err(),
-        "partial CoinPayments receipt at status 2 must not settle"
-    );
+    for status in ["2", "100"] {
+        for (expected, received) in [
+            ("0.00050000", "0.00060000"),
+            ("0.00050000", "0.00025000"),
+            ("0.00050000", "0.00010000"),
+            ("0.00050000", "0"),
+            ("0.00050000", "0.00050000000000000001"),
+            ("0", "0.00"),
+            ("0", "1"),
+        ] {
+            let (params, cfg) =
+                coinpayments_signed_ipn(status, "15.00", Some(expected), Some(received));
+            let result = gw
+                .verify_notify(&coinpayments_ipn_request(params), &cfg)
+                .await;
+            assert!(
+                matches!(&result, Ok(NotifyOutcome::Reconciliation {
+                reason, amount_cents: 0, trade_no: Some(t), callback_no, custom_result, ..
+            }) if reason == "coin_amount_mismatch" && t == "ORD-CP-01"
+                && callback_no == "TXN_CP_777" && custom_result == "IPN OK"),
+                "{status} {expected} vs {received}: {result:?}"
+            );
+        }
+    }
+    for (a, b) in [
+        ("0.0005", "+00.000500"),
+        ("00010.0", "10"),
+        ("0.00000000000000000001", "0.000000000000000000010"),
+    ] {
+        let (params, cfg) = coinpayments_signed_ipn("100", "15.000", Some(a), Some(b));
+        assert!(
+            matches!(gw.verify_notify(&coinpayments_ipn_request(params), &cfg).await,
+            Ok(NotifyOutcome::Verified(v)) if v.paid_amount_cents == 1500)
+        );
+    }
+    for invalid in ["", "-1", "1.0.0", ".", "1e-8", "NaN"] {
+        let (params, cfg) = coinpayments_signed_ipn("100", "15.00", Some(invalid), Some(invalid));
+        assert!(
+            gw.verify_notify(&coinpayments_ipn_request(params), &cfg)
+                .await
+                .is_err()
+        );
+    }
 
     // B-L-14: missing received_amount fails closed.
     let (params, cfg) = coinpayments_signed_ipn("100", "15.00", Some("0.00050000"), None);

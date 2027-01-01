@@ -135,7 +135,7 @@ passwords, payment keys stored as settings). See the header warning.
 | `group_ids` | JSON array or JSON string of group ids. |
 | `route_ids` | JSON array (or JSON string) of route ids. Restored; was hardcoded `'[]'`. |
 | `name` | |
-| `rate` (string, e.g. `"1.5"`) | The exporter emits ONLY `rate` (the string as stored); it does NOT emit `rate_bps`. The importer derives `rate_bps` from it (`rate_bps` wins if a bundle ever carries it; else `parse_rate_to_bps` — exact integer math, 4-decimal truncation; `"1.5"` → `15000`). Known cosmetic bug (pre-existing, not fixed here): a negative string yields a wrong positive (`"-1.5"` → `5000`). |
+| `rate` (string, e.g. `"1.5"`) | The current server exporter emits `rate`, not `rate_bps`. The importer uses an explicit `rate_bps` if supplied, otherwise `parse_rate_to_bps`: exact integer parsing with four-place half-up rounding (`"1.5"` → `15000`, `"1.23456"` → `12346`, `"-1.5"` → `-15000`). The server import then clamps the result to `0..=1_000_000` and counts clamping. |
 | `rate_time_enable`, `rate_time_ranges` | Dynamic rate switch + rules (JSON, nullable). Restored (were dropped). |
 | `transfer_enable`, `u`, `d` | Per-node traffic cap / counters, bytes. Restored (were dropped); node stats no longer restart from zero. |
 | `host`, `port` (string or number, default `"443"`), `server_port` (int, required) | |
@@ -223,7 +223,10 @@ must emit exactly those keys.
   (stats, reset logs, load history, sessions) with a missing owner is
   skipped and counted.
 - **Dedup follows the repo's own migrations.** Duplicate coupon codes: the
-  NEWEST row keeps the code, older ones get `-dup-<id>` (m2's coupon rule).
+  exporter-selected lowest-id row keeps the code; later duplicates get
+  `-dup-<id>` with collision probing. This exporter policy is distinct from
+  the historical SQL cleanup's newest-row preference; v1 hand-built bundles
+  follow the importer implementation rather than this exporter prepass.
   Duplicate `(payment_id, callback_no)`: the EARLIEST row keeps it (m2's
   order rule). Legacy duplicate commission payouts are flagged
   `is_legacy_duplicate = TRUE`, lowest id wins (m7's rule). Re-imports are
@@ -299,9 +302,12 @@ SHOW COLUMNS FROM v2_server LIKE 'excludes';                                  --
 
 # Bundle format v2 (WS2 step 2 — exporter)
 
-**Status:** implemented in `tools/migrate/export_mysql.py` (Python 3 stdlib
-only, no dependencies), with synthetic-data tests in
-`tools/migrate/tests/test_export_mysql.py` (36 tests, all passing).
+**Status:** implemented in `tools/migrate/export_mysql.py`. Normal export
+uses Python 3 standard-library modules; a plaintext administrator password
+override additionally requires the optional `bcrypt` package. Run on Linux
+or WSL with IANA time-zone data and POSIX file permissions. Test counts and
+results are versioned in `docs/review/ops-handoff.md`; the old 36-test count
+is historical, not evidence for the current version.
 **The v2 importer side (chunked multi-file reader) has landed** (step 3):
 `xboard-cli migrate-from-v2b --input <bundle-dir>` reads the manifest and
 imports the chunked files (`migrate_from_v2b_dir` in
@@ -572,8 +578,10 @@ the importer structs — that is step 3's job when it reads the bundle.
 
 ## Transform catalogue (MySQL → Postgres)
 
-The exporter applies these rules to every row; the importer trusts them
-and does not re-normalize.
+The exporter applies these rules to rows. The importer still performs its
+own field parsing, validation, reference handling and clamping; verify the
+result against the target rather than assuming the exporter replaces those
+checks.
 
 | Source | Bundle | Rule |
 |---|---|---|
@@ -589,7 +597,7 @@ and does not re-normalize.
 | JSON column (NOT NULL free-form) — **J3** | JSON value | Parse-or-default (`{}` for objects, `["*"]` for `abilities`). |
 | `NULL` | `null` / omitted | `Option` fields: NULL is emitted as `null`. Plain (non-Option) fields: NULL omits the key (serde default) or becomes the documented default (`0` for plain `i64`). |
 | Legacy period names | canonical period keys | `month_price` → `monthly`, `quarter_price` → `quarterly`, `half_year_price` → `half_yearly`, `year_price` → `yearly`, `two_year_price` → `two_yearly`, `three_year_price` → `three_yearly`, `onetime_price` → `onetime`, `reset_price` → `reset_traffic` (same map as the original migration `2025_01_13_000000_convert_order_period_fields.php`). An unknown **order** period quarantines the row (`unknown_period` — the importer fails loudly); unknown **coupon** `limit_period` elements are dropped with a warning. |
-| `char`/`varchar` charset | UTF-8 JSON | The dump is read as UTF-8 with `errors="replace"`; a row that cannot be decoded is recorded as a warning and skipped (never crashes the export). The dump itself must be `utf8mb4` (see the mysqldump command); a latin1 dump produces mojibake, not an error — verify one non-ASCII row (e.g. a Chinese notice title) after export. |
+| `char`/`varchar` charset | UTF-8 JSON | The parser decodes UTF-8 per input line; invalid byte sequences increment `decode_replacements` and the line is parsed with replacement characters. It does not automatically skip the affected row. Use a valid `utf8mb4` dump and review decoding warnings and representative non-ASCII text before import; replacement is potential data alteration. |
 | Missing columns (schema drift) | omitted keys | Fields are emitted **only when the source column exists** in the dump (the parser reads the actual `CREATE TABLE` / column list). Absent columns are listed in `manifest.schema_notes` and their values are dropped — e.g. `v2_user.parent_id` and `commission_auto_check` have no upstream migration and may be absent on the live panel. Unmapped columns present in the dump are reported in the same notes, values dropped. |
 
 **Determinism.** Two exports of the same dump are byte-identical for all
@@ -663,7 +671,8 @@ obvious from the struct alone.
   `invite_user_id`, ticket `last_reply_user_id`, server
   `parent_id`/`machine_id`, user invite/`parent_id`, gift-template
   `admin_id`, audit `admin_id`). The exporter nulls a dangling user
-  `group_id`/`plan_id` itself (no importer handling exists for those).
+  `group_id`/`plan_id` itself; the importer also nulls and counts dangling
+  user group/plan references defensively.
   A plan whose `group_id` dangles is quarantined (the struct's
   `group_id` is a plain `i64`, so there is no null path).
 - **Dedup (m2 `-dup-<id>` rule, first id wins, probing `-dup-<id>-<seq>`).**
@@ -754,9 +763,10 @@ The header warning applies in full. Concretely for the exporter:
   `0600`; the `.tar.gz` is mode `0600`.
 - The dump file itself is also a secret (same hashes/tokens/secrets):
   keep it on the same host, same modes, delete it after a successful
-  import. Never commit a real dump or a real bundle — the repo has no
-  `.gitignore` entry that would save you; the transformer refuses nothing,
-  so the operator must.
+  import. Never commit a real dump or bundle. `.tmp/` and a few known
+  secret paths are ignored, but arbitrary dump/bundle names are not;
+  `.gitignore` is not a confidentiality boundary. Use a private location
+  outside the source tree and review the staged file list before commit.
 - `report.json` / `manifest.json` contain no secret values (only counts,
   ids, and rewritten-value audit trails for uuid/token/code rewrites —
   the *new* values are listed there so the operator can tell affected
@@ -777,13 +787,12 @@ The header warning applies in full. Concretely for the exporter:
 
 ## What v2 does NOT do (UNVERIFIED — needs staging)
 
-- No run against a real Postgres has happened: the
-  transformer is tested only on synthetic fixtures (36 tests in
-  `tools/migrate/tests/test_export_mysql.py`). A real-dump dry-run
-  HAS happened (2026-12-10, 2026-05-22 snapshot): the exporter ran
-  on the real dump (default + keep-all passes) and `verify.py
-  --bundle-only` passed on both; the remaining unproven step is the
-  real Postgres import (staging). A staging run must still confirm
+- Historical real-dump dry-runs (2026-12-10, 2026-05-22 snapshot) ran
+  the exporter with default and keep-all passes and passed bundle-only
+  checks. Current local evidence additionally includes isolated PostgreSQL
+  importer tests and a PostgreSQL 14 adapter/backup rehearsal using
+  synthetic data; see the versioned review records. These do not prove a
+  real-panel end-to-end production migration. A staging run must still confirm
   the per-kind counts against the live panel (`SELECT COUNT(*)` per
   table), confirm the schema-drift notes are empty or understood,
   and confirm the quarantine list is reviewed row by row.
@@ -807,9 +816,11 @@ The header warning applies in full. Concretely for the exporter:
   shape and fails on a real exporter bundle" is stale — the verifier
   normalizes both shapes (`normalize_manifest`, `load_bundle`) and
   real-dump dry-runs pass `--bundle-only`. Retention cutoffs: the
-  verifier consumes the exporter's explicit `retention_cutoffs`
-  verbatim and only derives cutoffs (with a 1h grace) from the
-  `retention` day counts + `exported_at` when they are absent.
+  verifier consumes the exporter's explicit `retention_cutoffs` verbatim;
+  compatibility manifests without them use the implemented calendar-month
+  or explicit day/hour rules anchored at `exported_at`, with the documented
+  fallback grace. Review the effective report, not only the human-readable
+  retention block.
 - `excludes` / `ips` on servers and `parent_id` on users may not exist
   on the live panel (see v1 caveats); the exporter omits absent columns
   and reports them — the staging run is where that is confirmed, not

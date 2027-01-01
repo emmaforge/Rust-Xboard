@@ -41,7 +41,7 @@ export function DialogContent({
       >
         {children}
         <DialogPrimitive.Close
-          className="absolute top-4 end-4 rounded-lg p-1.5 text-muted hover:bg-subtle hover:text-foreground transition-colors duration-150 cursor-pointer"
+          className="absolute top-1.5 end-1.5 grid size-11 place-items-center rounded-xl text-muted hover:bg-subtle hover:text-foreground focus-visible:outline-2 focus-visible:outline-brand transition-colors duration-150 cursor-pointer"
           aria-label={t('common.close')}
         >
           <X className="h-4 w-4" />

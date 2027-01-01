@@ -43,11 +43,13 @@ use crate::services::admin::pg_store::{
     PgRedisAdminStore, gift_card_status_name, gift_card_type_name,
 };
 use crate::services::admin::store::{
-    AdminStore, GeneratedUserSpec, NewCouponSpec, NewGiftCardCodeSpec, NoopSystemMetricsProvider,
-    NormalizedPaymentSave, PluginUpsert, ServerRuntimeState, SystemMetricsProvider,
-    UserWithRelations,
+    AdminStore, EnabledServerGroups, GeneratedUserSpec, NewCouponSpec, NewGiftCardCodeSpec,
+    NoopSystemMetricsProvider, NormalizedPaymentSave, PluginUpsert, ServerRuntimeState,
+    SystemMetricsProvider, UserWithRelations,
 };
-use crate::services::admin_ops::{AdminOpsService, AdminOrderAssignRequest, to_legacy_period};
+use crate::services::admin_ops::{
+    AdminOpsService, AdminOrderAssignRequest, COMMISSION_KEYS, to_legacy_period,
+};
 use crate::services::client::load_subscribe_guard_config;
 use crate::services::gift_card::{
     validate_gift_card_conditions, validate_gift_card_limits, validate_gift_card_rewards,
@@ -69,11 +71,11 @@ use crate::services::traffic_reset_admin::{
     UserTrafficResetHistoryResponse, format_traffic_bytes,
 };
 use crate::services::{
-    DEFAULT_EMAIL_WHITELIST_SUFFIXES, DEFAULT_WITHDRAW_METHODS, parse_decimal_str_scaled,
+    DEFAULT_EMAIL_WHITELIST_SUFFIXES, DEFAULT_WITHDRAW_METHODS, parse_decimal_value_scaled,
     parse_yuan_value_to_cents, random_alphanum, random_hex_32, random_upper_alphanum,
     validate_and_normalize_email,
 };
-use crate::settings::SettingService;
+use crate::settings::{SettingService, setting_integer};
 
 const GIB: i64 = 1_073_741_824;
 
@@ -854,6 +856,28 @@ fn validate_config_value(key: &str, v: &Value) -> AppResult<()> {
     }
 }
 
+fn validate_commission_shares(
+    batch: &HashMap<String, Value>,
+    stored: impl Fn(&str) -> Option<i64>,
+    total_error: &str,
+) -> AppResult<()> {
+    let mut levels = [0; 3];
+    for (level, key) in levels.iter_mut().zip(COMMISSION_KEYS) {
+        *level = match batch.get(key) {
+            Some(v) => setting_integer(v)
+                .ok_or_else(|| AppError::validation(format!("{key} 必须是整数")))?,
+            None => stored(key).unwrap_or(0),
+        };
+    }
+    if levels.iter().any(|l| *l < 0) {
+        return Err(AppError::validation("三级佣金分成不能为负数"));
+    }
+    if levels.into_iter().map(i128::from).sum::<i128>() > 100 {
+        return Err(AppError::validation(total_error));
+    }
+    Ok(())
+}
+
 /// Round-27 A27-P2-2 + cross-face (`round27_settings_merge_in_tx`):
 /// merged cross-key validation against the CURRENT raw rows,
 /// run inside the settings write transaction. The service-side
@@ -871,24 +895,10 @@ fn validate_settings_merge_round27(
 ) -> AppResult<()> {
     fn raw_i64(current: &HashMap<String, Option<String>>, key: &str) -> Option<i64> {
         let raw = current.get(key)?.as_deref()?;
-        let parsed = SettingService::parse_raw_setting(Some(raw));
-        match parsed {
-            Value::Number(n) => n.as_i64(),
-            Value::String(v) => v.trim().parse::<i64>().ok(),
-            Value::Bool(b) => Some(i64::from(b)),
-            _ => None,
-        }
-    }
-    fn batch_i64(v: &Value) -> Option<i64> {
-        match v {
-            Value::Number(n) => n.as_i64(),
-            Value::String(v) => v.trim().parse::<i64>().ok(),
-            Value::Bool(b) => Some(i64::from(*b)),
-            _ => None,
-        }
+        setting_integer(&SettingService::parse_raw_setting(Some(raw)))
     }
     for key in carry_keys {
-        let Some(submitted) = batch.get(key).and_then(batch_i64) else {
+        let Some(submitted) = batch.get(key).and_then(setting_integer) else {
             return Err(AppError::validation(format!("{key} 必须是整数")));
         };
         if raw_i64(current, key) != Some(submitted) {
@@ -897,29 +907,12 @@ fn validate_settings_merge_round27(
             )));
         }
     }
-    let commission_keys = [
-        "commission_distribution_l1",
-        "commission_distribution_l2",
-        "commission_distribution_l3",
-    ];
-    if commission_keys.iter().any(|k| batch.contains_key(*k)) {
-        let mut levels = [0i64; 3];
-        for (i, key) in commission_keys.iter().enumerate() {
-            levels[i] = match batch.get(*key) {
-                Some(v) => {
-                    batch_i64(v).ok_or_else(|| AppError::validation(format!("{key} 必须是整数")))?
-                }
-                None => raw_i64(current, key).unwrap_or(0),
-            };
-        }
-        if levels.iter().any(|l| *l < 0) {
-            return Err(AppError::validation("三级佣金分成不能为负数"));
-        }
-        if levels.iter().sum::<i64>() > 100 {
-            return Err(AppError::validation(
-                "三级佣金分成之和不能超过 100（可能已被其他管理员修改，请刷新后重试）",
-            ));
-        }
+    if COMMISSION_KEYS.iter().any(|k| batch.contains_key(*k)) {
+        validate_commission_shares(
+            batch,
+            |key| raw_i64(current, key),
+            "三级佣金分成之和不能超过 100（可能已被其他管理员修改，请刷新后重试）",
+        )?;
     }
     let path_keys = ["secure_path", "frontend_admin_path", "subscribe_path"];
     if path_keys.iter().any(|k| batch.contains_key(*k)) {
@@ -954,12 +947,7 @@ fn validate_settings_merge_round27(
 /// Raw stored i64 for a setting key (no clamping), for
 /// guard/risk carry-equal checks and raw DTO display.
 async fn raw_setting_i64_round27(settings: &SettingService, key: &str) -> Option<i64> {
-    match settings.get(key).await.ok().flatten()? {
-        Value::Number(n) => n.as_i64(),
-        Value::String(v) => v.trim().parse::<i64>().ok(),
-        Value::Bool(b) => Some(i64::from(b)),
-        _ => None,
-    }
+    setting_integer(&settings.get(key).await.ok().flatten()?)
 }
 
 /// Recursively replaces non-empty string values under secret settings keys with
@@ -1012,10 +1000,10 @@ pub fn node_available_status(
     const CHECK_INTERVAL: i64 = 300;
     match last_check_at {
         None => 0,
-        Some(check) if now - check >= CHECK_INTERVAL => 0,
+        Some(check) if now.saturating_sub(check) >= CHECK_INTERVAL => 0,
         Some(_) => match last_push_at {
             None => 1,
-            Some(push) if now - push >= CHECK_INTERVAL => 1,
+            Some(push) if now.saturating_sub(push) >= CHECK_INTERVAL => 1,
             Some(_) => 2,
         },
     }
@@ -2217,44 +2205,16 @@ impl AdminService {
             }
         }
 
-        // Audit #15: three-level commission shares must each be >= 0 and sum
-        // <= 100. The payload iterates a HashMap, so validate AFTER
-        // collecting: a key present here overrides the stored value, an
-        // absent key keeps it. Only checked when at least one level is being
-        // saved (a pre-existing bad value must not block unrelated saves).
-        {
-            let keys = [
-                "commission_distribution_l1",
-                "commission_distribution_l2",
-                "commission_distribution_l3",
-            ];
-            if keys.iter().any(|k| settings_batch.contains_key(*k)) {
-                let mut levels = [
-                    self.settings.get_i64(keys[0], 0).await?,
-                    self.settings.get_i64(keys[1], 0).await?,
-                    self.settings.get_i64(keys[2], 0).await?,
-                ];
-                for (i, key) in keys.iter().enumerate() {
-                    if let Some(v) = settings_batch.get(*key) {
-                        let parsed = match v {
-                            Value::Number(n) => n.as_i64(),
-                            Value::String(s) => s.trim().parse::<i64>().ok(),
-                            Value::Bool(b) => Some(i64::from(*b)),
-                            _ => None,
-                        };
-                        let Some(parsed) = parsed else {
-                            return Err(AppError::validation(format!("{key} 必须是整数")));
-                        };
-                        levels[i] = parsed;
-                    }
-                }
-                if levels.iter().any(|l| *l < 0) {
-                    return Err(AppError::validation("三级佣金分成不能为负数"));
-                }
-                if levels.iter().sum::<i64>() > 100 {
-                    return Err(AppError::validation("三级佣金分成之和不能超过 100"));
-                }
-            }
+        let shares_changed = COMMISSION_KEYS
+            .iter()
+            .any(|k| settings_batch.contains_key(*k));
+        if shares_changed {
+            let snap = self.settings.ensure_loaded().await?;
+            validate_commission_shares(
+                &settings_batch,
+                |key| snap.get(key).and_then(setting_integer),
+                "三级佣金分成之和不能超过 100",
+            )?;
         }
 
         // Round-3 P1-16: the per-key arms above only compare against
@@ -2301,28 +2261,14 @@ impl AdminService {
             // run inside the write transaction against the
             // current rows; the pre-checks above are only an
             // early error, never the authority.
-            let needs_checked = !carry_keys.is_empty()
-                || [
-                    "commission_distribution_l1",
-                    "commission_distribution_l2",
-                    "commission_distribution_l3",
-                    "secure_path",
-                    "frontend_admin_path",
-                    "subscribe_path",
-                ]
-                .iter()
-                .any(|k| settings_batch.contains_key(*k));
-            if needs_checked {
+            let paths = ["secure_path", "frontend_admin_path", "subscribe_path"];
+            if !carry_keys.is_empty()
+                || shares_changed
+                || paths.iter().any(|k| settings_batch.contains_key(*k))
+            {
                 let batch_for_check = settings_batch.clone();
                 let carry_for_check = carry_keys.clone();
-                let mut check_keys: Vec<&str> = vec![
-                    "commission_distribution_l1",
-                    "commission_distribution_l2",
-                    "commission_distribution_l3",
-                    "secure_path",
-                    "frontend_admin_path",
-                    "subscribe_path",
-                ];
+                let mut check_keys: Vec<_> = COMMISSION_KEYS.into_iter().chain(paths).collect();
                 check_keys.extend(carry_keys.iter().map(String::as_str));
                 self.settings
                     .save_batch_checked_round27(
@@ -3595,6 +3541,24 @@ impl AdminService {
         }
     }
 
+    /// These lookups run after the change commits. A failed lookup cannot
+    /// undo the write, so keep a full sync pending on local connections.
+    async fn push_targets(&self) -> EnabledServerGroups {
+        self.store.enabled_server_groups().await.unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "Node group lookup failed; scheduling connected nodes for full resync");
+            self.mark_all_connected_needs_resync();
+            Vec::new()
+        })
+    }
+
+    fn nodes_in_groups(servers: &EnabledServerGroups, groups: &[i64]) -> Vec<i64> {
+        servers
+            .iter()
+            .filter(|(_, ids)| ids.iter().any(|g| groups.contains(g)))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
     /// Round-9 B9-P1-3/4, B9-P2-9: mark every enabled node serving
     /// any of `groups` for full resync (snapshot carries users +
     /// devices, so peer device counts refresh too).
@@ -3602,13 +3566,8 @@ impl AdminService {
         if groups.is_empty() {
             return;
         }
-        if let Ok(servers) = self.store.list_servers().await {
-            for s in servers.iter().filter(|s| s.enabled.unwrap_or(true)) {
-                let gids = crate::services::server::extract_server_group_ids(s);
-                if gids.iter().any(|g| groups.contains(g)) {
-                    self.node_registry.mark_node_needs_resync(s.id);
-                }
-            }
+        for node in Self::nodes_in_groups(&self.push_targets().await, groups) {
+            self.node_registry.mark_node_needs_resync(node);
         }
     }
 
@@ -3617,19 +3576,11 @@ impl AdminService {
     async fn push_user_cutoff(&self, id: i64, uuid: uuid::Uuid, group_id: Option<i64>) {
         self.node_registry.bump_users_cache_epoch();
         let Some(group_id) = group_id else { return };
-        let Ok(servers) = self.store.list_servers().await else {
-            return;
-        };
-        let server_ids: Vec<i64> = servers
-            .iter()
-            .filter(|s| s.enabled.unwrap_or(true))
-            .filter(|s| crate::services::server::extract_server_group_ids(s).contains(&group_id))
-            .map(|s| s.id)
-            .collect();
+        let server_ids = Self::nodes_in_groups(&self.push_targets().await, &[group_id]);
         if server_ids.is_empty() {
             return;
         }
-        let cutoff = vec![crate::services::server::CutoffUser { id, uuid, group_id }];
+        let cutoff = [crate::services::server::CutoffUser { id, uuid, group_id }];
         crate::services::server::push_user_removal_delta(&self.node_registry, &server_ids, &cutoff)
             .await;
         for sid in &server_ids {
@@ -3915,37 +3866,24 @@ impl AdminService {
         // a legacy out-of-range rate/transfer value carried
         // VERBATIM from the stored row must not block a
         // rename; only a NEW out-of-range value is rejected.
-        let existing_for_bounds = match req.id {
-            Some(id) => self
-                .store
-                .list_servers()
-                .await?
-                .into_iter()
-                .find(|sv| sv.id == id),
+        // Use one snapshot for legacy values and membership changes.
+        // The PG write still rechecks carried fields under the row lock.
+        let existing_server = match req.id {
+            Some(id) => self.store.servers_by_ids(&[id]).await?.into_iter().next(),
             None => None,
         };
         if req.transfer_enable.is_some_and(|t| t < 0)
-            && req.transfer_enable
-                != existing_for_bounds
-                    .as_ref()
-                    .and_then(|sv| sv.transfer_enable)
+            && req.transfer_enable != existing_server.as_ref().and_then(|sv| sv.transfer_enable)
         {
             return Err(AppError::validation("流量上限不能为负数"));
         }
         if req.tags.len() > 64 || req.tags.iter().any(|t| t.len() > 64) {
             return Err(AppError::validation("节点标签过多或过长"));
         }
-        let rate_raw = match &req.rate {
-            Value::Number(n) => n.to_string(),
-            Value::String(s) => s.trim().to_string(),
-            _ => return Err(AppError::validation("倍率格式不正确")),
-        };
-        let rate_bps = parse_decimal_str_scaled(&rate_raw, 4)
+        let rate_bps = parse_decimal_value_scaled(&req.rate, 4)
             .filter(|&v| {
                 (0..=1_000_000).contains(&v)
-                    || existing_for_bounds
-                        .as_ref()
-                        .is_some_and(|sv| sv.rate_bps == v)
+                    || existing_server.as_ref().is_some_and(|sv| sv.rate_bps == v)
             })
             .ok_or_else(|| AppError::validation("倍率格式不正确"))?;
 
@@ -3961,17 +3899,6 @@ impl AdminService {
             req.custom_routes.as_ref(),
         )?;
 
-        // Existing node for edits: reused for the cert-secret merge below and
-        // for the machine-membership change detection after save.
-        let existing_server = match req.id {
-            Some(id) => self
-                .store
-                .list_servers()
-                .await?
-                .into_iter()
-                .find(|s| s.id == id),
-            None => None,
-        };
         let old_machine_id = existing_server.as_ref().and_then(|s| s.machine_id);
         let old_enabled = existing_server.as_ref().and_then(|s| s.enabled);
         let old_group_ids: Vec<i64> = existing_server
@@ -4067,17 +3994,10 @@ impl AdminService {
         // on old-group peers until TTL; resync old+new group nodes
         // (full sync carries sync.devices).
         {
-            let mut new_group_ids: Vec<i64> = req
-                .group_ids
-                .iter()
-                .filter_map(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-                })
-                .collect();
+            let mut new_group_ids = crate::services::server::parse_server_group_ids(&req.group_ids);
             new_group_ids.sort_unstable();
             new_group_ids.dedup();
-            let mut old_sorted = old_group_ids.clone();
+            let mut old_sorted = old_group_ids;
             old_sorted.sort_unstable();
             old_sorted.dedup();
             if req.id.is_some() && old_sorted != new_group_ids {
@@ -4121,10 +4041,10 @@ impl AdminService {
     pub async fn quick_update_server(&self, req: &ServerQuickUpdateRequest) -> AppResult<bool> {
         let old = self
             .store
-            .list_servers()
+            .servers_by_ids(&[req.id])
             .await?
             .into_iter()
-            .find(|s| s.id == req.id);
+            .next();
         let old_machine_id = old.as_ref().and_then(|s| s.machine_id);
         let old_enabled = old.as_ref().and_then(|s| s.enabled);
         let show = req.show.as_ref().map(value_to_bool);
@@ -4177,10 +4097,10 @@ impl AdminService {
     pub async fn drop_server(&self, id: i64) -> AppResult<bool> {
         let old_machine_id = self
             .store
-            .list_servers()
+            .servers_by_ids(&[id])
             .await?
             .into_iter()
-            .find(|s| s.id == id)
+            .next()
             .and_then(|s| s.machine_id);
         let ok = self.store.drop_server(id).await?;
         self.node_registry.bump_config_cache_epoch();
@@ -4199,10 +4119,10 @@ impl AdminService {
         // that machine's node set (original `ServerObserver::created`).
         let machine_id = self
             .store
-            .list_servers()
+            .servers_by_ids(&[id])
             .await?
             .into_iter()
-            .find(|s| s.id == id)
+            .next()
             .and_then(|s| s.machine_id);
         let ok = self.store.copy_server(id).await?;
         self.node_registry.bump_config_cache_epoch();
@@ -4232,16 +4152,12 @@ impl AdminService {
         if ids.len() > 1000 {
             return Err(AppError::validation("批量操作节点数超过上限 1000"));
         }
-        let ids_set: HashSet<i64> = ids.iter().copied().collect();
-        let machines: Vec<i64> = self
+        let machines: HashSet<_> = self
             .store
-            .list_servers()
+            .servers_by_ids(ids)
             .await?
             .into_iter()
-            .filter(|s| ids_set.contains(&s.id))
             .filter_map(|s| s.machine_id)
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
             .collect();
         let affected = self.store.batch_delete_servers(ids).await?;
         self.node_registry.bump_config_cache_epoch();
@@ -4267,14 +4183,7 @@ impl AdminService {
         if show.is_none() && req.enabled.is_none() && machine_id.is_none() {
             return Err(AppError::business(400, 400, "没有可更新的字段"));
         }
-        let req_ids_set: HashSet<i64> = req.ids.iter().copied().collect();
-        let old_servers: Vec<_> = self
-            .store
-            .list_servers()
-            .await?
-            .into_iter()
-            .filter(|s| req_ids_set.contains(&s.id))
-            .collect();
+        let old_servers = self.store.servers_by_ids(&req.ids).await?;
         let mut machines: std::collections::HashSet<i64> =
             old_servers.iter().filter_map(|s| s.machine_id).collect();
         if let Some(Some(m)) = machine_id {
@@ -4629,9 +4538,7 @@ impl AdminService {
             // Audit pass 3 (¥0 period): a zero price is a real free period
             // and must be stored; "unpriced" is represented by a null/empty
             // input, which `continue`s above — never by dropping the zero.
-            if cents >= 0 {
-                prices_cents.insert(period.as_key().to_string(), cents);
-            }
+            prices_cents.insert(period.as_key().to_string(), cents);
         }
         // Round-25 (`round25_plan_exact_transfer`): verbatim
         // stored price entries (unknown period keys /
@@ -4903,34 +4810,7 @@ impl AdminService {
     // =========================================================================
 
     async fn build_subscribe_url(&self, token: &str) -> String {
-        let sub_base = self
-            .settings
-            .get_string("subscribe_url", "")
-            .await
-            .unwrap_or_default();
-        let app_base = self
-            .settings
-            .get_string("app_url", "")
-            .await
-            .unwrap_or_default();
-        let app_origin = origin_url(&app_base);
-        let base = sub_base
-            .split(',')
-            .map(str::trim)
-            .find(|s| !s.is_empty())
-            .unwrap_or_else(|| app_origin.trim())
-            .trim_end_matches('/');
-        let sub_path = self
-            .settings
-            .get_string("subscribe_path", "s")
-            .await
-            .unwrap_or_else(|_| "s".to_string());
-        let clean = sub_path.trim().trim_matches('/');
-        if clean.is_empty() {
-            format!("{base}/api/v1/client/subscribe?token={token}")
-        } else {
-            format!("{base}/{clean}/{token}")
-        }
+        crate::services::user::configured_subscribe_url(&self.settings, token).await
     }
 
     async fn map_user_dto(&self, rel: UserWithRelations) -> AdminUserDto {
@@ -5238,18 +5118,11 @@ impl AdminService {
         // pull (up to 86400s). Full resync of connected nodes in
         // the old OR new group; snapshot is the truth either way.
         if req.plan_id.is_some() || req.speed_limit.is_some() || req.device_limit.is_some() {
-            let old_group = existing.user.group_id;
-            let new_group = spec.group_id.flatten().or(old_group);
-            if let Ok(servers) = self.store.list_servers().await {
-                for srv in servers.iter().filter(|s| s.enabled.unwrap_or(true)) {
-                    let groups = crate::services::server::extract_server_group_ids(srv);
-                    if old_group.is_some_and(|g| groups.contains(&g))
-                        || new_group.is_some_and(|g| groups.contains(&g))
-                    {
-                        self.node_registry.mark_node_needs_resync(srv.id);
-                    }
-                }
-            }
+            let groups: Vec<_> = [existing.user.group_id, spec.group_id.flatten()]
+                .into_iter()
+                .flatten()
+                .collect();
+            self.mark_group_nodes_resync(&groups).await;
         }
         Ok(updated)
     }
@@ -5687,33 +5560,21 @@ impl AdminService {
         let cutoff = match self.store.find_cutoff_users_by_ids(user_ids).await {
             Ok(users) => users,
             Err(err) => {
-                tracing::warn!(error = %err, "Fast-cutoff admin lookup failed; legacy removal paths remain fallback");
+                tracing::warn!(error = %err, "Fast-cutoff user lookup failed; scheduling connected nodes for full resync");
+                self.mark_all_connected_needs_resync();
                 return;
             }
         };
         if cutoff.is_empty() {
             return;
         }
-        let servers = match self.store.list_servers().await {
-            Ok(servers) => servers,
-            Err(err) => {
-                tracing::warn!(error = %err, "Fast-cutoff admin server lookup failed; legacy removal paths remain fallback");
-                return;
-            }
-        };
+        let servers = self.push_targets().await;
         let mut by_group: BTreeMap<i64, Vec<crate::services::server::CutoffUser>> = BTreeMap::new();
         for user in cutoff {
             by_group.entry(user.group_id).or_default().push(user);
         }
         for (group_id, users) in by_group {
-            let server_ids: Vec<i64> = servers
-                .iter()
-                .filter(|srv| srv.enabled.unwrap_or(true))
-                .filter(|srv| {
-                    crate::services::server::extract_server_group_ids(srv).contains(&group_id)
-                })
-                .map(|srv| srv.id)
-                .collect();
+            let server_ids = Self::nodes_in_groups(&servers, &[group_id]);
             if !server_ids.is_empty() {
                 crate::services::server::push_user_removal_delta(
                     &self.node_registry,
@@ -5748,26 +5609,15 @@ impl AdminService {
     }
 
     pub async fn reset_user_secret(&self, id: i64) -> AppResult<bool> {
-        // Round-8 B8-P1-3: capture the OLD uuid/group first -- a
-        // secret reset is leak response, and nodes kept honouring
-        // the old uuid until their next pull (up to 86400s).
-        let before = self.store.find_user_by_id(id).await?;
-        let ok = self
+        let (old_uuid, group_id) = self
             .store
             .reset_user_secret(id, &random_hex_32(), Uuid::new_v4())
-            .await?;
-        if !ok {
-            return Err(AppError::business(404, 400202, "用户不存在"));
-        }
+            .await?
+            .ok_or_else(|| AppError::business(404, 400202, "用户不存在"))?;
         if let Some(ref auth) = self.auth {
             auth.invalidate_user(id).await;
         }
-        if let Some(before) = before {
-            self.push_user_cutoff(id, before.user.uuid, before.user.group_id)
-                .await;
-        } else {
-            self.node_registry.bump_users_cache_epoch();
-        }
+        self.push_user_cutoff(id, old_uuid, group_id).await;
         Ok(true)
     }
 
@@ -6284,37 +6134,54 @@ impl AdminService {
             .map_err(AppError::validation)?;
         validate_gift_card_rewards(req.card_type, &req.rewards, req.special_config.as_ref())
             .map_err(AppError::validation)?;
-        self.validate_gift_template_plan_ids(
-            req.card_type,
-            &req.rewards,
-            req.conditions.as_ref(),
-            true,
-            true,
-        )
-        .await?;
+        let ids = Self::gift_create_plan_ids(req);
+        self.validate_gift_template_plan_ids(ids).await?;
         self.store.create_gift_template(req, admin_id).await
     }
 
-    /// Rejects template rewards/conditions that reference a plan id that does
-    /// not exist (a plan card bound to a missing plan could never redeem).
-    async fn validate_gift_template_plan_ids(
-        &self,
-        _card_type: i16,
-        rewards: &Value,
+    fn gift_create_plan_ids(req: &GiftCardTemplateCreateRequest) -> Vec<i64> {
+        Self::gift_plan_ids(
+            Some(&req.rewards),
+            req.conditions.as_ref(),
+            req.special_config
+                .as_ref()
+                .filter(|_| req.card_type == crate::services::gift_card::CARD_TYPE_MYSTERY),
+        )
+    }
+
+    fn gift_plan_ids(
+        rewards: Option<&Value>,
         conditions: Option<&Value>,
-        include_rewards: bool,
-        include_conditions: bool,
-    ) -> AppResult<()> {
-        let mut ids: Vec<i64> = vec![];
-        if include_rewards && let Some(pid) = rewards.get("plan_id").and_then(Value::as_i64) {
+        special: Option<&Value>,
+    ) -> Vec<i64> {
+        let mut ids = Vec::new();
+        if let Some(pid) = rewards
+            .and_then(|r| r.get("plan_id"))
+            .and_then(Value::as_i64)
+        {
             ids.push(pid);
         }
-        if include_conditions && let Some(obj) = conditions.and_then(Value::as_object) {
+        if let Some(obj) = conditions.and_then(Value::as_object) {
             for key in ["plan_ids", "allowed_plans"] {
                 if let Some(arr) = obj.get(key).and_then(Value::as_array) {
                     ids.extend(arr.iter().filter_map(Value::as_i64));
                 }
             }
+        }
+        if let Some(pool) = special
+            .and_then(|v| v.get("random_rewards"))
+            .and_then(Value::as_array)
+        {
+            ids.extend(pool.iter().filter_map(|item| item.get("plan_id")?.as_i64()));
+        }
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(*id));
+        ids
+    }
+
+    async fn validate_gift_template_plan_ids(&self, ids: Vec<i64>) -> AppResult<()> {
+        if self.store.checks_gift_plans_on_write() {
+            return Ok(());
         }
         for pid in ids {
             if self.store.find_plan(pid).await?.is_none() {
@@ -6322,6 +6189,93 @@ impl AdminService {
             }
         }
         Ok(())
+    }
+
+    // Use the same merge before and under the row lock. Absent fields keep
+    // their value, explicit null clears it, and unchanged legacy fields can
+    // be carried through unrelated edits. Enabling checks every field.
+    fn gift_edit(
+        req: &GiftCardTemplateUpdateRequest,
+        current: &GiftCardTemplate,
+        expected: &[String],
+    ) -> AppResult<(Vec<String>, Vec<i64>)> {
+        let enabling = req.status == Some(true) && !current.status;
+        let card_type = req.card_type.unwrap_or(current.card_type);
+        let mut carry = Vec::new();
+        let mut check = |name: &str, supplied: bool, same: bool| {
+            if enabling || !same {
+                return true;
+            }
+            if supplied {
+                carry.push(name.to_string());
+            }
+            false
+        };
+        let old_conditions = current.conditions.as_deref();
+        let conditions = req
+            .conditions
+            .as_ref()
+            .map(Option::as_ref)
+            .unwrap_or(old_conditions);
+        let check_conditions = check(
+            "conditions",
+            req.conditions.is_some(),
+            conditions == old_conditions,
+        );
+        let old_limits = current.limits.as_deref();
+        let limits = req
+            .limits
+            .as_ref()
+            .map(Option::as_ref)
+            .unwrap_or(old_limits);
+        let check_limits = check("limits", req.limits.is_some(), limits == old_limits);
+        let old_special = current.special_config.as_deref();
+        let special = req
+            .special_config
+            .as_ref()
+            .map(Option::as_ref)
+            .unwrap_or(old_special);
+        let check_special = check(
+            "special_config",
+            req.special_config.is_some(),
+            special == old_special,
+        );
+        let rewards = req.rewards.as_ref().unwrap_or(&current.rewards.0);
+        let check_rewards = check(
+            "rewards",
+            req.rewards.is_some(),
+            card_type == current.card_type && rewards == &current.rewards.0,
+        );
+        if expected.iter().any(|name| !carry.contains(name)) {
+            return Err(AppError::validation(
+                "礼品卡模板存量保全与现有模板不一致（可能已被其他管理员修改，请刷新后重试）",
+            ));
+        }
+        if check_conditions {
+            validate_gift_card_conditions(conditions).map_err(AppError::validation)?;
+        }
+        if check_limits {
+            validate_gift_card_limits(limits).map_err(AppError::validation)?;
+        }
+        if check_special {
+            validate_gift_card_special_config(special).map_err(AppError::validation)?;
+        }
+        if check_rewards {
+            validate_gift_card_rewards(card_type, rewards, special)
+                .map_err(AppError::validation)?;
+        } else if check_special && card_type == crate::services::gift_card::CARD_TYPE_MYSTERY {
+            crate::services::gift_card::validate_pool_removal(rewards, old_special, special)
+                .map_err(AppError::validation)?;
+        }
+        let ids = Self::gift_plan_ids(
+            check_rewards.then_some(rewards),
+            conditions.filter(|_| check_conditions),
+            special.filter(|_| {
+                card_type == crate::services::gift_card::CARD_TYPE_MYSTERY
+                    && (check_special || card_type != current.card_type)
+            }),
+        );
+        Ok((carry, ids))
     }
 
     pub async fn update_gift_template(
@@ -6339,23 +6293,7 @@ impl AdminService {
         {
             return Err(AppError::validation("无效的礼品卡类型"));
         }
-        // Update is partial: validate the MERGED template so cross-field
-        // rules (e.g. min <= max) still hold when only one side changes.
-        // Round-11 A11-P2-1: status false->true (enabling an
-        // import-disabled template) also runs the merged
-        // validation; a status-only enable must not revive a
-        // dirty template unchecked. Disabling never validates.
-        // Round-27 A27-P2-3 (`round27_gift_carry_equal`): a
-        // container submitted EXACTLY equal to the stored
-        // value (frontend untouched carry, possibly
-        // non-object/dirty) skips its validator -- rename
-        // must not deadlock on a dirty container. Enabling a
-        // disabled template still validates everything
-        // (round-11), and a card_type change re-validates
-        // rewards against the new type. Carry containers are
-        // re-verified in the write transaction so a stale
-        // form cannot resurrect a corrected container.
-        let mut carry: Vec<String> = Vec::new();
+        let mut carry = Vec::new();
         if req.conditions.is_some()
             || req.limits.is_some()
             || req.special_config.is_some()
@@ -6368,96 +6306,9 @@ impl AdminService {
                 .find_gift_template(req.id)
                 .await?
                 .ok_or_else(|| AppError::NotFound("模板不存在".to_string()))?;
-            let enabling = req.status == Some(true) && !current.status;
-            let fields_changed = req.conditions.is_some()
-                || req.limits.is_some()
-                || req.special_config.is_some()
-                || req.rewards.is_some()
-                || req.card_type.is_some();
-            if fields_changed || enabling {
-                let card_type = req.card_type.unwrap_or(current.card_type);
-                let type_changed = req.card_type.is_some_and(|ct| ct != current.card_type);
-                let rewards = req
-                    .rewards
-                    .clone()
-                    .unwrap_or_else(|| current.rewards.0.clone());
-                let conditions = match &req.conditions {
-                    Some(Some(v)) => Some(v.clone()),
-                    Some(None) => None,
-                    None => current.conditions.clone().map(|c| c.0),
-                };
-                let limits = match &req.limits {
-                    Some(Some(v)) => Some(v.clone()),
-                    Some(None) => None,
-                    None => current.limits.clone().map(|c| c.0),
-                };
-                let special = match &req.special_config {
-                    Some(Some(v)) => Some(v.clone()),
-                    Some(None) => None,
-                    None => current.special_config.clone().map(|c| c.0),
-                };
-                // Absent = unchanged: also skips validation
-                // (partial edit of one container must not be
-                // blocked by a dirty untouched neighbour).
-                let carry_conditions = !enabling
-                    && (req.conditions.is_none()
-                        || conditions == current.conditions.clone().map(|c| c.0));
-                let carry_limits = !enabling
-                    && (req.limits.is_none() || limits == current.limits.clone().map(|c| c.0));
-                let carry_special = !enabling
-                    && (req.special_config.is_none()
-                        || special == current.special_config.clone().map(|c| c.0));
-                let carry_rewards = !enabling
-                    && !type_changed
-                    && (req.rewards.is_none() || rewards == current.rewards.0);
-                // Round-28 A28-P2-2 (`round28_gift_absent_skip`):
-                // absent = unchanged also skips validation.
-                if carry_conditions {
-                    if req.conditions.is_some() {
-                        carry.push("conditions".to_string());
-                    }
-                } else {
-                    validate_gift_card_conditions(conditions.as_ref())
-                        .map_err(AppError::validation)?;
-                }
-                // Round-28 A28-P2-2 (`round28_gift_absent_skip`):
-                // absent = unchanged also skips validation.
-                if carry_limits {
-                    if req.limits.is_some() {
-                        carry.push("limits".to_string());
-                    }
-                } else {
-                    validate_gift_card_limits(limits.as_ref()).map_err(AppError::validation)?;
-                }
-                // Round-28 A28-P2-2 (`round28_gift_absent_skip`):
-                // absent = unchanged also skips validation.
-                if carry_special {
-                    if req.special_config.is_some() {
-                        carry.push("special_config".to_string());
-                    }
-                } else {
-                    validate_gift_card_special_config(special.as_ref())
-                        .map_err(AppError::validation)?;
-                }
-                // Round-28 A28-P2-2 (`round28_gift_absent_skip`):
-                // absent = unchanged also skips validation.
-                if carry_rewards {
-                    if req.rewards.is_some() {
-                        carry.push("rewards".to_string());
-                    }
-                } else {
-                    validate_gift_card_rewards(card_type, &rewards, special.as_ref())
-                        .map_err(AppError::validation)?;
-                }
-                self.validate_gift_template_plan_ids(
-                    card_type,
-                    &rewards,
-                    conditions.as_ref(),
-                    !carry_rewards,
-                    !carry_conditions,
-                )
-                .await?;
-            }
+            let (unchanged, ids) = Self::gift_edit(req, &current, &[])?;
+            self.validate_gift_template_plan_ids(ids).await?;
+            carry = unchanged;
         }
         self.store
             .update_gift_template_carry_round27(req, &carry)
@@ -6991,32 +6842,22 @@ impl AdminService {
             return Err(AppError::validation("支付配置必须是对象"));
         }
         let handling_fee_percent_bps = match &req.handling_fee_percent {
-            Some(v) if !v.is_null() => {
-                let raw = match v {
-                    Value::Number(n) => n.to_string(),
-                    Value::String(s) => s.trim().to_string(),
-                    _ => return Err(AppError::validation("百分比手续费格式有误")),
-                };
-                if raw.is_empty() {
-                    None
-                } else {
-                    let bps = parse_decimal_str_scaled(&raw, 2)
-                        .ok_or_else(|| AppError::validation("百分比手续费格式有误"))?;
-                    if !(0..=10_000).contains(&bps)
-                        && existing_for_carry
-                            .as_ref()
-                            .and_then(|p| p.handling_fee_percent_bps)
-                            .map(i64::from)
-                            != Some(bps)
-                    {
-                        return Err(AppError::validation("百分比手续费范围须在0-100之间"));
-                    }
-                    Some(i32::try_from(bps).unwrap_or(0))
+            Some(v) if !v.is_null() && !v.as_str().is_some_and(|s| s.trim().is_empty()) => {
+                let bps = parse_decimal_value_scaled(v, 2)
+                    .ok_or_else(|| AppError::validation("百分比手续费格式有误"))?;
+                if !(0..=10_000).contains(&bps)
+                    && existing_for_carry
+                        .as_ref()
+                        .and_then(|p| p.handling_fee_percent_bps)
+                        .map(i64::from)
+                        != Some(bps)
+                {
+                    return Err(AppError::validation("百分比手续费范围须在0-100之间"));
                 }
+                Some(i32::try_from(bps).unwrap_or(0))
             }
             _ => None,
         };
-
         // F-25: masked placeholders in the submitted config mean "keep the stored
         // secret" — restore them from the stored payment config before persisting.
         // R-M1: restore against the canonical method, so an alias-spelled
@@ -8735,6 +8576,16 @@ mod tests {
         assert_eq!(back.failed, 1);
         assert_eq!(back.items[1].id, 2);
     }
+    #[test]
+    fn commission_merge_rejects_overflowing_stored_total() {
+        let current = HashMap::from([(
+            "commission_distribution_l1".into(),
+            Some(i64::MAX.to_string()),
+        )]);
+        let batch = HashMap::from([("commission_distribution_l2".into(), json!(1))]);
+        assert!(validate_settings_merge_round27(&batch, &HashSet::new(), &current).is_err());
+    }
+
     #[test]
     fn round27_settings_merge_validator() {
         // A27-P2-2 + cross-face: merged commission sum,

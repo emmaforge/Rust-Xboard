@@ -142,14 +142,19 @@ systemctl start xboard-api
 
 迁移 `20261228000002` 会尝试验证历史 NOT VALID 约束（数据干净就
 VALIDATE，有脏行就 WARNING 并保持 NOT VALID——新写行仍受约束）。
-随时可查未验证约束与脏行：
+可用以下只读查询定位未验证约束和历史脏行。已发布迁移
+`20261228000005_round3_not_valid_visibility.sql` 的注释示例写成了 `s.id`。
+订单快照的主键是 `order_id`，排查 `fk_snapshot_plan` 时使用下面的 `s.order_id` 查询。
 
 ```sql
 SELECT conrelid::regclass AS tbl, conname FROM pg_constraint
 WHERE NOT convalidated;
 -- 脏行示例（按约束改条件）：
-SELECT id, plan_id FROM v2_order o
+SELECT o.id, o.plan_id FROM v2_order o
 LEFT JOIN v2_plan p ON p.id = o.plan_id WHERE p.id IS NULL;
+SELECT s.order_id, s.plan_id FROM v2_order_open_snapshot s
+LEFT JOIN v2_plan p ON p.id = s.plan_id
+WHERE s.plan_id IS NOT NULL AND p.id IS NULL;
 SELECT id, balance, commission_balance FROM v2_user
 WHERE balance < 0 OR commission_balance < 0 OR u < 0 OR d < 0
    OR transfer_enable < 0;

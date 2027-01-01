@@ -135,3 +135,17 @@ test('both paths fail: returns false', async () => {
   assert.deepEqual(stub.calls.execCommand, ['copy']);
   assert.deepEqual(stub.attached, []);
 });
+
+for (const app of ['web-user', 'web-admin']) {
+  for (const step of ['select', 'execCommand']) {
+    test(app + ' removes the temporary field when ' + step + ' throws', async () => {
+      const { copyTextToClipboard: copy } = await import('../../' + app + '/src/lib/clipboard.ts');
+      const stub = makeDocument();
+      const target = step === 'select' ? stub.textarea : stub.document;
+      target[step] = () => { throw new Error('unavailable'); };
+      setGlobals({ navigatorStub: {}, documentStub: stub.document });
+      assert.equal(await copy('test text'), false);
+      assert.deepEqual(stub.attached, []);
+    });
+  }
+}

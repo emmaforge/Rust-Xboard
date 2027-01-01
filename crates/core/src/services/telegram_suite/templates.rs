@@ -147,9 +147,7 @@ pub fn fmt_mb(bytes: i64) -> String {
 }
 
 /// Formats cents as yuan with 2 decimals.
-pub fn fmt_money(cents: i64) -> String {
-    format!("{:.2}", cents as f64 / 100.0)
-}
+pub use crate::payments::format_cents_fixed_2 as fmt_money;
 
 /// Formats a unix timestamp as `YYYY-MM-DD HH:mm` (Asia/Shanghai, the panel's
 /// local time — same `CST` the rest of the crate uses). `0` / negative renders
@@ -1945,7 +1943,8 @@ pub fn plans_text(rows: &[(String, i64, i64, Option<i64>)]) -> String {
         for (name, active, _total, capacity) in rows {
             let usage = match capacity {
                 Some(cap) if *cap > 0 => format!("{:.1}%", *active as f64 / *cap as f64 * 100.0),
-                _ => "不限".to_string(),
+                Some(_) => "已售罄".to_string(),
+                None => "不限".to_string(),
             };
             lines.push(format!("{}：{active} 人，用量 {usage}", text(name)));
         }
@@ -2163,6 +2162,12 @@ pub fn self_reset_confirm(nonce: &str) -> (String, Value) {
 
 /// New subscribe link after a self-service reset.
 pub fn self_reset_done(sub_url: &str) -> String {
+    if sub_url.is_empty() {
+        return format!(
+            "{}\n旧订阅链接已失效，节点 UUID 不变。\n暂时无法生成新链接，请联系管理员检查订阅地址配置。配置恢复后发送 /getlatesturl 即可获取，无需再次重置。",
+            header(emoji::OK, "订阅链接已重置"),
+        );
+    }
     format!(
         "{}\n{}\n{}\n{}",
         header(emoji::OK, "订阅链接已重置"),
@@ -2206,6 +2211,13 @@ pub fn topup_choose_amount(balance_cents: i64) -> String {
 
 /// Payment-method picker after an order was created.
 pub fn pay_choose_method(trade_no: &str, amount_cents: i64) -> String {
+    if amount_cents == 0 {
+        return format!(
+            "{}\n{}\n应付 0.00 元，确认后完成结算。",
+            header(emoji::ORDER, "确认订单"),
+            kv("订单号", &code(trade_no))
+        );
+    }
     format!(
         "{}\n{}\n{}\n{}",
         header(emoji::MONEY, "选择支付方式"),

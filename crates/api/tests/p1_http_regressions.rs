@@ -22,7 +22,8 @@ use xboard_core::payments::{PaymentGatewayRegistry, join_raw_sorted, md5_hex};
 use xboard_core::services::order::{
     AdminOrderAssignRequest, CheckoutPrepareResult, OrderPolicyConfig, OrderSaveRequest,
     OrderService, OrderStore, OrderWithPlanList, OrderWithRelations, PaidOutcome,
-    PossibleDuplicateAfterFallbackAlert,
+    PossibleDuplicateAfterFallbackAlert, attempt_validation_applies,
+    match_any_unexpired_attempt_exact,
 };
 use xboard_core::services::payment::{PaymentService, PaymentStore, compute_handling_amount};
 use xboard_core::settings::{SettingService, SettingStore};
@@ -277,6 +278,7 @@ impl OrderStore for HttpP1Harness {
             Ok(CheckoutPrepareResult::RequiresGateway {
                 order: Box::new(db.orders[idx].clone()),
                 payable_total_amount: payable,
+                checkout_attempt_id: None,
             })
         })
     }
@@ -362,14 +364,12 @@ impl OrderStore for HttpP1Harness {
                     }
                 };
                 let paid_cents = paid_amount_cents.unwrap_or(0).max(0);
-                let expected_cents = order
-                    .total_amount
-                    .saturating_add(order.handling_amount.unwrap_or(0));
+                let expected_cents = order.amount_with_handling();
                 let notes = format!(
                     "user_mismatch for order {} (payment_id={}, callback_no={}, paid_cents={}, expected_cents={}); expected_user_id={}, callback_user_id={}",
                     order.trade_no, pid, recon_cb, paid_cents, expected_cents, order.user_id, uid
                 );
-                let (recon_id, _inserted) = db.upsert_reconciliation(
+                let (recon_id, inserted) = db.upsert_reconciliation(
                     order.id,
                     &order.trade_no,
                     pid,
@@ -382,73 +382,72 @@ impl OrderStore for HttpP1Harness {
                     order_id: order.id,
                     trade_no: order.trade_no,
                     reconciliation_id: recon_id,
-                    paid_amount_cents: paid_amount_cents.unwrap_or(0).max(0),
-                    expected_amount_cents: order
-                        .total_amount
-                        .saturating_add(order.handling_amount.unwrap_or(0)),
+                    paid_amount_cents: paid_cents,
+                    expected_amount_cents: expected_cents,
                     reason: "user_mismatch".to_string(),
-                    inserted: true,
+                    inserted,
                 });
             }
 
-            let mut settled_handling: Option<Option<i64>> = None;
-            if let Some(vpid) = verified_payment_id {
-                let matching_attempts: Vec<PaymentAttempt> = db
+            let trimmed_cb = callback_no.trim().to_string();
+            let mut settled_handling = order.handling_amount;
+            if attempt_validation_applies(order.status) {
+                let attempts: Vec<_> = db
                     .attempts
                     .iter()
                     .rev()
-                    .filter(|a| a.order_id == order.id && a.payment_id == vpid)
-                    .cloned()
+                    .filter(|a| a.order_id == order.id && Some(a.payment_id) == verified_payment_id)
+                    .take(50)
+                    .map(|a| (a.handling_amount, a.payable_amount, None, None))
                     .collect();
-                if !matching_attempts.is_empty() {
-                    if let Some(paid_cents) = paid_amount_cents {
-                        let matched = matching_attempts
-                            .iter()
-                            .find(|a| a.payable_amount == paid_cents)
-                            .or_else(|| {
-                                matching_attempts
-                                    .iter()
-                                    .find(|a| paid_cents >= a.payable_amount)
-                            })
-                            .ok_or_else(|| {
-                                AppError::business(400, 400, "Payment amount mismatch")
-                            })?;
-                        settled_handling = Some(matched.handling_amount);
-                    } else {
-                        settled_handling = Some(matching_attempts[0].handling_amount);
-                    }
+                let expected = if let Some(latest) = attempts.first() {
+                    settled_handling = latest.0;
+                    latest.1
                 } else {
-                    match order.payment_id {
-                        Some(pid) if pid == vpid => {
-                            if let Some(paid_cents) = paid_amount_cents {
-                                let expected = order
-                                    .total_amount
-                                    .saturating_add(order.handling_amount.unwrap_or(0));
-                                if paid_cents < expected {
-                                    return Err(AppError::business(
-                                        400,
-                                        400,
-                                        "Payment amount mismatch",
-                                    ));
-                                }
-                            }
-                            settled_handling = Some(order.handling_amount);
-                        }
-                        Some(_) => {
-                            return Err(AppError::business(400, 400, "Payment channel mismatch"));
-                        }
-                        None => {
-                            return Err(AppError::business(
-                                400,
-                                400,
-                                "Order has no bound payment channel",
-                            ));
-                        }
+                    if verified_payment_id.is_some() && verified_payment_id != order.payment_id {
+                        let message = if order.payment_id.is_some() {
+                            "Payment channel mismatch"
+                        } else {
+                            "Order has no bound payment channel"
+                        };
+                        return Err(AppError::business(400, 400, message));
+                    }
+                    order.amount_with_handling()
+                };
+                if let Some(paid) = paid_amount_cents {
+                    if let Some(matched) = match_any_unexpired_attempt_exact(&attempts, paid, now) {
+                        settled_handling = matched.0;
+                    } else if !attempts.is_empty() || paid != expected {
+                        let pid = verified_payment_id.or(order.payment_id).ok_or_else(|| {
+                            AppError::business(400, 400, "Payment amount mismatch")
+                        })?;
+                        let key = if trimmed_cb.is_empty() {
+                            format!("mismatch-{pid}-{}-{paid}", order.id)
+                        } else {
+                            trimmed_cb
+                        };
+                        let (reconciliation_id, inserted) = db.upsert_reconciliation(
+                            order.id,
+                            &order.trade_no,
+                            pid,
+                            key,
+                            paid,
+                            "amount_mismatch",
+                            format!("paid_cents={paid}, expected_cents={expected}"),
+                        );
+                        return Ok(PaidOutcome::AmountMismatchRecorded {
+                            order_id: order.id,
+                            trade_no: order.trade_no,
+                            reconciliation_id,
+                            paid_amount_cents: paid,
+                            expected_amount_cents: expected,
+                            reason: "amount_mismatch".into(),
+                            inserted,
+                        });
                     }
                 }
             }
 
-            let trimmed_cb = callback_no.trim().to_string();
             if order.status == Order::STATUS_CANCELLED {
                 if let Some(vpid) = verified_payment_id {
                     let paid_cents = paid_amount_cents.unwrap_or(0).max(0);
@@ -463,7 +462,7 @@ impl OrderStore for HttpP1Harness {
                         "Verified gateway callback received for cancelled order {} (payment_id={}, callback_no={}, paid_cents={})",
                         order.trade_no, vpid, recon_cb, paid_cents
                     );
-                    let (recon_id, _inserted) = db.upsert_reconciliation(
+                    let (recon_id, inserted) = db.upsert_reconciliation(
                         order.id,
                         &order.trade_no,
                         vpid,
@@ -478,7 +477,7 @@ impl OrderStore for HttpP1Harness {
                         reconciliation_id: recon_id,
                         paid_amount_cents: paid_cents,
                         reason: "late_payment_after_cancel".to_string(),
-                        inserted: true,
+                        inserted,
                     });
                 }
                 return Err(AppError::business(409, 409, "Order has been cancelled"));
@@ -531,7 +530,7 @@ impl OrderStore for HttpP1Harness {
                             recon_cb,
                             paid_cents
                         );
-                        let (recon_id, _inserted) = db.upsert_reconciliation(
+                        let (recon_id, inserted) = db.upsert_reconciliation(
                             order.id,
                             &order.trade_no,
                             vpid,
@@ -546,7 +545,7 @@ impl OrderStore for HttpP1Harness {
                             reconciliation_id: recon_id,
                             paid_amount_cents: paid_cents,
                             reason: "duplicate_payment_after_complete".to_string(),
-                            inserted: true,
+                            inserted,
                         });
                     }
                     // AU-L2 mirror: stored-side trade_no fallback match
@@ -560,9 +559,7 @@ impl OrderStore for HttpP1Harness {
                     // `trimmed_cb` is non-empty here by construction.
                     if same_channel && stored_trade_no_fallback {
                         let paid_cents = paid_amount_cents.unwrap_or(0).max(0);
-                        let expected_cents = order
-                            .total_amount
-                            .saturating_add(order.handling_amount.unwrap_or(0));
+                        let expected_cents = order.amount_with_handling();
                         let notes = format!(
                             "possible_duplicate_after_fallback for order {} (payment_id={}, callback_no={}, paid_cents={}, expected_cents={}); matched only via the stored trade_no fallback (stored callback_no == trade_no, settled payment_id={:?}); this may be the same payment's payment_intent event or a genuinely distinct second payment — review in the gateway dashboard: refund if distinct, confirm if the same payment",
                             order.trade_no,
@@ -607,9 +604,7 @@ impl OrderStore for HttpP1Harness {
             db.orders[idx].callback_no = (!trimmed_cb.is_empty()).then_some(trimmed_cb);
             if let Some(vpid) = verified_payment_id {
                 db.orders[idx].payment_id = Some(vpid);
-                if let Some(h) = settled_handling {
-                    db.orders[idx].handling_amount = h;
-                }
+                db.orders[idx].handling_amount = settled_handling;
             }
             Ok(PaidOutcome::Opened {
                 order_id: order.id,
@@ -728,8 +723,40 @@ async fn send_req(
     (status, String::from_utf8_lossy(&bytes).to_string())
 }
 
-#[tokio::test]
-async fn p1_http_cancelled_late_callback_and_recheckout_disabled_channel_flows() {
+fn pending_order(now: DateTime<Utc>, id: i64, trade_no: &str) -> Order {
+    Order {
+        id,
+        invite_user_id: None,
+        user_id: 2,
+        plan_id: 1,
+        coupon_id: None,
+        payment_id: None,
+        order_type: Order::TYPE_NEW_PURCHASE,
+        period: "month_price".to_string(),
+        trade_no: trade_no.to_string(),
+        callback_no: None,
+        manual_paid: false,
+        total_amount: 1000,
+        handling_amount: None,
+        discount_amount: None,
+        surplus_amount: None,
+        surplus_credit: None,
+        balance_amount: None,
+        surplus_order_ids: None,
+        status: Order::STATUS_PENDING,
+        commission_status: 0,
+        commission_balance: 0,
+        actual_commission_balance: None,
+        paid_at: None,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+async fn checkout_fixture(
+    orders: &[(i64, &str)],
+    second_channel: bool,
+) -> (Arc<HttpP1Harness>, Router, String) {
     let now = Utc::now();
     let harness = Arc::new(HttpP1Harness::default());
     {
@@ -797,81 +824,31 @@ async fn p1_http_cancelled_late_callback_and_recheckout_disabled_channel_flows()
             created_at: now,
             updated_at: now,
         });
-        db.payments.push(Payment {
-            id: 2,
-            uuid: "epay-b-uuid".to_string(),
-            payment: "EPay".to_string(),
-            name: "EPay B".to_string(),
-            icon: None,
-            config: Json(json!({
-                "url": "https://epay-b.example.com",
-                "pid": "1001",
-                "key": "key_channel_b"
-            })),
-            notify_domain: None,
-            handling_fee_fixed: Some(50),
-            handling_fee_percent_bps: None,
-            enable: true,
-            sort: Some(2),
-            created_at: now,
-            updated_at: now,
-        });
-        db.orders.push(Order {
-            id: 10,
-            invite_user_id: None,
-            user_id: 2,
-            plan_id: 1,
-            coupon_id: None,
-            payment_id: None,
-            order_type: Order::TYPE_NEW_PURCHASE,
-            period: "month_price".to_string(),
-            trade_no: "ORD-SWITCH-10".to_string(),
-            callback_no: None,
-            manual_paid: false,
-            total_amount: 1000,
-            handling_amount: None,
-            discount_amount: None,
-            surplus_amount: None,
-            surplus_credit: None,
-            balance_amount: None,
-            surplus_order_ids: None,
-            status: Order::STATUS_PENDING,
-            commission_status: 0,
-            commission_balance: 0,
-            actual_commission_balance: None,
-            paid_at: None,
-            created_at: now,
-            updated_at: now,
-        });
-        db.orders.push(Order {
-            id: 11,
-            invite_user_id: None,
-            user_id: 2,
-            plan_id: 1,
-            coupon_id: None,
-            payment_id: None,
-            order_type: Order::TYPE_NEW_PURCHASE,
-            period: "month_price".to_string(),
-            trade_no: "ORD-CANCEL-11".to_string(),
-            callback_no: None,
-            manual_paid: false,
-            total_amount: 1000,
-            handling_amount: None,
-            discount_amount: None,
-            surplus_amount: None,
-            surplus_credit: None,
-            balance_amount: None,
-            surplus_order_ids: None,
-            status: Order::STATUS_PENDING,
-            commission_status: 0,
-            commission_balance: 0,
-            actual_commission_balance: None,
-            paid_at: None,
-            created_at: now,
-            updated_at: now,
-        });
+        if second_channel {
+            db.payments.push(Payment {
+                id: 2,
+                uuid: "epay-b-uuid".to_string(),
+                payment: "EPay".to_string(),
+                name: "EPay B".to_string(),
+                icon: None,
+                config: Json(json!({
+                    "url": "https://epay-b.example.com",
+                    "pid": "1001",
+                    "key": "key_channel_b"
+                })),
+                notify_domain: None,
+                handling_fee_fixed: Some(50),
+                handling_fee_percent_bps: None,
+                enable: true,
+                sort: Some(2),
+                created_at: now,
+                updated_at: now,
+            });
+        }
+        for &(id, trade_no) in orders {
+            db.orders.push(pending_order(now, id, trade_no));
+        }
     }
-
     let jwt = JwtManager::new("0123456789abcdef0123456789abcdef", 3600).unwrap();
     let principal = AuthenticatedUser {
         id: 2,
@@ -898,6 +875,69 @@ async fn p1_http_cancelled_late_callback_and_recheckout_disabled_channel_flows()
     state.payment = Some(pay_svc);
     state.order = Some(order_svc);
     let app = build_router(state);
+    (harness, app, auth_hdr)
+}
+
+#[tokio::test]
+async fn pending_receipts_require_exact_amount_with_and_without_attempts() {
+    for with_attempt in [true, false] {
+        let trade = "ORD-AMOUNT";
+        let (harness, app, _) = checkout_fixture(&[(40, trade)], false).await;
+        {
+            let mut db = harness.db.lock().await;
+            db.orders[0].payment_id = Some(1);
+            db.orders[0].handling_amount = Some(50);
+            if with_attempt {
+                for fee in [25, 50] {
+                    db.attempts.push(PaymentAttempt {
+                        order_id: 40,
+                        payment_id: 1,
+                        handling_amount: Some(fee),
+                        payable_amount: 1000 + fee,
+                    });
+                }
+            }
+        }
+        for (callback, money, cents, count) in [
+            ("over", "10.51", 1051, 1),
+            ("over", "10.51", 1051, 1),
+            ("under", "10.49", 1049, 2),
+        ] {
+            let uri = sign_epay_notify_uri("epay-a-uuid", "key_channel_a", trade, callback, money);
+            let (status, body) = send_req(&app, "GET", &uri, None, None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, "success");
+            let db = harness.db.lock().await;
+            assert_eq!(db.orders[0].status, Order::STATUS_PENDING);
+            assert!(db.orders[0].paid_at.is_none());
+            assert!(db.orders[0].callback_no.is_none());
+            assert_eq!(db.reconciliations.len(), count);
+            let row = db.reconciliations.last().unwrap();
+            assert_eq!(row.reason, "amount_mismatch");
+            assert_eq!(row.paid_amount, cents);
+            assert_eq!(row.callback_no, callback);
+        }
+        let (money, fee) = if with_attempt {
+            ("10.25", 25)
+        } else {
+            ("10.50", 50)
+        };
+        let uri = sign_epay_notify_uri("epay-a-uuid", "key_channel_a", trade, "exact", money);
+        let (status, body) = send_req(&app, "GET", &uri, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "success");
+        let db = harness.db.lock().await;
+        assert_eq!(db.orders[0].status, Order::STATUS_COMPLETED);
+        assert_eq!(db.orders[0].handling_amount, Some(fee));
+        assert_eq!(db.orders[0].callback_no.as_deref(), Some("exact"));
+        assert_eq!(db.reconciliations.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn p1_http_cancelled_late_callback_and_recheckout_disabled_channel_flows() {
+    let (harness, app, auth_hdr) =
+        checkout_fixture(&[(10, "ORD-SWITCH-10"), (11, "ORD-CANCEL-11")], true).await;
 
     // -------------------------------------------------------------------------
     // Case A (P1 #3): Checkout on Channel A (1000), switch to Channel B (1050),
@@ -1076,130 +1116,8 @@ async fn p1_http_trade_no_callback_is_same_payment_both_directions() {
     // only via the stored-side `trade_no` disjunct is acked AND writes
     // one `possible_duplicate_after_fallback` reconciliation row; the
     // reverse direction and exact-match retries write no row.
-    let now = Utc::now();
-    let harness = Arc::new(HttpP1Harness::default());
-    {
-        let mut db = harness.db.lock().await;
-        db.users.push(User {
-            id: 2,
-            invite_user_id: None,
-            parent_id: None,
-            telegram_id: None,
-            email: "buyer@example.com".to_string(),
-            password: "hash".to_string(),
-            password_algo: None,
-            password_salt: None,
-            balance: 0,
-            discount: None,
-            commission_type: 0,
-            commission_rate: None,
-            commission_auto_check: true,
-            commission_balance: 0,
-            commission_debt: 0,
-            balance_debt: 0,
-            t: None,
-            u: 0,
-            d: 0,
-            transfer_enable: 0,
-            banned: false,
-            is_admin: false,
-            is_staff: false,
-            last_login_at: None,
-            last_login_ip: None,
-            uuid: Uuid::new_v4(),
-            group_id: Some(1),
-            plan_id: None,
-            speed_limit: None,
-            device_limit: None,
-            online_count: 0,
-            last_online_at: None,
-            remind_expire: true,
-            remind_traffic: true,
-            token: "0123456789abcdef0123456789abcdef".to_string(),
-            expired_at: None,
-            next_reset_at: None,
-            last_reset_at: None,
-            reset_count: 0,
-            remarks: None,
-            created_at: now,
-            updated_at: now,
-        });
-        db.payments.push(Payment {
-            id: 1,
-            uuid: "epay-a-uuid".to_string(),
-            payment: "EPay".to_string(),
-            name: "EPay A".to_string(),
-            icon: None,
-            config: Json(json!({
-                "url": "https://epay-a.example.com",
-                "pid": "1001",
-                "key": "key_channel_a"
-            })),
-            notify_domain: None,
-            handling_fee_fixed: None,
-            handling_fee_percent_bps: None,
-            enable: true,
-            sort: Some(1),
-            created_at: now,
-            updated_at: now,
-        });
-        for (id, trade_no) in [(20, "ORD-AXAZ4-20"), (21, "ORD-AXAZ4-21")] {
-            db.orders.push(Order {
-                id,
-                invite_user_id: None,
-                user_id: 2,
-                plan_id: 1,
-                coupon_id: None,
-                payment_id: None,
-                order_type: Order::TYPE_NEW_PURCHASE,
-                period: "month_price".to_string(),
-                trade_no: trade_no.to_string(),
-                callback_no: None,
-                manual_paid: false,
-                total_amount: 1000,
-                handling_amount: None,
-                discount_amount: None,
-                surplus_amount: None,
-                surplus_credit: None,
-                balance_amount: None,
-                surplus_order_ids: None,
-                status: Order::STATUS_PENDING,
-                commission_status: 0,
-                commission_balance: 0,
-                actual_commission_balance: None,
-                paid_at: None,
-                created_at: now,
-                updated_at: now,
-            });
-        }
-    }
-
-    let jwt = JwtManager::new("0123456789abcdef0123456789abcdef", 3600).unwrap();
-    let principal = AuthenticatedUser {
-        id: 2,
-        email: "buyer@example.com".to_string(),
-        uuid: Uuid::new_v4(),
-        group_id: Some(1),
-        plan_id: None,
-        is_admin: false,
-        is_staff: false,
-        banned: false,
-        session_id: Some(901),
-    };
-    let auth_hdr = format!("Bearer {}", jwt.sign_user(&principal).unwrap());
-    let settings = SettingService::with_store(harness.clone(), StdDuration::from_secs(60));
-    let auth_svc = AuthService::new(harness.clone(), jwt);
-    let pay_svc = PaymentService::new(
-        settings.clone(),
-        PaymentGatewayRegistry::with_default_client().unwrap(),
-        harness.clone(),
-    );
-    let order_svc = OrderService::new(settings, pay_svc.clone(), harness.clone());
-
-    let mut state = AppState::from_services(auth_svc, None, None);
-    state.payment = Some(pay_svc);
-    state.order = Some(order_svc);
-    let app = build_router(state);
+    let (harness, app, auth_hdr) =
+        checkout_fixture(&[(20, "ORD-AXAZ4-20"), (21, "ORD-AXAZ4-21")], false).await;
 
     // --- Forward direction: settle with callback_no == trade_no, then a
     // distinct pi_... callback for the same order/channel.
@@ -1360,31 +1278,11 @@ async fn fallback_duplicate_alert_only_on_first_reconciliation_insert() {
             (31, "ORD-BHL1-31", "pi_3BHL1REVERSE"),
         ] {
             db.orders.push(Order {
-                id,
-                invite_user_id: None,
-                user_id: 2,
-                plan_id: 1,
-                coupon_id: None,
                 payment_id: Some(1),
-                order_type: Order::TYPE_NEW_PURCHASE,
-                period: "month_price".to_string(),
-                trade_no: trade_no.to_string(),
                 callback_no: Some(callback_no.to_string()),
-                manual_paid: false,
-                total_amount: 1000,
-                handling_amount: None,
-                discount_amount: None,
-                surplus_amount: None,
-                surplus_credit: None,
-                balance_amount: None,
-                surplus_order_ids: None,
                 status: Order::STATUS_COMPLETED,
-                commission_status: 0,
-                commission_balance: 0,
-                actual_commission_balance: None,
                 paid_at: Some(now),
-                created_at: now,
-                updated_at: now,
+                ..pending_order(now, id, trade_no)
             });
         }
     }
@@ -1453,4 +1351,531 @@ async fn fallback_duplicate_alert_only_on_first_reconciliation_insert() {
         assert_eq!(db.reconciliations.len(), 1);
         assert!(db.reconciliations.iter().all(|r| r.order_id == 30));
     }
+}
+
+#[path = "../../core/tests/support/pg.rs"]
+mod pg;
+
+#[tokio::test]
+async fn pg_subscription_config_head_does_not_start_countdown_or_count_as_delivery() {
+    use xboard_core::redis_pool::RuntimeRedisCache;
+    use xboard_core::services::client::ClientService;
+    use xboard_core::services::user::UserCenterService;
+
+    let Some(pool) = pg::test_pool("test_http_config").await else {
+        eprintln!("TEST_DATABASE_URL absent: skipping subscription PG fixture");
+        return;
+    };
+    let redis = RuntimeRedisCache::disabled();
+    let settings = SettingService::new(pool.clone(), redis.clone());
+    settings
+        .set("subscribe_risk_burn_enabled", json!(true))
+        .await
+        .unwrap();
+    settings
+        .set("app_url", json!("https://panel.example.com"))
+        .await
+        .unwrap();
+    settings.set("subscribe_path", json!("")).await.unwrap();
+    let users = UserCenterService::from_pg_redis(pool.clone(), redis, settings.clone()).unwrap();
+    let jwt = JwtManager::new("0123456789abcdef0123456789abcdef", 3600).unwrap();
+    let state = AppState::from_auth_only(AuthService::new(Arc::new(HttpP1Harness::default()), jwt))
+        .with_client(ClientService::from_pg(pool.clone(), settings));
+    let app = build_router(state);
+    let fetch = async |method: &str, path: &str, status: StatusCode| {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), status, "{method} {path}");
+        assert_eq!(res.headers()["cache-control"], "no-store");
+        let kind = res.headers()["content-type"].clone();
+        let body = to_bytes(res.into_body(), 262_144).await.unwrap();
+        if method == "HEAD" {
+            assert!(body.is_empty());
+        } else if status.is_success() {
+            assert!(!body.is_empty());
+        }
+        kind
+    };
+    let counts = async |id: i64| {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM v2_subscription_risk_burns WHERE user_id=$1),
+                    (SELECT COUNT(*) FROM v2_subscription_risk_events WHERE user_id=$1),
+                    (SELECT COUNT(*) FROM v2_subscribe_log WHERE user_id=$1 AND success)",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    for version in [1, 2] {
+        let old = Uuid::new_v4().simple().to_string();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO v2_user (email, password, token, uuid, transfer_enable, u, d)
+             VALUES ($1, 'h', $2, $3, 100, 40, 59) RETURNING id",
+        )
+        .bind(format!("config{version}@example.com"))
+        .bind(&old)
+        .bind(Uuid::new_v4())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let url = users.reset_security(id, None).await.unwrap();
+        let path = url.strip_prefix("https://panel.example.com").unwrap();
+        let token = path
+            .strip_prefix("/api/v1/client/subscribe?token=")
+            .unwrap();
+        assert_ne!(old, token);
+        let config = format!("/api/v{version}/client/app/getConfig?token={token}");
+        fetch("GET", &config.replace(token, &old), StatusCode::FORBIDDEN).await;
+        fetch("GET", &path.replace(token, &old), StatusCode::FORBIDDEN).await;
+        if version == 1 {
+            // Simulate a transient error before the first template cache fill.
+            sqlx::query("ALTER TABLE v2_subscribe_templates RENAME TO offline_templates")
+                .execute(&pool)
+                .await
+                .unwrap();
+            fetch("GET", &config, StatusCode::INTERNAL_SERVER_ERROR).await;
+            sqlx::query("ALTER TABLE offline_templates RENAME TO v2_subscribe_templates")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let failure_status = sqlx::query_scalar::<_, i16>(
+                "DELETE FROM v2_subscription_risk_events WHERE user_id=$1 AND decision='failed'
+                 AND reason='subscription_failed' RETURNING response_status",
+            )
+            .bind(id)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            assert_eq!(failure_status, Some(500));
+            assert_eq!(counts(id).await, (0, 0, 0));
+        }
+        fetch("HEAD", path, StatusCode::OK).await;
+        let kind = fetch("HEAD", &config, StatusCode::OK).await;
+        assert_eq!(counts(id).await, (0, 0, 0));
+        assert_eq!(kind, fetch("GET", &config, StatusCode::OK).await);
+        assert_eq!(counts(id).await, (1, 1, 1));
+        let deadline = async || {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT expires_at FROM v2_subscription_risk_burns WHERE user_id=$1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let first = deadline().await;
+        fetch("HEAD", &config, StatusCode::OK).await;
+        assert_eq!(counts(id).await, (1, 1, 1));
+        fetch("GET", &config, StatusCode::OK).await;
+        assert_eq!(deadline().await, first);
+        for (used, expired) in [(60_i64, false), (59, true)] {
+            sqlx::query(
+                "UPDATE v2_user SET d=$2, expired_at=CASE WHEN $3 THEN NOW() END WHERE id=$1",
+            )
+            .bind(id)
+            .bind(used)
+            .bind(expired)
+            .execute(&pool)
+            .await
+            .unwrap();
+            for route in [path, &config] {
+                for method in ["HEAD", "GET"] {
+                    fetch(method, route, StatusCode::FORBIDDEN).await;
+                }
+            }
+            assert_eq!(counts(id).await.1, 2);
+            assert_eq!(deadline().await, first);
+        }
+        sqlx::query("UPDATE v2_user SET expired_at=NULL WHERE id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let meta = format!("{path}&flag=meta");
+        let headers = fetch("HEAD", &meta, StatusCode::OK).await;
+        assert_eq!(headers, fetch("GET", &meta, StatusCode::OK).await);
+        assert_eq!(counts(id).await.1, 3);
+
+        sqlx::query("UPDATE v2_subscription_risk_burns SET expires_at=0 WHERE user_id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        fetch("HEAD", &config, StatusCode::FORBIDDEN).await;
+        fetch("HEAD", path, StatusCode::FORBIDDEN).await;
+        fetch("GET", path, StatusCode::FORBIDDEN).await;
+        assert!(
+            xboard_core::services::risk::burn_is_rotated(&pool, id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(counts(id).await.1, 3);
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn pg_subscription_head_applies_risk_to_each_route_without_delivery_side_effects() {
+    use xboard_core::redis_pool::RuntimeRedisCache;
+    use xboard_core::services::client::ClientService;
+
+    let Some(pool) = pg::test_pool("test_http_subscribe_head_risk").await else {
+        return;
+    };
+    let settings = SettingService::new(pool.clone(), RuntimeRedisCache::disabled());
+    for (key, value) in [
+        ("subscribe_risk_burn_enabled", json!(true)),
+        ("subscribe_risk_ip_action", json!("deny")),
+        ("subscribe_risk_ip_block_seconds", json!(600)),
+        ("app_url", json!("https://panel.example.com")),
+        ("subscribe_path", json!("s")),
+    ] {
+        settings.set(key, value).await.unwrap();
+    }
+    let jwt = JwtManager::new("0123456789abcdef0123456789abcdef", 3600).unwrap();
+    let app = build_router(
+        AppState::from_auth_only(AuthService::new(Arc::new(HttpP1Harness::default()), jwt))
+            .with_client(ClientService::from_pg(pool.clone(), settings)),
+    );
+    let fetch = async |method: &str, path: &str, status: StatusCode| {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{method} {path}");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let headers = response.headers().clone();
+        let body = to_bytes(response.into_body(), 262_144).await.unwrap();
+        if method == "HEAD" {
+            assert!(body.is_empty(), "{path}");
+        } else if status.is_success() {
+            assert!(!body.is_empty(), "{path}");
+        }
+        headers
+    };
+    let counts = async |id: i64| {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM v2_subscription_risk_burns WHERE user_id=$1),
+                    (SELECT COUNT(*) FROM v2_subscription_risk_events WHERE user_id=$1),
+                    (SELECT COUNT(*) FROM v2_subscribe_log WHERE user_id=$1 AND success)",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    for route in [1, 2, 3] {
+        let path_for = |token: &str| match route {
+            1 | 2 => format!("/api/v{route}/client/subscribe?token={token}"),
+            _ => format!("/s/{token}"),
+        };
+        let token = Uuid::new_v4().simple().to_string();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO v2_user (email,password,token,uuid,transfer_enable,u,d)
+             VALUES ($1,'h',$2,$3,100,40,59) RETURNING id",
+        )
+        .bind(format!("head{route}@example.com"))
+        .bind(&token)
+        .bind(Uuid::new_v4())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let path = path_for(&token);
+        let headers = fetch("HEAD", &path, StatusCode::OK).await;
+        assert!(headers.contains_key("subscription-userinfo"));
+        assert_eq!(counts(id).await, (0, 0, 0));
+        let stored: String = sqlx::query_scalar("SELECT token FROM v2_user WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored, token,
+            "an unarmed metadata probe cannot rotate the link"
+        );
+
+        let config = format!("/api/v2/client/app/getConfig?token={token}");
+        fetch("GET", &config, StatusCode::OK).await;
+        let before: (i64, i64, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT first_success_at,expires_at,rotated_at,cancelled_at
+             FROM v2_subscription_risk_burns WHERE user_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(counts(id).await, (1, 1, 1));
+        fetch("HEAD", &path, StatusCode::OK).await;
+        let after: (i64, i64, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT first_success_at,expires_at,rotated_at,cancelled_at
+             FROM v2_subscription_risk_burns WHERE user_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            after, before,
+            "HEAD cannot start or extend an armed countdown"
+        );
+        assert_eq!(counts(id).await, (1, 1, 1));
+
+        sqlx::query("UPDATE v2_subscription_risk_burns SET expires_at=0 WHERE user_id=$1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        fetch("HEAD", &path, StatusCode::FORBIDDEN).await;
+        let current: String = sqlx::query_scalar("SELECT token FROM v2_user WHERE id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_ne!(
+            current, token,
+            "an expired armed token must rotate on every route"
+        );
+        assert!(
+            xboard_core::services::risk::burn_is_rotated(&pool, id)
+                .await
+                .unwrap()
+        );
+        assert_eq!(counts(id).await, (1, 1, 1));
+
+        // A separate valid token proves fixed-block rejection, not invalid-token rejection.
+        let blocked_token = Uuid::new_v4().simple().to_string();
+        let blocked_id: i64 = sqlx::query_scalar(
+            "INSERT INTO v2_user (email,password,token,uuid,transfer_enable)
+             VALUES ($1,'h',$2,$3,100) RETURNING id",
+        )
+        .bind(format!("head-blocked{route}@example.com"))
+        .bind(&blocked_token)
+        .bind(Uuid::new_v4())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO v2_subscription_risk_blocks (user_id,rule,triggered_at,blocked_until)
+             VALUES ($1,'ip_limit',$2,$3)",
+        )
+        .bind(blocked_id)
+        .bind(now)
+        .bind(now + 600)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let headers = fetch("HEAD", &path_for(&blocked_token), StatusCode::FORBIDDEN).await;
+        let retry: i64 = headers["retry-after"].to_str().unwrap().parse().unwrap();
+        assert!((1..=600).contains(&retry));
+        assert_eq!(counts(blocked_id).await, (0, 1, 0));
+        let deny: (String, String, Option<i16>) = sqlx::query_as(
+            "SELECT decision,reason,response_status FROM v2_subscription_risk_events WHERE user_id=$1",
+        ).bind(blocked_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            deny,
+            ("deny".to_string(), "ip_limit".to_string(), Some(403))
+        );
+        let unchanged: (String, i64, i64) = sqlx::query_as(
+            "SELECT u.token,b.triggered_at,b.blocked_until FROM v2_user u
+             JOIN v2_subscription_risk_blocks b ON b.user_id=u.id WHERE u.id=$1",
+        )
+        .bind(blocked_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(unchanged, (blocked_token, now, now + 600));
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn pg_coinpayments_receipts_keep_plan_and_topup_pending_until_exact_payment() {
+    use xboard_core::payments::hmac_sha512_hex;
+    use xboard_core::redis_pool::RuntimeRedisCache;
+    use xboard_core::services::admin::pg_store::PgRedisAdminStore;
+    use xboard_core::services::admin::store::AdminStore;
+    use xboard_core::services::order::PgOrderStore;
+
+    let Some(pool) = pg::test_pool("test_http_coinpayments").await else {
+        eprintln!("TEST_DATABASE_URL absent: skipping CoinPayments PG fixture");
+        return;
+    };
+    let harness = Arc::new(HttpP1Harness::default());
+    let settings = SettingService::with_store(harness.clone(), StdDuration::from_secs(60));
+    let jwt = JwtManager::new("0123456789abcdef0123456789abcdef", 3600).unwrap();
+    let mut state = AppState::from_auth_only(AuthService::new(harness, jwt));
+    let pay = PaymentService::from_pg(
+        pool.clone(),
+        settings.clone(),
+        PaymentGatewayRegistry::with_default_client().unwrap(),
+    );
+    state.order = Some(OrderService::from_pg(pool.clone(), settings, pay.clone()));
+    state.payment = Some(pay);
+    let app = build_router(state);
+    let store = PgOrderStore::new(pool.clone());
+    let admin = PgRedisAdminStore::new(pool.clone(), RuntimeRedisCache::disabled());
+    let channel: Payment = sqlx::query_as(r#"INSERT INTO v2_payment
+        (uuid, payment, name, enable, handling_fee_fixed, handling_fee_percent_bps, config)
+        VALUES ('cp-test', 'CoinPayments', 'CP', TRUE, 25, 250,
+        '{"coinpayments_merchant_id":"test","coinpayments_currency":"USD","coinpayments_ipn_secret":"local-test"}') RETURNING *"#)
+        .fetch_one(&pool).await.unwrap();
+    let plan: i64 = sqlx::query_scalar(r#"WITH g AS (INSERT INTO v2_server_group (name) VALUES ('CP') RETURNING id)
+        INSERT INTO v2_plan (group_id, transfer_enable, name, prices) SELECT id, 100, 'Pro', '{"monthly":1000}' FROM g RETURNING id"#)
+        .fetch_one(&pool).await.unwrap();
+
+    for topup in [false, true] {
+        let user: i64 = sqlx::query_scalar(
+            "INSERT INTO v2_user (email,password,token,uuid) VALUES ($1,'h',$2,$3) RETURNING id",
+        )
+        .bind(format!("buyer-{topup}@example.com"))
+        .bind(Uuid::new_v4().simple().to_string())
+        .bind(Uuid::new_v4())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let trade = if topup {
+            store
+                .create_topup_order_tx(user, 1000, Utc::now())
+                .await
+                .unwrap()
+                .trade_no
+        } else {
+            sqlx::query_scalar(
+                r#"INSERT INTO v2_order (user_id,plan_id,"type",period,trade_no,total_amount,status)
+                VALUES ($1,$2,1,'monthly','CP-PLAN',1000,0) RETURNING trade_no"#,
+            )
+            .bind(user)
+            .bind(plan)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        store
+            .prepare_checkout_tx(
+                user,
+                trade.clone(),
+                Some(channel.clone()),
+                Some("USD".into()),
+            )
+            .await
+            .unwrap();
+
+        let notify = |order: &str, txn: &str, received: &str| {
+            let raw = format!(
+                "status=100&merchant=test&item_number={order}&txn_id={txn}-{user}&currency1=USD&amount1=10.50&currency2=BTC&amount2=0.0005&received_amount={received}"
+            );
+            let request = Request::post(if topup {
+                "/api/v1/guest/payment/notify/cp-test"
+            } else {
+                "/api/v1/guest/payment/notify/CoinPayments/cp-test"
+            })
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header(
+                "hmac",
+                hmac_sha512_hex(b"local-test", raw.as_bytes()).unwrap(),
+            )
+            .body(Body::from(raw))
+            .unwrap();
+            app.clone().oneshot(request)
+        };
+        let check =
+            async |status, balance, plan_id| {
+                let actual: (i16, i64, Option<i64>, Option<i64>, bool) = sqlx::query_as(
+                "SELECT o.status, u.balance, u.plan_id, o.handling_amount, o.paid_at IS NOT NULL
+                 FROM v2_order o JOIN v2_user u ON u.id=o.user_id WHERE o.trade_no=$1")
+                .bind(&trade).fetch_one(&pool).await.unwrap();
+                assert_eq!(
+                    actual,
+                    (
+                        status,
+                        balance,
+                        plan_id,
+                        Some(50),
+                        status == Order::STATUS_COMPLETED
+                    )
+                );
+            };
+        let missing = notify("NO-SUCH-ORDER", "unknown", "0.001").await.unwrap();
+        assert_eq!(missing.status(), StatusCode::SERVICE_UNAVAILABLE);
+        for (txn, received) in [
+            ("over", "0.000500000000000001"),
+            ("short", "0.00049999"),
+            ("exact", "0.00050000"),
+        ] {
+            let (a, b) = tokio::join!(notify(&trade, txn, received), notify(&trade, txn, received));
+            for response in [a.unwrap(), b.unwrap()] {
+                let status = response.status();
+                let body = to_bytes(response.into_body(), 4096).await.unwrap();
+                assert_eq!(status, StatusCode::OK, "{body:?}");
+                assert_eq!(&body[..], b"IPN OK");
+            }
+            if txn != "exact" {
+                check(Order::STATUS_PENDING, 0, None).await;
+                let records: Vec<(i64, String)> = sqlx::query_as("SELECT id, notes FROM v2_payment_reconciliation
+                    WHERE trade_no=$1 AND callback_no=$2 AND reason='coin_amount_mismatch' AND paid_amount=0 AND status='pending_refund'")
+                    .bind(&trade).bind(format!("{txn}-{user}:coin_amount_mismatch")).fetch_all(&pool).await.unwrap();
+                assert_eq!(records.len(), 1);
+                let (id, notes) = &records[0];
+                for fact in [
+                    "currency2=BTC",
+                    "amount2=0.0005",
+                    &format!("received_amount={received}"),
+                    "quoted=10.50 USD",
+                ] {
+                    assert!(notes.contains(fact), "{fact} missing from {notes}");
+                }
+                if txn == "over" {
+                    assert!(
+                        admin
+                            .update_payment_reconciliation_registration(
+                                *id,
+                                "refunded",
+                                None,
+                                Some("manual".into()),
+                                None
+                            )
+                            .await
+                            .unwrap()
+                    );
+                    let retry = notify(&trade, txn, received).await.unwrap();
+                    assert_eq!(retry.status(), StatusCode::OK);
+                    let handled: (String, Option<i64>, String, String) = sqlx::query_as(
+                        "SELECT status, refund_amount, gateway_refund_no, notes FROM v2_payment_reconciliation WHERE id=$1")
+                        .bind(id).fetch_one(&pool).await.unwrap();
+                    assert_eq!(
+                        handled,
+                        ("refunded".into(), None, "manual".into(), notes.clone())
+                    );
+                    check(Order::STATUS_PENDING, 0, None).await;
+                }
+            }
+        }
+        check(
+            Order::STATUS_COMPLETED,
+            if topup { 1000 } else { 0 },
+            (!topup).then_some(plan),
+        )
+        .await;
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM v2_payment_reconciliation WHERE trade_no=$1")
+                .bind(&trade)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, 2);
+    }
+    pool.close().await;
 }

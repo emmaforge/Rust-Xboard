@@ -1,15 +1,16 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useCommConfig } from '@/api/queries';
+import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { ArrowRight, Wallet, XCircle } from 'lucide-react';
 import { useMemo, useState } from 'react';
-import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
+import { apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { SegmentedControl } from '@/components/ui/controls';
 import { formatCents, formatDateTime } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { QueryError } from '@/components/ui/query-state';
 import { useI18n } from '@/providers/i18n';
-import { useToast } from '@/providers/toast';
+import { useCancelOrder } from '@/lib/checkout';
 
 function statusBadgeClass(status: number): string {
   switch (status) {
@@ -26,8 +27,6 @@ function statusBadgeClass(status: number): string {
 
 export function OrdersPage() {
   const { t } = useI18n();
-  const toast = useToast();
-  const queryClient = useQueryClient();
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
 
   const numericStatus = statusFilter === 'ALL' ? null : Number(statusFilter);
@@ -45,11 +44,7 @@ export function OrdersPage() {
     [t],
   );
 
-  const commConfigQuery = useQuery({
-    queryKey: ['user', 'comm', 'config'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/comm/config')),
-    staleTime: 120_000,
-  });
+  const commConfigQuery = useCommConfig();
 
   const ordersQuery = useQuery({
     queryKey: ['user', 'orders', numericStatus],
@@ -63,24 +58,7 @@ export function OrdersPage() {
       ),
   });
 
-  const cancelMutation = useMutation({
-    mutationFn: async (tradeNo: string) =>
-      unwrapEnvelope(
-        await apiClient.POST('/api/v1/user/order/cancel', {
-          body: { trade_no: tradeNo },
-        }),
-      ),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['user', 'orders'] });
-      void queryClient.invalidateQueries({ queryKey: ['user', 'stat'] });
-    },
-    onError: (err) => {
-      toast.error(
-        err instanceof ApiRequestError ? t(err.message) : t('Request failed, please try again later'),
-      );
-    },
-  });
-
+  const cancelMutation = useCancelOrder();
   const currencySymbol = commConfigQuery.data?.currency_symbol ?? '¥';
   const orders = ordersQuery.data ?? [];
 

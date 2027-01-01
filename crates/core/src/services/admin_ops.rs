@@ -15,7 +15,7 @@ use crate::models::{Order, Plan, PlanPeriod, Ticket, TicketMessage, User};
 use crate::redis_pool::RuntimeRedisCache;
 use crate::security::frontend_url;
 use crate::services::mail::{MailService, SendMailRequest};
-use crate::services::plan::validate_plan_purchase;
+use crate::services::plan::{occupied_seats, validate_plan_purchase};
 use crate::services::random_hex_32;
 use crate::services::telegram::TelegramTicketReplier;
 use crate::services::traffic_reset::{
@@ -128,15 +128,7 @@ pub const TICKET_REPLY_WAITING: i16 = 0;
 pub const TICKET_REPLY_REPLIED: i16 = 1;
 
 pub fn period_months(period: PlanPeriod) -> Option<u32> {
-    match period {
-        PlanPeriod::Monthly => Some(1),
-        PlanPeriod::Quarterly => Some(3),
-        PlanPeriod::HalfYearly => Some(6),
-        PlanPeriod::Yearly => Some(12),
-        PlanPeriod::TwoYearly => Some(24),
-        PlanPeriod::ThreeYearly => Some(36),
-        PlanPeriod::Onetime | PlanPeriod::ResetTraffic => None,
-    }
+    period.months()
 }
 
 pub fn compute_percentage_cents(amount_cents: i64, percent: i64) -> i64 {
@@ -154,29 +146,37 @@ pub fn compute_percentage_cents(amount_cents: i64, percent: i64) -> i64 {
 /// <= 100 (e.g. `[60, 60, 60]` -> `[33, 33, 33]`). Negative levels clamp
 /// to 0; levels summing to <= 100 pass through unchanged.
 pub fn normalize_commission_levels(levels: &[i64]) -> Vec<i64> {
-    let clamped: Vec<i64> = levels.iter().map(|l| (*l).max(0)).collect();
-    let total: i64 = clamped.iter().sum();
-    if total <= 100 {
-        return clamped;
+    let mut clamped: Vec<i64> = levels.iter().map(|l| (*l).max(0)).collect();
+    let total: i128 = clamped.iter().copied().map(i128::from).sum();
+    if total > 100 {
+        for level in &mut clamped {
+            *level = (i128::from(*level) * 100 / total) as i64;
+        }
     }
     clamped
-        .iter()
-        .map(|l| l.saturating_mul(100) / total)
-        .collect()
+}
+
+pub(super) const COMMISSION_KEYS: [&str; 3] = [
+    "commission_distribution_l1",
+    "commission_distribution_l2",
+    "commission_distribution_l3",
+];
+
+/// Preview and payout must use the same defaults and a single configuration snapshot.
+pub(super) async fn commission_levels(settings: &SettingService) -> AppResult<Vec<i64>> {
+    let snap = settings.ensure_loaded().await?;
+    if !snap.boolean("commission_distribution_enable", false) {
+        return Ok(vec![100]);
+    }
+    Ok(normalize_commission_levels(
+        &COMMISSION_KEYS.map(|key| snap.integer(key, 0)),
+    ))
 }
 
 pub fn to_legacy_period(period: &str) -> &'static str {
-    match PlanPeriod::parse_flexible(period) {
-        Some(PlanPeriod::Monthly) => "month_price",
-        Some(PlanPeriod::Quarterly) => "quarter_price",
-        Some(PlanPeriod::HalfYearly) => "half_year_price",
-        Some(PlanPeriod::Yearly) => "year_price",
-        Some(PlanPeriod::TwoYearly) => "two_year_price",
-        Some(PlanPeriod::ThreeYearly) => "three_year_price",
-        Some(PlanPeriod::Onetime) => "onetime_price",
-        Some(PlanPeriod::ResetTraffic) => "reset_price",
-        None => "month_price",
-    }
+    PlanPeriod::parse_flexible(period)
+        .unwrap_or(PlanPeriod::Monthly)
+        .as_legacy_key()
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -367,15 +367,10 @@ pub trait AdminOpsStore: Send + Sync {
 
     fn cancel_order_tx(&self, trade_no: &str) -> BoxFuture<'_, AppResult<bool>>;
 
-    /// Audit pass 2 M-1 / pass 3 P-3: record a stuck PROCESSING order in
-    /// `v2_payment_reconciliation` (`reason=open_failed`,
-    /// `callback_no=open-failed-{order_id}`, `status=pending_refund`) so a
-    /// paid order that can never open has a durable refund item. Returns
-    /// `Some(id)` only on the first insert (`ON CONFLICT DO NOTHING` —
-    /// repeat sweeps do not duplicate the row); `None` when the order has
-    /// no bound payment channel to attribute the row to, or the row already
-    /// exists. The default impl is a no-op so in-memory/test stores keep
-    /// compiling; the Postgres store overrides it.
+    /// Record an open_failed refund item for a stuck PROCESSING order, even
+    /// with no payment channel. Return its id only when newly inserted.
+    /// Sweeps skip pending items and re-alert after a prior item was closed.
+    /// The default is a no-op for in-memory stores.
     fn record_processing_open_failure(
         &self,
         order: &Order,
@@ -388,7 +383,7 @@ pub trait AdminOpsStore: Send + Sync {
     /// Audit pass 2 M-1 / pass 3 P-3: cancel a PROCESSING (paid) order as a
     /// terminal refund exit — refunds `balance_amount`, restores a limited
     /// coupon, sets CANCELLED, and inserts a reconciliation row when the
-    /// order has a bound payment channel. The default impl declines so
+    /// order has a positive external amount. The default impl declines so
     /// in-memory/test stores keep compiling; the Postgres store overrides it.
     fn cancel_processing_order_tx(&self, trade_no: &str) -> BoxFuture<'_, AppResult<bool>> {
         let _ = trade_no;
@@ -445,10 +440,8 @@ pub trait AdminOpsStore: Send + Sync {
     fn acquire_ticket_email_throttle(&self, user_id: i64) -> BoxFuture<'_, AppResult<bool>>;
 }
 
-/// R2/P0-3: pre-open entitlement snapshot, identical shape to the
-/// gateway path in `order.rs` (refresh on conflict: a re-open captures
-/// the state immediately before THIS open).
-async fn insert_open_snapshot_tx(
+/// Snapshot the locked user before manual or gateway activation, refreshing on re-open.
+pub(super) async fn insert_open_snapshot_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     order_id: i64,
     user: &User,
@@ -499,22 +492,7 @@ pub(crate) async fn close_open_failed_recon_tx(
     order_id: i64,
     note: &str,
 ) -> AppResult<()> {
-    // Round-14 A14-P2-3: structured terminal status
-    // 'superseded' (was status='confirmed' + a notes substring
-    // the ledger had to sniff -- forgeable via callback_no and
-    // count/sum disagreed). Notes keep the human explanation.
-    sqlx::query(
-        "UPDATE v2_payment_reconciliation \
-         SET status = 'superseded', \
-             notes = COALESCE(notes, '') || $2, updated_at = NOW() \
-         WHERE order_id = $1 AND reason = 'open_failed' \
-           AND status = 'pending_refund'",
-    )
-    .bind(order_id)
-    .bind(format!(" [superseded: {note}]"))
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+    close_open_failed_recon_many_tx(tx, &[order_id], note).await
 }
 
 /// Round-16 A16-P2-1 (`round16_close_terminal_guard`): close
@@ -618,6 +596,47 @@ impl PgRedisAdminOpsStore {
     }
 }
 
+fn assigned_order_type(user: &User, plan_id: i64, period: PlanPeriod, now: DateTime<Utc>) -> i16 {
+    let is_active_sub = user.expired_at.is_none_or(|exp| exp > now);
+    if period == PlanPeriod::ResetTraffic {
+        Order::TYPE_RESET_TRAFFIC
+    } else if user.plan_id.is_some() && user.plan_id != Some(plan_id) && is_active_sub {
+        Order::TYPE_UPGRADE
+    } else if user.plan_id == Some(plan_id) && is_active_sub {
+        Order::TYPE_RENEWAL
+    } else {
+        Order::TYPE_NEW_PURCHASE
+    }
+}
+
+async fn insert_assignment<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    s: &NewAssignedOrder,
+) -> AppResult<Order> {
+    sqlx::query_as(
+        r#"
+        INSERT INTO v2_order (
+            invite_user_id, user_id, plan_id, "type", period, trade_no,
+            total_amount, status, commission_status, commission_balance,
+            created_at, updated_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, $8, NOW(), NOW())
+        RETURNING *
+        "#,
+    )
+    .bind(s.invite_user_id)
+    .bind(s.user_id)
+    .bind(s.plan_id)
+    .bind(s.order_type)
+    .bind(&s.period)
+    .bind(&s.trade_no)
+    .bind(s.total_amount)
+    .bind(s.commission_balance)
+    .fetch_one(db)
+    .await
+    .map_err(Into::into)
+}
+
 /// Round-19 A19-P2-1: one assign attempt; `Ok(None)` means
 /// the invite relation changed under the pre-read and the
 /// caller must retry the whole transaction (locks released
@@ -701,49 +720,14 @@ async fn assign_order_locked_once_round19(
     // validation inside the plan lock, so concurrent
     // assign/checkout cannot both pass the last seat.
     let active_user_count: i64 = if plan.capacity_limit.is_some() {
-        sqlx::query_scalar(
-            r#"
-                SELECT (
-                    (
-                        SELECT COUNT(*)::bigint
-                        FROM v2_user u
-                        WHERE u.plan_id = $1
-                          AND (u.expired_at IS NULL OR u.expired_at >= $2)
-                    ) + (
-                        SELECT COUNT(DISTINCT o.user_id)::bigint
-                        FROM v2_order o
-                        WHERE o.plan_id = $1
-                          AND o.status IN (0, 1)
-                          AND NOT EXISTS (
-                              SELECT 1 FROM v2_user u2
-                              WHERE u2.id = o.user_id
-                                AND u2.plan_id = $1
-                                AND (u2.expired_at IS NULL OR u2.expired_at >= $2)
-                          )
-                    )
-                )::bigint
-                "#,
-        )
-        .bind(plan.id)
-        .bind(req.now)
-        .fetch_one(&mut *tx)
-        .await?
+        occupied_seats(&mut *tx, plan.id, Some(req.now)).await?
     } else {
         0
     };
     let (period, _plan_price) =
         validate_plan_purchase(&plan, &user, &req.period, active_user_count, req.now)?;
     // Order type from the LOCKED user snapshot.
-    let is_active_sub = user.expired_at.is_none_or(|exp| exp > req.now);
-    let order_type = if period == PlanPeriod::ResetTraffic {
-        Order::TYPE_RESET_TRAFFIC
-    } else if user.plan_id.is_some() && user.plan_id != Some(plan.id) && is_active_sub {
-        Order::TYPE_UPGRADE
-    } else if user.plan_id == Some(plan.id) && is_active_sub {
-        Order::TYPE_RENEWAL
-    } else {
-        Order::TYPE_NEW_PURCHASE
-    };
+    let order_type = assigned_order_type(&user, plan.id, period, req.now);
     // Commission eligibility inside the user lock: an
     // ONETIME first-order check cannot race the user's
     // own first order opening (open takes plan -> order
@@ -798,26 +782,19 @@ async fn assign_order_locked_once_round19(
         }
         other => (other, 0),
     };
-    let row: Order = sqlx::query_as(
-        r#"
-            INSERT INTO v2_order (
-                invite_user_id, user_id, plan_id, "type", period, trade_no,
-                total_amount, status, commission_status, commission_balance,
-                created_at, updated_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, $8, NOW(), NOW())
-            RETURNING *
-            "#,
+    let row = insert_assignment(
+        &mut *tx,
+        &NewAssignedOrder {
+            invite_user_id,
+            user_id: user.id,
+            plan_id: plan.id,
+            order_type,
+            period: period.as_key().to_owned(),
+            trade_no: req.trade_no.clone(),
+            total_amount: req.total_amount,
+            commission_balance,
+        },
     )
-    .bind(invite_user_id)
-    .bind(user.id)
-    .bind(plan.id)
-    .bind(order_type)
-    .bind(period.as_key())
-    .bind(&req.trade_no)
-    .bind(req.total_amount)
-    .bind(commission_balance)
-    .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
     Ok(Some(AssignedOrderInsertRound17::Created(Box::new(row))))
@@ -872,6 +849,20 @@ async fn open_order_once_round20(
         return Ok(Some(None));
     };
 
+    if order_type == Order::TYPE_TOPUP {
+        return Ok(
+            crate::services::order::PgOrderStore::open_topup_order_inner(
+                tx,
+                main_order_id,
+                order_user_id,
+                now,
+                || AppError::NotFound("用户不存在".to_string()),
+            )
+            .await?
+            .map(|opened| opened.map(|(order, user)| (order, user, None))),
+        );
+    }
+
     // Round-20 A20-P2-1 (`round20_snapshot_old_plan_prelock`):
     // the open snapshot writes the PRE-open plan (top-up: the
     // current plan); its FK KEY SHARE must be taken before the
@@ -884,91 +875,6 @@ async fn open_order_once_round20(
         .fetch_optional(&mut *tx)
         .await?
         .flatten();
-
-    // Top-up branch (audit finding A-1): admin manual settlement
-    // (`paid_manual` -> `open`) and the `admin_ops.open` job
-    // fallback both funnel through this function, so without this
-    // branch a top-up order could never be settled manually — the
-    // plan lookup below would fail with "订阅不存在" for
-    // `plan_id = 0`. Credit exactly `total_amount` to the balance
-    // and complete the order in this same transaction; no plan
-    // entitlement is ever touched.
-    if order_type == Order::TYPE_TOPUP {
-        if let Some(old) = pre_old_plan {
-            let _: Option<i64> =
-                sqlx::query_scalar("SELECT id FROM v2_plan WHERE id = $1 FOR KEY SHARE")
-                    .bind(old)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-        }
-        let Some(mut order): Option<Order> =
-            sqlx::query_as("SELECT * FROM v2_order WHERE trade_no = $1 AND status = $2 FOR UPDATE")
-                .bind(tno)
-                .bind(Order::STATUS_PROCESSING)
-                .fetch_optional(&mut *tx)
-                .await?
-        else {
-            tx.rollback().await?;
-            return Ok(Some(None));
-        };
-        let mut user: User = sqlx::query_as("SELECT * FROM v2_user WHERE id = $1 FOR UPDATE")
-            .bind(order.user_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| AppError::NotFound("用户不存在".to_string()))?;
-        if user.plan_id != pre_old_plan {
-            tx.rollback().await?;
-            return Ok(None);
-        }
-        // R2/P0-3 (D-H1): manual settlement writes the same
-        // pre-open snapshot as the gateway path, in this tx.
-        insert_open_snapshot_tx(&mut tx, order.id, &user, now).await?;
-        // The gateway handling fee is NOT credited. R2/P0-3:
-        // manual top-up repays balance_debt first, exactly like
-        // gateway top-up settlement.
-        let balance_debt: i64 =
-            sqlx::query_scalar("SELECT balance_debt FROM v2_user WHERE id = $1")
-                .bind(user.id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let (new_balance, new_debt) = crate::services::order::credit_balance_math(
-            user.balance,
-            balance_debt,
-            order.total_amount,
-        );
-        user.balance = new_balance;
-        sqlx::query(
-            "UPDATE v2_user SET balance = $1, balance_debt = $2, updated_at = $3 WHERE id = $4",
-        )
-        .bind(user.balance)
-        .bind(new_debt)
-        .bind(now)
-        .bind(user.id)
-        .execute(&mut *tx)
-        .await?;
-        let updated = sqlx::query(
-            "UPDATE v2_order SET status = $1, updated_at = $2 WHERE id = $3 AND status = $4",
-        )
-        .bind(Order::STATUS_COMPLETED)
-        .bind(now)
-        .bind(order.id)
-        .bind(Order::STATUS_PROCESSING)
-        .execute(&mut *tx)
-        .await?;
-        if updated.rows_affected() != 1 {
-            tx.rollback().await?;
-            return Err(AppError::business(
-                409,
-                409,
-                "Order status conflict during top-up settlement",
-            ));
-        }
-        order.status = Order::STATUS_COMPLETED;
-        order.updated_at = now;
-        close_open_failed_recon_tx(&mut tx, order.id, "order opened").await?;
-        tx.commit().await?;
-        return Ok(Some(Some((order, user, None))));
-    }
 
     // Round-22 A22-P2-1 (`round22_coupon_prelock_open`):
     // coupon before plan (global order), verified under the
@@ -1193,16 +1099,11 @@ async fn open_order_once_round20(
 
     // R2/P0-3 (D-H1): snapshot BEFORE any mutation, same tx.
     insert_open_snapshot_tx(&mut tx, order.id, &user, now).await?;
-    let mut balance_debt: i64 =
-        sqlx::query_scalar("SELECT balance_debt FROM v2_user WHERE id = $1")
-            .bind(user.id)
-            .fetch_one(&mut *tx)
-            .await?;
     if let Some(credit) = order.surplus_credit
         && credit > 0
     {
-        (user.balance, balance_debt) =
-            crate::services::order::credit_balance_math(user.balance, balance_debt, credit);
+        (user.balance, user.balance_debt) =
+            crate::services::order::credit_balance_math(user.balance, user.balance_debt, credit)?;
     }
 
     if crate::services::order::surplus_value_positive(order.surplus_amount, order.surplus_credit)
@@ -1336,7 +1237,7 @@ async fn open_order_once_round20(
         "#,
     )
     .bind(user.balance)
-    .bind(balance_debt)
+    .bind(user.balance_debt)
     .bind(user.u)
     .bind(user.d)
     .bind(user.transfer_enable)
@@ -1424,35 +1325,7 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
     }
 
     fn count_active_plan_users(&self, plan_id: i64) -> BoxFuture<'_, AppResult<i64>> {
-        Box::pin(async move {
-            let count: i64 = sqlx::query_scalar(
-                r#"
-                SELECT (
-                    (
-                        SELECT COUNT(*)::bigint
-                        FROM v2_user u
-                        WHERE u.plan_id = $1
-                          AND (u.expired_at IS NULL OR u.expired_at >= NOW())
-                    ) + (
-                        SELECT COUNT(DISTINCT o.user_id)::bigint
-                        FROM v2_order o
-                        WHERE o.plan_id = $1
-                          AND o.status IN (0, 1)
-                          AND NOT EXISTS (
-                              SELECT 1 FROM v2_user u2
-                              WHERE u2.id = o.user_id
-                                AND u2.plan_id = $1
-                                AND (u2.expired_at IS NULL OR u2.expired_at >= NOW())
-                          )
-                    )
-                )::bigint
-                "#,
-            )
-            .bind(plan_id)
-            .fetch_one(&self.db)
-            .await?;
-            Ok(count)
-        })
+        Box::pin(occupied_seats(&self.db, plan_id, None))
     }
 
     fn has_incomplete_order(&self, user_id: i64) -> BoxFuture<'_, AppResult<bool>> {
@@ -1481,30 +1354,7 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
 
     fn insert_assigned_order(&self, spec: &NewAssignedOrder) -> BoxFuture<'_, AppResult<Order>> {
         let s = spec.clone();
-        Box::pin(async move {
-            let row: Order = sqlx::query_as(
-                r#"
-                INSERT INTO v2_order (
-                    invite_user_id, user_id, plan_id, "type", period, trade_no,
-                    total_amount, status, commission_status, commission_balance,
-                    created_at, updated_at
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, $8, NOW(), NOW())
-                RETURNING *
-                "#,
-            )
-            .bind(s.invite_user_id)
-            .bind(s.user_id)
-            .bind(s.plan_id)
-            .bind(s.order_type)
-            .bind(&s.period)
-            .bind(&s.trade_no)
-            .bind(s.total_amount)
-            .bind(s.commission_balance)
-            .fetch_one(&self.db)
-            .await?;
-            Ok(row)
-        })
+        Box::pin(async move { insert_assignment(&self.db, &s).await })
     }
 
     fn insert_assigned_order_locked_round17(
@@ -1558,27 +1408,7 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
             if incomplete {
                 return Ok(AssignedOrderInsertRound17::IncompleteExists);
             }
-            let row: Order = sqlx::query_as(
-                r#"
-                INSERT INTO v2_order (
-                    invite_user_id, user_id, plan_id, "type", period, trade_no,
-                    total_amount, status, commission_status, commission_balance,
-                    created_at, updated_at
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, 0, 0, $8, NOW(), NOW())
-                RETURNING *
-                "#,
-            )
-            .bind(s.invite_user_id)
-            .bind(s.user_id)
-            .bind(s.plan_id)
-            .bind(s.order_type)
-            .bind(&s.period)
-            .bind(&s.trade_no)
-            .bind(s.total_amount)
-            .bind(s.commission_balance)
-            .fetch_one(&mut *tx)
-            .await?;
+            let row = insert_assignment(&mut *tx, &s).await?;
             tx.commit().await?;
             Ok(AssignedOrderInsertRound17::Created(Box::new(row)))
         })
@@ -1788,103 +1618,34 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
         order: &Order,
         error: &str,
     ) -> BoxFuture<'_, AppResult<Option<i64>>> {
-        let order = order.clone();
+        let order_id = order.id;
         let error = error.to_string();
         Box::pin(async move {
-            // Round-14 A14-P2-1 (dead-letter true landing): the
-            // WHOLE record runs in ONE transaction holding the
-            // order row lock (SELECT status ... FOR UPDATE, same
-            // lock order as open/cancel: v2_order first), so a
-            // concurrent open/cancel either commits before us
-            // (we see the terminal status and write nothing) or
-            // waits for us (its close then sweeps our pending
-            // row). Base + re-alert round rows commit together.
-            // Round-12 A12-P2-1: the caller's snapshot may be stale;
-            // never dead-letter an order no longer PROCESSING.
+            // Serialize with open and cancel. The sweep snapshot may be stale,
+            // including its payment channel, fee and settlement time.
             let mut tx = self.db.begin().await?;
-            // Round-22 A22-P2-1 (`round22_money_graph_lock`):
             crate::services::money_graph_lock_round22(&mut tx).await?;
-            let current_status: Option<i16> =
-                sqlx::query_scalar("SELECT status FROM v2_order WHERE id = $1 FOR UPDATE")
-                    .bind(order.id)
+            let locked: Option<Order> =
+                sqlx::query_as("SELECT * FROM v2_order WHERE id = $1 FOR UPDATE")
+                    .bind(order_id)
                     .fetch_optional(&mut *tx)
                     .await?;
-            if current_status != Some(Order::STATUS_PROCESSING) {
+            let Some(order) = locked.filter(|row| row.status == Order::STATUS_PROCESSING) else {
                 tx.rollback().await?;
                 return Ok(None);
-            }
-            // Round-9 A9-P2-2: payment_id is nullable since
-            // migration 00004 -- a dead-letter order with no bound
-            // channel still leaves a reconciliation record.
+            };
             let payment_id = order.payment_id;
-            let paid_cents = order
-                .total_amount
-                .saturating_add(order.handling_amount.unwrap_or(0));
+            let paid_cents = order.amount_with_handling();
             let callback_no = format!("open-failed-{}", order.id);
             let notes = format!(
                 "Paid order stuck in PROCESSING; opening still fails after {}min (paid_at={:?}, last error: {error})",
                 PROCESSING_DEAD_LETTER_AFTER_MINUTES, order.paid_at
             );
-            let id: Option<i64> = sqlx::query_scalar(
-                r#"
-                INSERT INTO v2_payment_reconciliation (
-                    order_id, trade_no, user_id, payment_id, callback_no,
-                    paid_amount, order_status, reason, status, notes, created_at, updated_at
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, 'open_failed', 'pending_refund', $8, NOW(), NOW())
-                ON CONFLICT DO NOTHING
-                RETURNING id
-                "#,
-            )
-            .bind(order.id)
-            .bind(&order.trade_no)
-            .bind(order.user_id)
-            .bind(payment_id)
-            .bind(&callback_no)
-            .bind(paid_cents.max(0))
-            // Round-14 A14-P2-1 附带③: order_status records the
-            // constant PROCESSING, never the caller snapshot.
-            .bind(Order::STATUS_PROCESSING)
-            .bind(&notes)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if id.is_some() {
-                tx.commit().await?;
-                return Ok(id);
-            }
-            // Round-10 A10-P2-6: the base row exists but may already
-            // be terminal (admin registered it while the order is
-            // still PROCESSING). Then nothing pending remains to
-            // surface the stuck order and sweeps stay silent
-            // forever. Open a new round row so it re-alerts; while
-            // any open_failed row is pending, stay quiet.
-            let pending_exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM v2_payment_reconciliation WHERE order_id = $1 AND reason = 'open_failed' AND status = 'pending_refund')",
-            )
-            .bind(order.id)
-            .fetch_one(&mut *tx)
-            .await?;
-            if pending_exists {
-                tx.rollback().await?;
-                return Ok(None);
-            }
-            // Round-12 A12-P2-2: max-suffix round key, retrying on
-            // collision (concurrent sweep / imported keys) instead
-            // of deriving from the row count.
-            for _ in 0..16 {
-                // Round-14 A14-P2-6: scan narrowed by payment_id
-                // (IS NOT DISTINCT FROM), same as the cancel side;
-                // foreign-payment imported rows cannot steer rounds.
-                let existing: Vec<String> = sqlx::query_scalar(
-                    "SELECT callback_no FROM v2_payment_reconciliation WHERE order_id = $1 AND starts_with(callback_no, $2) AND payment_id IS NOT DISTINCT FROM $3",
-                )
-                .bind(order.id)
-                .bind(&callback_no)
-                .bind(payment_id)
-                .fetch_all(&mut *tx)
-                .await?;
-                let round = next_recon_round(&existing, &callback_no);
-                let round_cb = format!("{callback_no}:r{round}");
+            // One base attempt and up to 16 re-alerts. A write collision
+            // requires another pending check before choosing a new suffix.
+            let mut key = callback_no.clone();
+            let mut detail = notes.clone();
+            for attempt in 0..=16 {
                 let id: Option<i64> = sqlx::query_scalar(
                     r#"
                     INSERT INTO v2_payment_reconciliation (
@@ -1900,29 +1661,45 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
                 .bind(&order.trade_no)
                 .bind(order.user_id)
                 .bind(payment_id)
-                .bind(&round_cb)
+                .bind(&key)
                 .bind(paid_cents.max(0))
+                // Round-14 A14-P2-1 附带③: order_status records the
+                // constant PROCESSING, never the caller snapshot.
                 .bind(Order::STATUS_PROCESSING)
-                .bind(format!("{notes} (re-alert round {round}: previous dead-letter row was closed while order still PROCESSING)"))
+                .bind(&detail)
                 .fetch_optional(&mut *tx)
                 .await?;
                 if id.is_some() {
                     tx.commit().await?;
                     return Ok(id);
                 }
-                // Collision: someone else may have just written a
-                // pending row -- then stay quiet; otherwise loop
-                // and recompute the suffix.
-                let pending_now: bool = sqlx::query_scalar(
+                let pending: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM v2_payment_reconciliation WHERE order_id = $1 AND reason = 'open_failed' AND status = 'pending_refund')",
                 )
                 .bind(order.id)
                 .fetch_one(&mut *tx)
                 .await?;
-                if pending_now {
+                if pending {
                     tx.rollback().await?;
                     return Ok(None);
                 }
+                if attempt == 16 {
+                    break;
+                }
+                // Only the same channel's keys determine the next suffix.
+                let existing: Vec<String> = sqlx::query_scalar(
+                    "SELECT callback_no FROM v2_payment_reconciliation WHERE order_id = $1 AND starts_with(callback_no, $2) AND payment_id IS NOT DISTINCT FROM $3",
+                )
+                .bind(order.id)
+                .bind(&callback_no)
+                .bind(payment_id)
+                .fetch_all(&mut *tx)
+                .await?;
+                let round = next_recon_round(&existing, &callback_no);
+                key = format!("{callback_no}:r{round}");
+                detail = format!(
+                    "{notes} (re-alert round {round}: previous dead-letter row was closed while order still PROCESSING)"
+                );
             }
             tx.rollback().await?;
             Err(AppError::business(
@@ -2021,9 +1798,7 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
             // existing row opens a new round row, dead-letter style.
             if order.total_amount > 0 {
                 let payment_id = order.payment_id;
-                let paid_cents = order
-                    .total_amount
-                    .saturating_add(order.handling_amount.unwrap_or(0));
+                let paid_cents = order.amount_with_handling();
                 let base_cb = format!("cancel-processing-{}", order.id);
                 let notes = format!(
                     "Paid PROCESSING order cancelled by admin; gateway payment to refund (paid_cents={paid_cents}, settlement_callback_no={:?})",
@@ -2067,78 +1842,37 @@ impl AdminOpsStore for PgRedisAdminOpsStore {
                     if inserted.is_some() {
                         break;
                     }
-                    // Existing row under this key: refresh only a
-                    // still-pending row of the same reason (repeat
-                    // cancel after re-import); anything else is a
-                    // separate obligation already closed -- open a
-                    // new round row instead of swallowing this one.
-                    let existing: Option<(String, String)> = sqlx::query_as(
-                        "SELECT status, reason FROM v2_payment_reconciliation \
-                         WHERE order_id = $1 AND callback_no = $2 \
-                           AND payment_id IS NOT DISTINCT FROM $3",
+                    // Refresh only a pending cancellation for this same channel.
+                    // A closed row or another reason needs a separate round.
+                    let refreshed = sqlx::query(
+                        "UPDATE v2_payment_reconciliation SET paid_amount = $1, \
+                         order_status = $2, notes = $3, updated_at = NOW() \
+                         WHERE order_id = $4 AND callback_no = $5 \
+                           AND payment_id IS NOT DISTINCT FROM $6 \
+                           AND status = 'pending_refund' AND reason = 'processing_order_cancelled'",
                     )
+                    .bind(paid_cents.max(0))
+                    .bind(Order::STATUS_CANCELLED)
+                    .bind(&notes)
                     .bind(order.id)
                     .bind(&recon_cb)
                     .bind(payment_id)
-                    .fetch_optional(&mut *tx)
+                    .execute(&mut *tx)
                     .await?;
-                    match existing {
-                        Some((status, reason))
-                            if status == "pending_refund"
-                                && reason == "processing_order_cancelled" =>
-                        {
-                            let refreshed = sqlx::query(
-                                "UPDATE v2_payment_reconciliation SET paid_amount = $1, \
-                                 order_status = $2, notes = $3, updated_at = NOW() \
-                                 WHERE order_id = $4 AND callback_no = $5 \
-                                   AND payment_id IS NOT DISTINCT FROM $6 \
-                                   AND status = 'pending_refund'",
-                            )
-                            .bind(paid_cents.max(0))
-                            .bind(Order::STATUS_CANCELLED)
-                            .bind(&notes)
-                            .bind(order.id)
-                            .bind(&recon_cb)
-                            .bind(payment_id)
-                            .execute(&mut *tx)
-                            .await?;
-                            if refreshed.rows_affected() == 1 {
-                                break;
-                            }
-                            // A12-P2-2: confirmed concurrently --
-                            // fall through and open a new round
-                            // instead of committing with no pending
-                            // row.
-                            let existing_cbs: Vec<String> = sqlx::query_scalar(
-                                "SELECT callback_no FROM v2_payment_reconciliation \
-                                 WHERE order_id = $1 AND starts_with(callback_no, $2) \
-                                   AND payment_id IS NOT DISTINCT FROM $3",
-                            )
-                            .bind(order.id)
-                            .bind(&base_cb)
-                            .bind(payment_id)
-                            .fetch_all(&mut *tx)
-                            .await?;
-                            recon_cb =
-                                format!("{base_cb}:r{}", next_recon_round(&existing_cbs, &base_cb));
-                        }
-                        _ => {
-                            // A12-P2-2: max existing suffix + 1,
-                            // not row count (gaps collide).
-                            let existing_cbs: Vec<String> = sqlx::query_scalar(
-                                "SELECT callback_no FROM v2_payment_reconciliation \
-                                 WHERE order_id = $1 AND starts_with(callback_no, $2) \
-                                   AND payment_id IS NOT DISTINCT FROM $3",
-                            )
-                            .bind(order.id)
-                            .bind(&base_cb)
-                            .bind(payment_id)
-                            .fetch_all(&mut *tx)
-                            .await?;
-                            recon_cb =
-                                format!("{base_cb}:r{}", next_recon_round(&existing_cbs, &base_cb));
-                        }
+                    if refreshed.rows_affected() == 1 {
+                        break;
                     }
+                    let existing_cbs: Vec<String> = sqlx::query_scalar(
+                        "SELECT callback_no FROM v2_payment_reconciliation \
+                         WHERE order_id = $1 AND starts_with(callback_no, $2) \
+                           AND payment_id IS NOT DISTINCT FROM $3",
+                    )
+                    .bind(order.id)
+                    .bind(&base_cb)
+                    .bind(payment_id)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    recon_cb = format!("{base_cb}:r{}", next_recon_round(&existing_cbs, &base_cb));
                 }
             }
 
@@ -2766,16 +2500,7 @@ impl AdminOpsService {
         // lifetime holders. Previously an expired holder changing plans was
         // misclassified as UPGRADE and a lifetime holder re-buying the same
         // plan as NEW_PURCHASE.
-        let is_active_sub = user.expired_at.is_none_or(|exp| exp > now);
-        let order_type = if period == PlanPeriod::ResetTraffic {
-            Order::TYPE_RESET_TRAFFIC
-        } else if user.plan_id.is_some() && user.plan_id != Some(plan.id) && is_active_sub {
-            Order::TYPE_UPGRADE
-        } else if user.plan_id == Some(plan.id) && is_active_sub {
-            Order::TYPE_RENEWAL
-        } else {
-            Order::TYPE_NEW_PURCHASE
-        };
+        let order_type = assigned_order_type(&user, plan.id, period, now);
 
         let (invite_user_id, commission_balance) = self
             .compute_invite_commission(&user, req.total_amount)
@@ -2984,29 +2709,7 @@ impl AdminOpsService {
             report.auto_checked_orders = self.store.promote_due_commissions(cutoff).await?;
         }
 
-        let distribution_enable = self
-            .settings
-            .get_bool("commission_distribution_enable", false)
-            .await?;
-        let share_levels: Vec<i64> = if distribution_enable {
-            // Audit #15: clamp stored levels so total payout never exceeds
-            // `commission_balance` (save-time validation covers new values;
-            // this covers levels stored before it).
-            normalize_commission_levels(&[
-                self.settings
-                    .get_i64("commission_distribution_l1", 0)
-                    .await?,
-                self.settings
-                    .get_i64("commission_distribution_l2", 0)
-                    .await?,
-                self.settings
-                    .get_i64("commission_distribution_l3", 0)
-                    .await?,
-            ])
-        } else {
-            vec![100]
-        };
-
+        let share_levels = commission_levels(&self.settings).await?;
         let withdraw_close_enable = self
             .settings
             .get_bool("withdraw_close_enable", false)
@@ -3303,7 +3006,7 @@ mod tests {
         let record = &record[..record.find("fn cancel_processing_order_tx").unwrap()];
         assert!(record.contains("let mut tx = self.db.begin()"), "record tx");
         assert!(
-            record.contains("SELECT status FROM v2_order WHERE id = $1 FOR UPDATE"),
+            record.contains("SELECT * FROM v2_order WHERE id = $1 FOR UPDATE"),
             "record row lock"
         );
         assert!(!record.contains("&self.db"), "record must not use pool");
@@ -3349,10 +3052,13 @@ mod tests {
             assert!(order_src.contains(needle), "order.rs missing {needle}");
         }
         let pg_src = include_str!("admin/pg_store.rs");
-        assert!(pg_src.matches("round15_close_terminal_paths").count() >= 1);
-        assert!(
-            pg_src.matches("\"order clawed back\"").count() >= 2,
-            "clawback main+repeat close"
+        // The two paths share one close operation. The PG refund-parts test
+        // checks the resulting open_failed rows after each transaction.
+        assert!(pg_src.contains("close_open_failed_recon_tx(tx, order_id,"));
+        assert_eq!(
+            pg_src.matches("Self::close_clawback_receipts(").count(),
+            2,
+            "initial and repeated clawback must both close receipts"
         );
         assert!(pg_src.contains("round15_discounted_coupon_restore"));
         assert!(
@@ -3395,6 +3101,37 @@ mod tests {
         );
         assert_eq!(compute_percentage_cents(1999, 15), 299);
         assert_eq!(compute_percentage_cents(10000, 60), 6000);
+    }
+
+    #[test]
+    fn legacy_period_aliases_keep_monthly_fallback() {
+        for (key, legacy, months) in [
+            ("monthly", "month_price", Some(1)),
+            ("quarterly", "quarter_price", Some(3)),
+            ("half_yearly", "half_year_price", Some(6)),
+            ("yearly", "year_price", Some(12)),
+            ("two_yearly", "two_year_price", Some(24)),
+            ("three_yearly", "three_year_price", Some(36)),
+            ("onetime", "onetime_price", None),
+            ("reset_traffic", "reset_price", None),
+        ] {
+            assert_eq!(to_legacy_period(key), legacy);
+            assert_eq!(to_legacy_period(legacy), legacy);
+            assert_eq!(
+                period_months(PlanPeriod::parse_flexible(key).unwrap()),
+                months
+            );
+        }
+        assert_eq!(to_legacy_period("unknown"), "month_price");
+    }
+
+    #[test]
+    fn commission_large_weights_preserve_proportions() {
+        assert_eq!(normalize_commission_levels(&[i64::MAX]), [100]);
+        assert_eq!(
+            normalize_commission_levels(&[i64::MAX, i64::MAX, -1]),
+            [50, 50, 0]
+        );
     }
 
     #[test]
@@ -3462,12 +3199,11 @@ mod tests {
         let ops_src = include_str!("admin_ops.rs");
         // Round-19: Pg body lives in the once-attempt fn
         // (retry wrapper keeps the trait name).
-        let start = ops_src
-            .match_indices("async fn assign_order_locked_once_round19(")
-            .next()
-            .expect("pg locked assign exists")
-            .0;
-        let body = &ops_src[start..(start + 12000).min(ops_src.len())];
+        // Bound assertions to this function, independent of line endings or UTF-8 byte lengths.
+        let (_, rest) = ops_src
+            .split_once("async fn assign_order_locked_once_round19(")
+            .expect("pg locked assign exists");
+        let (body, _) = rest.split_once("\n}").expect("locked assign function end");
         let plan_lock = body.find("FROM v2_plan WHERE id = $1 FOR UPDATE").unwrap();
         let user_lock = body.find("FROM v2_user WHERE id = $1 FOR UPDATE").unwrap();
         assert!(plan_lock < user_lock, "plan -> user global lock order");
@@ -3475,6 +3211,5 @@ mod tests {
         assert!(body.contains("capacity_limit.is_some()"));
         assert!(body.contains("COMMISSION_TYPE_ONETIME"));
         assert!(body.contains("has_valid"));
-        let _ = start;
     }
 }

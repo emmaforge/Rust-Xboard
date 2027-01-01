@@ -6,9 +6,9 @@ demo data so each page can be inspected.
 
 ## Files
 
-- `generate_seed.py` — the source of truth (deterministic, `random.seed`
-  fixed). Re-run it to regenerate `seed.sql` / `cleanup.sql`.
-- `seed.sql` — generated. Idempotent: deletes its own previous run first,
+- `generate_seed.py` — generates sample data and fresh credentials.
+  The runner invokes it automatically before each seed.
+- `seed.sql` — generated locally and ignored by Git. Idempotent: deletes its own previous run first,
   then inserts. Safe to re-run any time.
 - `cleanup.sql` — generated. Deletes the seed run again.
 - `run-seed.sh` — server-side runner (see below).
@@ -46,8 +46,8 @@ SEED_CONFIRM=staging bash /opt/xboard-rust/seed-staging/run-seed.sh clean  # rem
 `run-seed.sh` requires `SEED_CONFIRM=staging`, refuses production-looking
 hostnames/app_urls, regenerates the seed with fresh random
 password/tokens, reads `DATABASE_URL` from `/opt/xboard-rust/.env` and
-never prints credentials. Cleanup only deletes rows carrying the
-`[test data]` remarks marker. No service restart is needed (pure DB rows);
+never prints credentials. The audit examples use an existing administrator, preferring
+`admin@example.com`. Create an administrator before seeding. No service restart is needed (pure DB rows);
 the dashboard snapshot cache is 20s, so wait ~30s before checking
 `getStats`.
 
@@ -60,9 +60,11 @@ those migrations land and are deployed, re-run the seed to backfill.
 
 ## Cleanup
 
-`run-seed.sh clean` (or `psql -f cleanup.sql`) removes every seeded row:
-test users/plans/nodes by name prefix, orders by `TEST-` trade numbers,
-audit rows by the `request_data.seed` marker, stat rows by user/server
-prefix, and the last 35 days of `v2_stat` daily rows (staging-only;
-the staging DB holds no real stat rows). The admin account
-(`admin@example.com`) is never touched.
+`run-seed.sh clean` (or `psql -f cleanup.sql`) removes the marked test users,
+their dependent rows, the simulated missing-account login, the three
+named test nodes on their TEST-NET addresses, the marked plans and the
+audit samples. The administrator account is left intact.
+
+Daily aggregates in `v2_stat` have no seed marker. Existing rows are kept on
+insert and all daily aggregates survive cleanup, including the new demo days.
+Use a disposable database when you need to discard those days too.

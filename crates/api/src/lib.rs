@@ -36,9 +36,9 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use xboard_core::security::redact_uri_query;
 
-use crate::rate_limit::api_rate_limit_middleware;
+use crate::rate_limit::shared_rate_limit;
 use crate::response::ApiEnvelope;
-use crate::routes::admin::{admin_openapi_router, admin_secure_path_and_audit_middleware};
+use crate::routes::admin::{admin_openapi_router, shared_admin_audit};
 use crate::routes::client::{client_v1_openapi_router, client_v2_router};
 use crate::routes::guest::guest_openapi_router;
 use crate::routes::passport::{passport_v1_openapi_router, passport_v2_router};
@@ -274,8 +274,23 @@ fn normalize_openapi_3_0_value(val: &mut Value, kind: OpenApiNodeKind) {
                 return;
             }
 
-            // Strip JSON Schema draft keyword unsupported in OpenAPI 3.0.
+            // Object member names are always strings in JSON. OpenAPI 3.0
+            // expresses a map's values through additionalProperties only.
             map.remove("$schema");
+            if map
+                .remove("propertyNames")
+                .is_some_and(|keys| keys["type"] == "integer")
+            {
+                let description = map
+                    .entry("description")
+                    .or_insert_with(|| Value::String(String::new()));
+                if let Value::String(text) = description {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str("Keys are integers written as decimal strings.");
+                }
+            }
 
             // 1. Convert `"type": ["T", "null"]` -> `"type": "T", "nullable": true`
             if let Some(Value::Array(types)) = map.get("type").cloned() {
@@ -480,10 +495,13 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
     let heavy_query_limit =
         GlobalConcurrencyLimitLayer::new(state.heavy_query_max_concurrency.max(2));
 
+    // Axum clones layer state on the request path. Share one immutable
+    // snapshot across middleware, keeping the public AppState struct intact.
+    let shared_state = Arc::new(state.clone());
     let admin_router = admin_raw_router
         .layer(middleware::from_fn_with_state(
-            state.clone(),
-            admin_secure_path_and_audit_middleware,
+            Arc::clone(&shared_state),
+            shared_admin_audit,
         ))
         .layer(heavy_query_limit.clone());
 
@@ -499,7 +517,6 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
 
     let cors_layer = build_cors_layer(Arc::clone(&state.cors_allowed_origins));
     let max_concurrency = state.max_concurrent_requests.max(16);
-    let rate_limit_state = state.clone();
 
     let combined = openapi_router
         .merge(passport_v2_router())
@@ -511,8 +528,8 @@ pub fn build_router_with_openapi(state: AppState) -> (Router, utoipa::openapi::O
         .fallback(spa_fallback_handler)
         .with_state(state)
         .layer(middleware::from_fn_with_state(
-            rate_limit_state,
-            api_rate_limit_middleware,
+            shared_state,
+            shared_rate_limit,
         ))
         .layer(CompressionLayer::new())
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024)) // 16 MiB extractor cap

@@ -1,5 +1,11 @@
 #![recursion_limit = "256"]
 
+#[cfg(test)]
+extern crate self as xboard_core;
+#[cfg(test)]
+#[path = "../tests/support/settings.rs"]
+mod test_settings;
+
 pub mod auth;
 pub mod config;
 pub mod crypto;
@@ -162,25 +168,6 @@ impl CoreContext {
             }
         }
 
-        // Background multi-instance reconciler: syncs live `redis_cache_enable` toggles from PostgreSQL
-        // every 10s without restarting and auto-recovers after transient Redis disconnects.
-        {
-            let db_sync = db.clone();
-            let redis_sync = redis.clone();
-            tokio::spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
-                interval.tick().await;
-                loop {
-                    interval.tick().await;
-                    if let Ok(flags) = load_redis_flags_from_db(&db_sync, default_cluster).await {
-                        redis_sync
-                            .sync_from_flags(flags.enabled, flags.cluster)
-                            .await;
-                    }
-                }
-            });
-        }
-
         let settings = SettingService::new(db.clone(), redis.clone());
 
         let jwt = JwtManager::new(&config.jwt_secret, config.jwt_ttl_seconds)?;
@@ -210,7 +197,6 @@ impl CoreContext {
 
         let devices = DeviceStateService::from_pg_redis(db.clone(), redis.clone());
         let node_registry = NodeRegistry::new().with_pg_outbox(db.clone());
-        node_registry.spawn_pg_outbox_listener();
         let server_node = ServerNodeService::from_pg_redis(
             db.clone(),
             redis.clone(),
@@ -279,6 +265,10 @@ impl CoreContext {
             telegram.clone(),
         );
 
+        // Start listeners only after all fallible construction has succeeded.
+        node_registry.spawn_pg_outbox_listener();
+        tokio::spawn(reconcile_redis(db.clone(), redis.clone(), default_cluster));
+
         Ok(Self {
             config,
             db,
@@ -315,5 +305,22 @@ impl CoreContext {
     pub fn with_system_metrics(mut self, provider: Arc<dyn SystemMetricsProvider>) -> Self {
         self.admin = self.admin.with_metrics_provider(provider);
         self
+    }
+}
+
+async fn reconcile_redis(db: PgPool, redis: RuntimeRedisCache, default_cluster: bool) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+    interval.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            _ = db.close_event() => return,
+            _ = interval.tick() => {
+                match load_redis_flags_from_db(&db, default_cluster).await {
+                    Ok(flags) => redis.sync_from_flags(flags.enabled, flags.cluster).await,
+                    Err(err) => tracing::warn!(error = %err, "could not refresh Redis runtime flags"),
+                }
+            }
+        }
     }
 }

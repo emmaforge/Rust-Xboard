@@ -32,9 +32,10 @@ update apply     → lock → re-verify staged bundle → disk preflight →
                     pg_dump FIRST (fail closed) → snapshot binaries/.env/
                     `.version`/migrations → atomic swap (per-file
                     rename, copy-then-rename across filesystems, + fsync) →
-                    write `.version` → `sqlx migrate run` with the NEW
-                    binary → restart API → poll /api/v1/health (120 s, 3
-                    consecutive 200s, and the endpoint now checks the DB) →
+                    write `.version` → stop API → run embedded migrations
+                    with the new CLI → restart API → poll /api/v1/health
+                    (120 s by default, 3 consecutive HTTP 200s with the
+                    expected version and database reachable) →
                     on failure: restore backups, restart, health-gate again
 update rollback  → manual: same restore path as automatic rollback.
                     A second rollback with no intervening apply is refused
@@ -59,9 +60,9 @@ not a supported deployment mode; use the host layout below.
   `UPDATE_RESTART_STRATEGY=systemd`, and `UPDATE_SYSTEMD_UNIT=xboard-api`
   (default). The updater runs `systemctl restart xboard-api` and polls
   `http://127.0.0.1:$APP_PORT/api/v1/health` from the same host.
-  The reference unit is `deploy/host/xboard-api.service` (User=`xboard`,
-  `ExecStart=/opt/xboard-rust/bin/xboard-api`, with an EnvironmentFile
-  carrying the variables above for `/opt/xboard-rust`).
+  The [API unit](../deploy/host/xboard-api.service) loads `.env`, then sets
+  the update strategy, systemd unit name and pidfile in `ExecStart` as it
+  launches `bin/xboard-api`. Keep the values above in `.env` for CLI calls.
 - `UPDATE_DIR` is written into `.env` by `deploy/host/install.sh`
   (`<install_root>/data/updates`); if it is ever unset it defaults to
   `<XBOARD_INSTALL_ROOT>/data/updates`. Likewise the pidfile default is
@@ -79,10 +80,9 @@ not a supported deployment mode; use the host layout below.
   `deploy/host/NOTES-postgres-redis.md`).
 - Sandboxing: the detached updater runs as the API's child, inside the
   unit's `ProtectSystem=strict` sandbox, so the unit's `ReadWritePaths`
-  must cover every path the swap writes — `data/`, `bin/`,
-  `web-user/`, `web-admin/` and `migrations/` — not just the two the
-  API itself writes. With only `data/` + `bin/` writable, every host
-  apply fails at the web-dist swap step (see the comment in the unit).
+  includes the install root so the updater can rename directories within
+  it. This lets the trusted service user write the install tree, including
+  `.env` and `rules/`.
   The `systemctl restart` the updater runs as the `xboard` user needs
   the polkit rule shipped next to the unit; without it every apply
   fails at the restart step.
@@ -114,7 +114,8 @@ not a supported deployment mode; use the host layout below.
 | Variable | Meaning | Default |
 |---|---|---|
 | `UPDATE_REPO` | GitHub repo slug `owner/repo`. **Unset ⇒ check reports "not configured", apply refuses.** Never defaults to upstream `huangming774/rust-xboard` — updating from upstream would overwrite fork changes. | *(unset)* |
-| `UPDATE_SIGNING_PUBLIC_KEY` | 64 lowercase hex chars (32 raw bytes) — the Ed25519 public key. Unset/empty/whitespace ⇒ the compiled-in operator key is used; an explicit non-empty invalid value ⇒ verification FAILS CLOSED. | Compiled-in default (operator key committed 2026-12-11) |
+| `UPDATE_SIGNING_PUBLIC_KEY` | 64 hex chars (32 raw bytes). A different key takes effect only with `UPDATE_ALLOW_SIGNING_KEY_OVERRIDE=1`. A malformed key fails verification when the override is enabled. | Compiled-in operator key |
+| `UPDATE_ALLOW_SIGNING_KEY_OVERRIDE` | Explicitly permit `UPDATE_SIGNING_PUBLIC_KEY` to replace the compiled-in trust anchor. | Disabled |
 | `UPDATE_ALLOW_PRERELEASE` | `1` to offer prereleases. | `0` (skip prereleases) |
 | `UPDATE_DIR` | Staging/state dir. | `<XBOARD_INSTALL_ROOT>/data/updates` when unset and an install root is set |
 | `UPDATE_GITHUB_TOKEN` | Optional token (avoids the unauthenticated GitHub rate limit). | *(unset)* |
@@ -150,10 +151,10 @@ first release is cut.
    (`DEFAULT_UPDATE_SIGNING_PUBLIC_KEY` in
    `crates/core/src/services/update.rs`, committed by the operator, not by
    any worker) and/or the panel host's `UPDATE_SIGNING_PUBLIC_KEY` env var.
-   The compiled-in default now carries the operator's real key
-   (committed 2026-12-11); the env var is only an override, and an
-   explicit invalid override fails verification closed. The `UPDATE_SIGNING_PUBLIC_KEY` file published with each
-   release is for cross-checking only and is NEVER the trust anchor.
+    The compiled-in default carries the operator's key. To use a different
+    key from `.env`, also set `UPDATE_ALLOW_SIGNING_KEY_OVERRIDE=1`.
+    Verification fails with a malformed enabled override. Use the release's
+    `UPDATE_SIGNING_PUBLIC_KEY` asset only to cross-check your trusted key.
 3. **Private key goes to:** the GitHub repository secret
    `UPDATE_SIGNING_KEY` (paste the full PEM). Never commit it, never paste
    it into chat/logs/tickets. Keep an offline backup — loss means future
@@ -161,8 +162,8 @@ first release is cut.
 4. **First release after the workflow lands FAILS until the secret is set**
    (fail-closed by design).
 5. **Rotation:** generate a new keypair; update the public key in code
-   and/or env and deploy that change **before** the next release is cut
-   (restart the service after changing `.env`);
+   or configure and enable the override in `.env`. Deploy the new key
+   before cutting the next release. Restart the service after editing `.env`,
    replace the GitHub secret; cut the next release. Old releases remain
    verifiable ONLY under the old public key — after rotation, rollback to a
    pre-rotation release is blocked by signature verification. Keep the old
@@ -210,16 +211,15 @@ first release is cut.
    updated by self-update (install.sh owns them) -- the rollback
    acceptance marker is read directly by the migration code, so an
    old unit cannot strand a rollback.
-7. **Migrations AFTER the swap** — the NEW `xboard-cli __run-migrations`
-   (hidden internal subcommand) runs `sqlx migrate run` with the new
-   binary's embedded migrations. A migration failure rolls back BEFORE the
-   API is restarted. (Host layout: the API unit sets
-   RUN_MIGRATIONS=false; the xboard-migrate oneshot runs migrations
-   before every API start.)
-8. **Restart** — per strategy (§2). The API is never killed before the
-   swap is complete and verified.
-9. **Health gate** — poll `/api/v1/health`, 120 s, require 3 consecutive
-   HTTP 200s. The endpoint runs a `SELECT 1` against the database pool
+7. **Stop and migrate** — after the swap, confirm the API stopped before
+   the new `xboard-cli __run-migrations` runs its embedded migrations.
+   A stop or migration error enters rollback. The systemd migration unit
+   also checks migrations before API starts. The API service itself launches
+   with `RUN_MIGRATIONS=false`.
+8. **Restart** — restart the API after migrations succeed (§2).
+9. **Health gate** — poll `/api/v1/health`, with a 120 s default timeout.
+   Require 3 consecutive HTTP 200 responses reporting the expected new
+   version. The endpoint runs a `SELECT 1` against the database pool
    (2 s timeout) and answers 503 when the DB is unreachable, so a new
    binary that boots but cannot reach Postgres fails the gate instead of
    being marked `Applied`. On success the update is `Applied`; on failure
@@ -272,7 +272,7 @@ depends on it.
 | `check` fails / `check_error` set | GitHub unreachable, rate limit, bad repo slug | Check network, set `UPDATE_GITHUB_TOKEN`, verify slug |
 | Download fails verification | Wrong/missing public key, tampered or unsigned release, release missing `SHA256SUMS.txt(.sig)` | Verify the key ceremony (§4); check the release assets on GitHub; never bypass verification |
 | `apply` refuses: lock held | Another apply running (or a stale lock) | `update status`; if no apply is running, the lock is stale and is stolen automatically on the next run |
-| `execute` refuses: signing public key not configured | An explicit non-empty `UPDATE_SIGNING_PUBLIC_KEY` override is invalid (unset/empty/whitespace uses the compiled-in operator key) | Fix or unset the override (§4); no update can verify without a valid key, so the API refuses up front instead of failing later at download |
+| `execute` refuses: signing public key not configured | An enabled, non-empty `UPDATE_SIGNING_PUBLIC_KEY` override is invalid, or there is no usable compiled-in operator key | Use an independently trusted public key and enable the override with `UPDATE_ALLOW_SIGNING_KEY_OVERRIDE=1` if intentional (§4). To return to the compiled-in operator key, unset the override or leave it empty. A different key is ignored by default. After editing `.env`, restart `xboard-api`. The API refuses to proceed without a valid key |
 | Second `update rollback` refused ("already rolled back") | The first rollback consumed the backups | Expected: a new apply is needed before another rollback; the previous apply's record is preserved as `apply-<tag>.json` for hand recovery |
 | `check` fails with an error instead of "up to date" | Live GitHub check failed and no cached check exists | Check network / `UPDATE_GITHUB_TOKEN` / repo slug; previously this case wrongly reported "no update" |
 | `apply` fails: disk space | Not enough free space under `UPDATE_DIR` | Free space (old staged dirs under `<UPDATE_DIR>/<tag>` and old backups under `<UPDATE_DIR>/backup/` are safe to delete when no apply is in progress) |
@@ -349,9 +349,8 @@ bricking the next start.
      record the tag before the first production self-update.
 3. Verify the signed release end-to-end on staging **before** enabling on
    production. Only then set `UPDATE_REPO` on the production host
-   (the public key is compiled in; set `UPDATE_SIGNING_PUBLIC_KEY`
-   only to override it, e.g. on key rotation, and restart the service
-   after changing `.env`).
+   (the public key is compiled in. To override it, set both variables
+   in §3 and restart the service after changing `.env`).
 4. Keep a known-good source tag recorded before the first production
    self-update, so a manual rebuild + restart
    (`docs/host-deployment.md` §8.2) is available if the updater itself

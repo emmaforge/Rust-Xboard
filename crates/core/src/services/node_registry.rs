@@ -30,10 +30,24 @@ pub fn release_ws_pending_bytes(counter: &AtomicUsize, bytes: usize) {
     }
 }
 
+/// Until the channel accepts the frame, cancellation must return its byte budget.
+struct PendingFrame<'a> {
+    counter: Option<&'a AtomicUsize>,
+    len: usize,
+}
+
+impl Drop for PendingFrame<'_> {
+    fn drop(&mut self) {
+        if let Some(counter) = self.counter {
+            release_ws_pending_bytes(counter, self.len);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct NodeHandle {
     conn_id: u64,
-    is_machine_mux: bool,
+    machine_id: Option<i64>,
     tx: mpsc::Sender<String>,
     pending_bytes: Option<Arc<AtomicUsize>>,
     /// M27: eviction/takeover closes the actual socket via this
@@ -105,6 +119,19 @@ type PendingPrepareRound21 = Arc<std::sync::Mutex<HashMap<i64, PendingPrepareEnt
 pub enum CleanupKindRound23 {
     ClearNeeded,
     ResyncOnly,
+}
+
+impl CleanupKindRound23 {
+    // A count-only resync can arrive before or after a clear. Its timestamp
+    // never determines which device reports are newer than the clear.
+    fn merge_birth(&mut self, birth: &mut Instant, other: Self, at: Instant) {
+        if *self == other {
+            *birth = (*birth).min(at);
+        } else if other == Self::ClearNeeded {
+            *self = other;
+            *birth = at;
+        }
+    }
 }
 
 /// Round-27 B27-P2-2 (`round27_prepare_take_three_state`):
@@ -283,23 +310,8 @@ impl PendingCleanupRound23 {
         recorded_at: Instant,
     ) {
         self.users.extend(users);
-        // Round-30 B30-P2-1 (`round30_clear_upgrade_birth`):
-        // a ResyncOnly -> ClearNeeded UPGRADE re-baselines
-        // recorded_at to the clear event's own birth. The
-        // old ResyncOnly birth is a count-sync instant, not
-        // the clear baseline: keeping it let the inbound
-        // watermark (stamped at report receipt, before the
-        // Failed/Stale outcome was known) sit AFTER the
-        // entry birth and freshness-block every discharge
-        // forever. Same-kind merges keep earliest-birth
-        // (round-24); a transfer of an older ClearNeeded
-        // upgrades with its own older birth, unchanged.
-        if kind == CleanupKindRound23::ClearNeeded && self.kind != CleanupKindRound23::ClearNeeded {
-            self.kind = CleanupKindRound23::ClearNeeded;
-            self.recorded_at = recorded_at;
-        } else if recorded_at < self.recorded_at {
-            self.recorded_at = recorded_at;
-        }
+        self.kind
+            .merge_birth(&mut self.recorded_at, kind, recorded_at);
     }
 }
 
@@ -692,7 +704,7 @@ impl NodeRegistry {
         // that truly delete use evict_node_session_and_prune AFTER
         // unbinding.
         if let Some(handle) = self.nodes.get(&node_id)
-            && !handle.is_machine_mux
+            && handle.machine_id.is_none()
         {
             let conn_id = handle.conn_id;
             drop(handle);
@@ -713,7 +725,7 @@ impl NodeRegistry {
         let conn_ids: std::collections::HashSet<u64> = self
             .nodes
             .iter()
-            .filter(|e| !e.value().is_machine_mux)
+            .filter(|e| e.value().machine_id.is_none())
             .map(|e| e.value().conn_id)
             .collect();
         for conn_id in conn_ids {
@@ -993,7 +1005,7 @@ impl NodeRegistry {
             node_id,
             NodeHandle {
                 conn_id,
-                is_machine_mux: false,
+                machine_id: None,
                 tx,
                 pending_bytes,
                 close_signal: Arc::clone(&close_signal),
@@ -1111,7 +1123,7 @@ impl NodeRegistry {
                 nid,
                 NodeHandle {
                     conn_id,
-                    is_machine_mux: true,
+                    machine_id: Some(machine_id),
                     tx: tx.clone(),
                     pending_bytes: pending_bytes.clone(),
                     close_signal: Arc::clone(&close_signal),
@@ -1231,6 +1243,21 @@ impl NodeRegistry {
             .remove_if(&machine_id, |_, m| m.conn_id == conn_id)
         {
             Some((_, handle)) => handle.node_ids,
+            // Takeover replaced the machine handle but may have rebound only
+            // a subset of its nodes. Even a closed sender still needs cleanup.
+            None if self.conn_bound_node_count(conn_id) > 0 => {
+                let mut remaining: Vec<_> = self
+                    .nodes
+                    .iter()
+                    .filter(|h| h.conn_id == conn_id && h.machine_id == Some(machine_id))
+                    .map(|h| *h.key())
+                    .collect();
+                if remaining.is_empty() {
+                    return remaining;
+                }
+                remaining.sort_unstable();
+                remaining
+            }
             None => Vec::new(),
         };
         let mut removed_nodes = Vec::with_capacity(machine_nodes.len());
@@ -1364,7 +1391,7 @@ impl NodeRegistry {
                 added,
                 NodeHandle {
                     conn_id,
-                    is_machine_mux: true,
+                    machine_id: Some(machine_id),
                     tx: tx.clone(),
                     pending_bytes: pending_bytes.clone(),
                     close_signal: Arc::clone(&close_signal),
@@ -2235,15 +2262,9 @@ impl NodeRegistry {
             });
         entry.conn_id = conn_id;
         entry.users.extend(affected.iter().copied());
-        // Round-30 B30-P2-1 (`round30_clear_upgrade_birth`):
-        // prepare-entry upgrade re-baselines like cleanup.
-        if kind == CleanupKindRound23::ClearNeeded && entry.kind != CleanupKindRound23::ClearNeeded
-        {
-            entry.kind = CleanupKindRound23::ClearNeeded;
-            entry.recorded_at = recorded_at;
-        } else if recorded_at < entry.recorded_at {
-            entry.recorded_at = recorded_at;
-        }
+        entry
+            .kind
+            .merge_birth(&mut entry.recorded_at, kind, recorded_at);
         if attempts > 0 {
             entry.attempts = entry.attempts.max(attempts);
             let next = Instant::now() + cleanup_backoff_round24(node_id, entry.attempts);
@@ -2366,7 +2387,7 @@ impl NodeRegistry {
         let h = self.nodes.get(&node_id)?;
         let (conn_id, is_mux, tx, pending_bytes) = (
             h.conn_id,
-            h.is_machine_mux,
+            h.machine_id.is_some(),
             h.tx.clone(),
             h.pending_bytes.clone(),
         );
@@ -2435,7 +2456,7 @@ impl NodeRegistry {
         };
         let (conn_id, is_mux, tx, pending_bytes) = (
             h.conn_id,
-            h.is_machine_mux,
+            h.machine_id.is_some(),
             h.tx.clone(),
             h.pending_bytes.clone(),
         );
@@ -2494,7 +2515,7 @@ impl NodeRegistry {
         }
         Some((
             h.conn_id,
-            h.is_machine_mux,
+            h.machine_id.is_some(),
             h.tx.clone(),
             h.pending_bytes.clone(),
         ))
@@ -2542,27 +2563,33 @@ impl NodeRegistry {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
+        let mut frame = PendingFrame {
+            counter: pending_bytes.as_deref(),
+            len: frame_len,
+        };
         if !self.node_owned_by(node_id, conn_id) {
-            if let Some(ref counter) = pending_bytes {
-                release_ws_pending_bytes(counter, frame_len);
-            }
             return false;
         }
 
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        match tokio::time::timeout(remaining.max(Duration::from_millis(10)), tx.send(encoded)).await
-        {
-            Ok(Ok(())) => true,
-            _ => {
-                if let Some(ref counter) = pending_bytes {
-                    release_ws_pending_bytes(counter, frame_len);
-                }
-                if self.node_owned_by(node_id, conn_id) {
-                    self.evict_connection(conn_id);
-                }
-                false
+        let Ok(Ok(permit)) =
+            tokio::time::timeout(remaining.max(Duration::from_millis(10)), tx.reserve()).await
+        else {
+            if self.node_owned_by(node_id, conn_id) {
+                self.evict_connection(conn_id);
             }
+            return false;
+        };
+        // Keep ownership stable from the final check through the synchronous send.
+        let Some(owner) = self.nodes.get(&node_id) else {
+            return false;
+        };
+        if owner.conn_id != conn_id || !owner.tx.same_channel(&tx) || tx.is_closed() {
+            return false;
         }
+        permit.send(encoded);
+        frame.counter = None; // The writer now releases these bytes after the socket write.
+        true
     }
 
     /// Delivers `event` directly to a locally connected node, or persists it into PostgreSQL
@@ -2988,52 +3015,38 @@ impl NodeRegistry {
         };
         let registry = self.clone();
         tokio::spawn(async move {
-            loop {
-                match sqlx::postgres::PgListener::connect_with(&db).await {
-                    Ok(mut listener) => {
-                        if let Err(err) = listener.listen(WS_OUTBOX_CHANNEL).await {
-                            tracing::warn!(error = %err, detail = ?err, "Failed to LISTEN on WS outbox channel");
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                            continue;
-                        }
-                        let mut fallback_tick = tokio::time::interval(Duration::from_secs(5));
-                        fallback_tick.tick().await;
-                        loop {
-                            tokio::select! {
-                                notif = listener.recv() => {
-                                    match notif {
-                                        Ok(n) => {
-                                            let target_local = n
-                                                .payload()
-                                                .trim()
-                                                .parse::<i64>()
-                                                .map(|nid| registry.is_node_online(nid))
-                                                .unwrap_or(true);
-                                            if target_local {
-                                                let _ = registry.drain_outbox_for_connected_nodes().await;
-                                            }
-                                        }
-                                        Err(err) => {
-                                            tracing::warn!(error = %err, detail = ?err, "PG WS outbox listener disconnected; reconnecting");
-                                            break;
-                                        }
-                                    }
-                                }
-                                _ = fallback_tick.tick() => {
-                                    if registry.node_count() > 0 {
-                                        let _ = registry.drain_outbox_for_connected_nodes().await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, detail = ?err, "Failed to connect PG WS outbox listener");
-                    }
-                }
-                tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::select! {
+                biased;
+                _ = db.close_event() => {}
+                _ = registry.listen_for_outbox(&db) => {}
             }
         });
+    }
+
+    async fn listen_for_outbox(&self, db: &PgPool) {
+        loop {
+            if let Err(err) = self.listen_once(db).await {
+                tracing::warn!(error = %err, detail = ?err, "PG WS outbox listener failed; reconnecting");
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    async fn listen_once(&self, db: &PgPool) -> Result<(), sqlx::Error> {
+        let mut listener = sqlx::postgres::PgListener::connect_with(db).await?;
+        listener.listen(WS_OUTBOX_CHANNEL).await?;
+        let mut fallback = tokio::time::interval(Duration::from_secs(5));
+        fallback.tick().await;
+        loop {
+            let should_drain = tokio::select! {
+                notif = listener.recv() => notif?.payload().trim().parse::<i64>()
+                    .map(|nid| self.is_node_online(nid)).unwrap_or(true),
+                _ = fallback.tick() => self.node_count() > 0,
+            };
+            if should_drain {
+                self.drain_outbox_for_connected_nodes().await;
+            }
+        }
     }
 
     /// Round-14 B14-P2-1: was a sync.nodes brief for this
@@ -3248,6 +3261,35 @@ impl NodeRegistry {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn outbox_listener_and_redis_reconciler_exit_on_pool_close() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            return;
+        };
+        let db = PgPool::connect(&url).await.unwrap();
+        let registry = NodeRegistry::new().with_pg_outbox(db.clone());
+        let weak = Arc::downgrade(&registry.nodes);
+        registry.spawn_pg_outbox_listener();
+        let task = tokio::spawn(crate::reconcile_redis(
+            db.clone(),
+            crate::redis_pool::RuntimeRedisCache::disabled(),
+            false,
+        ));
+        drop(registry);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while db.size() == 0 || db.num_idle() == db.size() as usize {
+                tokio::task::yield_now().await;
+            }
+            db.close().await;
+            task.await.unwrap();
+            while weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn ws_byte_budget_evicts_stalled_consumer_and_releases_safely() {
         let registry = NodeRegistry::new();
@@ -3267,6 +3309,49 @@ mod tests {
         // Release cannot underflow below zero
         release_ws_pending_bytes(&pending, usize::MAX);
         assert_eq!(pending.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn ws_cleanup_cancelled_send_returns_only_its_bytes() {
+        let registry = NodeRegistry::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        let pending = Arc::new(AtomicUsize::new(0));
+        registry.register_node_with_budget(7, 1, tx, pending.clone());
+        assert!(registry.send_to_node(7, "sync.config", json!({})));
+        let first = pending.load(Ordering::Acquire);
+        let mut send = Box::pin(registry.send_to_node_async(7, "sync.users", json!({})));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        drop(send);
+        assert_eq!(pending.load(Ordering::Acquire), first);
+        assert_eq!(rx.try_recv().unwrap().len(), first);
+        release_ws_pending_bytes(&pending, first);
+        assert!(
+            registry
+                .send_to_node_async(7, "sync.users", json!({}))
+                .await
+        );
+        release_ws_pending_bytes(&pending, rx.try_recv().unwrap().len());
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn ws_cleanup_takeover_while_channel_full_drops_stale_frame() {
+        let registry = NodeRegistry::new();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(String::new()).unwrap();
+        let pending = Arc::new(AtomicUsize::new(0));
+        registry.register_machine_with_budget(9, vec![1, 2], 100, tx, pending.clone());
+        let mut send =
+            Box::pin(registry.send_to_node_async_owned(1, Some(100), "sync.users", json!({})));
+        assert!(futures_util::poll!(&mut send).is_pending());
+        let (replacement, mut new_rx) = mpsc::channel(1);
+        registry.register_node(1, 200, replacement);
+        rx.try_recv().unwrap();
+        assert!(!send.await);
+        assert!(rx.is_empty() && new_rx.try_recv().is_err());
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        assert!(registry.node_owned_by(2, 100));
+        assert!(registry.node_owned_by(1, 200));
     }
 
     #[tokio::test]
@@ -4601,6 +4686,109 @@ mod tests {
         assert!(!registry.has_prepare_gate_obligation_round27(2));
         drop(guard2);
         assert!(!registry.has_prepare_gate_obligation_round27(2));
+    }
+
+    #[test]
+    fn takeover_releases_only_remaining_nodes_owned_by_departing_machine() {
+        let registry = NodeRegistry::new();
+        let (old, mut old_rx) = mpsc::channel(4);
+        let (new, _new_rx) = mpsc::channel(4);
+        let (single, _single_rx) = mpsc::channel(4);
+        registry.register_machine_syncing(
+            9,
+            vec![2, 1, 4, 1],
+            100,
+            old,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        registry.register_node(4, 300, single);
+        registry.register_machine_syncing(9, vec![2, 3], 200, new, Arc::new(AtomicUsize::new(0)));
+        assert!(registry.unregister_machine(10, 100).is_empty());
+        assert!(registry.node_owned_by(1, 100));
+        assert_eq!(registry.unregister_machine(9, 100), vec![1]);
+        assert!(!registry.is_node_online(1));
+        assert!(!registry.node_is_syncing(1));
+        assert_eq!(registry.conn_bound_node_count(100), 0);
+        assert!(matches!(
+            old_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(registry.machine_owned_by(9, 200));
+        assert_eq!(registry.conn_bound_node_count(200), 2);
+        for node in [2, 3] {
+            assert!(registry.node_owned_by(node, 200));
+            assert!(registry.node_is_syncing(node));
+        }
+        assert!(registry.node_owned_by(4, 300));
+        assert!(registry.unregister_machine(9, 100).is_empty());
+        assert_eq!(registry.unregister_machine(9, 200), vec![2, 3]);
+    }
+
+    #[test]
+    fn takeover_cleans_refreshed_nodes_even_after_both_channels_close() {
+        let registry = NodeRegistry::new();
+        let (old, old_rx) = mpsc::channel(4);
+        let (new, new_rx) = mpsc::channel(4);
+        registry.register_machine(9, vec![], 100, old);
+        registry.refresh_machine_nodes(9, vec![5, 1]);
+        registry.record_pending_prepare_round20(5, 100, &[42]);
+        registry.register_machine(9, vec![], 200, new);
+        drop((old_rx, new_rx));
+        assert!(registry.unregister_machine(9, 200).is_empty());
+        assert!(registry.unregister_machine(10, 100).is_empty());
+        assert!(registry.take_pending_cleanup_round20().is_empty());
+        assert_eq!(registry.unregister_machine(9, 100), [1, 5]);
+        assert_eq!(registry.conn_bound_node_count(100), 0);
+        let pending = registry.take_pending_cleanup_round20();
+        assert_eq!(pending.len(), 1);
+        assert_eq!((pending[0].0, pending[0].1.as_slice()), (5, &[42][..]));
+    }
+
+    #[test]
+    fn late_resync_does_not_backdate_cleanup() {
+        let registry = NodeRegistry::new();
+        let receipt = Instant::now();
+        let old = receipt - Duration::from_secs(60);
+        registry.mark_device_report_at_round28(7, receipt);
+        let (first, _) = registry.record_pending_cleanup_at_round27(7, &[2], receipt);
+        let (next, birth) = registry.record_pending_resync_at_round27(7, &[1], old);
+        assert!(next > first);
+        assert_eq!(birth, receipt);
+        assert!(!registry.device_reported_after_round23(7, birth));
+        assert_eq!(
+            registry.take_pending_cleanup_round20(),
+            vec![(7, vec![1, 2], CleanupKindRound23::ClearNeeded, receipt, 0)]
+        );
+    }
+
+    #[test]
+    fn late_resync_does_not_backdate_prepare() {
+        use CleanupKindRound23::{ClearNeeded, ResyncOnly};
+        let registry = NodeRegistry::new();
+        let (tx, _rx) = mpsc::channel(4);
+        registry.register_machine(9, vec![7], 100, tx);
+        let birth = Instant::now();
+        let earlier = birth - Duration::from_secs(10);
+        let old = birth - Duration::from_secs(60);
+        for (uid, kind, at) in [
+            (2, ClearNeeded, birth),
+            (1, ResyncOnly, old),
+            (3, ClearNeeded, earlier),
+        ] {
+            registry.record_pending_prepare_at_round25(7, 100, &[uid], kind, at, 0);
+        }
+        let PrepareTakeRound27::Taken {
+            users,
+            kind,
+            recorded_at,
+            ..
+        } = registry.take_pending_prepare_round27(7, 100)
+        else {
+            panic!("merged prepare must be available")
+        };
+        assert_eq!(users, [1, 2, 3]);
+        assert_eq!(kind, ClearNeeded);
+        assert_eq!(recorded_at, earlier);
     }
 
     #[test]

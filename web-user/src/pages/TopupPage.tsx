@@ -1,3 +1,4 @@
+import { useCommConfig, useUserInfo } from '@/api/queries';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import {
@@ -11,11 +12,11 @@ import {
 } from 'lucide-react';
 import { SafeQrCode } from '@/components/SafeQrCode';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ApiRequestError, apiClient, unwrapEnvelope, unwrapRaw } from '@/api/client';
-import { isSafeHttpsUrl } from '@/lib/safeUrl';
+import { apiClient, unwrapEnvelope } from '@/api/client';
+import { checkout, checkoutKey, useCancelOrder, useGateway } from '@/lib/checkout';
 import { pollingInterval } from '@/lib/polling';
 import { Button } from '@/components/ui/button';
-import { formatCents, parseYuanToCents as parseYuanExact } from '@/lib/format';
+import { estimateFee, formatCents, parseYuanToCents as parseYuanExact } from '@/lib/format';
 import { QueryError } from '@/components/ui/query-state';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/providers/i18n';
@@ -46,25 +47,16 @@ export function TopupPage() {
   const [amountTouched, setAmountTouched] = useState(false);
   const [selectedMethodId, setSelectedMethodId] = useState<number | null>(null);
   const [tradeNo, setTradeNo] = useState<string | null>(null);
-  const [qrPayload, setQrPayload] = useState<string | null>(null);
-  const [redirectPayUrl, setRedirectPayUrl] = useState<string | null>(null);
-  // Round-6 V5 (C-M8): payable snapshot frozen at checkout; the
-  // QR view must never re-derive it from live amount/method.
-  const [snapshotPayableCents, setSnapshotPayableCents] = useState<number | null>(null);
+  const { gateway, setGateway, present, onError } = useGateway();
+  const { qrPayload, redirectPayUrl } = gateway ?? {};
+  const cancelMutation = useCancelOrder();
   const [snapshotAmountCents, setSnapshotAmountCents] = useState<number | null>(null);
 
   const amountCents = useMemo(() => parseYuanToCents(amountYuan), [amountYuan]);
   const amountError = amountTouched && amountCents === null;
 
-  const userInfoQuery = useQuery({
-    queryKey: ['user', 'info'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/info')),
-  });
-  const commConfigQuery = useQuery({
-    queryKey: ['user', 'comm', 'config'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/comm/config')),
-    staleTime: 120_000,
-  });
+  const userInfoQuery = useUserInfo();
+  const commConfigQuery = useCommConfig();
   const currencySymbol = commConfigQuery.data?.currency_symbol ?? '¥';
 
   const methodsQuery = useQuery({
@@ -93,15 +85,7 @@ export function TopupPage() {
     [paymentMethods, selectedMethodId],
   );
 
-  const handlingFeeCents = useMemo(() => {
-    if (amountCents === null || !activeMethod) return 0;
-    const fixed = Math.max(0, activeMethod.handling_fee_fixed ?? 0);
-    const pct = Number(activeMethod.handling_fee_percent ?? 0);
-    const pctFee =
-      Number.isFinite(pct) && pct > 0 ? Math.round((amountCents * pct) / 100) : 0;
-    return fixed + pctFee;
-  }, [activeMethod, amountCents]);
-
+  const handlingFeeCents = estimateFee(amountCents, activeMethod);
   const payableCents = (amountCents ?? 0) + handlingFeeCents;
 
   const payIntentRef = useRef<{
@@ -135,26 +119,19 @@ export function TopupPage() {
   });
   const orderStatus = checkQuery.data;
 
-  // Terminal status: clear payable artefacts and the pay intent so the
-  // same amount+method can start a fresh order afterwards.
   useEffect(() => {
-    if (orderStatus === 2 || orderStatus === 3 || orderStatus === 4 || orderStatus === 5) {
-      setQrPayload(null);
-      setRedirectPayUrl(null);
-      payIntentRef.current = null;
-    }
-  }, [orderStatus]);
-
-  useEffect(() => {
+    if (orderStatus === undefined || orderStatus === 0) return;
+    setGateway(null);
+    if (orderStatus === 1) return;
+    payIntentRef.current = null;
     if (orderStatus === 3 && tradeNo !== null && !toastedCompletedTradeNos.has(tradeNo)) {
       toastedCompletedTradeNos.add(tradeNo);
-      setQrPayload(null);
-      void queryClient.invalidateQueries({ queryKey: ['user', 'info'] });
-      void queryClient.invalidateQueries({ queryKey: ['user', 'orders'] });
-      void queryClient.invalidateQueries({ queryKey: ['user', 'stat'] });
+      for (const key of ['info', 'orders', 'stat']) {
+        void queryClient.invalidateQueries({ queryKey: ['user', key] });
+      }
       toast.success(t('topup.successTitle'));
     }
-  }, [orderStatus, queryClient, t, toast, tradeNo]);
+  }, [orderStatus, queryClient, setGateway, t, toast, tradeNo]);
 
   // M05: one pay intent = one top-up order + one checkout
   // idempotency key. Retrying after a failure reuses both instead of
@@ -172,10 +149,7 @@ export function TopupPage() {
           amountCents,
           method: selectedMethodId,
           tradeNo: null,
-          key:
-            typeof crypto !== 'undefined' && 'randomUUID' in crypto
-              ? crypto.randomUUID()
-              : `topup-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+          key: checkoutKey('topup'),
         };
       }
       const intent = payIntentRef.current;
@@ -187,19 +161,11 @@ export function TopupPage() {
         );
       }
       const createdTradeNo = intent.tradeNo;
-      const res = unwrapRaw(
-        await apiClient.POST('/api/v1/user/order/checkout', {
-          body: {
-            trade_no: createdTradeNo,
-            method: selectedMethodId,
-            idempotency_key: intent.key,
-          },
-        }),
-      ) as { type: number; data: unknown };
+      const res = await checkout(createdTradeNo, selectedMethodId, intent.key);
       return { tradeNo: createdTradeNo, res, payable: payableCents, amount: amountCents };
     },
     onSuccess: ({ tradeNo: createdTradeNo, res, payable, amount }) => {
-      setSnapshotPayableCents(payable);
+      if (payIntentRef.current?.tradeNo !== createdTradeNo || (orderStatus ?? 0) !== 0) return;
       setSnapshotAmountCents(amount);
       setTradeNo(createdTradeNo);
       if (res.type === -1) {
@@ -210,63 +176,17 @@ export function TopupPage() {
         toast.success(t('topup.successTitle'));
         return;
       }
-      if (res.type === 0 && typeof res.data === 'string' && res.data.length <= 8192) {
-        setRedirectPayUrl(null);
-        setQrPayload(res.data);
-        return;
-      }
-      if (res.type === 1 && typeof res.data === 'string') {
-        if (!isSafeHttpsUrl(res.data)) {
-          toast.error(t('Request failed, please try again later'));
-          return;
-        }
-        setQrPayload(null);
-        setRedirectPayUrl(res.data);
-        window.open(res.data, '_blank', 'noopener,noreferrer');
-        return;
-      }
-      toast.error(t('Request failed, please try again later'));
+      present(res, payable);
     },
-    onError: (err) => {
-      toast.error(
-        err instanceof ApiRequestError ? t(err.message) : t('Request failed, please try again later'),
-      );
-    },
-  });
-
-  const cancelMutation = useMutation({
-    mutationFn: async () => {
-      if (!tradeNo) throw new Error('no order');
-      return unwrapEnvelope(
-        await apiClient.POST('/api/v1/user/order/cancel', {
-          body: { trade_no: tradeNo },
-        }),
-      );
-    },
-    onSuccess: () => {
-      // Remove the payable QR/redirect immediately; do not wait for poll.
-      setQrPayload(null);
-      setRedirectPayUrl(null);
-      payIntentRef.current = null;
-      void queryClient.invalidateQueries({ queryKey: ['user', 'topup-check', tradeNo] });
-      void queryClient.invalidateQueries({ queryKey: ['user', 'orders'] });
-      void queryClient.invalidateQueries({ queryKey: ['user', 'stat'] });
-    },
-    onError: (err) => {
-      toast.error(
-        err instanceof ApiRequestError ? t(err.message) : t('Request failed, please try again later'),
-      );
-    },
+    onError,
   });
 
   const resetToAmount = () => {
     payIntentRef.current = null;
     setTradeNo(null);
-    setQrPayload(null);
-    setRedirectPayUrl(null);
+    setGateway(null);
     setAmountYuan('');
     setAmountTouched(false);
-    setSnapshotPayableCents(null);
     setSnapshotAmountCents(null);
   };
 
@@ -369,28 +289,30 @@ export function TopupPage() {
           <div className="flex items-center gap-3">
             <Loader2 className="h-5 w-5 animate-spin text-brand" />
             <div>
-              <h2 className="font-bold text-foreground">{t('topup.waitingPay')}</h2>
+              <h2 className="font-bold text-foreground">{t(orderStatus === 1 ? 'order.status.1' : 'topup.waitingPay')}</h2>
               <p className="font-mono text-xs text-secondary">
                 {t('topup.orderNo')}: {tradeNo}
               </p>
             </div>
           </div>
 
-          {qrPayload ? (
+          {orderStatus === 1 ? (
+            <p className="text-sm text-secondary">{t('order.processingHint')}</p>
+          ) : qrPayload ? (
             <div className="flex flex-col items-center gap-3">
               <p className="text-sm font-medium text-foreground">{t('topup.scanToPay')}</p>
               <div className="rounded-2xl bg-white p-4">
                 <SafeQrCode value={qrPayload} size={192} />
               </div>
               <p className="text-sm font-semibold text-foreground tabular-nums">
-                {t('topup.payable')}: {formatCents(snapshotPayableCents ?? payableCents, currencySymbol)}
+                {t('topup.payable')}: {formatCents(gateway?.payable ?? payableCents, currencySymbol)}
               </p>
             </div>
           ) : redirectPayUrl ? (
             <div className="space-y-3 text-center">
               <p className="text-sm text-secondary">{t('topup.payUrlOpened')}</p>
               <p className="text-sm font-semibold text-foreground tabular-nums">
-                {t('topup.payable')}: {formatCents(snapshotPayableCents ?? payableCents, currencySymbol)}
+                {t('topup.payable')}: {formatCents(gateway?.payable ?? payableCents, currencySymbol)}
               </p>
               <Button asChild>
                 <a href={redirectPayUrl} target="_blank" rel="noopener noreferrer">
@@ -420,14 +342,16 @@ export function TopupPage() {
           ) : null}
 
           <div className="flex flex-wrap gap-3 border-t border-border pt-4">
-            <Button
-              type="button"
-              variant="outline"
-              disabled={cancelMutation.isPending || payMutation.isPending}
-              onClick={() => cancelMutation.mutate()}
-            >
-              {t('topup.cancelOrder')}
-            </Button>
+            {orderStatus !== 1 && (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={cancelMutation.isPending || payMutation.isPending}
+                onClick={() => cancelMutation.mutate(tradeNo)}
+              >
+                {t('topup.cancelOrder')}
+              </Button>
+            )}
             <Button asChild variant="ghost">
               <Link to="/orders/$tradeNo" params={{ tradeNo }}>
                 {t('topup.viewOrder')}
@@ -466,7 +390,10 @@ export function TopupPage() {
               />
             </div>
             <p className={cn('text-xs', amountError ? 'text-danger' : 'text-secondary')}>
-              {amountError ? t('topup.amountInvalid') : t('topup.amountHint')}
+              {t(amountError ? 'topup.amountInvalid' : 'topup.amountHint', {
+                minimum: currencySymbol + '1',
+                maximum: currencySymbol + '10,000',
+              })}
             </p>
             <div className="flex flex-wrap gap-2">
               {QUICK_AMOUNTS_YUAN.map((v) => (
@@ -504,7 +431,7 @@ export function TopupPage() {
                     key={m.id}
                     type="button"
                     disabled={payMutation.isPending}
-                    onClick={() => { setSelectedMethodId(m.id); setQrPayload(null); setRedirectPayUrl(null); }}
+                    onClick={() => { setSelectedMethodId(m.id); setGateway(null); }}
                     className={cn(
                       'flex items-center justify-between rounded-xl border px-4 py-3 text-start transition-colors',
                       selectedMethodId === m.id

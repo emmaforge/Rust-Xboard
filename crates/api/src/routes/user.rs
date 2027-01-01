@@ -5,6 +5,7 @@ use axum::http::header::{ETAG, IF_NONE_MATCH, USER_AGENT};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use utoipa::openapi::security::SecurityRequirement;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use xboard_core::error::AppError;
@@ -35,6 +36,7 @@ use xboard_core::services::user::{
 
 use crate::extractors::{AuthUser, ClientIp, FlexibleBody, RequestHostOrigin, RequestOrigin};
 use crate::response::{ApiEnvelope, ApiResult};
+use crate::routes::TicketImageUploadRequest;
 use crate::state::AppState;
 
 // =============================================================================
@@ -60,12 +62,13 @@ pub async fn user_info(
 }
 
 /// `GET /api/v1/user/resetSecurity` — Regenerate user UUID & subscription token.
+/// An empty URL means the reset succeeded but the subscription URL is unavailable.
 #[utoipa::path(
     get,
     path = "/api/v1/user/resetSecurity",
     tag = "User",
     responses(
-        (status = 200, description = "New subscription URL", body = ApiEnvelope<String>)
+        (status = 200, description = "Reset completed. Data contains the new subscription URL or an empty string if unavailable.", body = ApiEnvelope<String>)
     )
 )]
 pub async fn user_reset_security(
@@ -806,7 +809,7 @@ pub async fn ticket_fetch(
     post,
     path = "/api/v1/user/ticket/upload",
     tag = "Ticket",
-    request_body(content = String, content_type = "multipart/form-data"),
+    request_body(content = TicketImageUploadRequest, content_type = "multipart/form-data"),
     responses(
         (status = 200, description = "Image uploaded", body = ApiEnvelope<TicketImageUploadResponse>),
         (status = 400, description = "Invalid image (type, size, or compression failed)"),
@@ -1132,9 +1135,9 @@ pub async fn user_telegram_get_bot_info(
 // Routers
 // =============================================================================
 
-/// All 41 V1 User endpoints registered with `utoipa-axum` OpenAPI documentation.
+/// V1 User routes all require the `AuthUser` extractor.
 pub fn user_v1_openapi_router() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new()
+    let mut router = OpenApiRouter::new()
         // Account & Security
         .routes(routes!(user_info))
         .routes(routes!(user_reset_security))
@@ -1186,7 +1189,17 @@ pub fn user_v1_openapi_router() -> OpenApiRouter<AppState> {
         .routes(routes!(stat_get_traffic_log))
         .routes(routes!(user_comm_config))
         .routes(routes!(user_get_stripe_public_key))
-        .routes(routes!(user_telegram_get_bot_info))
+        .routes(routes!(user_telegram_get_bot_info));
+
+    for path in router.get_openapi_mut().paths.paths.values_mut() {
+        for operation in path.get.iter_mut().chain(&mut path.post) {
+            operation.security = Some(vec![SecurityRequirement::new(
+                "bearer_auth",
+                [] as [&str; 0],
+            )]);
+        }
+    }
+    router
 }
 
 /// V2 User compatibility router (`app/Http/Routes/V2/UserRoute.php`).

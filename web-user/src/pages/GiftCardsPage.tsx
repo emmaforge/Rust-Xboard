@@ -1,3 +1,4 @@
+import { useCommConfig } from '@/api/queries';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Eye, Gift, Search, XCircle } from 'lucide-react';
 import { useRef, useState } from 'react';
@@ -20,8 +21,8 @@ function formatRewardPairs(
   rewards: Schemas['GiftCardCheckResponse']['reward_preview'],
   currencySymbol: string,
   t: (key: string) => string,
-): { label: string; value: string }[] {
-  const entries: { label: string; value: string }[] = [];
+): { key: string; label: string; value: string }[] {
+  const entries: { key: string; label: string; value: string }[] = [];
   if (typeof rewards !== 'object' || rewards === null || Array.isArray(rewards)) {
     return entries;
   }
@@ -32,16 +33,16 @@ function formatRewardPairs(
     if (raw === null || raw === undefined || raw === false || raw === 0) continue;
     if (typeof raw === 'number' && raw < 0) continue;
     if (key === 'balance' && typeof raw === 'number') {
-      entries.push({ label: t('gift.reward.balance'), value: formatCents(raw, currencySymbol) });
+      entries.push({ key, label: t('gift.reward.balance'), value: formatCents(raw, currencySymbol) });
     } else if (key === 'transfer_enable' && typeof raw === 'number') {
       // Round-5 U5: reward transfer_enable is GB, not bytes.
-      entries.push({ label: t('gift.reward.traffic'), value: `${raw} GB` });
+      entries.push({ key, label: t('gift.reward.traffic'), value: `${raw} GB` });
     } else if ((key === 'plan_id' || key === 'plan') && typeof raw === 'number') {
-      entries.push({ label: t('gift.reward.plan'), value: `#${raw}` });
+      entries.push({ key, label: t('gift.reward.plan'), value: `#${raw}` });
     } else if (typeof raw === 'string' && raw.trim()) {
-      entries.push({ label: t('gift.reward.generic'), value: raw });
+      entries.push({ key, label: t('gift.reward.generic'), value: raw });
     } else if (typeof raw === 'number') {
-      entries.push({ label: t('gift.reward.generic'), value: String(raw) });
+      entries.push({ key, label: t('gift.reward.generic'), value: String(raw) });
     }
   }
   return entries;
@@ -62,11 +63,7 @@ export function GiftCardsPage() {
   const [page, setPage] = useState(1);
   const [detailId, setDetailId] = useState<number | null>(null);
 
-  const commConfigQuery = useQuery({
-    queryKey: ['user', 'comm', 'config'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/comm/config')),
-    staleTime: 120_000,
-  });
+  const commConfigQuery = useCommConfig();
 
   const historyQuery = useQuery({
     queryKey: ['user', 'gift-card-history', page],
@@ -84,18 +81,17 @@ export function GiftCardsPage() {
       if (detailId === null) {
         throw new ApiRequestError('Record does not exist');
       }
-      return unwrapEnvelope(
+      const record = unwrapEnvelope(
         await apiClient.GET('/api/v1/user/gift-card/detail', {
           params: { query: { id: detailId } },
         }),
       );
+      if (record.id !== detailId) throw new ApiRequestError('Record does not exist');
+      return record;
     },
     enabled: detailId !== null,
   });
 
-  // Round-5 U5: preview/redeem bind to the initiating code; a
-  // result landing after the input changed is dropped, and redeem
-  // uses the previewed code so preview and redemption match.
   const codeRef = useRef('');
   codeRef.current = code.trim();
   const checkMutation = useMutation({
@@ -107,6 +103,11 @@ export function GiftCardsPage() {
       ),
     onSuccess: (res, vars) => {
       if (codeRef.current !== vars.code) return;
+      if (res.code_info?.code !== vars.code) {
+        setPreview(null);
+        toast.error(t('Gift card does not exist'));
+        return;
+      }
       setPreview(res);
     },
     onError: (err, vars) => {
@@ -127,8 +128,6 @@ export function GiftCardsPage() {
       ),
     onSuccess: (res, vars) => {
       setCode((cur) => (cur.trim() === vars.code ? '' : cur));
-      // C15-P2-9 (`round15_snapshot_clear`): only drop the
-      // preview that belongs to the redeemed code.
       setPreview((cur) => (cur?.code_info.code === vars.code ? null : cur));
       void queryClient.invalidateQueries({ queryKey: ['user', 'gift-card-history'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'info'] });
@@ -171,7 +170,7 @@ export function GiftCardsPage() {
             <Button
               type="button"
               variant="outline"
-              disabled={!code.trim() || checkMutation.isPending}
+              disabled={!code.trim() || checkMutation.isPending || redeemMutation.isPending}
               onClick={() => checkMutation.mutate({ code: code.trim() })}
             >
               <Search className="h-4 w-4" />
@@ -186,7 +185,7 @@ export function GiftCardsPage() {
                 (preview !== null && !preview.can_redeem)
               }
               onClick={() => {
-                const redeemCode = preview?.code_info.code ?? code.trim();
+                const redeemCode = code.trim();
                 const summary = preview
                   ? formatRewardPairs(preview.reward_preview, currencySymbol, t)
                       .map((e) => `${e.label}: ${e.value}`)
@@ -266,7 +265,7 @@ export function GiftCardsPage() {
               </span>
               {formatRewardPairs(preview.reward_preview, currencySymbol, t).map((pair) => (
                 <span
-                  key={pair.label}
+                  key={pair.key}
                   className="rounded bg-brand-soft px-2.5 py-1 text-xs font-medium text-brand tabular-nums"
                 >
                   {pair.label}: {pair.value}
@@ -404,7 +403,7 @@ export function GiftCardsPage() {
               <div className="flex flex-wrap gap-2 border-t border-border pt-3">
                 {formatRewardPairs(detailQuery.data.rewards_given, currencySymbol, t).map((pair) => (
                   <span
-                    key={pair.label}
+                    key={pair.key}
                     className="rounded-md bg-brand-soft px-2.5 py-1 text-xs font-medium text-brand tabular-nums"
                   >
                     {pair.label}: {pair.value}

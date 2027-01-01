@@ -1,3 +1,4 @@
+import { fetchWithTimeout } from '../../../web-shared/fetch';
 import createClient, { type Middleware } from 'openapi-fetch';
 import type { components, paths } from './schema';
 import { t } from '@/i18n';
@@ -76,11 +77,13 @@ export function writeStoredAdminAuth(session: StoredAdminSession | null): void {
 
 export class ApiRequestError extends Error {
   public readonly status: number;
+  public readonly code?: number;
 
-  constructor(message: string, status = 400) {
+  constructor(message: string, status = 400, code?: number) {
     super(message);
     this.name = 'ApiRequestError';
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -120,43 +123,20 @@ const authMiddleware: Middleware = {
   },
 };
 
-// Round-6 V7 (C-M9): bounded requests, no infinite spinner.
-// C7-P2-10: combine caller signal (react-query cancel) with the
-// timeout instead of replacing it. Implemented with a manual
-// AbortController (same as web-user) instead of AbortSignal.any /
-// AbortSignal.timeout: AbortSignal.any only exists on Safari/iOS
-// 17.4+, and on older Safari (e.g. iOS 17.1 / 16.x) calling it
-// throws before the request is even sent, which broke every admin
-// API call on those devices (site config load failed, brand fell
-// back to "Xboard", login blocked).
-export function fetchWithTimeout(
-  input: RequestInfo | URL,
-  init?: RequestInit,
-  timeoutMs = 30_000,
-): Promise<Response> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
-  const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-  const onCallerAbort = () => controller.abort();
-  if (callerSignal) {
-    if (callerSignal.aborted) controller.abort();
-    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-  }
-  return fetch(input, { ...init, signal: controller.signal }).finally(() => {
-    window.clearTimeout(timer);
-    callerSignal?.removeEventListener('abort', onCallerAbort);
-  });
-}
+export { fetchWithTimeout };
 
-export const apiClient = createClient<paths>({
+// Attachment downloads use fetchAdminAttachment; this client parses JSON envelopes.
+export const apiClient = createClient<paths, 'application/json'>({
   baseUrl: import.meta.env.VITE_API_BASE_URL ?? '',
   fetch: fetchWithTimeout,
+  headers: { Accept: 'application/json' },
 });
 
 apiClient.use(authMiddleware);
 
 interface EnvelopeLike<T> {
   status?: string;
+  code?: number | string | null;
   message?: string;
   data?: T | null;
 }
@@ -171,6 +151,14 @@ function extractErrorMessage(errPayload: unknown, fallback = t('common.requestFa
   return fallback;
 }
 
+function extractErrorCode(payload: unknown): number | undefined {
+  if (typeof payload !== 'object' || payload === null || !('code' in payload)) return;
+  const raw = payload.code;
+  const code = typeof raw === 'number' ? raw
+    : typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : undefined;
+  return Number.isSafeInteger(code) ? code : undefined;
+}
+
 export function unwrapEnvelope<T>(result: {
   data?: EnvelopeLike<T>;
   error?: unknown;
@@ -180,6 +168,7 @@ export function unwrapEnvelope<T>(result: {
     throw new ApiRequestError(
       extractErrorMessage(result.error ?? result.data),
       result.response.status,
+      extractErrorCode(result.error ?? result.data),
     );
   }
   const body = result.data;
@@ -187,6 +176,7 @@ export function unwrapEnvelope<T>(result: {
     throw new ApiRequestError(
       body?.message ?? t('common.requestFailed'),
       result.response.status,
+      extractErrorCode(body),
     );
   }
   return body.data;
@@ -238,7 +228,7 @@ export async function fetchAdminAttachment(
   if (!res.ok) {
     try {
       const parsed: unknown = JSON.parse(text);
-      throw new ApiRequestError(extractErrorMessage(parsed), res.status);
+      throw new ApiRequestError(extractErrorMessage(parsed), res.status, extractErrorCode(parsed));
     } catch (e) {
       if (e instanceof ApiRequestError) throw e;
       throw new ApiRequestError(text || t('common.exportFailed'), res.status);

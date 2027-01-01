@@ -9,6 +9,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: {
+    dedupe: ['react', 'react-dom'],
     alias: {
       '@': path.resolve(__dirname, './src'),
     },
@@ -32,6 +33,7 @@ export default defineConfig({
     },
   },
   server: {
+    fs: { allow: [__dirname, path.resolve(__dirname, '../web-shared')] },
     port: 5173,
     proxy: {
       '/api': {

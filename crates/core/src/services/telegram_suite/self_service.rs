@@ -17,7 +17,6 @@ use crate::error::AppResult;
 use crate::models::User;
 use crate::models::{Order, PlanPeriod};
 use crate::payments::PaymentPayResult;
-use crate::security::origin_url;
 use crate::services::order::{OrderCheckoutRequest, OrderSaveRequest, OrderTopupRequest};
 use crate::services::random_hex_32;
 use crate::services::telegram_suite::notifications;
@@ -133,49 +132,7 @@ async fn cmd_account(svc: &TelegramSuiteService, chat_id: i64, user: &User) -> A
     Ok(())
 }
 
-/// Pure subscribe-URL builder, mirroring the legacy
-/// `TelegramService::build_subscribe_url`: first non-empty entry of the
-/// comma-separated `subscribe_url` setting wins, else `app_url`; the
-/// `subscribe_path` (default `s`) is appended, then the token.
-pub fn build_subscribe_url_from_parts(
-    subscribe_url: &str,
-    app_url: &str,
-    subscribe_path: &str,
-    token: &str,
-) -> String {
-    let app_origin = origin_url(app_url);
-    let base = subscribe_url
-        .split(',')
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-        .unwrap_or_else(|| app_origin.trim())
-        .trim_end_matches('/');
-    let clean_path = subscribe_path.trim().trim_matches('/');
-    if clean_path.is_empty() {
-        format!("{base}/api/v1/client/subscribe?token={token}")
-    } else {
-        format!("{base}/{clean_path}/{token}")
-    }
-}
-
-async fn subscribe_url(svc: &TelegramSuiteService, token: &str) -> String {
-    let sub_base = svc
-        .settings
-        .get_string("subscribe_url", "")
-        .await
-        .unwrap_or_default();
-    let app_base = svc
-        .settings
-        .get_string("app_url", "")
-        .await
-        .unwrap_or_default();
-    let sub_path = svc
-        .settings
-        .get_string("subscribe_path", "s")
-        .await
-        .unwrap_or_else(|_| "s".to_string());
-    build_subscribe_url_from_parts(&sub_base, &app_base, &sub_path, token)
-}
+pub use crate::services::user::build_subscribe_url_from_parts;
 
 fn self_reset_cooldown_key(user_id: i64) -> String {
     format!("self_reset:{user_id}")
@@ -241,10 +198,19 @@ async fn execute_self_reset(
         svc.reply(chat_id, &templates::self_reset_expired()).await?;
         return Ok(());
     }
-    // R7/E-M25: atomically claim the cooldown BEFORE rotating — the
-    // old check-then-rotate-then-write let two confirm cards both
-    // rotate (first new link instantly dead).
-    let claim_value = json!({"at": store::now_unix(), "expires_at": store::now_unix() + SELF_RESET_COOLDOWN_SECS});
+    // Recheck the feature switches when handling an existing confirmation card.
+    let cfg = svc.config().await;
+    if !cfg.self_service || !cfg.self_reset_enabled || user.banned {
+        svc.reply(chat_id, &templates::feature_disabled("自助重置订阅"))
+            .await?;
+        return Ok(());
+    }
+
+    // Serialize confirmations through the cooldown row and commit it only
+    // when the token update succeeds.
+    let mut tx = svc.pool.begin().await?;
+    let now = store::now_unix();
+    let claim_value = json!({"at": now, "expires_at": now + SELF_RESET_COOLDOWN_SECS});
     let claimed = sqlx::query(
         "INSERT INTO v2_plugin_telegram_suite_kv (key, value, updated_at)
          VALUES ($1, $2, $3)
@@ -253,31 +219,30 @@ async fn execute_self_reset(
     )
     .bind(self_reset_cooldown_key(user.id))
     .bind(claim_value.to_string())
-    .bind(store::now_unix())
-    .execute(&svc.pool)
+    .bind(now)
+    .execute(&mut *tx)
     .await?;
     if claimed.rows_affected() == 0 {
+        tx.rollback().await?;
         svc.reply(chat_id, &templates::self_reset_too_frequent())
             .await?;
         return Ok(());
     }
-    // Feature switches re-checked at execution (old buttons).
-    let cfg = svc.config().await;
-    if !cfg.self_service || !cfg.self_reset_enabled || user.banned {
-        let _ = store::kv_del(&svc.pool, &self_reset_cooldown_key(user.id)).await;
-        svc.reply(chat_id, &templates::feature_disabled("自助重置订阅"))
-            .await?;
-        return Ok(());
-    }
     let new_token = random_hex_32();
-    sqlx::query("UPDATE v2_user SET token = $2, updated_at = NOW() WHERE id = $1")
+    let rotated = sqlx::query("UPDATE v2_user SET token = $2, updated_at = NOW() WHERE id = $1")
         .bind(user.id)
         .bind(&new_token)
-        .execute(&svc.pool)
+        .execute(&mut *tx)
         .await?;
+    if rotated.rows_affected() == 0 {
+        tx.rollback().await?;
+        svc.reply(chat_id, &templates::self_reset_expired()).await?;
+        return Ok(());
+    }
+    tx.commit().await?;
     svc.audit(Some(tg), "self.reset_token", Some(user.id), json!({}))
         .await;
-    let sub_url = subscribe_url(svc, &new_token).await;
+    let sub_url = crate::services::user::configured_subscribe_url(&svc.settings, &new_token).await;
     svc.reply(chat_id, &templates::self_reset_done(&sub_url))
         .await?;
     // Admin notice ("订阅已重置") via the existing security path.
@@ -489,11 +454,7 @@ async fn send_method_picker(
         return Ok(());
     };
     let methods = orders.list_enabled_methods().await?;
-    if methods.is_empty() {
-        svc.reply(chat_id, &templates::no_payment_methods()).await?;
-        return Ok(());
-    }
-    let rows: Vec<Vec<(String, String)>> = methods
+    let mut rows: Vec<Vec<(String, String)>> = methods
         .iter()
         .map(|m| {
             vec![(
@@ -502,6 +463,21 @@ async fn send_method_picker(
             )]
         })
         .collect();
+    // Zero due (including an order covered by balance) still requires
+    // an explicit tap. Existing gateway buttons remain available.
+    if kind == "renew" && amount_cents == 0 {
+        rows.insert(
+            0,
+            vec![(
+                "确认零元结算".into(),
+                format!("ts:self:renew:confirm:{trade_no}"),
+            )],
+        );
+    }
+    if rows.is_empty() {
+        svc.reply(chat_id, &templates::no_payment_methods()).await?;
+        return Ok(());
+    }
     let text = templates::pay_choose_method(trade_no, amount_cents);
     svc.send_interactive(chat_id, &text, Some(inline_keyboard(rows)))
         .await?;
@@ -642,7 +618,7 @@ async fn pay_pick_method(
     chat_id: i64,
     user: &User,
     trade_no: &str,
-    method_id: i64,
+    method_id: Option<i64>,
 ) -> AppResult<()> {
     let Some(orders) = require_orders(svc, chat_id).await? else {
         return Ok(());
@@ -667,21 +643,34 @@ async fn pay_pick_method(
             .await?;
         return Ok(());
     }
-    let methods = orders.list_enabled_methods().await?;
-    let Some(method) = methods.iter().find(|m| m.id == method_id) else {
-        svc.reply(chat_id, &templates::no_payment_methods()).await?;
-        return Ok(());
+    let (method_name, idempotency_key) = match method_id {
+        Some(id) => {
+            let methods = orders.list_enabled_methods().await?;
+            let Some(method) = methods.into_iter().find(|m| m.id == id) else {
+                svc.reply(chat_id, &templates::no_payment_methods()).await?;
+                return Ok(());
+            };
+            (method.name, format!("tg-{trade_no}-{id}"))
+        }
+        None if detail.total_amount == 0 && detail.order_type != Order::TYPE_TOPUP => {
+            ("零元结算".to_string(), format!("tg-{trade_no}-free"))
+        }
+        None => {
+            svc.reply(chat_id, "订单不能零元结算，请重新选择支付方式。")
+                .await?;
+            return Ok(());
+        }
     };
     let result = match orders
         .checkout(
             user.id,
             &OrderCheckoutRequest {
                 trade_no: trade_no.to_string(),
-                method: Some(method_id),
+                method: method_id,
                 // Round-6 V3 (A6-L3): deterministic key so a
                 // double-tap reuses the same checkout instead of
                 // minting a second gateway session.
-                idempotency_key: Some(format!("tg-{trade_no}-{method_id}")),
+                idempotency_key: Some(idempotency_key),
             },
             None,
         )
@@ -702,7 +691,7 @@ async fn pay_pick_method(
     // (cache hits included), never the order's current handling
     // amount which another channel's checkout may have rewritten.
     let payable = result.payable_cents.unwrap_or(detail.total_amount);
-    deliver_pay_result(svc, chat_id, trade_no, payable, &method.name, &result).await
+    deliver_pay_result(svc, chat_id, trade_no, payable, &method_name, &result).await
 }
 
 /// Delivers a checkout result: QR PNG document (pay_type 0), pay link
@@ -1206,7 +1195,7 @@ pub async fn handle_self_callback(
                     let method = parts.get(3).and_then(|s| s.parse::<i64>().ok());
                     match method {
                         Some(m) => {
-                            pay_pick_method(svc, chat_id, user, trade_no, m).await?;
+                            pay_pick_method(svc, chat_id, user, trade_no, Some(m)).await?;
                             svc.answer_callback(callback_query_id, "").await?;
                         }
                         None => {
@@ -1267,12 +1256,16 @@ pub async fn handle_self_callback(
                         }
                     }
                 }
+                Some("confirm") if parts.len() == 3 => {
+                    pay_pick_method(svc, chat_id, user, parts[2], None).await?;
+                    svc.answer_callback(callback_query_id, "").await?;
+                }
                 Some("pay") => {
                     let trade_no = parts.get(2).copied().unwrap_or("");
                     let method = parts.get(3).and_then(|s| s.parse::<i64>().ok());
                     match method {
                         Some(m) => {
-                            pay_pick_method(svc, chat_id, user, trade_no, m).await?;
+                            pay_pick_method(svc, chat_id, user, trade_no, Some(m)).await?;
                             svc.answer_callback(callback_query_id, "").await?;
                         }
                         None => {
@@ -1331,22 +1324,13 @@ pub async fn handle_self_callback(
             };
             let kind = parts.get(1).copied().unwrap_or("");
             let on = parts.get(2).map(|s| *s == "1").unwrap_or(false);
-            let prefs = store::prefs_get(&svc.pool, user.id).await?;
             let (expire, traffic) = match kind {
-                "expire" => (on, prefs.traffic_enabled),
-                "traffic" => (prefs.expire_enabled, on),
+                "expire" => (Some(on), None),
+                "traffic" => (None, Some(on)),
                 _ => return Ok(()),
             };
-            store::prefs_set(&svc.pool, user.id, expire, traffic).await?;
-            // Keep the user row in sync (original toggles the user row).
-            let _ = sqlx::query(
-                "UPDATE v2_user SET remind_expire = $2, remind_traffic = $3, updated_at = NOW() WHERE id = $1",
-            )
-            .bind(user.id)
-            .bind(expire)
-            .bind(traffic)
-            .execute(&svc.pool)
-            .await;
+            let (expire, traffic) =
+                store::set_reminder(&svc.pool, user.id, expire, traffic).await?;
             let (text, keyboard) = templates::reminders_settings(expire, traffic);
             svc.send_interactive(chat_id, &text, Some(keyboard)).await?;
             svc.answer_callback(callback_query_id, "已更新").await?;
@@ -1500,6 +1484,20 @@ mod tests {
         assert_eq!(payload.get("user_id").and_then(Value::as_i64), None);
         // Missing args -> None (expired path), not a panic.
         assert_eq!(confirm_user_id(&json!({"action": "self_reset"})), None);
+    }
+
+    #[test]
+    fn legacy_api_subscription_path_and_domain_template() {
+        let link = build_subscribe_url_from_parts(
+            " , https://sub[4-4].example.com/, https://backup.example.com",
+            "https://panel.example.com/app/",
+            "/api/v1/client/subscribe/",
+            "tok123",
+        );
+        assert_eq!(
+            link,
+            "https://sub4.example.com/api/v1/client/subscribe?token=tok123"
+        );
     }
 
     #[test]

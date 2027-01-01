@@ -53,12 +53,11 @@ impl<T: Serialize> PaginatedEnvelope<T> {
     pub fn new(total: i64, current_page: i64, per_page: i64, data: Vec<T>) -> Json<Self> {
         let safe_total = total.max(0);
         let safe_per_page = per_page.clamp(1, 1000);
-        let last_page = ((safe_total.saturating_add(safe_per_page - 1)) / safe_per_page).max(1);
         Json(Self {
             total: safe_total,
             current_page: current_page.max(1),
             per_page: safe_per_page,
-            last_page,
+            last_page: xboard_core::services::last_page(safe_total, safe_per_page),
             data,
         })
     }
@@ -133,3 +132,16 @@ impl IntoResponse for ApiError {
 }
 
 pub type ApiResult<T> = Result<T, ApiError>;
+
+#[test]
+fn paginated_envelope_preserves_last_partial_page() {
+    for size in [1, 2, 1000, i64::MAX] {
+        let Json(page) = PaginatedEnvelope::<u8>::new(i64::MAX, 0, size, vec![]);
+        assert_eq!(page.current_page, 1);
+        assert_eq!(page.per_page, size.min(1000));
+        assert_eq!(
+            page.last_page,
+            (i64::MAX as u64).div_ceil(page.per_page as u64) as i64
+        );
+    }
+}

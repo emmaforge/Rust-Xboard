@@ -34,7 +34,7 @@ use crate::security::{
     pinned_http_client, reject_forbidden_peer_addr, resolve_pinned_outbound_url,
     sanitize_relative_redirect,
 };
-use crate::services::admin_ops::normalize_commission_levels;
+use crate::services::admin_ops::commission_levels;
 use crate::services::cache_keys;
 use crate::services::guest::{PublicPlanDto, format_public_plan};
 use crate::services::passport::PassportService;
@@ -448,6 +448,47 @@ pub fn replace_subscribe_url_pattern(input: &str) -> String {
     replaced.replace("[uuid]", &Uuid::new_v4().to_string())
 }
 
+fn subscription_path(configured: &str, token: &str) -> String {
+    match configured.trim().trim_matches('/') {
+        "" | "api/v1/client/subscribe" => format!("/api/v1/client/subscribe?token={token}"),
+        path => format!("/{path}/{token}"),
+    }
+}
+
+/// Admin and Telegram keep the first configured address. An empty string
+/// indicates that no base is configured, so callers can report that separately.
+pub fn build_subscribe_url_from_parts(
+    subscribe_url: &str,
+    app_url: &str,
+    subscribe_path: &str,
+    token: &str,
+) -> String {
+    let base = subscribe_url
+        .split(',')
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(replace_subscribe_url_pattern)
+        .unwrap_or_else(|| origin_url(app_url));
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return String::new();
+    }
+    format!("{base}{}", subscription_path(subscribe_path, token))
+}
+
+pub(crate) async fn configured_subscribe_url(settings: &SettingService, token: &str) -> String {
+    let sub = settings
+        .get_string("subscribe_url", "")
+        .await
+        .unwrap_or_default();
+    let app = settings.get_string("app_url", "").await.unwrap_or_default();
+    let path = settings
+        .get_string("subscribe_path", "s")
+        .await
+        .unwrap_or_else(|_| "s".into());
+    build_subscribe_url_from_parts(&sub, &app, &path, token)
+}
+
 /// Builds user subscription URL aligned with `Helper::getSubscribeUrl`.
 ///
 /// R-L13: FAILS CLOSED when no base is available — if `subscribe_url`,
@@ -464,18 +505,7 @@ pub fn build_subscribe_url(
     app_url_setting: Option<&str>,
     request_origin: Option<&str>,
 ) -> AppResult<String> {
-    let sub_path = subscribe_path_setting
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("/{}", s.trim_matches('/')))
-        .unwrap_or_else(|| "/api/v1/client/subscribe".to_string());
-
-    let path = if sub_path == "/api/v1/client/subscribe" {
-        format!("{sub_path}?token={token}")
-    } else {
-        format!("{sub_path}/{token}")
-    };
-
+    let path = subscription_path(subscribe_path_setting.unwrap_or_default(), token);
     if let Some(raw_list) = subscribe_url_setting
         && !raw_list.trim().is_empty()
     {
@@ -583,6 +613,10 @@ pub struct UserInviteStatsRaw {
     pub uncheck_commission: i64,
 }
 
+fn missing_user() -> AppError {
+    AppError::business(400, 400, "The user does not exist")
+}
+
 pub trait UserCenterStore: Send + Sync {
     fn find_user_by_id(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<User>>>;
     fn find_plan_by_id(&self, plan_id: i64) -> BoxFuture<'_, AppResult<Option<Plan>>>;
@@ -593,6 +627,24 @@ pub trait UserCenterStore: Send + Sync {
         new_uuid: Uuid,
         new_token: String,
     ) -> BoxFuture<'_, AppResult<()>>;
+
+    /// Concurrent stores should override this to return the replaced row's identity atomically.
+    fn rotate_user_security(
+        &self,
+        user_id: i64,
+        new_uuid: Uuid,
+        new_token: String,
+    ) -> BoxFuture<'_, AppResult<(Uuid, Option<i64>)>> {
+        Box::pin(async move {
+            let user = self
+                .find_user_by_id(user_id)
+                .await?
+                .ok_or_else(missing_user)?;
+            self.update_user_security(user_id, new_uuid, new_token)
+                .await?;
+            Ok((user.uuid, user.group_id))
+        })
+    }
 
     fn change_user_password_tx(
         &self,
@@ -674,6 +726,23 @@ pub trait UserCenterStore: Send + Sync {
     ) -> BoxFuture<'_, AppResult<()>>;
 
     fn get_invite_stats(&self, user_id: i64) -> BoxFuture<'_, AppResult<UserInviteStatsRaw>>;
+
+    /// None requests raw totals. Stores that only expose aggregates retain aggregate rounding.
+    fn get_invite_stats_with_share(
+        &self,
+        user_id: i64,
+        share: Option<i64>,
+    ) -> BoxFuture<'_, AppResult<UserInviteStatsRaw>> {
+        Box::pin(async move {
+            let mut raw = self.get_invite_stats(user_id).await?;
+            if let Some(pct) = share {
+                raw.uncheck_commission = (i128::from(raw.uncheck_commission)
+                    * i128::from(pct.clamp(0, 100))
+                    / 100) as i64;
+            }
+            Ok(raw)
+        })
+    }
 
     fn list_commission_logs(
         &self,
@@ -758,15 +827,22 @@ impl UserCenterStore for PgRedisUserCenterStore {
         new_token: String,
     ) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
-            sqlx::query(
-                "UPDATE v2_user SET uuid = $1, token = $2, updated_at = NOW() WHERE id = $3",
-            )
-            .bind(new_uuid)
-            .bind(&new_token)
-            .bind(user_id)
-            .execute(&self.db)
-            .await?;
+            self.rotate_user_security(user_id, new_uuid, new_token)
+                .await?;
             Ok(())
+        })
+    }
+
+    fn rotate_user_security(
+        &self,
+        user_id: i64,
+        new_uuid: Uuid,
+        new_token: String,
+    ) -> BoxFuture<'_, AppResult<(Uuid, Option<i64>)>> {
+        Box::pin(async move {
+            crate::services::rotate_user_credentials(&self.db, user_id, new_uuid, &new_token)
+                .await?
+                .ok_or_else(missing_user)
         })
     }
 
@@ -861,7 +937,7 @@ impl UserCenterStore for PgRedisUserCenterStore {
                 .bind(user_id)
                 .fetch_optional(&mut *tx)
                 .await?
-                .ok_or_else(|| AppError::business(400, 400, "The user does not exist"))?;
+                .ok_or_else(missing_user)?;
 
             if amount > user.commission_balance {
                 return Err(AppError::business(
@@ -1111,6 +1187,14 @@ impl UserCenterStore for PgRedisUserCenterStore {
     }
 
     fn get_invite_stats(&self, user_id: i64) -> BoxFuture<'_, AppResult<UserInviteStatsRaw>> {
+        self.get_invite_stats_with_share(user_id, None)
+    }
+
+    fn get_invite_stats_with_share(
+        &self,
+        user_id: i64,
+        share: Option<i64>,
+    ) -> BoxFuture<'_, AppResult<UserInviteStatsRaw>> {
         Box::pin(async move {
             let codes: Vec<InviteCode> = sqlx::query_as(
                 "SELECT * FROM v2_invite_code WHERE user_id = $1 AND status = FALSE ORDER BY id DESC",
@@ -1135,12 +1219,17 @@ impl UserCenterStore for PgRedisUserCenterStore {
 
             let uncheck_commission: i64 = sqlx::query_scalar(
                 r#"
-                SELECT COALESCE(SUM(commission_balance), 0)::bigint
+                SELECT COALESCE(SUM(CASE WHEN $2::bigint IS NULL THEN commission_balance
+                    ELSE div(commission_balance::numeric * $2, 100) END), 0)::bigint
                 FROM v2_order
                 WHERE status IN (3, 4) AND commission_status = 0 AND invite_user_id = $1
+                  AND ($2 IS NULL OR (commission_balance > 0 AND NOT EXISTS (
+                      SELECT 1 FROM v2_order_clawback c WHERE c.order_id = v2_order.id
+                  )))
                 "#,
             )
             .bind(user_id)
+            .bind(share.map(|pct| pct.clamp(0, 100)))
             .fetch_one(&self.db)
             .await?;
 
@@ -1367,18 +1456,22 @@ impl UserCenterService {
         redis: RuntimeRedisCache,
         settings: SettingService,
     ) -> AppResult<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| {
-                AppError::Internal(anyhow::anyhow!("Failed to build HTTP client: {err}"))
-            })?;
-        Ok(Self::new(
-            settings,
-            Arc::new(PgRedisUserCenterStore::new(db, redis)),
-            http,
-        ))
+        Self::with_default_http(settings, Arc::new(PgRedisUserCenterStore::new(db, redis)))
+    }
+
+    async fn require_user(&self, user_id: i64) -> AppResult<User> {
+        self.store
+            .find_user_by_id(user_id)
+            .await?
+            .ok_or_else(missing_user)
+    }
+
+    // Both subscription details and a completed reset remain valid without a URL.
+    async fn optional_subscribe_url(&self, token: &str, request_origin: Option<&str>) -> String {
+        self.resolve_subscribe_url(token, request_origin).await.unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "Subscription URL unavailable, returning an empty URL");
+            String::new()
+        })
     }
 
     async fn resolve_subscribe_url(
@@ -1400,11 +1493,7 @@ impl UserCenterService {
 
     /// `GET /api/v1/user/info` & `/api/v2/user/info`.
     pub async fn get_info(&self, user_id: i64) -> AppResult<UserInfoDto> {
-        let user = self
-            .store
-            .find_user_by_id(user_id)
-            .await?
-            .ok_or_else(|| AppError::business(400, 400, "The user does not exist"))?;
+        let user = self.require_user(user_id).await?;
         let email_md5 = hex::encode(Md5::digest(user.email.as_bytes()));
         Ok(UserInfoDto {
             email: user.email,
@@ -1427,24 +1516,24 @@ impl UserCenterService {
     }
 
     /// `GET /api/v1/user/resetSecurity` & `/api/v2/user/resetSecurity`.
+    /// A successful rotation returns the new subscription URL or an empty string if unavailable.
     pub async fn reset_security(
         &self,
         user_id: i64,
         request_origin: Option<&str>,
     ) -> AppResult<String> {
-        // Round-9 B9-P1-3: capture old uuid/group before rotation.
-        let before = self.store.find_user_by_id(user_id).await.ok().flatten();
         let new_uuid = Uuid::new_v4();
         let new_token = random_hex_32();
-        self.store
-            .update_user_security(user_id, new_uuid, new_token.clone())
+        let (old_uuid, group_id) = self
+            .store
+            .rotate_user_security(user_id, new_uuid, new_token.clone())
             .await?;
         if let Some(ref auth) = self.auth {
             auth.invalidate_user(user_id).await;
         }
-        if let (Some(registry), Some(db), Some(before)) = (&self.node_registry, &self.db, &before) {
+        if let (Some(registry), Some(db)) = (&self.node_registry, &self.db) {
             registry.bump_users_cache_epoch();
-            if let Some(group_id) = before.group_id {
+            if let Some(group_id) = group_id {
                 let server_ids: Vec<i64> = sqlx::query_scalar(
                     "SELECT id FROM v2_server WHERE COALESCE(enabled, TRUE) \
                      AND (group_ids @> jsonb_build_array($1) \
@@ -1453,11 +1542,17 @@ impl UserCenterService {
                 .bind(group_id)
                 .fetch_all(db)
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(|err| {
+                    tracing::error!(user_id, group_id, error = %err, "Failed to look up nodes after security reset; scheduling connected nodes for full resync");
+                    for node_id in registry.connected_node_ids() {
+                        registry.mark_node_needs_resync(node_id);
+                    }
+                    Vec::new()
+                });
                 if !server_ids.is_empty() {
-                    let cutoff = vec![crate::services::server::CutoffUser {
+                    let cutoff = [crate::services::server::CutoffUser {
                         id: user_id,
-                        uuid: before.uuid,
+                        uuid: old_uuid,
                         group_id,
                     }];
                     crate::services::server::push_user_removal_delta(
@@ -1472,7 +1567,9 @@ impl UserCenterService {
                 }
             }
         }
-        self.resolve_subscribe_url(&new_token, request_origin).await
+        Ok(self
+            .optional_subscribe_url(&new_token, request_origin)
+            .await)
     }
 
     /// `POST /api/v1/user/changePassword`.
@@ -1491,11 +1588,7 @@ impl UserCenterService {
         }
         validate_new_password(&req.new_password)?;
 
-        let user = self
-            .store
-            .find_user_by_id(user_id)
-            .await?
-            .ok_or_else(|| AppError::business(400, 400, "The user does not exist"))?;
+        let user = self.require_user(user_id).await?;
 
         // F-18 kill-switch: same as login — when legacy verification is disabled, a
         // legacy-hash account cannot prove its old password here either. This is an
@@ -1553,11 +1646,7 @@ impl UserCenterService {
         user_id: i64,
         request_origin: Option<&str>,
     ) -> AppResult<UserSubscribeDto> {
-        let user = self
-            .store
-            .find_user_by_id(user_id)
-            .await?
-            .ok_or_else(|| AppError::business(400, 400, "The user does not exist"))?;
+        let user = self.require_user(user_id).await?;
 
         let system_reset = self.settings.get_i64("reset_traffic_method", 1).await? as i16;
         let plan = if let Some(pid) = user.plan_id {
@@ -1570,26 +1659,9 @@ impl UserCenterService {
             None
         };
 
-        // The subscription URL is a convenience field, not the subscription
-        // itself: when no base is configured (no `subscribe_url`/`app_url`
-        // setting and no usable request origin — same-origin browser GETs
-        // carry no `Origin` header), degrade to an empty URL instead of
-        // failing the whole response, so the plan, expiry and traffic data
-        // are still returned. `build_subscribe_url` itself stays fail-closed
-        // (R-L13); only this caller degrades.
-        let subscribe_url = match self
-            .resolve_subscribe_url(&user.token, request_origin)
-            .await
-        {
-            Ok(url) => url,
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "get_subscribe: subscribe URL unavailable, returning empty subscribe_url"
-                );
-                String::new()
-            }
-        };
+        let subscribe_url = self
+            .optional_subscribe_url(&user.token, request_origin)
+            .await;
         let reset_day = calculate_reset_day(&user, plan.as_ref(), system_reset, Utc::now());
 
         Ok(UserSubscribeDto {
@@ -1713,11 +1785,7 @@ impl UserCenterService {
     /// `GET /api/v1/user/server/fetch` — returns user-visible nodes and computed SHA-1 ETag.
     /// Uses a single pipelined Redis `MGET` (`C1-perf`) instead of N sequential round-trips.
     pub async fn fetch_user_servers(&self, user_id: i64) -> AppResult<(Vec<UserNodeDto>, String)> {
-        let user = self
-            .store
-            .find_user_by_id(user_id)
-            .await?
-            .ok_or_else(|| AppError::business(400, 400, "The user does not exist"))?;
+        let user = self.require_user(user_id).await?;
 
         let now = Utc::now();
         let now_ts = now.timestamp();
@@ -1780,11 +1848,7 @@ impl UserCenterService {
 
     /// `GET /api/v1/user/invite/fetch`.
     pub async fn fetch_invite_info(&self, user_id: i64) -> AppResult<InviteFetchResponse> {
-        let user = self
-            .store
-            .find_user_by_id(user_id)
-            .await?
-            .ok_or_else(|| AppError::business(400, 400, "The user does not exist"))?;
+        let user = self.require_user(user_id).await?;
 
         let default_rate = self.settings.get_i64("invite_commission", 10).await?;
         let commission_rate = user
@@ -1793,39 +1857,18 @@ impl UserCenterService {
             .filter(|&r| r > 0)
             .unwrap_or(default_rate);
 
-        let raw = self.store.get_invite_stats(user_id).await?;
-        let mut uncheck = raw.uncheck_commission;
-        if self
-            .settings
-            .get_bool("commission_distribution_enable", false)
-            .await?
-        {
-            // R-L10: the preview must use the same normalized L1 share
-            // as the payout path (audit #15) — a hand-written l1 above
-            // 100 (or levels summing past 100) used to overstate the
-            // pending commission shown here. Defaults keep the old
-            // single-level behaviour (100% to L1) when no levels are set.
-            let levels = normalize_commission_levels(&[
-                self.settings
-                    .get_i64("commission_distribution_l1", 100)
-                    .await?,
-                self.settings
-                    .get_i64("commission_distribution_l2", 0)
-                    .await?,
-                self.settings
-                    .get_i64("commission_distribution_l3", 0)
-                    .await?,
-            ]);
-            let l1 = levels.first().copied().unwrap_or(100);
-            uncheck = ((i128::from(uncheck) * i128::from(l1)) / 100) as i64;
-        }
+        let levels = commission_levels(&self.settings).await?;
+        let raw = self
+            .store
+            .get_invite_stats_with_share(user_id, levels.first().copied())
+            .await?;
 
         Ok(InviteFetchResponse {
             codes: raw.codes.iter().map(InviteCodeDto::from).collect(),
             stat: [
                 raw.registered_count,
                 raw.valid_commission,
-                uncheck,
+                raw.uncheck_commission,
                 commission_rate,
                 user.commission_balance,
             ],
@@ -1886,11 +1929,7 @@ impl UserCenterService {
         query: &KnowledgeFetchQuery,
         request_origin: Option<&str>,
     ) -> AppResult<KnowledgeFetchResponse> {
-        let user = self
-            .store
-            .find_user_by_id(user_id)
-            .await?
-            .ok_or_else(|| AppError::business(400, 400, "The user does not exist"))?;
+        let user = self.require_user(user_id).await?;
 
         let user_available = user_is_subscription_available(&user, Utc::now());
         let app_name = self.settings.get_string("app_name", "XBoard").await?;
@@ -2135,6 +2174,22 @@ mod tests {
                 .contains("No subscribe URL base is configured"),
             "unexpected message: {}",
             err.client_message()
+        );
+    }
+
+    #[test]
+    fn slash_only_subscription_path_uses_api_form() {
+        let link = build_subscribe_url(
+            "tok123",
+            None,
+            Some(" / "),
+            Some("https://panel.example.com/app/"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            link,
+            "https://panel.example.com/api/v1/client/subscribe?token=tok123"
         );
     }
 

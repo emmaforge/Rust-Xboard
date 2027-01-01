@@ -230,56 +230,47 @@ async fn cmd_conversion(
         .filter(|d| (1..=365).contains(d))
         .unwrap_or(30);
     let since_unix = store::now_unix() - days * 86400;
-    let registered: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM v2_user WHERE created_at >= to_timestamp($1)",
-    )
-    .bind(since_unix)
-    .fetch_one(&svc.pool)
-    .await?;
-    // First-paid users: registered in the window with a paid order.
-    let converted: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT o.user_id)::bigint FROM v2_order o
-         JOIN v2_user u ON u.id = o.user_id
-         WHERE u.created_at >= to_timestamp($1) AND o.paid_at IS NOT NULL AND o.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id)",
-    )
-    .bind(since_unix)
-    .fetch_one(&svc.pool)
-    .await?;
-    let rate = if registered > 0 {
-        converted as f64 / registered as f64 * 100.0
-    } else {
-        0.0
-    };
-    let avg_hours: Option<f64> = sqlx::query_scalar(
-        "SELECT AVG(EXTRACT(EPOCH FROM (o.paid_at - u.created_at)) / 3600)::float8
-         FROM v2_order o JOIN v2_user u ON u.id = o.user_id
-         WHERE u.created_at >= to_timestamp($1) AND o.paid_at IS NOT NULL AND o.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id)
-         AND o.paid_at = (SELECT MIN(o2.paid_at) FROM v2_order o2 WHERE o2.user_id = o.user_id AND o2.paid_at IS NOT NULL AND o2.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o2.id))",
-    )
-    .bind(since_unix)
-    .fetch_one(&svc.pool)
-    .await?;
+    // One row per registration, even when several orders share the first
+    // payment timestamp. Window totals include users outside the sample.
     #[derive(sqlx::FromRow)]
     struct Sample {
+        registered: i64,
+        converted: i64,
+        avg_hours: Option<f64>,
         email: String,
         hours: Option<f64>,
         inviter_email: Option<String>,
     }
     let samples: Vec<Sample> = sqlx::query_as(
-        "SELECT u.email, EXTRACT(EPOCH FROM (o.paid_at - u.created_at)) / 3600 AS hours,
-                inv.email AS inviter_email
-         FROM v2_order o JOIN v2_user u ON u.id = o.user_id
-         LEFT JOIN v2_user inv ON inv.id = u.invite_user_id
-         WHERE u.created_at >= to_timestamp($1) AND o.paid_at IS NOT NULL AND o.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id)
-         AND o.paid_at = (SELECT MIN(o2.paid_at) FROM v2_order o2 WHERE o2.user_id = o.user_id AND o2.paid_at IS NOT NULL AND o2.status NOT IN (0, 2, 5) AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o2.id))
-         ORDER BY o.paid_at DESC LIMIT 5",
+        "WITH cohort AS (
+            SELECT u.id, u.email, u.invite_user_id, MIN(o.paid_at) AS first_paid,
+                   EXTRACT(EPOCH FROM MIN(o.paid_at) - u.created_at)::float8 / 3600 AS hours
+            FROM v2_user u LEFT JOIN v2_order o ON o.user_id = u.id
+              AND o.paid_at IS NOT NULL AND o.status NOT IN (0, 2, 5)
+              AND NOT EXISTS (SELECT 1 FROM v2_order_clawback c WHERE c.order_id = o.id)
+            WHERE u.created_at >= to_timestamp($1)
+            GROUP BY u.id
+         )
+         SELECT COUNT(*) OVER () AS registered, COUNT(first_paid) OVER () AS converted,
+                AVG(hours) OVER () AS avg_hours, c.email, c.hours, inv.email AS inviter_email
+         FROM cohort c LEFT JOIN v2_user inv ON inv.id = c.invite_user_id
+         ORDER BY first_paid DESC NULLS LAST, c.id LIMIT 5",
     )
     .bind(since_unix)
     .fetch_all(&svc.pool)
     .await?;
-    let sample_rows: Vec<(String, f64, Option<String>)> = samples
+    let (registered, converted, avg_hours) = samples
+        .first()
+        .map(|s| (s.registered, s.converted, s.avg_hours))
+        .unwrap_or_default();
+    let rate = if registered > 0 {
+        converted as f64 / registered as f64 * 100.0
+    } else {
+        0.0
+    };
+    let sample_rows: Vec<_> = samples
         .into_iter()
-        .map(|s| (s.email, s.hours.unwrap_or(0.0), s.inviter_email))
+        .filter_map(|s| Some((s.email, s.hours?, s.inviter_email)))
         .collect();
     let text =
         templates::conversion_text(days, registered, converted, rate, avg_hours, &sample_rows);
@@ -341,7 +332,7 @@ async fn cmd_failures(svc: &TelegramSuiteService, chat_id: i64) -> AppResult<()>
     if store::table_exists(&svc.pool, "v2_job_run_log").await? {
         let queried: AppResult<()> = async {
             count = sqlx::query_scalar(
-                "SELECT COUNT(*)::bigint FROM v2_job_run_log WHERE status = 'failed' AND started_at >= to_timestamp($1)",
+                "SELECT COUNT(*) FROM v2_job_run_log WHERE NOT success AND started_at >= to_timestamp($1)",
             )
             .bind(now - 86400)
             .fetch_one(&svc.pool)
@@ -355,7 +346,7 @@ async fn cmd_failures(svc: &TelegramSuiteService, chat_id: i64) -> AppResult<()>
             }
             let db_rows: Vec<FailRow> = sqlx::query_as(
                 "SELECT id, queue, error, started_at FROM v2_job_run_log
-                 WHERE status = 'failed' AND started_at >= to_timestamp($1)
+                 WHERE NOT success AND started_at >= to_timestamp($1)
                  ORDER BY id DESC LIMIT 10",
             )
             .bind(now - 86400)
@@ -457,7 +448,7 @@ async fn cmd_payment(svc: &TelegramSuiteService, chat_id: i64, args: &[String]) 
         }
         let db_rows: Vec<AuditRow> = sqlx::query_as(
             "SELECT action, created_at FROM v2_admin_audit_log
-             WHERE request_data LIKE $1 ESCAPE '\\' ORDER BY id DESC LIMIT 10",
+             WHERE request_data::text LIKE $1 ESCAPE '\\' ORDER BY id DESC LIMIT 10",
         )
         .bind(format!(
             "%{}%",
@@ -523,12 +514,12 @@ async fn cmd_plans(svc: &TelegramSuiteService, chat_id: i64) -> AppResult<()> {
         capacity_limit: Option<i64>,
     }
     let rows: Vec<PlanRow> = sqlx::query_as(
-        "SELECT p.name, COUNT(u.id)::bigint AS active, p.capacity_limit
+        "SELECT p.name, COUNT(u.id)::bigint AS active, p.capacity_limit::bigint AS capacity_limit
          FROM v2_plan p
          LEFT JOIN v2_user u ON u.plan_id = p.id AND u.banned = FALSE
              AND (u.expired_at IS NULL OR u.expired_at > NOW())
          GROUP BY p.id, p.name, p.capacity_limit
-         ORDER BY active DESC LIMIT 10",
+         ORDER BY active DESC, p.id LIMIT 10",
     )
     .fetch_all(&svc.pool)
     .await?;

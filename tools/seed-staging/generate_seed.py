@@ -285,27 +285,34 @@ out.append("-- with a NOTICE; re-run after those migrations land to backfill.")
 out.append("BEGIN;")
 out.append("")
 
+# Select only our own rows. Delete dependent rows before their parent IDs
+# disappear. Daily aggregates are shared and have no seed marker.
+user_ids = ("SELECT id FROM v2_user WHERE email ~ '^test(0[1-9]|1[0-9]|20)@example[.]com$' "
+            "AND remarks LIKE '[test data]%'")
+server_match = " OR ".join(
+    f"(name = {q(s['name'])} AND host = {q(s['host'])})" for s in SERVERS
+)
+plan_names = ", ".join(q(p["name"]) for p in PLANS)
 CLEANUP = []
-CLEANUP.append("-- Delete this seed run (idempotent; safe to run on its own).")
-# NOTE: the per-user log deletes MUST run before the v2_user delete
-# below: they look up test-user ids from v2_user, so once the users are
-# gone they match nothing and orphaned log rows pile up on every re-run
-# (found 2026-12-08: 22 orphaned v2_subscribe_log rows after a re-seed).
-CLEANUP.append("DO $$ BEGIN IF to_regclass('public.v2_subscribe_log') IS NOT NULL THEN DELETE FROM v2_subscribe_log WHERE user_id IN (SELECT id FROM v2_user WHERE email LIKE 'test%@example.com' AND remarks LIKE '[test data]%'); END IF; END $$;")
-CLEANUP.append("DO $$ BEGIN IF to_regclass('public.v2_subscribe_abuse') IS NOT NULL THEN DELETE FROM v2_subscribe_abuse WHERE user_id IN (SELECT id FROM v2_user WHERE email LIKE 'test%@example.com' AND remarks LIKE '[test data]%'); END IF; END $$;")
-CLEANUP.append("DO $$ BEGIN IF to_regclass('public.v2_user_login_log') IS NOT NULL THEN DELETE FROM v2_user_login_log WHERE email LIKE 'test%@example.com' AND (ip LIKE '203.0.113.%' OR ip LIKE '198.51.100.%'); END IF; END $$;")
-CLEANUP.append("DELETE FROM v2_stat_user WHERE user_id IN (SELECT id FROM v2_user WHERE email LIKE 'test%@example.com' AND remarks LIKE '[test data]%');")
-CLEANUP.append("DELETE FROM v2_stat_server WHERE server_id IN (SELECT id FROM v2_server WHERE name LIKE 'test-node-%' AND (host LIKE '203.0.113.%' OR host LIKE '198.51.100.%'));")
-# F-M27: v2_stat daily rows are shared aggregates with no seed marker;
-# the old cleanup deleted 35 days of REAL statistics. Never delete
-# them: the seed INSERT uses ON CONFLICT DO NOTHING on the
-# (record_type, record_at) unique key, so re-seeding cannot duplicate.
-CLEANUP.append("-- v2_stat: intentionally NOT deleted (shared daily aggregates, no seed marker).")
-CLEANUP.append("DELETE FROM v2_order WHERE trade_no LIKE 'TEST-%' AND user_id IN (SELECT id FROM v2_user WHERE email LIKE 'test%@example.com' AND remarks LIKE '[test data]%');")
-CLEANUP.append("DELETE FROM v2_admin_audit_log WHERE request_data->>'seed' = 'staging-2026-12-08';")
-CLEANUP.append("DELETE FROM v2_user WHERE email LIKE 'test%@example.com' AND remarks LIKE '[test data]%';")
-CLEANUP.append("DELETE FROM v2_server WHERE name LIKE 'test-node-%' AND (host LIKE '203.0.113.%' OR host LIKE '198.51.100.%');")
-CLEANUP.append("DELETE FROM v2_plan WHERE name LIKE 'test-plan-%' AND content LIKE '[test data]%';")
+for table in ("v2_subscribe_log", "v2_subscribe_abuse", "v2_user_login_log"):
+    predicate = f"user_id IN ({user_ids})"
+    if table == "v2_user_login_log":
+        predicate += (" OR (user_id IS NULL AND email = 'test99@example.com' "
+                      "AND ip = '203.0.113.34' AND failure_reason = 'account does not exist')")
+    CLEANUP.append(
+        f"DO $$ BEGIN IF to_regclass('{table}') IS NOT NULL THEN "
+        f"DELETE FROM {table} WHERE {predicate}; END IF; END $$;"
+    )
+CLEANUP.extend([
+    f"DELETE FROM v2_stat_user WHERE user_id IN ({user_ids});",
+    f"DELETE FROM v2_stat_server WHERE server_id IN (SELECT id FROM v2_server WHERE {server_match});",
+    "-- v2_stat: intentionally NOT deleted (shared daily aggregates, no seed marker).",
+    f"DELETE FROM v2_order WHERE trade_no LIKE 'TEST-%' AND user_id IN ({user_ids});",
+    f"DELETE FROM v2_admin_audit_log WHERE request_data->>'seed' = {q(SEED_MARKER)};",
+    f"DELETE FROM v2_user WHERE id IN ({user_ids});",
+    f"DELETE FROM v2_server WHERE {server_match};",
+    f"DELETE FROM v2_plan WHERE name IN ({plan_names}) AND content LIKE '[test data]%';",
+])
 
 out.append("-- 0. Remove any previous seed run (idempotency).")
 out.extend(CLEANUP)
@@ -485,7 +492,8 @@ for i, (action, method, uri, note, hours) in enumerate(audit_rows):
     data = {"seed": SEED_MARKER, "note": "[test data] " + note}
     vals.append(
         "(" + ", ".join([
-            "(SELECT id FROM v2_user WHERE email = 'admin@example.com')",
+            "(SELECT id FROM v2_user WHERE is_admin "
+            "ORDER BY (email = 'admin@example.com') DESC, id LIMIT 1)",
             q(action), q(method), q(uri),
             jsonb(data),
             q(f"203.0.113.{201 + i}"),
@@ -524,7 +532,7 @@ for email, ok, ip, ua, reason, hours in login_rows:
     )
 out.append("DO $$")
 out.append("BEGIN")
-out.append("  IF to_regclass('public.v2_user_login_log') IS NOT NULL THEN")
+out.append("  IF to_regclass('v2_user_login_log') IS NOT NULL THEN")
 out.append("    BEGIN")
 out.append(
     "      INSERT INTO v2_user_login_log (user_id, email, ip, user_agent,"
@@ -580,9 +588,9 @@ abuse_details = [
 ]
 out.append("DO $$")
 out.append("BEGIN")
-out.append("  IF to_regclass('public.v2_subscribe_log') IS NOT NULL THEN")
+out.append("  IF to_regclass('v2_subscribe_log') IS NOT NULL THEN")
 out.append("    BEGIN")
-out.append("      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'v2_subscribe_log' AND column_name = 'token') THEN")
+out.append("      IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'v2_subscribe_log' AND column_name = 'token') THEN")
 out.append(
     "        INSERT INTO v2_subscribe_log (user_id, ip, ip_region, user_agent,"
     " token, created_at) VALUES\n        " + ",\n        ".join(vals_with_token) + ";"
@@ -600,7 +608,7 @@ out.append("    END;")
 out.append("  ELSE")
 out.append("    RAISE NOTICE 'seed: SKIP v2_subscribe_log (table not present yet)';")
 out.append("  END IF;")
-out.append("  IF to_regclass('public.v2_subscribe_abuse') IS NOT NULL THEN")
+out.append("  IF to_regclass('v2_subscribe_abuse') IS NOT NULL THEN")
 out.append("    BEGIN")
 out.append(
     "      INSERT INTO v2_subscribe_abuse (user_id, unique_ip_count, ip_list,"

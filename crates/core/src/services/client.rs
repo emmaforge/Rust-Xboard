@@ -686,6 +686,16 @@ pub trait ClientStore: Send + Sync {
             )))
         })
     }
+    /// Stores with a metadata-only check can return None for an allowed
+    /// HEAD. Older stores retain their normal decision and event handling.
+    fn check_subscribe_request(
+        &self,
+        input: &RiskEvaluationInput,
+        _metadata_only: bool,
+    ) -> BoxFuture<'_, AppResult<Option<RiskEvaluation>>> {
+        let result = self.evaluate_subscribe_risk(input);
+        Box::pin(async move { result.await.map(Some) })
+    }
     /// Finalises one allow event after the subscription response is
     /// known (original `BurnResponseMiddleware::finalizeEvent`).
     fn finalize_subscribe_risk_event(
@@ -1127,11 +1137,24 @@ impl ClientStore for PgClientStore {
     // --- Subscription Risk Control ---
     // One transaction: user-row lock (serialises concurrent pulls for
     // the same user) + decide + event insert + optional block upsert.
-    // Any error aborts the transaction and the caller fails open.
+    // An error aborts the transaction and propagates to the caller.
     fn evaluate_subscribe_risk(
         &self,
         input: &RiskEvaluationInput,
     ) -> BoxFuture<'_, AppResult<RiskEvaluation>> {
+        let result = self.check_subscribe_request(input, false);
+        Box::pin(async move {
+            result
+                .await?
+                .ok_or_else(|| AppError::Internal(anyhow::anyhow!("missing subscription decision")))
+        })
+    }
+
+    fn check_subscribe_request(
+        &self,
+        input: &RiskEvaluationInput,
+        metadata_only: bool,
+    ) -> BoxFuture<'_, AppResult<Option<RiskEvaluation>>> {
         let input = input.clone();
         Box::pin(async move {
             let now_s = input.now.timestamp();
@@ -1260,7 +1283,12 @@ impl ClientStore for PgClientStore {
                 },
             );
 
-            // Every evaluated pull writes one event row.
+            // HEAD observes the same limits but delivers no configuration.
+            // Keep denial logging, without charging an allowed metadata probe.
+            if metadata_only && decision.decision == RiskDecisionKind::Allow {
+                tx.commit().await?;
+                return Ok(None);
+            }
             let response_status: Option<i32> = match decision.decision {
                 RiskDecisionKind::Deny => Some(if decision.reason == "rate_limit" {
                     429
@@ -1316,14 +1344,14 @@ impl ClientStore for PgClientStore {
             }
 
             tx.commit().await?;
-            Ok(RiskEvaluation {
+            Ok(Some(RiskEvaluation {
                 ip: input.ip,
                 decision: decision.decision,
                 reason: decision.reason,
                 retry_after: decision.retry_after,
                 blocked_until: decision.blocked_until,
                 event_id,
-            })
+            }))
         })
     }
 
@@ -1471,8 +1499,8 @@ pub struct ClientService {
 /// Outcome of the pre-subscription risk hook.
 #[derive(Debug, Clone)]
 pub enum RiskPrecheckOutcome {
-    /// No risk processing: unknown token, excluded admin/staff, or an
-    /// evaluation error (fail open — the request proceeds normally).
+    /// No event to finalise (disabled, excluded, unavailable, or metadata only).
+    /// An enabled check that fails returns an error instead.
     Skipped,
     /// The token is stale or its burn countdown expired: the request
     /// must 403 with "订阅链接已失效，请重新获取".
@@ -1843,13 +1871,24 @@ impl ClientService {
     // =====================================================================
 
     /// Runs the burn-expiry check, then the risk evaluation, for one
-    /// authenticated subscription pull. Never fails the request itself:
-    /// evaluation/burn errors fail open (`Skipped`).
+    /// authenticated subscription pull. Enabled checks propagate errors.
     pub async fn precheck_subscribe_risk(
         &self,
         token: &str,
         ip: Option<String>,
         user_agent: Option<String>,
+    ) -> AppResult<RiskPrecheckOutcome> {
+        self.precheck_subscribe_request(token, ip, user_agent, false)
+            .await
+    }
+
+    /// Check the same expiry and denial rules for configuration HEAD requests.
+    pub async fn precheck_subscribe_request(
+        &self,
+        token: &str,
+        ip: Option<String>,
+        user_agent: Option<String>,
+        metadata_only: bool,
     ) -> AppResult<RiskPrecheckOutcome> {
         let cfg = load_subscribe_risk_config(&self.settings).await;
         let now = Utc::now();
@@ -1906,7 +1945,13 @@ impl ClientService {
             config: cfg.clone(),
             now,
         };
-        let outcome = self.store.evaluate_subscribe_risk(&input).await?;
+        let Some(outcome) = self
+            .store
+            .check_subscribe_request(&input, metadata_only)
+            .await?
+        else {
+            return Ok(RiskPrecheckOutcome::Skipped);
+        };
         match outcome.decision {
             RiskDecisionKind::Deny => {
                 let status = if outcome.reason == "rate_limit" {
@@ -2113,58 +2158,8 @@ impl ClientService {
         request_host: Option<&str>,
         request_origin: Option<&str>,
     ) -> AppResult<Option<ClientSubscriptionContext>> {
-        let user = self.authenticate_token(raw_token).await?;
-        let now = Utc::now();
-        if !user_is_subscription_available(&user, now) {
-            return Ok(None);
-        }
-
-        let app_name = self.settings.get_string("app_name", "XBoard").await?;
-        let app_url = self
-            .settings
-            .get_opt_string("app_url")
-            .await?
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| frontend_url(&s));
-        let sub_url_setting = self.settings.get_opt_string("subscribe_url").await?;
-        let sub_path_setting = self.settings.get_opt_string("subscribe_path").await?;
-        // R-L13: `build_subscribe_url` fails closed when no base is configured
-        // (no localhost fallback); propagate the error so the subscription
-        // request fails instead of minting a localhost link.
-        let subscribe_url = build_subscribe_url(
-            &user.token,
-            sub_url_setting.as_deref(),
-            sub_path_setting.as_deref(),
-            app_url.as_deref(),
-            request_origin,
-        )?;
-        let subscribe_domain = request_host
-            .and_then(extract_host_without_port)
-            .or_else(|| {
-                app_url
-                    .as_deref()
-                    .and_then(|u| url::Url::parse(u.trim()).ok())
-                    .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
-            });
-
-        Ok(Some(ClientSubscriptionContext {
-            user_id: user.id,
-            uuid: user.uuid.to_string(),
-            token: user.token,
-            upload_bytes: user.u,
-            download_bytes: user.d,
-            total_bytes: user.transfer_enable,
-            expired_at: user.expired_at.map(|dt| dt.timestamp()),
-            reset_day: None,
-            app_name,
-            app_url,
-            subscribe_url,
-            subscribe_domain,
-            show_info_to_server: false,
-            show_protocol_to_server: false,
-            custom_templates: BTreeMap::new(),
-            nodes: Vec::new(),
-        }))
+        self.subscription_context(raw_token, request_host, request_origin, true)
+            .await
     }
 
     /// Loads user subscription metadata & available nodes for `ClientController@subscribe`.
@@ -2175,19 +2170,34 @@ impl ClientService {
         request_host: Option<&str>,
         request_origin: Option<&str>,
     ) -> AppResult<Option<ClientSubscriptionContext>> {
+        self.subscription_context(raw_token, request_host, request_origin, false)
+            .await
+    }
+
+    async fn subscription_context(
+        &self,
+        raw_token: Option<&str>,
+        request_host: Option<&str>,
+        request_origin: Option<&str>,
+        metadata_only: bool,
+    ) -> AppResult<Option<ClientSubscriptionContext>> {
         let user = self.authenticate_token(raw_token).await?;
         let now = Utc::now();
         if !user_is_subscription_available(&user, now) {
             return Ok(None);
         }
 
-        let system_reset = self.settings.get_i64("reset_traffic_method", 1).await? as i16;
-        let plan = match user.plan_id {
-            Some(pid) => self.store.find_plan_by_id(pid).await?,
-            None => None,
+        let reset_day = if metadata_only {
+            None
+        } else {
+            let system_reset = self.settings.get_i64("reset_traffic_method", 1).await? as i16;
+            let plan = match user.plan_id {
+                Some(pid) => self.store.find_plan_by_id(pid).await?,
+                None => None,
+            };
+            calculate_reset_day(&user, plan.as_ref(), system_reset, now)
+                .and_then(|d| i32::try_from(d).ok())
         };
-        let reset_day = calculate_reset_day(&user, plan.as_ref(), system_reset, now)
-            .and_then(|d| i32::try_from(d).ok());
 
         let app_name = self.settings.get_string("app_name", "XBoard").await?;
         let app_url = self
@@ -2216,17 +2226,29 @@ impl ClientService {
                     .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase))
             });
 
-        let show_info_to_server = self
-            .settings
-            .get_bool("show_info_to_server_enable", false)
-            .await?;
-        let show_protocol_to_server = self
-            .settings
-            .get_bool("show_protocol_to_server_enable", false)
-            .await?;
+        let (show_info_to_server, show_protocol_to_server, custom_templates, nodes) =
+            if metadata_only {
+                (false, false, BTreeMap::new(), Vec::new())
+            } else {
+                let show_info_to_server = self
+                    .settings
+                    .get_bool("show_info_to_server_enable", false)
+                    .await?;
+                let show_protocol_to_server = self
+                    .settings
+                    .get_bool("show_protocol_to_server_enable", false)
+                    .await?;
 
-        let custom_templates = self.load_cached_subscribe_templates().await?;
-        let nodes = self.resolve_nodes_for_group(user.group_id).await?;
+                let custom_templates = self.load_cached_subscribe_templates().await?;
+                let nodes = self.resolve_nodes_for_group(user.group_id).await?;
+
+                (
+                    show_info_to_server,
+                    show_protocol_to_server,
+                    custom_templates,
+                    nodes,
+                )
+            };
 
         Ok(Some(ClientSubscriptionContext {
             user_id: user.id,

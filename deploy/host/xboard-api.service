@@ -24,10 +24,9 @@
 # older polkit has no scoped form and is refused, see install.sh) —
 # without it, `systemctl restart` as xboard is
 # denied and every self-update apply fails at the restart step.
-# Environment= wins over EnvironmentFile, so the two UPDATE_* lines and
-# XBOARD_PID_FILE below cannot be accidentally overridden by an .env edit;
-# the same values are also in env.example so `xboard-cli` runs from a
-# shell see identical values.
+# ExecStart assigns the two UPDATE_* variables and XBOARD_PID_FILE after
+# systemd loads .env. env.example supplies the same values for xboard-cli
+# when run separately from a shell.
 #
 # PostgreSQL ordering: After=postgresql.service only orders startup (no
 # Requires), so a host that runs Postgres in Docker, or under a
@@ -57,17 +56,15 @@ User=xboard
 Group=xboard
 WorkingDirectory=/opt/xboard-rust
 EnvironmentFile=/opt/xboard-rust/.env
-Environment="UPDATE_RESTART_STRATEGY=systemd"
-Environment="UPDATE_SYSTEMD_UNIT=xboard-api"
-Environment="XBOARD_PID_FILE=/run/xboard-rust/xboard-api.pid"
-# M57: fixed PATH -- pg_dump/pg_restore/systemctl/df resolution must
-# never depend on an inherited, attacker-influenced PATH.
-Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-# M60: migrations run in xboard-migrate.service with credentials from
-# migration.env; the API process itself holds no migrator credential.
-Environment="RUN_MIGRATIONS=false"
-Environment="MIGRATION_ENV_FILE=/opt/xboard-rust/migration.env"
-ExecStart=/opt/xboard-rust/bin/xboard-api
+# Apply the service settings after loading .env. Keep a fixed PATH for
+# host tools and let xboard-migrate.service run startup migrations with
+# credentials from its separate environment file.
+ExecStart=/usr/bin/env \
+    UPDATE_RESTART_STRATEGY=systemd UPDATE_SYSTEMD_UNIT=xboard-api \
+    XBOARD_PID_FILE=/run/xboard-rust/xboard-api.pid \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    RUN_MIGRATIONS=false MIGRATION_ENV_FILE=/opt/xboard-rust/migration.env \
+    /opt/xboard-rust/bin/xboard-api
 Restart=always
 RestartSec=5
 KillSignal=SIGTERM

@@ -1,4 +1,10 @@
 * text=auto
+.gitignore text eol=lf
+web-shared/schema.d.ts text eol=lf
 *.sh text eol=lf
 *.patch text eol=lf
 Dockerfile text eol=lf
+# SQLx embeds checksums of the exact bytes of published migrations.
+migrations/*.sql text eol=lf
+# Migration manifests record hashes of the exact fixture bytes.
+tools/migrate/fixtures/good/* text eol=lf

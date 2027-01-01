@@ -293,6 +293,19 @@ impl RedisPool {
         Ok(())
     }
 
+    /// Atomically remove only the observed value, preserving concurrent replacements.
+    pub async fn del_if_value(&self, key: &str, expected: &str) -> AppResult<bool> {
+        let mut conn = self.connection();
+        let deleted: bool = redis::Script::new(
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end; return 0",
+        )
+        .key(self.key(key))
+        .arg(expected)
+        .invoke_async(&mut conn)
+        .await?;
+        Ok(deleted)
+    }
+
     pub async fn get_del(&self, key: &str) -> AppResult<Option<String>> {
         let mut conn = self.connection();
         let key = self.key(key);
@@ -514,7 +527,9 @@ struct RuntimeRedisInner {
     connect_lock: Mutex<()>,
     /// Bumped by disable()/mode switch; an in-flight activation that
     /// started under an older generation must not store its pool.
-    runtime_generation: AtomicU64,
+    // Serialize the final generation check and publication with mode changes.
+    // No guard is held across network or database I/O.
+    runtime_generation: std::sync::Mutex<u64>,
 }
 
 /// Optional, hot-toggleable Redis read-cache runtime with automatic PostgreSQL fallback.
@@ -597,7 +612,7 @@ impl RuntimeRedisCache {
                 last_version: AtomicU64::new(0),
                 db: std::sync::RwLock::new(None),
                 connect_lock: Mutex::new(()),
-                runtime_generation: AtomicU64::new(0),
+                runtime_generation: std::sync::Mutex::new(0),
             }),
         }
     }
@@ -638,19 +653,28 @@ impl RuntimeRedisCache {
         }
     }
 
+    fn generation(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.inner
+            .runtime_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Switches between standalone and Cluster configs, dropping any live pool so the next
     /// reconciliation reconnects with the selected mode after replaying pending invalidations.
     pub fn set_cluster_mode(&self, cluster: bool) {
+        let mut generation = self.generation();
         if self.cluster_mode() == cluster {
             return;
         }
-        self.inner.runtime_generation.fetch_add(1, Ordering::AcqRel);
+        *generation = generation.wrapping_add(1);
         self.inner.cluster_mode.store(cluster, Ordering::Release);
         self.inner.pool.store(Arc::new(None));
         self.inner.unhealthy_until_ms.store(0, Ordering::Release);
         if let Ok(mut guard) = self.inner.last_error.write() {
             *guard = None;
         }
+        drop(generation);
         info!(cluster, "Redis connection mode switched");
     }
 
@@ -691,12 +715,12 @@ impl RuntimeRedisCache {
         if !self.is_configured() {
             return None;
         }
-        let version = self.next_invalidation_version();
         let mut pending = self
             .inner
             .pending_invalidations
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let version = self.next_invalidation_version();
         pending.insert(key.to_string(), version);
         Some(version)
     }
@@ -705,12 +729,17 @@ impl RuntimeRedisCache {
         if !self.is_configured() {
             return Vec::new();
         }
+        // An INSERT ... ON CONFLICT cannot update the same key twice.
+        let mut unique: Vec<_> = keys.iter().collect();
+        unique.sort_unstable();
+        unique.dedup();
         let mut pending = self
             .inner
             .pending_invalidations
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        keys.iter()
+        unique
+            .into_iter()
             .map(|key| {
                 let version = self.next_invalidation_version();
                 pending.insert(key.clone(), version);
@@ -882,9 +911,12 @@ impl RuntimeRedisCache {
         }
     }
 
-    async fn activate_pool(&self, pool: Arc<RedisPool>) -> AppResult<()> {
-        let generation = self.inner.runtime_generation.load(Ordering::Acquire);
-        let cluster = self.cluster_mode();
+    async fn activate_pool(&self, pool: Arc<RedisPool>, generation: u64) -> AppResult<()> {
+        if *self.generation() != generation {
+            return Err(
+                anyhow::anyhow!("Redis runtime changed during connection; pool discarded").into(),
+            );
+        }
         // Replay this replica's marks plus everything journaled by other replicas/restarts.
         self.merge_persisted_invalidations().await;
         for _ in 0..RECOVERY_MAX_ROUNDS {
@@ -894,15 +926,14 @@ impl RuntimeRedisCache {
                     .pending_invalidations
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let current = self.generation();
+                if *current != generation {
+                    return Err(anyhow::anyhow!(
+                        "Redis runtime changed during activation; pool discarded"
+                    )
+                    .into());
+                }
                 if pending.is_empty() {
-                    if self.inner.runtime_generation.load(Ordering::Acquire) != generation
-                        || self.cluster_mode() != cluster
-                    {
-                        return Err(anyhow::anyhow!(
-                            "Redis runtime changed during activation; pool discarded"
-                        )
-                        .into());
-                    }
                     self.inner.pool.store(Arc::new(Some(pool)));
                     self.inner.enabled.store(true, Ordering::Release);
                     self.inner.unhealthy_until_ms.store(0, Ordering::Release);
@@ -976,12 +1007,13 @@ impl RuntimeRedisCache {
     /// Tests connectivity to configured `REDIS_URL` (`CONNECT + PING` within 3s) and activates
     /// Redis caching on this instance if healthy. Fails cleanly without flipping `enabled` on error.
     pub async fn test_and_enable(&self) -> AppResult<RedisCacheStatusDto> {
+        let generation = *self.generation();
         let _guard = self.inner.connect_lock.lock().await;
         let Some(config) = self.active_config() else {
             return Err(AppError::validation(self.missing_config_message()));
         };
         let activated = match Self::connect(&config).await {
-            Ok(pool) => self.activate_pool(Arc::new(pool)).await,
+            Ok(pool) => self.activate_pool(Arc::new(pool), generation).await,
             Err(err) => Err(err),
         };
         match activated {
@@ -993,7 +1025,9 @@ impl RuntimeRedisCache {
             }
             Err(err) => {
                 let redacted = redact_redis_error(&err.to_string());
-                if let Ok(mut err_guard) = self.inner.last_error.write() {
+                if *self.generation() == generation
+                    && let Ok(mut err_guard) = self.inner.last_error.write()
+                {
                     *err_guard = Some(redacted.clone());
                 }
                 Err(AppError::business(
@@ -1007,13 +1041,15 @@ impl RuntimeRedisCache {
 
     /// Immediately disables Redis caching on this instance and drops the active pool.
     pub fn disable(&self) -> RedisCacheStatusDto {
-        self.inner.runtime_generation.fetch_add(1, Ordering::AcqRel);
+        let mut generation = self.generation();
+        *generation = generation.wrapping_add(1);
         self.inner.enabled.store(false, Ordering::Release);
         self.inner.pool.store(Arc::new(None));
         self.inner.unhealthy_until_ms.store(0, Ordering::Release);
         if let Ok(mut err_guard) = self.inner.last_error.write() {
             *err_guard = None;
         }
+        drop(generation);
         info!("Redis cache disabled; serving from PostgreSQL + in-process cache");
         self.status()
     }
@@ -1036,8 +1072,14 @@ impl RuntimeRedisCache {
             return;
         }
 
-        self.inner.enabled.store(true, Ordering::Release);
-
+        let generation = {
+            let current = self.generation();
+            if self.cluster_mode() != cluster {
+                return;
+            }
+            self.inner.enabled.store(true, Ordering::Release);
+            *current
+        };
         if self.active_config().is_none() {
             let message = self.missing_config_message();
             if let Ok(mut err_guard) = self.inner.last_error.write() {
@@ -1059,11 +1101,8 @@ impl RuntimeRedisCache {
             return;
         }
 
-        let generation = self.inner.runtime_generation.load(Ordering::Acquire);
         let _guard = self.inner.connect_lock.lock().await;
-        if !self.is_enabled()
-            || self.inner.runtime_generation.load(Ordering::Acquire) != generation
-            || self.cluster_mode() != cluster
+        if !self.is_enabled() || *self.generation() != generation || self.cluster_mode() != cluster
         {
             return;
         }
@@ -1071,41 +1110,23 @@ impl RuntimeRedisCache {
             return;
         };
 
-        if let Some(pool) = self.inner.pool.load_full().as_ref().clone() {
-            match tokio::time::timeout(CONNECT_TIMEOUT, pool.ping()).await {
-                Ok(Ok(_)) => match self.activate_pool(pool).await {
-                    Ok(()) => {
-                        info!("Redis cache recovered after pending invalidation");
-                        return;
-                    }
-                    Err(err) => {
-                        self.report_failure(&err);
-                        return;
-                    }
-                },
-                Ok(Err(err)) => {
-                    self.report_failure(&err);
-                    return;
+        let result = async {
+            let pool = match self.inner.pool.load_full().as_ref().clone() {
+                Some(pool) => {
+                    tokio::time::timeout(CONNECT_TIMEOUT, pool.ping())
+                        .await
+                        .map_err(|_| anyhow::anyhow!("Redis PING timed out"))??;
+                    pool
                 }
-                Err(_) => {
-                    self.report_failure(&"Redis PING timed out");
-                    return;
-                }
-            }
+                None => Arc::new(Self::connect(&config).await?),
+            };
+            self.activate_pool(pool, generation).await
         }
-
-        match Self::connect(&config).await {
-            Ok(pool) => match self.activate_pool(Arc::new(pool)).await {
-                Ok(()) => {
-                    info!("Redis cache connected after pending invalidation");
-                }
-                Err(err) => {
-                    self.report_failure(&err);
-                }
-            },
-            Err(err) => {
-                self.report_failure(&err);
-            }
+        .await;
+        match result {
+            Ok(()) => info!("Redis cache connected after pending invalidation"),
+            Err(err) if *self.generation() == generation => self.report_failure(&err),
+            Err(_) => {}
         }
     }
 
@@ -1274,6 +1295,26 @@ impl RuntimeRedisCache {
             }
             Ok(Err(err)) => self.report_failure(&err),
             Err(_) => self.report_failure(&"Redis DEL timed out"),
+        }
+    }
+
+    /// `None` means unavailable. Conditional deletes must never enter the unconditional DEL
+    /// journal: replaying one later could remove a new value. Callers keep authoritative state.
+    pub async fn del_if_value(&self, key: &str, expected: &str) -> Option<bool> {
+        let pool = self.active_pool()?;
+        match tokio::time::timeout(CACHE_OP_TIMEOUT, pool.del_if_value(key, expected)).await {
+            Ok(Ok(deleted)) => {
+                self.report_success();
+                Some(deleted)
+            }
+            Ok(Err(err)) => {
+                self.report_failure(&err);
+                None
+            }
+            Err(_) => {
+                self.report_failure(&"Redis conditional DEL timed out");
+                None
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Edit3, Plus, Trash2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useCallback, useId, useMemo, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 import {
@@ -11,8 +11,8 @@ import {
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
+import { LoadError } from '@/components/LoadError';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import {
   Dialog,
@@ -24,9 +24,9 @@ import {
 import { Input, Select, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { formatDateTime } from '@/lib/format';
+import { useWriteLock } from '@/lib/use-write-lock';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
-import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
 
 const routeSchema = z.object({
   remarks: z.string().trim().min(1, t('nodeRoutes.k001')),
@@ -49,6 +49,10 @@ export function NodeRoutesPage() {
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState<Schemas['ServerRouteDto'] | null>(null);
+  const fieldId = useId();
+  const editorOpener = useRef<HTMLButtonElement | null>(null);
+  const addButton = useRef<HTMLButtonElement | null>(null);
+  const { writing, runWrite } = useWriteLock();
 
   const form = useForm<RouteFormValues>({
     resolver: zodResolver(routeSchema),
@@ -144,15 +148,10 @@ export function NodeRoutesPage() {
     },
   });
 
-  // Round-14 C14-P2-6: save/drop share one mutex.
-  const actionMutex = useActionMutex();
-  const actionPending = useMutexPendingList(actionMutex, 'node-routes', [
-    saveMutation.isPending,
-    dropMutation.isPending,
-  ]);
-
-  const openModal = (item: Schemas['ServerRouteDto'] | null) => {
-    if (actionPending) return;
+  const actionPending = saveMutation.isPending || dropMutation.isPending;
+  const openModal = useCallback((item: Schemas['ServerRouteDto'] | null, opener: HTMLButtonElement) => {
+    if (writing.current) return;
+    editorOpener.current = opener;
     setEditing(item);
     form.reset({
       remarks: item?.remarks ?? '',
@@ -161,7 +160,7 @@ export function NodeRoutesPage() {
       actionValue: item?.action_value ?? '',
     });
     setDialogOpen(true);
-  };
+  }, [form]);
 
   const columns = useMemo<ColumnDef<Schemas['ServerRouteDto']>[]>(
     () => [
@@ -169,30 +168,28 @@ export function NodeRoutesPage() {
         accessorKey: 'id',
         header: 'ID',
         cell: ({ row }) => (
-          <span className="font-mono text-sm font-semibold text-secondary">#{row.original.id}</span>
+          <span className="font-mono text-xs">#{row.original.id}</span>
         ),
       },
       {
         accessorKey: 'remarks',
         header: t('nodeRoutes.k005'),
         cell: ({ row }) => (
-          <span className="text-[15px] font-semibold text-foreground">{row.original.remarks}</span>
+          <span className="font-medium">{row.original.remarks}</span>
         ),
       },
       {
         id: 'match_count',
         header: t('nodeRoutes.k006'),
         cell: ({ row }) => (
-          <span className="font-display text-xl font-[750] text-foreground tabular-nums">
-            {t('nodeRoutes.k022', { v0: row.original.match.length })}
-          </span>
+<span>{t('nodeRoutes.k022', { v0: row.original.match.length })}</span>
         ),
       },
       {
         accessorKey: 'action',
         header: t('nodeRoutes.k007'),
         cell: ({ row }) => (
-          <span className="inline-flex min-h-8 items-center rounded-full bg-brand-soft px-3 py-1 text-[13px] font-bold tracking-wide text-brand">
+          <span className="rounded bg-brand-soft px-2 py-0.5 text-xs font-medium text-brand">
             {row.original.action.toUpperCase()}
             {row.original.action_value ? ` (${row.original.action_value})` : ''}
           </span>
@@ -202,9 +199,7 @@ export function NodeRoutesPage() {
         accessorKey: 'updated_at',
         header: t('nodeGroups.k008'),
         cell: ({ row }) => (
-          <span className="text-sm font-medium text-secondary tabular-nums">
-            {formatDateTime(row.original.updated_at)}
-          </span>
+          <span className="text-xs text-secondary">{formatDateTime(row.original.updated_at)}</span>
         ),
       },
       {
@@ -217,126 +212,85 @@ export function NodeRoutesPage() {
               type="button"
               variant="ghost"
               size="icon"
-              className="h-11 w-11"
-              onClick={() => openModal(row.original)}
+              disabled={actionPending}
+              onClick={event => openModal(row.original, event.currentTarget)}
             >
-              <Edit3 className="h-5 w-5" />
+              <Edit3 className="h-3.5 w-3.5" />
             </Button>
             <Button aria-label={t('common.delete')} title={t('common.delete')}
               type="button"
               variant="ghost"
               size="icon"
-              className="h-11 w-11"
-              onClick={() => { if (!actionPending && window.confirm(t('common.confirmDelete'))) dropMutation.mutate(row.original.id); }}
+              disabled={actionPending}
+              onClick={() => void runWrite(() => window.confirm(t('common.confirmDelete'))
+                ? dropMutation.mutateAsync(row.original.id) : undefined)}
             >
-              <Trash2 className="h-5 w-5 text-danger" />
+              <Trash2 className="h-3.5 w-3.5 text-danger" />
             </Button>
           </div>
         ),
       },
     ],
-    [dropMutation, actionPending],
+    [dropMutation.mutateAsync, actionPending, openModal, runWrite],
   );
 
-  // Derived display values for the action rail (loaded data only).
-  const routes = routesQuery.data ?? [];
-  const totalMatches = routes.reduce((sum, r) => sum + r.match.length, 0);
-  const actionClusters = (
-    [
-      { action: 'block', label: t('nodeRoutes.k014') },
-      { action: 'dns', label: t('nodeRoutes.k015') },
-      { action: 'direct', label: t('nodeRoutes.k016') },
-      { action: 'proxy', label: t('nodeRoutes.k017') },
-    ] as const
-  ).map((cluster) => ({
-    ...cluster,
-    count: routes.filter((r) => r.action === cluster.action).length,
-    matches: routes
-      .filter((r) => r.action === cluster.action)
-      .reduce((sum, r) => sum + r.match.length, 0),
-  }));
-
   return (
-    <div className="space-y-6">
-      <PageHero
-        title={t('nodeRoutes.k008')}
-        description={t('nodeRoutes.k021')}
-        actions={
-          <Button type="button" disabled={actionPending} onClick={() => openModal(null)}>
+    <div className="space-y-5">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-foreground">{t('nodeRoutes.k008')}</h1>
+          <p className="text-xs text-secondary">
+            {t('nodeRoutes.k021')}
+          </p>
+        </div>
+
+        <Button asChild>
+          <button ref={addButton} type="button" disabled={actionPending} onClick={event => openModal(null, event.currentTarget)}>
             <Plus className="h-4 w-4" />
             <span>{t('nodeRoutes.k009')}</span>
-          </Button>
-        }
-      />
-
-      {/* Two-pane ledger: action clusters rail + rule table */}
-      <div className="grid items-start gap-6 xl:grid-cols-[340px_minmax(0,1fr)]">
-        <aside className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
-          <div className="p-6 sm:p-7">
-            <div className="mb-5 h-1 w-12 rounded-full bg-brand" aria-hidden="true" />
-            <p className="text-sm font-semibold text-secondary">{t('nodeRoutes.k008')}</p>
-            <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1">
-              <span className="font-display text-[3.5rem] leading-none font-[750] tracking-[-0.03em] text-foreground tabular-nums">
-                {routes.length}
-              </span>
-              <span className="text-[15px] font-semibold text-brand tabular-nums">
-                {t('nodeRoutes.k006')} {totalMatches}
-              </span>
-            </div>
-          </div>
-          <div className="border-t border-border">
-            {actionClusters.map((cluster) => (
-              <div
-                key={cluster.action}
-                className="flex items-center justify-between gap-4 border-b border-border px-6 py-4 last:border-b-0 sm:px-7"
-              >
-                <div className="min-w-0">
-                  <p className="truncate text-[15px] font-semibold text-foreground">
-                    {cluster.label}
-                  </p>
-                  <p className="mt-0.5 text-sm font-medium text-secondary tabular-nums">
-                    {t('nodeRoutes.k006')} {cluster.matches}
-                  </p>
-                </div>
-                <span
-                  className={
-                    cluster.count > 0
-                      ? 'font-display text-3xl font-[750] text-brand tabular-nums'
-                      : 'font-display text-3xl font-[750] text-secondary tabular-nums'
-                  }
-                >
-                  {cluster.count}
-                </span>
-              </div>
-            ))}
-          </div>
-        </aside>
-
-        <DataTable columns={columns} data={routes} isLoading={routesQuery.isLoading} />
+          </button>
+        </Button>
       </div>
 
-      <Dialog open={dialogOpen} onOpenChange={(o) => { if (!o && saveMutation.isPending) return; setDialogOpen(o); }}>
-        <DialogContent className="max-w-lg" disableOverlayDismiss>
+      {routesQuery.isError && <LoadError query={routesQuery} />}
+      <DataTable
+        columns={columns}
+        data={routesQuery.data ?? []}
+        isLoading={routesQuery.isLoading}
+        getRowId={route => String(route.id)}
+      />
+
+      <Dialog open={dialogOpen} onOpenChange={open => { if (open || !writing.current) setDialogOpen(open); }}>
+        <DialogContent className="max-w-lg" disableOverlayDismiss onCloseAutoFocus={event => {
+          event.preventDefault();
+          const opener = editorOpener.current;
+          (opener?.isConnected ? opener : addButton.current)?.focus();
+        }}>
           <DialogHeader>
             <DialogTitle>{editing ? t('nodeRoutes.k010') : t('nodeRoutes.k009')}</DialogTitle>
             <DialogDescription>{t('nodeRoutes.k011')}</DialogDescription>
           </DialogHeader>
 
           <form
-            onSubmit={form.handleSubmit((vals) => { if (!actionPending) saveMutation.mutate(vals); })}
+            onSubmit={form.handleSubmit(values => runWrite(() => saveMutation.mutateAsync(values)))}
             className="space-y-4"
           >
             {/* C16-P2-3 (`round16_dialog_input_disable`): inputs are disabled while the save is in flight, so success cannot close over newer edits. */}
             <fieldset disabled={saveMutation.isPending} className="space-y-4 min-w-0">
-            <div className="space-y-2">
-              <Label>{t('nodeRoutes.k012')}</Label>
-              <Input placeholder={t('nodeRoutes.k013')} {...form.register('remarks')} />
+            <div className="space-y-1.5">
+              <Label htmlFor={`${fieldId}-remarks`}>{t('nodeRoutes.k012')}</Label>
+              <Input id={`${fieldId}-remarks`} placeholder={t('nodeRoutes.k013')} {...form.register('remarks')}
+                aria-invalid={!!form.formState.errors.remarks}
+                aria-describedby={form.formState.errors.remarks ? `${fieldId}-remarks-error` : undefined} />
+              {form.formState.errors.remarks && (
+                <p id={`${fieldId}-remarks-error`} className="text-xs text-danger">{form.formState.errors.remarks.message}</p>
+              )}
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Label>{t('nodeRoutes.k007')}</Label>
-                <Select {...form.register('action')}>
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <Label htmlFor={`${fieldId}-action`}>{t('nodeRoutes.k007')}</Label>
+                <Select id={`${fieldId}-action`} {...form.register('action')}>
                   {!['block', 'dns', 'direct', 'proxy'].includes(watchedAction) && (
                     <option value={watchedAction}>
                       {t('nodeRoutes.k023', { v0: watchedAction })}
@@ -349,24 +303,25 @@ export function NodeRoutesPage() {
                 </Select>
               </div>
 
-              <div className="space-y-2">
-                <Label>{t('nodeRoutes.k018')}</Label>
-                <Input placeholder="1.1.1.1" {...form.register('actionValue')} />
+              <div className="space-y-1.5">
+                <Label htmlFor={`${fieldId}-value`}>{t('nodeRoutes.k018')}</Label>
+                <Input id={`${fieldId}-value`} placeholder="1.1.1.1" {...form.register('actionValue')} />
               </div>
             </div>
 
-            <div className="space-y-2">
-              <Label>{t('nodeRoutes.k019')}</Label>
+            <div className="space-y-1.5">
+              <Label htmlFor={`${fieldId}-matches`}>{t('nodeRoutes.k019')}</Label>
               <Textarea
+                id={`${fieldId}-matches`}
                 rows={6}
                 placeholder={'protocol:bittorrent\nregexp:.*\\.torrent$'}
-                className="min-h-44 font-mono text-sm leading-relaxed"
+                className="font-mono text-xs"
                 {...form.register('matchesText')}
               />
             </div>
 
             <div className="flex justify-end gap-2">
-              <Button type="button" variant="outline" disabled={saveMutation.isPending} onClick={() => { if (!saveMutation.isPending) setDialogOpen(false); }}>
+              <Button type="button" variant="outline" disabled={saveMutation.isPending} onClick={() => { if (!writing.current) setDialogOpen(false); }}>
                 {t('users.k091')}
               </Button>
               <Button type="submit" disabled={actionPending}>

@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Puzzle, Settings2 } from 'lucide-react';
-import { type FormEvent, useRef, useState } from 'react';
+import { type FormEvent, useId, useRef, useState } from 'react';
 import {
   ApiRequestError,
   adminPathParams,
@@ -8,8 +8,8 @@ import {
   type Schemas,
   unwrapEnvelope,
 } from '@/api/client';
+import { LoadError } from '@/components/LoadError';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
 import { Switch } from '@/components/ui/controls';
 import {
   Dialog,
@@ -22,6 +22,7 @@ import { Input, Select } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
+import { useWriteLock } from '@/lib/use-write-lock';
 
 type PluginInfo = Schemas['PluginInfoDto'];
 
@@ -33,17 +34,22 @@ function configValueToString(value: unknown): string {
   return JSON.stringify(value);
 }
 
-/** Coerce an edited text value back to the original JSON type so the
- * backend schema validation (string/boolean/number) still passes. */
-function coerceEditedValue(original: unknown, raw: string): unknown {
-  if (typeof original === 'number') {
-    const parsed = Number(raw);
-    return raw.trim() === '' || Number.isNaN(parsed) ? raw : parsed;
-  }
-  if (typeof original === 'boolean') {
-    return raw === 'true' ? true : raw === 'false' ? false : raw;
-  }
-  return raw;
+function isConfigObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+// Keep intermediate edits such as an empty field or "12." until submit.
+function configForSave(original: unknown, edits: Record<string, string | boolean>) {
+  if (!isConfigObject(original)) return original;
+  return Object.fromEntries(Object.entries(original).map(([key, initial]) => {
+    if (!Object.hasOwn(edits, key)) return [key, initial];
+    const value = edits[key];
+    if (typeof initial === 'number' && typeof value === 'string' && value.trim()) {
+      const parsed = Number(value);
+      if (Number.isFinite(parsed)) return [key, parsed];
+    }
+    return [key, value];
+  }));
 }
 
 export function PluginsPage() {
@@ -53,10 +59,13 @@ export function PluginsPage() {
   const [typeFilter, setTypeFilter] = useState('');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editing, setEditing] = useState<PluginInfo | null>(null);
-  const [configValues, setConfigValues] = useState<Record<string, unknown>>({});
-  const [rawConfig, setRawConfig] = useState<unknown>(undefined);
-  const [configLoaded, setConfigLoaded] = useState(false);
+  const [config, setConfig] = useState<unknown>();
+  const [edits, setEdits] = useState<Record<string, string | boolean>>({});
+  const [configFailed, setConfigFailed] = useState(false);
   const configSeqRef = useRef(0);
+  const configOpener = useRef<HTMLButtonElement | null>(null);
+  const fieldId = useId();
+  const { writing, runWrite } = useWriteLock();
 
   const typesQuery = useQuery({
     queryKey: ['admin', 'plugin-types'],
@@ -171,13 +180,13 @@ export function PluginsPage() {
 
   const saveConfigMutation = useMutation({
     mutationFn: async () => {
-      if (!configLoaded || !editing) throw new ApiRequestError(t('common.loadFailed'));
+      if (config === undefined || !editing) throw new ApiRequestError(t('common.loadFailed'));
       return unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/plugin/config', {
           params: { path: adminPathParams() },
           body: {
             code: editing.code,
-            config: rawConfig !== undefined ? rawConfig : configValues,
+            config: configForSave(config, edits),
           },
         }),
       );
@@ -204,14 +213,14 @@ export function PluginsPage() {
     saveConfigMutation.isPending;
 
   const openConfig = async (plugin: PluginInfo) => {
-    if (pluginActionPending) return;
+    if (writing.current || pluginActionPending) return;
     // C7-P1-6: sequence guard -- a slow A response must not
     // overwrite B's config after B was opened.
     const seq = ++configSeqRef.current;
     setEditing(plugin);
-    setRawConfig(undefined);
-    setConfigValues({});
-    setConfigLoaded(false);
+    setConfig(undefined);
+    setEdits({});
+    setConfigFailed(false);
     setDrawerOpen(true);
     try {
       const cfg = await unwrapEnvelope(
@@ -219,55 +228,39 @@ export function PluginsPage() {
           params: { path: adminPathParams(), query: { code: plugin.code } },
         }),
       );
-      if (seq !== configSeqRef.current) return;
-      // Round-25 (`round25_plugin_config_preserve`): a
-      // non-object stored config carries verbatim on save
-      // instead of being cleared to {}.
-      setRawConfig(
-        typeof cfg === 'object' && cfg !== null && !Array.isArray(cfg)
-          ? undefined
-          : cfg,
-      );
-      setConfigValues(
-        typeof cfg === 'object' && cfg !== null && !Array.isArray(cfg)
-          ? (cfg as Record<string, unknown>)
-          : {},
-      );
-      if (seq === configSeqRef.current) setConfigLoaded(true);
+      if (seq === configSeqRef.current) setConfig(cfg);
     } catch {
-      if (seq !== configSeqRef.current) return;
-      // Round-9 §④: list snapshot is display-only; save stays
-      // disabled (configLoaded=false) so a stale snapshot cannot
-      // overwrite the stored config.
-      const listed =
-        typeof plugin.config === 'object' && plugin.config !== null && !Array.isArray(plugin.config)
-          ? (plugin.config as Record<string, unknown>)
-          : {};
-      setConfigValues(listed);
+      // A list snapshot must never be used as a writable configuration.
+      if (seq === configSeqRef.current) setConfigFailed(true);
     }
   };
 
   const handleConfigSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!pluginActionPending) saveConfigMutation.mutate();
+    if (!pluginActionPending && config !== undefined) void runWrite(() => saveConfigMutation.mutateAsync());
+  };
+
+  const closeConfig = () => {
+    if (writing.current) return;
+    ++configSeqRef.current;
+    setDrawerOpen(false);
   };
 
   const plugins = pluginsQuery.data ?? [];
-  const installedCount = plugins.filter((pl) => pl.is_installed).length;
-  const enabledCount = plugins.filter((pl) => pl.is_enabled).length;
 
   return (
-    <div className="space-y-6">
-      
-      <PageHero
-        title={t('plugins.k005')}
-        description={t('plugins.k034')}
-        statValue={enabledCount}
-        statLabel={t('common.enable')}
-        actions={<>
-<div className="flex items-center gap-2">
-          <Label>{t('plugins.k006')}</Label>
-          <Select value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
+    <div className="space-y-5">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-foreground">{t('plugins.k005')}</h1>
+          <p className="text-xs text-secondary">
+            {t('plugins.k034')}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <Label htmlFor="plugin-type">{t('plugins.k006')}</Label>
+          <Select id="plugin-type" value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
             <option value="">{t('common.all')}</option>
             {(typesQuery.data ?? []).map((t) => (
               <option key={t.value} value={t.value}>
@@ -275,148 +268,155 @@ export function PluginsPage() {
               </option>
             ))}
           </Select>
+          {typesQuery.isError && <LoadError query={typesQuery} compact />}
         </div>
-</>}
-      />
+      </div>
 
-      {/* Gallery wall: one tall tile per plugin, ledger meta, footer switch */}
-      {pluginsQuery.isLoading ? (
-        <p className="rounded-[1.25rem] border border-border bg-surface p-10 text-center text-[0.9375rem] text-secondary">
-          {t('plugins.k033')}
-        </p>
-      ) : plugins.length === 0 ? (
-        <p className="rounded-[1.25rem] border border-border bg-surface p-10 text-center text-[0.9375rem] text-secondary">
-          {t('plugins.k032')}
-        </p>
-      ) : (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {plugins.map((plugin) => (
-            <article
-              key={plugin.code}
-              className={`flex min-h-64 flex-col rounded-[1.25rem] border bg-surface p-5 ${
-                plugin.is_enabled ? 'border-brand/60' : 'border-border'
-              }`}
-            >
-              <div className="flex items-start justify-between gap-3">
-                <span
-                  className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl ${
-                    plugin.is_enabled ? 'bg-brand text-brand-fg' : 'bg-subtle text-secondary'
-                  }`}
-                >
-                  <Puzzle className="h-5 w-5" />
-                </span>
-                <span className="rounded-full bg-brand-soft px-3 py-1 text-sm font-semibold text-brand">
-                  {plugin.type === 'payment' ? t('plugins.k011') : t('plugins.k012')}
-                </span>
-              </div>
-              <h2 className="mt-4 text-lg font-bold tracking-[-0.01em]">{plugin.name}</h2>
-              {plugin.description ? (
-                <p className="mt-1 text-[0.9375rem] leading-relaxed text-secondary">
-                  {plugin.description}
-                </p>
-              ) : null}
-              <dl className="mt-4 space-y-2 border-t border-border pt-4 text-sm">
-                <div className="flex items-baseline justify-between gap-3">
-                  <dt className="font-semibold text-secondary">{t('plugins.k008')}</dt>
-                  <dd className="truncate font-mono">{plugin.code}</dd>
-                </div>
-                <div className="flex items-baseline justify-between gap-3">
-                  <dt className="font-semibold text-secondary">{t('plugins.k009')}</dt>
-                  <dd className="font-mono tabular-nums">
-                    {plugin.version}
-                    {plugin.need_upgrade && (
-                      <span className="ml-2 rounded-full bg-warning/15 px-2 py-0.5 text-sm font-semibold text-warning">
-                        {t('plugins.k030')}
+      {pluginsQuery.isError && <LoadError query={pluginsQuery} />}
+
+      <div className="overflow-hidden rounded-xl border border-border bg-surface">
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-sm">
+            <thead>
+              <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary">
+                <th className="px-3 py-3">{t('plugins.k007')}</th>
+                <th className="px-3 py-3">{t('plugins.k008')}</th>
+                <th className="px-3 py-3">{t('plugins.k006')}</th>
+                <th className="px-3 py-3">{t('plugins.k009')}</th>
+                <th className="px-3 py-3">{t('common.status')}</th>
+                <th className="px-3 py-3">{t('common.enable')}</th>
+                <th className="px-3 py-3 text-right">{t('common.actions')}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border tabular-nums">
+              {pluginsQuery.isLoading ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-10 text-center text-secondary">
+                    {t('plugins.k033')}
+                  </td>
+                </tr>
+              ) : pluginsQuery.isSuccess && plugins.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-10 text-center text-secondary">
+                    {t('plugins.k032')}
+                  </td>
+                </tr>
+              ) : (
+                plugins.map((plugin) => (
+                  <tr key={plugin.code} className="hover:bg-subtle/35 transition-colors duration-150">
+                    <td className="px-3 py-3">
+                      <div className="flex items-center gap-2">
+                        <Puzzle className="h-4 w-4 shrink-0 text-muted" />
+                        <div>
+                          <div className="font-medium text-foreground">{plugin.name}</div>
+                          <div className="text-xs text-secondary">{plugin.description}</div>
+                          <div className="text-[11px] text-muted">
+                            {t('plugins.k031', { v0: plugin.author || '—', v1: plugin.is_protected ? t('plugins.k010') : '' })}
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+                    <td className="px-3 py-3 font-mono text-xs text-secondary">{plugin.code}</td>
+                    <td className="px-3 py-3">
+                      <span className="rounded bg-brand-soft px-2 py-0.5 text-xs font-semibold text-brand">
+                        {plugin.type === 'payment' ? t('plugins.k011') : t('plugins.k012')}
                       </span>
-                    )}
-                  </dd>
-                </div>
-                <div className="flex items-baseline justify-between gap-3">
-                  <dt className="font-semibold text-secondary">{t('common.status')}</dt>
-                  <dd className="font-semibold">
-                    {plugin.is_installed ? t('plugins.k013') : t('plugins.k014')}
-                  </dd>
-                </div>
-                <div className="text-secondary">
-                  {t('plugins.k031', {
-                    v0: plugin.author || '—',
-                    v1: plugin.is_protected ? t('plugins.k010') : '',
-                  })}
-                </div>
-              </dl>
-              <div className="mt-auto flex flex-wrap items-center gap-2 border-t border-border pt-4 [margin-top:auto]">
-                <label className="flex min-h-11 items-center gap-2.5 pr-1 text-sm font-semibold">
-                  <Switch
-                    checked={plugin.is_enabled}
-                    disabled={!plugin.is_installed || pluginActionPending}
-                    onCheckedChange={() => { if (!pluginActionPending) toggleMutation.mutate(plugin); }}
-                  />
-                  {t('common.enable')}
-                </label>
-                <div className="ml-auto flex flex-wrap items-center gap-1.5">
-                  {plugin.need_upgrade && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={pluginActionPending}
-                      onClick={() => { if (!pluginActionPending) upgradeMutation.mutate(plugin); }}
-                    >
-                      {t('plugins.k029')}
-                    </Button>
-                  )}
-                  {!plugin.is_installed ? (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      disabled={pluginActionPending}
-                      onClick={() => { if (!pluginActionPending) installMutation.mutate(plugin); }}
-                    >
-                      {t('plugins.k028')}
-                    </Button>
-                  ) : (
-                    <>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        className="min-h-11 min-w-11"
-                        title={t('plugins.k015')}
-                        disabled={pluginActionPending}
-                        onClick={() => void openConfig(plugin)}
-                      >
-                        <Settings2 className="h-4 w-4" />
-                      </Button>
-                      {!plugin.is_protected && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          disabled={plugin.is_enabled || pluginActionPending}
-                          onClick={() => { if (!pluginActionPending && window.confirm(t('common.confirmDelete'))) uninstallMutation.mutate(plugin); }}
-                        >
-                          {t('plugins.k027')}
-                        </Button>
+                    </td>
+                    <td className="px-3 py-3 font-mono text-xs">
+                      {plugin.version}
+                      {plugin.need_upgrade && (
+                        <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-700">
+                          {t('plugins.k030')}
+                        </span>
                       )}
-                    </>
-                  )}
-                </div>
-              </div>
-            </article>
-          ))}
+                    </td>
+                    <td className="px-3 py-3 text-xs text-secondary">
+                      {plugin.is_installed ? t('plugins.k013') : t('plugins.k014')}
+                    </td>
+                    <td className="px-3 py-3">
+                      <Switch
+                        aria-label={t('common.enable') + ' ' + plugin.name}
+                        checked={plugin.is_enabled}
+                        disabled={!plugin.is_installed || pluginActionPending}
+                        onCheckedChange={() => void runWrite(() => toggleMutation.mutateAsync(plugin))}
+                      />
+                    </td>
+                    <td className="px-3 py-3 text-right">
+                      <div className="inline-flex items-center gap-1">
+                        {plugin.need_upgrade && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={pluginActionPending}
+                            onClick={() => void runWrite(() => upgradeMutation.mutateAsync(plugin))}
+                          >
+                            {t('plugins.k029')}
+                          </Button>
+                        )}
+                        {!plugin.is_installed ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={pluginActionPending}
+                            onClick={() => void runWrite(() => installMutation.mutateAsync(plugin))}
+                          >
+                            {t('plugins.k028')}
+                          </Button>
+                        ) : (
+                          <>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              title={t('plugins.k015')}
+                              disabled={pluginActionPending}
+                              onClick={(event) => {
+                                configOpener.current = event.currentTarget;
+                                void openConfig(plugin);
+                              }}
+                            >
+                              <Settings2 className="h-3.5 w-3.5" />
+                            </Button>
+                            {!plugin.is_protected && (
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="sm"
+                                disabled={plugin.is_enabled || pluginActionPending}
+                                onClick={() =>
+                                  void runWrite(() =>
+                                    window.confirm(t('common.confirmDelete'))
+                                      ? uninstallMutation.mutateAsync(plugin)
+                                      : undefined,
+                                  )
+                                }
+                              >
+                                {t('plugins.k027')}
+                              </Button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
         </div>
-      )}
-      <p className="text-sm font-semibold text-secondary tabular-nums">
-        {t('plugins.k013')} {installedCount} / {plugins.length}
-      </p>
+      </div>
 
-      <Dialog
-        open={drawerOpen}
-        onOpenChange={(open) => {
-          // C12-P2-2: closing mid-save would free the lifecycle
-          // actions while the config write is still in flight.
-          if (!open && saveConfigMutation.isPending) return;
-          setDrawerOpen(open);
-        }}
-      >
-        <DrawerContent className="max-w-xl" disableOverlayDismiss>
+      <Dialog open={drawerOpen} onOpenChange={(open) => { if (!open) closeConfig(); }}>
+        <DrawerContent
+          className="max-w-xl"
+          disableOverlayDismiss
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            configOpener.current?.focus();
+          }}
+        >
           <DialogHeader>
             <DialogTitle>
               {editing ? t('plugins.k025', { v0: editing.name }) : t('plugins.k016')}
@@ -429,50 +429,51 @@ export function PluginsPage() {
           <form onSubmit={handleConfigSubmit} className="mt-5 space-y-4">
             {/* C16-P2-3 (`round16_dialog_input_disable`): inputs are disabled while the save is in flight, so success cannot close over newer edits. */}
             <fieldset disabled={saveConfigMutation.isPending} className="space-y-4 min-w-0">
-            {!configLoaded ? (
-              <p className="text-sm text-secondary">{t('plugins.k017')}</p>
-            ) : rawConfig !== undefined ? (
+            {configFailed && editing ? (
+              <LoadError
+                query={{ isFetching: false, refetch: () => openConfig(editing) }}
+              />
+            ) : config === undefined ? (
+              <p role="status" className="text-xs text-secondary">{t('plugins.k017')}</p>
+            ) : !isConfigObject(config) ? (
               <p className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-300">
                 {t('plugins.k036', {
-                  v0: JSON.stringify(rawConfig),
+                  v0: JSON.stringify(config),
                 })}
               </p>
-            ) : Object.keys(configValues).length === 0 ? (
-              <p className="text-sm text-secondary">{t('plugins.k018')}</p>
+            ) : Object.keys(config).length === 0 ? (
+              <p className="text-xs text-secondary">{t('plugins.k018')}</p>
             ) : (
-              Object.entries(configValues).map(([key, value]) => (
-                <div key={key} className="space-y-2 border-t border-border pt-4 first:border-t-0 first:pt-0">
-                  <Label>{key}</Label>
-                  {typeof value === 'boolean' ? (
-                    <Switch
-                      checked={value}
-                      onCheckedChange={(checked) =>
-                        setConfigValues((prev) => ({ ...prev, [key]: checked }))
-                      }
-                    />
-                  ) : typeof value === 'string' && (value.includes('\n') || value.length > 80) ? (
-                    <textarea
-                      rows={4}
-                      className="w-full rounded-md border border-border bg-surface px-3 py-2 font-mono text-sm text-foreground outline-none focus:border-brand"
-                      value={value}
-                      onChange={(e) =>
-                        setConfigValues((prev) => ({ ...prev, [key]: e.target.value }))
-                      }
-                    />
-                  ) : (
-                    <Input
-                      className="font-mono text-sm"
-                      value={configValueToString(value)}
-                      onChange={(e) =>
-                        setConfigValues((prev) => ({
-                          ...prev,
-                          [key]: coerceEditedValue(value, e.target.value),
-                        }))
-                      }
-                    />
-                  )}
-                </div>
-              ))
+              Object.entries(config).map(([key, value], index) => {
+                const id = `${fieldId}-${index}`;
+                const draft = Object.hasOwn(edits, key) ? edits[key] : value;
+                const change = (next: boolean | string) =>
+                  setEdits((prev) => ({ ...prev, [key]: next }));
+                return (
+                  <div key={key} className="space-y-1.5">
+                    <Label htmlFor={id} className="break-all">{key}</Label>
+                    {typeof value === 'boolean' ? (
+                      <Switch id={id} checked={Boolean(draft)} onCheckedChange={change} />
+                    ) : typeof value === 'string' &&
+                      (value.includes('\n') || value.length > 80) ? (
+                      <textarea
+                        id={id}
+                        rows={4}
+                        className="w-full rounded-md border border-border bg-surface px-3 py-2 font-mono text-xs text-foreground outline-none focus:border-brand"
+                        value={String(draft)}
+                        onChange={(e) => change(e.target.value)}
+                      />
+                    ) : (
+                      <Input
+                        id={id}
+                        className="font-mono text-xs"
+                        value={configValueToString(draft)}
+                        onChange={(e) => change(e.target.value)}
+                      />
+                    )}
+                  </div>
+                );
+              })
             )}
 
             <div className="flex justify-end gap-2 border-t border-border pt-4">
@@ -480,11 +481,11 @@ export function PluginsPage() {
                 type="button"
                 variant="outline"
                 disabled={saveConfigMutation.isPending}
-                onClick={() => setDrawerOpen(false)}
+                onClick={closeConfig}
               >
                 {t('users.k091')}
               </Button>
-              <Button type="submit" disabled={pluginActionPending || !configLoaded}>
+              <Button type="submit" disabled={pluginActionPending || config === undefined}>
                 {t('themes.k004')}
               </Button>
             </div>

@@ -11,8 +11,8 @@ Group=xboard
 WorkingDirectory=/opt/xboard-rust
 Environment="XBOARD_INSTALL_ROOT=/opt/xboard-rust"
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-# Off-site copy example (uncomment + adapt; $1 dump, $2 config tarball;
-# sidecar calls repeat the sidecar in $2, duplicate copy is harmless).
+# Off-site copy example (uncomment + adapt; $1 dump or checksum,
+# $2 always the config tarball).
 # NOTE the sandbox below: ProtectHome=true hides ~/.config/rclone and
 # ProtectSystem=strict + ReadWritePaths only allow writes under
 # data/. Put the rclone config under /opt/xboard-rust/data/ and pass

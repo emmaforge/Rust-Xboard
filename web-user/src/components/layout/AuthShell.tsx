@@ -1,59 +1,51 @@
+import { useQuery } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
+import { apiClient, unwrapEnvelope } from '@/api/client';
+import { useI18n } from '@/providers/i18n';
 import { LoginShell } from './LoginShell';
 
-interface AuthShellProps {
-  appName?: string;
-  appDescription?: string | null;
-  logo?: string | null;
-  /// PC login-page background image URL from the
-  /// `frontend_background_url` setting. Empty/absent means "use the
-  /// mobile URL"; when both are empty the shell keeps its default
-  /// solid appearance.
-  background?: string | null;
-  /// Mobile login-page background image URL from the
-  /// `frontend_background_url_mobile` setting.
-  backgroundMobile?: string | null;
-  /// True while the guest config is still loading. While loading, the
-  /// brand and footer render empty (no name at all) so the page never
-  /// flashes the 'Xboard' fallback before the real values arrive.
-  loading?: boolean;
-  /// True once the guest config has loaded successfully. While the
-  /// config is loading — or if the request failed — `background` is
-  /// undefined, which means "not known yet", not "empty": the cache
-  /// must not be cleared and no fallback decision may be taken yet.
-  configReady?: boolean;
-  children: ReactNode;
+export function useGuestConfig() {
+  return useQuery({
+    queryKey: ['guest', 'comm', 'config'],
+    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/guest/comm/config')),
+    staleTime: 30_000,
+  });
 }
 
-/// Thin alias over `LoginShell` (P3-M2): the register and
-/// forgot-password pages share the login page's shell — same
-/// background preload/cache/wait phase, same brand rule (blank while
-/// loading, 'Xboard' only once loading finishes and the name is
-/// genuinely empty), same footer rule (site description verbatim,
-/// empty renders nothing). The old duplicate shell drifted on all
-/// three (no preload/wait, immediate 'Xboard' brand, `© {year}
-/// {brand}` footer fallback).
-export function AuthShell({
-  appName,
-  appDescription,
-  logo,
-  background,
-  backgroundMobile,
-  loading,
-  configReady,
-  children,
-}: AuthShellProps) {
+type GuestConfig = ReturnType<typeof useGuestConfig>;
+
+export function AuthShell({ config, children }: { config: GuestConfig; children: ReactNode }) {
+  const { data, isLoading } = config;
+  // A failed background refresh keeps the last successful data for display.
+  // The pages still block form submission while the query is in error.
   return (
     <LoginShell
-      appName={appName}
-      description={appDescription}
-      logo={logo}
-      background={background}
-      backgroundMobile={backgroundMobile}
-      loading={loading}
-      configReady={configReady}
+      description={data?.app_description}
+      logo={data?.logo}
+      appName={data?.app_name}
+      background={data?.frontend_background_url}
+      backgroundMobile={data?.frontend_background_url_mobile}
+      loading={isLoading}
+      configReady={data != null}
     >
       {children}
     </LoginShell>
+  );
+}
+
+export function ConfigError({ config }: { config: GuestConfig }) {
+  const { t } = useI18n();
+  if (!config.isError) return null;
+  return (
+    <div className="mb-6 space-y-1.5">
+      <p className="text-sm text-danger">{t('auth.configLoadFailed')}</p>
+      <button
+        type="button"
+        className="text-sm font-medium text-brand hover:underline"
+        onClick={() => void config.refetch()}
+      >
+        {t('auth.captchaRetry')}
+      </button>
+    </div>
   );
 }

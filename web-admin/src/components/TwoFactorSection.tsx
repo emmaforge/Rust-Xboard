@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, QrCode, ShieldCheck, ShieldOff } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ApiRequestError, adminPathParams, apiClient, unwrapEnvelope } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/controls';
@@ -8,6 +8,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { t } from '@/i18n';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { useWriteLock } from '@/lib/use-write-lock';
 import { useToast } from '@/providers/toast';
 
 function errorMessage(err: unknown): string {
@@ -20,7 +21,12 @@ function errorMessage(err: unknown): string {
 export function TwoFactorSection() {
   const toast = useToast();
   const queryClient = useQueryClient();
+  const fieldId = useId();
+  const { runWrite } = useWriteLock();
+  const copyReset = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copyReset.current), []);
   const [setupData, setSetupData] = useState<{
+    mode: 'setup' | 'view';
     otpauth_url: string;
     qr_svg: string;
     secret: string;
@@ -69,8 +75,8 @@ export function TwoFactorSection() {
           body: input,
         }),
       ),
-    onSuccess: (data) => {
-      setSetupData(data);
+    onSuccess: (data, input) => {
+      setSetupData({ ...data, mode: input.verification_token ? 'view' : 'setup' });
       setConfirmCode('');
       setRecoveryCodes(null);
       setSetupPassword('');
@@ -119,6 +125,8 @@ export function TwoFactorSection() {
       }
       setSetupData(null);
       setConfirmPassword('');
+      setConfirmCode('');
+      setCopied(false);
       void queryClient.invalidateQueries({ queryKey: ['admin', 'twoFactor', 'status'] });
     },
     onError: (err) => toast.error(errorMessage(err)),
@@ -153,7 +161,7 @@ export function TwoFactorSection() {
         }),
       ),
     onSuccess: (data) => {
-      setSetupData(data);
+      setSetupData({ ...data, mode: 'setup' });
       setConfirmCode('');
       setRecoveryCodes(null);
       setShowRebind(false);
@@ -202,6 +210,9 @@ export function TwoFactorSection() {
     onError: (err) => toast.error(errorMessage(err)),
   });
 
+  const busy = setupMutation.isPending || globalSwitchMutation.isPending ||
+    confirmMutation.isPending || reenableMutation.isPending || rebindMutation.isPending ||
+    disableMutation.isPending || unbindMutation.isPending;
   const status = statusQuery.data;
   const enabled = status?.enabled === true;
   const globallyEnabled = status?.globally_enabled === true;
@@ -212,7 +223,8 @@ export function TwoFactorSection() {
     const ok = await copyTextToClipboard(recoveryCodes.join('\n'));
     if (ok) {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+      window.clearTimeout(copyReset.current);
+      copyReset.current = window.setTimeout(() => setCopied(false), 2000);
     } else {
       toast.error(t('settings.k102'));
     }
@@ -229,10 +241,10 @@ export function TwoFactorSection() {
   };
 
   return (
-    <div className="space-y-4 border-t border-border pt-4">
+    <section aria-label={t('settings.k112')} className="space-y-4 border-t border-border pt-4">
       <div className="flex items-center gap-2">
         {enabled ? (
-          <ShieldCheck className="h-4 w-4 text-success" />
+          <ShieldCheck className="h-4 w-4 text-emerald-500" />
         ) : (
           <ShieldOff className="h-4 w-4 text-muted" />
         )}
@@ -240,7 +252,9 @@ export function TwoFactorSection() {
         <span className="rounded-full bg-subtle px-2 py-0.5 text-[11px] text-muted">
           {statusQuery.isLoading
             ? '…'
-            : enabled
+            : !status
+              ? t('common.unknown')
+              : enabled
               ? t('settings.k115')
               : hasBinding
                 ? t('settings.k136')
@@ -248,14 +262,15 @@ export function TwoFactorSection() {
         </span>
       </div>
 
-      {statusQuery.isError && !status ? (
+      {statusQuery.isError ? (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-subtle p-4">
-          <p className="text-xs text-danger">{t('common.loadFailed')}</p>
-          <Button type="button" variant="outline" onClick={() => void statusQuery.refetch()}>
+          <p role="alert" className="text-xs text-danger">{t(status ? 'settings.twoFactor.cachedError' : 'common.loadFailed')}</p>
+          <Button type="button" variant="outline" disabled={busy || statusQuery.isFetching} onClick={() => void statusQuery.refetch()}>
             {t('common.refresh')}
           </Button>
         </div>
       ) : null}
+      <fieldset disabled={busy || !statusQuery.isSuccess || statusQuery.isFetching} className="min-w-0 space-y-4">
       {!globallyEnabled && !statusQuery.isLoading && !statusQuery.isError && (
         <p className="text-xs text-muted">{t('settings.k113')}</p>
       )}
@@ -263,6 +278,7 @@ export function TwoFactorSection() {
       <div className="space-y-2">
         <div className="flex flex-wrap items-center gap-2">
           <Switch
+            aria-label={t('settings.k165')}
             checked={globallyEnabled}
             disabled={!statusQuery.isSuccess}
             onCheckedChange={(v) =>
@@ -281,8 +297,8 @@ export function TwoFactorSection() {
           </p>
           <div className="flex flex-wrap items-end gap-2">
             <div className="space-y-1.5">
-              <Label>{t('settings.k128')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-globalSwitchPassword`}>{t('settings.k128')}</Label>
+              <Input id={`${fieldId}-globalSwitchPassword`}
                 type="password"
                 autoComplete="current-password"
                 value={globalSwitchPassword}
@@ -291,8 +307,8 @@ export function TwoFactorSection() {
             </div>
             {!globalSwitchTarget && (
               <div className="space-y-1.5">
-                <Label>{t('settings.k120')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-globalSwitchCode`}>{t('settings.k120')}</Label>
+                <Input id={`${fieldId}-globalSwitchCode`}
                   inputMode="numeric"
                   autoComplete="one-time-code"
                   placeholder="123456"
@@ -301,7 +317,7 @@ export function TwoFactorSection() {
                   onChange={(e) =>
                     setGlobalSwitchCode(e.target.value.replace(/\D/g, '').slice(0, 6))
                   }
-                />
+              />
               </div>
             )}
             <Button
@@ -310,11 +326,11 @@ export function TwoFactorSection() {
                 globalSwitchPassword.length === 0 || globalSwitchMutation.isPending
               }
               onClick={() =>
-                globalSwitchMutation.mutate({
+                void runWrite(() => globalSwitchMutation.mutateAsync({
                   enabled: globalSwitchTarget,
                   password: globalSwitchPassword,
                   verification_token: globalSwitchCode || undefined,
-                })
+                }))
               }
             >
               <span>{t('settings.k146')}</span>
@@ -341,24 +357,24 @@ export function TwoFactorSection() {
               <p className="text-xs text-muted">{t('settings.k137')}</p>
               <div className="flex flex-wrap items-end gap-2">
                 <div className="space-y-1.5">
-                  <Label>{t('settings.k128')}</Label>
-                  <Input
+                  <Label htmlFor={`${fieldId}-reenablePassword`}>{t('settings.k128')}</Label>
+                  <Input id={`${fieldId}-reenablePassword`}
                     type="password"
                     autoComplete="current-password"
                     value={reenablePassword}
                     onChange={(e) => setReenablePassword(e.target.value)}
-                  />
+              />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('settings.k120')}</Label>
-                  <Input
+                  <Label htmlFor={`${fieldId}-reenableCode`}>{t('settings.k120')}</Label>
+                  <Input id={`${fieldId}-reenableCode`}
                     inputMode="numeric"
                     autoComplete="one-time-code"
                     placeholder="123456"
                     maxLength={6}
                     value={reenableCode}
                     onChange={(e) => setReenableCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  />
+              />
                 </div>
                 <Button
                   type="button"
@@ -368,10 +384,10 @@ export function TwoFactorSection() {
                     reenableMutation.isPending
                   }
                   onClick={() =>
-                    reenableMutation.mutate({
+                    void runWrite(() => reenableMutation.mutateAsync({
                       password: reenablePassword,
                       verification_token: reenableCode,
-                    })
+                    }))
                   }
                 >
                   {t('settings.k138')}
@@ -386,19 +402,19 @@ export function TwoFactorSection() {
               <p className="text-xs text-muted">{t('settings.k116')}</p>
               <div className="flex flex-wrap items-end gap-2">
                 <div className="space-y-1.5">
-                  <Label>{t('settings.k128')}</Label>
-                  <Input
+                  <Label htmlFor={`${fieldId}-setupPassword`}>{t('settings.k128')}</Label>
+                  <Input id={`${fieldId}-setupPassword`}
                     type="password"
                     autoComplete="current-password"
                     value={setupPassword}
                     onChange={(e) => setSetupPassword(e.target.value)}
-                  />
+              />
                 </div>
                 <Button
                   type="button"
                   variant="outline"
                   disabled={setupPassword.length === 0 || setupMutation.isPending}
-                  onClick={() => setupMutation.mutate({ password: setupPassword })}
+                  onClick={() => void runWrite(() => setupMutation.mutateAsync({ password: setupPassword }))}
                 >
                   <QrCode className="h-4 w-4" />
                   <span>{t('settings.k117')}</span>
@@ -420,23 +436,26 @@ export function TwoFactorSection() {
             <div dangerouslySetInnerHTML={{ __html: setupData.qr_svg }} />
           </div>
           <div className="space-y-1.5">
-            <Label>{t('settings.k119')}</Label>
+            <Label htmlFor={`${fieldId}-setupData-secret`}>{t('settings.k119')}</Label>
             <div className="flex items-center gap-2">
-              <Input className="font-mono" readOnly value={setupData.secret} />
+              <Input id={`${fieldId}-setupData-secret`} className="font-mono" readOnly value={setupData.secret}
+              />
               <Button
                 type="button"
                 variant="outline"
                 size="sm"
+                aria-label={t('settings.twoFactor.copySecret')}
                 onClick={() => void copyManualSecret()}
               >
                 <Copy className="h-4 w-4" />
               </Button>
             </div>
           </div>
+          {setupData.mode === 'setup' && (
           <div className="flex flex-wrap items-end gap-2">
             <div className="space-y-1.5">
-              <Label>{t('settings.k120')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-confirmCode`}>{t('settings.k120')}</Label>
+              <Input id={`${fieldId}-confirmCode`}
                 inputMode="numeric"
                 autoComplete="one-time-code"
                 placeholder="123456"
@@ -446,8 +465,8 @@ export function TwoFactorSection() {
               />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k128')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-confirmPassword`}>{t('settings.k128')}</Label>
+              <Input id={`${fieldId}-confirmPassword`}
                 type="password"
                 autoComplete="current-password"
                 value={confirmPassword}
@@ -460,18 +479,26 @@ export function TwoFactorSection() {
                 confirmCode.length !== 6 || !confirmPassword || confirmMutation.isPending
               }
               onClick={() =>
-                confirmMutation.mutate({ code: confirmCode, password: confirmPassword })
+                void runWrite(() => confirmMutation.mutateAsync({ code: confirmCode, password: confirmPassword }))
               }
             >
               {t('settings.k121')}
             </Button>
           </div>
+          )}
+          <Button type="button" variant="outline" onClick={() => {
+            setSetupData(null);
+            setConfirmCode('');
+            setConfirmPassword('');
+          }}>
+            {t(setupData.mode === 'view' ? 'common.close' : 'settings.twoFactor.restart')}
+          </Button>
         </div>
       )}
 
       {recoveryCodes && (
-        <div className="space-y-3 rounded-lg border border-warning/40 bg-warning/10 p-4">
-          <p className="text-xs font-medium text-warning dark:text-warning-bright">
+        <div className="space-y-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-4">
+          <p className="text-xs font-medium text-amber-700 dark:text-amber-300">
             {t('settings.k122')}
           </p>
           <div className="grid grid-cols-2 gap-2 font-mono text-sm sm:grid-cols-5">
@@ -498,7 +525,7 @@ export function TwoFactorSection() {
           <p className="text-xs text-muted">
             {t('settings.k126', { count: status?.unused_recovery_codes ?? 0 })}
           </p>
-          {!setupData && !showDisable && !showRebind && !showViewQr && (
+          {!setupData && !showDisable && !showRebind && !showViewQr && !showUnbind && (
             <div className="flex flex-wrap gap-2">
               <Button type="button" variant="outline" onClick={() => setShowDisable(true)}>
                 {t('settings.k127')}
@@ -520,24 +547,24 @@ export function TwoFactorSection() {
               <p className="text-xs text-muted">{t('settings.k143')}</p>
               <div className="flex flex-wrap items-end gap-2">
                 <div className="space-y-1.5">
-                  <Label>{t('settings.k128')}</Label>
-                  <Input
+                  <Label htmlFor={`${fieldId}-setupPassword`}>{t('settings.k128')}</Label>
+                  <Input id={`${fieldId}-setupPassword`}
                     type="password"
                     autoComplete="current-password"
                     value={setupPassword}
                     onChange={(e) => setSetupPassword(e.target.value)}
-                  />
+              />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('settings.k120')}</Label>
-                  <Input
+                  <Label htmlFor={`${fieldId}-setupCode`}>{t('settings.k120')}</Label>
+                  <Input id={`${fieldId}-setupCode`}
                     inputMode="numeric"
                     autoComplete="one-time-code"
                     placeholder="123456"
                     maxLength={6}
                     value={setupCode}
                     onChange={(e) => setSetupCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  />
+              />
                 </div>
                 <Button
                   type="button"
@@ -548,16 +575,16 @@ export function TwoFactorSection() {
                     setupMutation.isPending
                   }
                   onClick={() =>
-                    setupMutation.mutate({
+                    void runWrite(() => setupMutation.mutateAsync({
                       password: setupPassword,
                       verification_token: setupCode,
-                    })
+                    }))
                   }
                 >
                   <QrCode className="h-4 w-4" />
                   <span>{t('settings.k117')}</span>
                 </Button>
-                <Button type="button" variant="outline" onClick={() => setShowViewQr(false)}>
+                <Button type="button" variant="outline" onClick={() => { setShowViewQr(false); setSetupPassword(''); setSetupCode(''); }}>
                   {t('settings.k133')}
                 </Button>
               </div>
@@ -566,22 +593,22 @@ export function TwoFactorSection() {
           {showDisable && (
             <div className="space-y-3 rounded-lg border border-border p-4">
               <div className="space-y-1.5">
-                <Label>{t('settings.k128')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-disablePassword`}>{t('settings.k128')}</Label>
+                <Input id={`${fieldId}-disablePassword`}
                   type="password"
                   autoComplete="current-password"
                   value={disablePassword}
                   onChange={(e) => setDisablePassword(e.target.value)}
-                />
+              />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('settings.k120')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-disableCode`}>{t('settings.k120')}</Label>
+                <Input id={`${fieldId}-disableCode`}
                   autoComplete="one-time-code"
                   placeholder="123456"
                   value={disableCode}
                   onChange={(e) => setDisableCode(e.target.value)}
-                />
+              />
               </div>
               <div className="flex gap-2">
                 <Button
@@ -591,15 +618,15 @@ export function TwoFactorSection() {
                     !disablePassword || !disableCode || disableMutation.isPending
                   }
                   onClick={() =>
-                    disableMutation.mutate({
+                    void runWrite(() => disableMutation.mutateAsync({
                       password: disablePassword,
                       verification_token: disableCode,
-                    })
+                    }))
                   }
                 >
                   {t('settings.k129')}
                 </Button>
-                <Button type="button" variant="outline" onClick={() => setShowDisable(false)}>
+                <Button type="button" variant="outline" onClick={() => { setShowDisable(false); setDisablePassword(''); setDisableCode(''); }}>
                   {t('settings.k133')}
                 </Button>
               </div>
@@ -607,26 +634,26 @@ export function TwoFactorSection() {
           )}
           {showRebind && (
             <div className="space-y-3 rounded-lg border border-border p-4">
-              <p className="text-xs font-medium text-warning dark:text-warning-bright">
+              <p className="text-xs font-medium text-amber-700 dark:text-amber-300">
                 {t('settings.k140')}
               </p>
               <div className="space-y-1.5">
-                <Label>{t('settings.k128')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-rebindPassword`}>{t('settings.k128')}</Label>
+                <Input id={`${fieldId}-rebindPassword`}
                   type="password"
                   autoComplete="current-password"
                   value={rebindPassword}
                   onChange={(e) => setRebindPassword(e.target.value)}
-                />
+              />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('settings.k120')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-rebindCode`}>{t('settings.k120')}</Label>
+                <Input id={`${fieldId}-rebindCode`}
                   autoComplete="one-time-code"
                   placeholder="123456"
                   value={rebindCode}
                   onChange={(e) => setRebindCode(e.target.value)}
-                />
+              />
               </div>
               <div className="flex gap-2">
                 <Button
@@ -636,15 +663,15 @@ export function TwoFactorSection() {
                     !rebindPassword || !rebindCode || rebindMutation.isPending
                   }
                   onClick={() =>
-                    rebindMutation.mutate({
+                    void runWrite(() => rebindMutation.mutateAsync({
                       password: rebindPassword,
                       verification_token: rebindCode,
-                    })
+                    }))
                   }
                 >
                   {t('settings.k141')}
                 </Button>
-                <Button type="button" variant="outline" onClick={() => setShowRebind(false)}>
+                <Button type="button" variant="outline" onClick={() => { setShowRebind(false); setRebindPassword(''); setRebindCode(''); }}>
                   {t('settings.k133')}
                 </Button>
               </div>
@@ -654,14 +681,14 @@ export function TwoFactorSection() {
       )}
 
       {showUnbind && hasBinding && !setupData && !recoveryCodes && (
-        <div className="space-y-3 rounded-lg border border-danger/40 bg-danger/10 p-4">
-          <p className="text-xs font-medium text-danger dark:text-danger-bright">
+        <div className="space-y-3 rounded-lg border border-red-500/40 bg-red-500/10 p-4">
+          <p className="text-xs font-medium text-red-700 dark:text-red-300">
             {t('settings.k172')}
           </p>
           <div className="flex flex-wrap items-end gap-2">
             <div className="space-y-1.5">
-              <Label>{t('settings.k128')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-unbindPassword`}>{t('settings.k128')}</Label>
+              <Input id={`${fieldId}-unbindPassword`}
                 type="password"
                 autoComplete="current-password"
                 value={unbindPassword}
@@ -669,8 +696,8 @@ export function TwoFactorSection() {
               />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k120')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-unbindCode`}>{t('settings.k120')}</Label>
+              <Input id={`${fieldId}-unbindCode`}
                 autoComplete="one-time-code"
                 placeholder="123456"
                 value={unbindCode}
@@ -684,20 +711,21 @@ export function TwoFactorSection() {
                 !unbindPassword || !unbindCode || unbindMutation.isPending
               }
               onClick={() =>
-                unbindMutation.mutate({
+                void runWrite(() => unbindMutation.mutateAsync({
                   password: unbindPassword,
                   verification_token: unbindCode,
-                })
+                }))
               }
             >
               {t('settings.k173')}
             </Button>
-            <Button type="button" variant="outline" onClick={() => setShowUnbind(false)}>
+            <Button type="button" variant="outline" onClick={() => { setShowUnbind(false); setUnbindPassword(''); setUnbindCode(''); }}>
               {t('settings.k133')}
             </Button>
           </div>
         </div>
       )}
-    </div>
+      </fieldset>
+    </section>
   );
 }

@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { cacheBranding, cachedBranding } from '@/lib/branding';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { TopControls } from './TopControls';
 import './LoginShell.css';
 
@@ -76,10 +76,7 @@ export function LoginShell({ children, logo, description, appName, background, b
   /// must not be cleared and no fallback decision may be taken yet.
   configReady?: boolean;
 }) {
-  // Empty/blank names fall back to the default brand so the header and
-  // footer never render blank — but only after loading finishes. While
-  // loading, `undefined` means "not known yet", not "empty".
-  const brandName = appName?.trim() ? appName : (cachedBranding().app_name || (loading ? '' : 'Xboard'));
+  const brandName = appName?.trim() || (!configReady && cachedBranding().app_name) || (loading ? '' : 'Xboard');
   useEffect(() => {
     if (configReady) cacheBranding(appName, logo);
   }, [configReady, appName, logo]);
@@ -87,30 +84,7 @@ export function LoginShell({ children, logo, description, appName, background, b
   // site name, no concatenation. Empty (or still loading) renders
   // nothing: no fallback to the name or to 'Xboard'.
   const footerText = loading ? '' : (description ?? '');
-  // Background photo. The URL comes from the async guest config, so
-  // the first paint would otherwise show only the gradient until the
-  // config arrives and the image downloads — a visible flash on every
-  // refresh. Three layers prevent that:
-  //  1. `web-user/index.html` links a tiny backend stylesheet that
-  //     sets the photo during HTML parse, so the download starts
-  //     before any JS runs.
-  //  2. The last known URL is cached in localStorage and preloaded
-  //     on mount, so repeat visits never wait for the config.
-  //  3. The login form waits for the preload (max 3 s): while the
-  //     photo is unknown or still loading, the page is a solid
-  //     page-base color with no content — never the gradient. The
-  //     form appears together with the photo once it is ready; on
-  //     error or timeout the page falls back to the gradient and the
-  //     form shows normally, so a slow or dead image host can never
-  //     block login. `new Image()` is an off-DOM preload only — no
-  //     <img> is ever inserted into the document, so a dead link
-  //     cannot show a broken icon. Only an http(s) link is accepted;
-  //     quotes are stripped so the value cannot break out of the
-  //     inline `url("…")`.
-  // Device detection (live): `matchMedia` + change listener, so a
-  // resize or orientation change across the 900px breakpoint
-  // re-evaluates which photo applies instead of sticking to the
-  // load-time choice.
+  // The server stylesheet starts the first download before React mounts.
   const [isMobile, setIsMobile] = useState(
     () => typeof window !== 'undefined' && window.matchMedia(MOBILE_BREAKPOINT).matches,
   );
@@ -121,125 +95,63 @@ export function LoginShell({ children, logo, description, appName, background, b
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  // Effective background URL: the device-specific URL wins, the other
-  // one is the fallback; both empty means no photo. Applied to both
-  // the server value (guest config) and the cached value
-  // (localStorage, one key per device) so the two layers always agree.
-  const serverPcUrl = sanitizeBackgroundUrl(background);
-  const serverMobileUrl = sanitizeBackgroundUrl(backgroundMobile);
-  const serverBgUrl = isMobile
-    ? (serverMobileUrl ?? serverPcUrl)
-    : (serverPcUrl ?? serverMobileUrl);
-  const [cachedPcUrl, setCachedPcUrl] = useState<string | null>(() => readCachedBackgroundUrl(BACKGROUND_CACHE_KEY));
-  const [cachedMobileUrl, setCachedMobileUrl] = useState<string | null>(() => readCachedBackgroundUrl(BACKGROUND_CACHE_KEY_MOBILE));
-  const cachedBgUrl = isMobile
-    ? (cachedMobileUrl ?? cachedPcUrl)
-    : (cachedPcUrl ?? cachedMobileUrl);
+  const [cache] = useState(() => ({
+    pc: readCachedBackgroundUrl(BACKGROUND_CACHE_KEY),
+    mobile: readCachedBackgroundUrl(BACKGROUND_CACHE_KEY_MOBILE),
+  }));
+  const pc = configReady ? sanitizeBackgroundUrl(background) : cache.pc;
+  const mobile = configReady ? sanitizeBackgroundUrl(backgroundMobile) : cache.mobile;
+  const url = isMobile ? mobile ?? pc : pc ?? mobile;
   const [displayedUrl, setDisplayedUrl] = useState<string | null>(null);
   const [phase, setPhase] = useState<BgPhase>('wait');
-  const preloadingRef = useRef<string | null>(null);
-  const preloadTimerRef = useRef<number | null>(null);
 
-  const startPreload = useCallback((url: string) => {
-    if (url === displayedUrl || preloadingRef.current === url) return;
-    if (preloadTimerRef.current !== null) {
-      window.clearTimeout(preloadTimerRef.current);
-      preloadTimerRef.current = null;
+  useEffect(() => {
+    if (!configReady) return;
+    for (const [key, value] of [
+      [BACKGROUND_CACHE_KEY, pc],
+      [BACKGROUND_CACHE_KEY_MOBILE, mobile],
+    ] as const) {
+      try {
+        if (value) localStorage.setItem(key, value);
+        else localStorage.removeItem(key);
+      } catch {
+        // Preloading still works when storage is unavailable.
+      }
     }
-    preloadingRef.current = url;
+  }, [configReady, pc, mobile]);
+
+  // Each target owns its timer and image callbacks. Changing viewport or
+  // leaving this screen invalidates even a late completion for the same URL.
+  useEffect(() => {
+    if (!url) {
+      setDisplayedUrl(null);
+      if (configReady || !loading) setPhase('gradient');
+      return;
+    }
+    if (url === displayedUrl) {
+      setPhase('image');
+      return;
+    }
+    if (!configReady && !loading && !displayedUrl) setPhase('gradient');
     const img = new Image();
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled || preloadingRef.current !== url) return;
-      settled = true;
-      preloadingRef.current = null;
-      if (preloadTimerRef.current !== null) {
-        window.clearTimeout(preloadTimerRef.current);
-        preloadTimerRef.current = null;
-      }
-      if (ok) {
-        setDisplayedUrl(url);
-        setPhase('image');
-      } else {
-        setPhase('gradient');
-      }
+    let active = true;
+    const clear = () => {
+      active = false;
+      window.clearTimeout(timer);
+      img.onload = img.onerror = null;
     };
-    preloadTimerRef.current = window.setTimeout(
-      () => finish(false),
-      BACKGROUND_PRELOAD_TIMEOUT_MS,
-    );
+    const finish = (ok: boolean) => {
+      if (!active) return;
+      clear();
+      if (ok) setDisplayedUrl(url);
+      setPhase(ok ? 'image' : 'gradient');
+    };
+    const timer = window.setTimeout(() => finish(false), BACKGROUND_PRELOAD_TIMEOUT_MS);
     img.onload = () => finish(true);
     img.onerror = () => finish(false);
     img.src = url;
-  }, [displayedUrl]);
-
-  // Preload the cached URL immediately on mount (repeat visit).
-  useEffect(() => {
-    if (cachedBgUrl) startPreload(cachedBgUrl);
-    // Mount-only: the config effect below handles server updates.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  // Once the config has loaded it is authoritative: a new URL is
-  // preloaded (the old photo keeps showing meanwhile), an empty value
-  // clears the cache and falls back to the gradient. While the config
-  // is loading — or if it failed — the cache is left untouched. Each
-  // raw URL (PC / mobile) syncs to its own cache key; the effective
-  // URL is derived from the pair, so a later device flip needs no
-  // re-fetch of the config — the effect re-runs on the derived
-  // `serverBgUrl` and preloads the other device's photo.
-  useEffect(() => {
-    if (!configReady) return;
-    if (serverPcUrl || serverMobileUrl) {
-      if (serverPcUrl !== cachedPcUrl) {
-        try {
-          if (serverPcUrl) window.localStorage.setItem(BACKGROUND_CACHE_KEY, serverPcUrl);
-          else window.localStorage.removeItem(BACKGROUND_CACHE_KEY);
-        } catch {
-          // Storage unavailable (e.g. private mode): the photo still
-          // renders from the server value once preloaded.
-        }
-        setCachedPcUrl(serverPcUrl);
-      }
-      if (serverMobileUrl !== cachedMobileUrl) {
-        try {
-          if (serverMobileUrl) window.localStorage.setItem(BACKGROUND_CACHE_KEY_MOBILE, serverMobileUrl);
-          else window.localStorage.removeItem(BACKGROUND_CACHE_KEY_MOBILE);
-        } catch {
-          // Storage unavailable (e.g. private mode): the photo still
-          // renders from the server value once preloaded.
-        }
-        setCachedMobileUrl(serverMobileUrl);
-      }
-      if (serverBgUrl) startPreload(serverBgUrl);
-    } else {
-      preloadingRef.current = null;
-      if (preloadTimerRef.current !== null) {
-        window.clearTimeout(preloadTimerRef.current);
-        preloadTimerRef.current = null;
-      }
-      if (cachedPcUrl || cachedMobileUrl) {
-        try {
-          window.localStorage.removeItem(BACKGROUND_CACHE_KEY);
-          window.localStorage.removeItem(BACKGROUND_CACHE_KEY_MOBILE);
-        } catch {
-          // Ignore storage errors.
-        }
-        setCachedPcUrl(null);
-        setCachedMobileUrl(null);
-      }
-      setPhase('gradient');
-    }
-  }, [configReady, serverPcUrl, serverMobileUrl, serverBgUrl, cachedPcUrl, cachedMobileUrl, startPreload]);
-
-  // Config settled without data (request failed): keep showing the
-  // cached photo if we have one, otherwise fall back to the gradient.
-  // The login form must never wait on a failed config fetch.
-  useEffect(() => {
-    if (loading || configReady) return;
-    if (displayedUrl) setPhase('image');
-    else setPhase('gradient');
-  }, [loading, configReady, displayedUrl]);
+    return clear;
+  }, [url, displayedUrl, configReady, loading]);
 
   // Hard cap on the wait phase: a hung guest-config request must not
   // leave a blank page forever.

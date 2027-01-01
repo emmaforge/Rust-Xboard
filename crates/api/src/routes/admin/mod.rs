@@ -9,10 +9,11 @@ pub mod two_factor;
 pub mod update;
 pub mod user_content;
 
-use std::net::SocketAddr;
+use std::sync::Arc;
 
+use crate::rate_limit::extract_client_ip;
 use axum::body::{Body, to_bytes};
-use axum::extract::{ConnectInfo, FromRequest, Query, Request, State};
+use axum::extract::{FromRequest, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
@@ -24,7 +25,6 @@ use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use xboard_core::crypto::constant_time_eq_str;
 use xboard_core::error::AppError;
-use xboard_core::security::resolve_real_client_ip;
 use xboard_core::services::admin::dto::{NewAuditLog, SortItem};
 use xboard_core::services::admin::{resolve_audit_action, sanitize_audit_payload};
 
@@ -120,28 +120,19 @@ fn sanitize_download_filename(filename: &str) -> String {
         .collect()
 }
 
-/// Builds a `text/csv` attachment download response.
 pub fn csv_attachment_response(filename: &str, csv_body: String) -> Response {
-    let safe_name = sanitize_download_filename(filename);
-    let mut res = (StatusCode::OK, csv_body).into_response();
-    res.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("text/csv; charset=utf-8"),
-    );
-    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\"")) {
-        res.headers_mut().insert(CONTENT_DISPOSITION, disp);
-    }
-    res
+    attachment(filename, csv_body, "text/csv; charset=utf-8")
 }
 
-/// Builds a `text/plain` attachment download response.
 pub fn txt_attachment_response(filename: &str, txt_body: String) -> Response {
+    attachment(filename, txt_body, "text/plain; charset=utf-8")
+}
+
+fn attachment(filename: &str, body: String, mime: &'static str) -> Response {
     let safe_name = sanitize_download_filename(filename);
-    let mut res = (StatusCode::OK, txt_body).into_response();
-    res.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
+    let mut res = (StatusCode::OK, body).into_response();
+    res.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(mime));
     if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{safe_name}\"")) {
         res.headers_mut().insert(CONTENT_DISPOSITION, disp);
     }
@@ -186,31 +177,6 @@ fn extract_raw_credential(req: &Request) -> Option<String> {
     None
 }
 
-fn extract_client_ip(req: &Request, state: &AppState, enabled: bool) -> Option<String> {
-    let peer_ip = req
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip());
-    let cf_ip = req
-        .headers()
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok());
-    let xff = req
-        .headers()
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok());
-    let x_real_ip = req.headers().get("x-real-ip").and_then(|v| v.to_str().ok());
-    resolve_real_client_ip(
-        peer_ip,
-        cf_ip,
-        xff,
-        x_real_ip,
-        &state.trusted_proxies,
-        &state.cloudflare_proxies,
-        enabled,
-    )
-}
-
 fn parse_audit_payload(content_type: &str, body: &[u8]) -> Option<Value> {
     if body.is_empty() {
         return None;
@@ -235,8 +201,16 @@ pub async fn admin_secure_path_and_audit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    shared_admin_audit(State(Arc::new(state)), req, next).await
+}
+
+pub(crate) async fn shared_admin_audit(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
     let admin_svc = match state.admin_service() {
-        Ok(svc) => svc.clone(),
+        Ok(svc) => svc,
         Err(err) => return ApiError(err).into_response(),
     };
 
@@ -456,4 +430,31 @@ pub fn admin_openapi_router() -> OpenApiRouter<AppState> {
         .merge(subscribe_risk::router())
         .merge(telegram_suite::router())
         .merge(two_factor::router())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn attachment_headers_and_contents_are_preserved() {
+        for (response, mime) in [
+            (
+                csv_attachment_response("a b.csv", "中文".into()),
+                "text/csv; charset=utf-8",
+            ),
+            (
+                txt_attachment_response("a b.csv", "中文".into()),
+                "text/plain; charset=utf-8",
+            ),
+        ] {
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[CONTENT_TYPE], mime);
+            assert_eq!(
+                response.headers()[CONTENT_DISPOSITION],
+                "attachment; filename=\"ab.csv\""
+            );
+            assert_eq!(to_bytes(response.into_body(), 100).await.unwrap(), "中文");
+        }
+    }
 }

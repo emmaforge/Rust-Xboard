@@ -840,15 +840,48 @@ pub fn verify_asset_hash(
     sums_text: &str,
     asset_name: &str,
 ) -> Result<String, UpdateError> {
-    let entries = parse_sha256sums(sums_text)?;
-    let expected = entries
-        .get(asset_name)
-        .ok_or_else(|| UpdateError::ChecksumEntryMissing(asset_name.to_string()))?;
-    let actual = sha256_hex(asset_bytes);
-    if &actual != expected {
+    let expected = checksum_entry(sums_text, asset_name)?;
+    check_asset_digest(asset_name, expected, sha256_hex(asset_bytes))
+}
+
+fn checksum_entry(text: &str, asset_name: &str) -> Result<String, UpdateError> {
+    parse_sha256sums(text)?
+        .remove(asset_name)
+        .ok_or_else(|| UpdateError::ChecksumEntryMissing(asset_name.to_string()))
+}
+
+/// Authenticate the exact release metadata before selecting an asset's digest.
+pub fn signed_asset_checksum(
+    asset_name: &str,
+    sums: &[u8],
+    signature: &[u8],
+    public_key_hex: &str,
+) -> Result<String, UpdateError> {
+    verify_signature(sums, signature, public_key_hex)?;
+    let text = std::str::from_utf8(sums).map_err(|_| {
+        UpdateError::InvalidChecksumFile("SHA256SUMS.txt is not valid UTF-8".to_string())
+    })?;
+    checksum_entry(text, asset_name)
+}
+
+/// Stream the staged file and require the digest from the signed release.
+pub fn verify_asset_file(
+    path: &Path,
+    asset_name: &str,
+    expected: String,
+) -> Result<String, UpdateError> {
+    check_asset_digest(asset_name, expected, sha256_file(path)?)
+}
+
+fn check_asset_digest(
+    asset_name: &str,
+    expected: String,
+    actual: String,
+) -> Result<String, UpdateError> {
+    if actual != expected {
         return Err(UpdateError::HashMismatch {
             asset: asset_name.to_string(),
-            expected: expected.clone(),
+            expected,
             actual,
         });
     }
@@ -939,6 +972,54 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), UpdateError> {
     Ok(())
 }
 
+/// Owns an exclusively created update file until publication. Bind the
+/// guard before its handle so the handle closes first on early return.
+#[must_use]
+pub struct PrivateTempFile {
+    path: PathBuf,
+    published: bool,
+}
+
+impl PrivateTempFile {
+    pub fn create(path: &Path) -> std::io::Result<(Self, File)> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let file = opts.open(path)?;
+        Ok((
+            Self {
+                path: path.to_owned(),
+                published: false,
+            },
+            file,
+        ))
+    }
+
+    /// Transfer ownership only on successful rename. The caller syncs
+    /// the destination directory separately for durability.
+    pub fn publish(self, destination: &Path) -> std::io::Result<()> {
+        fs::rename(&self.path, destination)?;
+        self.keep();
+        Ok(())
+    }
+
+    fn keep(mut self) {
+        self.published = true;
+    }
+}
+
+impl Drop for PrivateTempFile {
+    fn drop(&mut self) {
+        if !self.published
+            && let Err(err) = fs::remove_file(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(path = %self.path.display(), error = %err, "could not remove temporary update file");
+        }
+    }
+}
+
 /// Atomic private file write (M49): temp file in the same directory
 /// (0600 from creation), fsync, rename. Readers never see a torn
 /// state file and the file never exists with umask permissions.
@@ -967,14 +1048,13 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), Update
     // F-M13: unpredictable temp name + O_EXCL create — a planted
     // symlink at a guessable `.tmp-<pid>-<name>` must never be
     // followed/truncated.
-    let mut tmp = PathBuf::new();
-    let mut file = None;
+    let mut created = None;
     for attempt in 0..16u32 {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        tmp = parent.join(format!(
+        let tmp = parent.join(format!(
             ".tmp-{}-{}-{attempt:x}-{:x}",
             std::process::id(),
             path.file_name()
@@ -982,32 +1062,24 @@ pub fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), Update
                 .unwrap_or_default(),
             nonce ^ ((attempt as u128) << 64)
         ));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        match opts.open(&tmp) {
-            Ok(f) => {
-                file = Some(f);
+        match PrivateTempFile::create(&tmp) {
+            Ok(output) => {
+                created = Some(output);
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(UpdateError::Io(e.to_string())),
         }
     }
-    let mut file = file.ok_or_else(|| {
+    let (temp, mut file) = created.ok_or_else(|| {
         UpdateError::Io("could not create a unique temp file for atomic write".to_string())
     })?;
-    let write_result = file
-        .write_all(bytes)
+    file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|e| UpdateError::Io(e.to_string()));
+        .map_err(|e| UpdateError::Io(e.to_string()))?;
     drop(file);
-    if let Err(e) = write_result {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    fs::rename(&tmp, path).map_err(|e| UpdateError::Io(e.to_string()))?;
+    temp.publish(path)
+        .map_err(|e| UpdateError::Io(e.to_string()))?;
     // Round-15 F15-P2-7 (`round15_atomic_parent_fsync`): rename
     // is not durable until the parent directory is fsynced; a
     // power loss could otherwise drop the marker/state rename
@@ -1145,9 +1217,10 @@ pub fn resolve_system_binary(name: &str) -> PathBuf {
 /// F16-P2-4 (`round16_probe_group_kill`): TERM the probe's
 /// process group, brief grace, then KILL the group. No libc
 /// (workspace forbids unsafe): signal via /bin/sh builtin.
-fn kill_probe_group_round16(pid: u32) {
+fn kill_probe_group_round16(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
+        let pid = child.id();
         for sig in ["TERM", "KILL"] {
             let _ = Command::new("/bin/sh")
                 .args(["-c", &format!("kill -{sig} -{pid} 2>/dev/null")])
@@ -1160,12 +1233,12 @@ fn kill_probe_group_round16(pid: u32) {
             }
         }
     }
-    #[cfg(not(unix))]
-    let _ = pid;
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub fn run_probe_timeout_round15(
-    mut cmd: Command,
+    cmd: Command,
     timeout: Duration,
 ) -> std::io::Result<(bool, String, String)> {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1179,17 +1252,22 @@ pub fn run_probe_timeout_round15(
         "xboard-probe-{}-{seq}-{nonce:x}",
         std::process::id()
     ));
-    let out_path = base.with_extension("out");
-    let err_path = base.with_extension("err");
-    let mk = |path: &Path| -> std::io::Result<File> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        opts.open(path)
-    };
-    let out_file = mk(&out_path)?;
-    let err_file = mk(&err_path)?;
+    run_probe_with_output_paths(
+        cmd,
+        timeout,
+        &base.with_extension("out"),
+        &base.with_extension("err"),
+    )
+}
+
+fn run_probe_with_output_paths(
+    mut cmd: Command,
+    timeout: Duration,
+    out_path: &Path,
+    err_path: &Path,
+) -> std::io::Result<(bool, String, String)> {
+    let (_stdout, out_file) = PrivateTempFile::create(out_path)?;
+    let (_stderr, err_file) = PrivateTempFile::create(err_path)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::from(out_file))
         .stderr(Stdio::from(err_file));
@@ -1202,7 +1280,10 @@ pub fn run_probe_timeout_round15(
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn()?;
+    let spawned = cmd.spawn();
+    // Release Command's copies of the output handles even if spawn failed.
+    drop(cmd);
+    let mut child = spawned?;
     let start = std::time::Instant::now();
     // Round-19 F19-P2-5 (`round19_probe_kill_reserve`): the
     // timeout budget INCLUDES the kill grace (TERM + 200ms
@@ -1212,17 +1293,20 @@ pub fn run_probe_timeout_round15(
     let kill_reserve = Duration::from_millis(250).min(timeout / 2);
     let run_deadline = timeout.saturating_sub(kill_reserve);
     let (success, timed_out) = loop {
-        match child.try_wait()? {
-            Some(status) => break (status.success(), false),
-            None => {
-                let out_len = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
-                let err_len = fs::metadata(&err_path).map(|m| m.len()).unwrap_or(0);
+        match child.try_wait() {
+            Ok(Some(status)) => break (status.success(), false),
+            Err(err) => {
+                kill_probe_group_round16(&mut child);
+                return Err(err);
+            }
+            Ok(None) => {
+                let out_len = fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+                let err_len = fs::metadata(err_path).map(|m| m.len()).unwrap_or(0);
                 if start.elapsed() >= run_deadline
                     || out_len > 16 * 1024 * 1024
                     || err_len > 16 * 1024 * 1024
                 {
-                    kill_probe_group_round16(child.id());
-                    let _ = child.wait();
+                    kill_probe_group_round16(&mut child);
                     break (false, true);
                 }
                 std::thread::sleep(
@@ -1241,10 +1325,8 @@ pub fn run_probe_timeout_round15(
             .read_to_end(&mut buf);
         String::from_utf8_lossy(&buf).into_owned()
     };
-    let stdout = read_capped(&out_path);
-    let mut stderr = read_capped(&err_path);
-    let _ = fs::remove_file(&out_path);
-    let _ = fs::remove_file(&err_path);
+    let stdout = read_capped(out_path);
+    let mut stderr = read_capped(err_path);
     if timed_out {
         stderr = format!("timed out after {}s: {stderr}", timeout.as_secs());
     }
@@ -1522,7 +1604,10 @@ pub fn clear_stale_update_lock(dir: &Path) -> bool {
 /// the holding process itself returns a non-owning guard.
 pub fn acquire_update_lock(dir: &Path) -> Result<UpdateLock, UpdateError> {
     ensure_private_dir(dir)?;
-    let path = dir.join(LOCK_FILE_NAME);
+    acquire_lock_path(dir.join(LOCK_FILE_NAME), true)
+}
+
+fn acquire_lock_path(path: PathBuf, reentrant: bool) -> Result<UpdateLock, UpdateError> {
     let pid = std::process::id();
     // Bounded retries cover the unlink/recreate race: a waiter that
     // flocked an inode another holder just unlinked sees the path
@@ -1561,7 +1646,7 @@ pub fn acquire_update_lock(dir: &Path) -> Result<UpdateLock, UpdateError> {
                     (Some(recorded), Some(actual)) => recorded == actual,
                     _ => true,
                 };
-                if lock_pid(&content) == Some(pid) && start_matches {
+                if reentrant && lock_pid(&content) == Some(pid) && start_matches {
                     return Ok(UpdateLock {
                         path,
                         pid,
@@ -2008,9 +2093,9 @@ impl UpdateService {
     /// `SHA256SUMS.txt` and Ed25519-verifies that file against
     /// `SHA256SUMS.txt.sig`.
     ///
-    /// Any failure deletes the staged directory and reports which check
-    /// failed (see [`UpdateError`]); the on-disk state is set to `Staged`
-    /// on success and `Failed` (with detail) on failure. `progress`, when
+    /// Once staging starts, errors and cancellation clean up the partial
+    /// directory and attempt to record `Failed`. Success requires the
+    /// signed checksum files, manifest and `Staged` state on disk. `progress`, when
     /// given, is called as `progress(bytes_written, total_bytes)` while the
     /// asset is written to disk (see module docs on the `bytes()` note).
     pub async fn download_release(
@@ -2028,38 +2113,38 @@ impl UpdateService {
         // M49: hold the update lock for the whole download so a
         // concurrent apply/download cannot delete the staged dir
         // mid-flight.
-        ensure_private_dir(&self.config.update_dir)?;
-        let _lock = acquire_update_lock(&self.config.update_dir)?;
-        let staged_dir = self.config.update_dir.join(&info.tag);
+        let dir = self.update_dir();
+        ensure_private_dir(dir)?;
+        // A CLI apply may already hold update.lock. Two concurrent futures
+        // in that same process must still never replace each other's files.
+        // Claim the non-reentrant lock first, before borrowing an outer lock.
+        let _download = acquire_lock_path(dir.join("download.lock"), false)?;
+        let _lock = acquire_lock_path(dir.join(LOCK_FILE_NAME), true)?;
+        let staged_dir = dir.join(&info.tag);
         if staged_dir.exists() {
             fs::remove_dir_all(&staged_dir).map_err(|e| UpdateError::Io(e.to_string()))?;
         }
         ensure_private_dir(&staged_dir)?;
 
-        match self
+        // Dropping a pending future skips the code after .await. Keep the
+        // cleanup guard inside both locks until publication is durable.
+        let mut stage = PendingDownload {
+            dir,
+            tag: &info.tag,
+            failure: Some("download cancelled".to_owned()),
+        };
+        let result = self
             .download_release_inner(info, &asset, &staged_dir, progress)
             .await
-        {
-            Ok(staged) => {
-                let _ = write_update_state(
-                    &self.config.update_dir,
+            .and_then(|staged| {
+                write_update_state(
+                    dir,
                     &UpdateStateRecord::new(UpdateState::Staged, Some(info.tag.clone()), None),
-                );
+                )?;
                 Ok(staged)
-            }
-            Err(e) => {
-                let _ = fs::remove_dir_all(&staged_dir);
-                let _ = write_update_state(
-                    &self.config.update_dir,
-                    &UpdateStateRecord::new(
-                        UpdateState::Failed,
-                        Some(info.tag.clone()),
-                        Some(e.to_string()),
-                    ),
-                );
-                Err(e)
-            }
-        }
+            });
+        stage.failure = result.as_ref().err().map(ToString::to_string);
+        result
     }
 
     async fn download_release_inner(
@@ -2088,17 +2173,12 @@ impl UpdateService {
         let sig_bytes = self
             .fetch_bytes(&sig_asset.download_url, MAX_CHECKSUM_FILE_BYTES)
             .await?;
-        verify_signature(&sums_bytes, &sig_bytes, &self.config.signing_public_key_hex)?;
-        let sums_text = String::from_utf8(sums_bytes.clone()).map_err(|_| {
-            UpdateError::InvalidChecksumFile("SHA256SUMS.txt is not valid UTF-8".to_string())
-        })?;
-        let expected = {
-            let entries = parse_sha256sums(&sums_text)?;
-            entries
-                .get(&asset.name)
-                .cloned()
-                .ok_or_else(|| UpdateError::ChecksumEntryMissing(asset.name.clone()))?
-        };
+        let expected = signed_asset_checksum(
+            &asset.name,
+            &sums_bytes,
+            &sig_bytes,
+            &self.config.signing_public_key_hex,
+        )?;
         let asset_path = staged_dir.join(&asset.name);
         self.fetch_to_file(
             &asset.download_url,
@@ -2108,18 +2188,11 @@ impl UpdateService {
             progress,
         )
         .await?;
-        let sha256 = {
-            let actual = sha256_file(&asset_path)?;
-            if actual != expected {
-                return Err(UpdateError::HashMismatch {
-                    asset: asset.name.clone(),
-                    expected,
-                    actual,
-                });
-            }
-            actual
-        };
-
+        let sha256 = verify_asset_file(&asset_path, &asset.name, expected)?;
+        // Offline apply must re-read the same bytes we verified. Publish them
+        // under both locks, before a manifest can advertise a usable bundle.
+        write_private_file_atomic(&staged_dir.join(SHA256SUMS_NAME), &sums_bytes)?;
+        write_private_file_atomic(&staged_dir.join(SHA256SUMS_SIG_NAME), &sig_bytes)?;
         let staged = StagedUpdate {
             tag: info.tag.clone(),
             asset_name: asset.name.clone(),
@@ -2222,38 +2295,52 @@ impl UpdateService {
         {
             let _ = fs::remove_file(path);
         }
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let mut file = opts
-            .open(path)
-            .map_err(|e| UpdateError::Io(e.to_string()))?;
+        let (asset, mut file) = PrivateTempFile::create(path)?;
         let mut stream = resp.bytes_stream();
         let mut written: u64 = 0;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1800);
         while let Some(chunk) = stream.next().await {
             if std::time::Instant::now() > deadline {
-                drop(file);
-                let _ = fs::remove_file(path);
                 return Err(UpdateError::Http("download deadline exceeded".to_string()));
             }
             let chunk = chunk?;
             written += chunk.len() as u64;
             if written > max_bytes {
-                drop(file);
-                let _ = fs::remove_file(path);
                 return Err(UpdateError::DownloadTooLarge(written));
             }
-            file.write_all(&chunk)
-                .map_err(|e| UpdateError::Io(e.to_string()))?;
+            file.write_all(&chunk)?;
             if let Some(cb) = progress.as_mut() {
                 cb(written, total);
             }
         }
-        file.sync_all()
-            .map_err(|e| UpdateError::Io(e.to_string()))?;
+        file.sync_all()?;
+        drop(file);
+        asset.keep();
         Ok(written)
+    }
+}
+
+struct PendingDownload<'a> {
+    dir: &'a Path,
+    tag: &'a str,
+    failure: Option<String>,
+}
+
+impl Drop for PendingDownload<'_> {
+    fn drop(&mut self) {
+        let Some(detail) = self.failure.take() else {
+            return;
+        };
+        if let Err(error) = fs::remove_dir_all(self.dir.join(self.tag))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(tag = self.tag, %error, "could not clean up incomplete update");
+        }
+        let failed =
+            UpdateStateRecord::new(UpdateState::Failed, Some(self.tag.to_owned()), Some(detail));
+        if let Err(error) = write_update_state(self.dir, &failed) {
+            warn!(tag = self.tag, %error, "could not record failed download");
+        }
     }
 }
 
@@ -2286,6 +2373,44 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn atomic_private_write_cleans_temp_after_rename_failure() {
+        let dir = test_dir("atomic-rename-failure");
+        let target = dir.join("state.json");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), b"original").unwrap();
+
+        assert!(matches!(
+            write_private_file_atomic(&target, b"replacement"),
+            Err(UpdateError::Io(_))
+        ));
+        assert_eq!(fs::read(target.join("keep")).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        fs::remove_file(target.join("keep")).unwrap();
+        fs::remove_dir(&target).unwrap();
+        write_private_file_atomic(&target, b"recovered").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"recovered");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn atomic_private_write_replaces_existing_file_without_temp_residue() {
+        let dir = test_dir("atomic-replace");
+        let target = dir.join("state.json");
+        fs::write(&target, b"previous state longer than replacement").unwrap();
+        write_private_file_atomic(&target, b"new").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Throwaway keypair — test-only, never a production key.
@@ -2739,33 +2864,31 @@ mod tests {
 
     /// Minimal raw HTTP stub: `handler` receives the request target
     /// (path + query) and returns the full raw response. Serves up to 16
-    /// requests on a loopback port, then exits.
-    fn spawn_http_stub<F>(handler: F) -> (u16, std::thread::JoinHandle<()>)
+    /// requests on a loopback port. Dropping the set cancels a pending accept.
+    async fn spawn_http_stub<F>(handler: F) -> (u16, tokio::task::JoinSet<()>)
     where
         F: Fn(&str) -> String + Send + 'static,
     {
-        use std::io::Read as _;
-        use std::io::Write as _;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
             for _ in 0..16 {
-                let Ok((mut stream, _)) = listener.accept() else {
+                let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                 let mut buf = [0u8; 8192];
-                let Ok(n) = stream.read(&mut buf) else {
+                let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf));
+                let Ok(Ok(n)) = read.await else {
                     continue;
                 };
                 let req = String::from_utf8_lossy(&buf[..n]);
-                let target = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-                let resp = handler(&target);
-                let _ = stream.write_all(resp.as_bytes());
-                let _ = stream.flush();
+                let resp = handler(req.split_whitespace().nth(1).unwrap_or("/"));
+                let _ = stream.write_all(resp.as_bytes()).await;
             }
         });
-        (port, handle)
+        (port, tasks)
     }
 
     fn http_response(status: u16, reason: &str, headers: &[(&str, &str)], body: &[u8]) -> String {
@@ -2819,6 +2942,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_size_limit_preserves_existing_file_and_cleans_partial_stream() {
+        let (port, _server) = spawn_http_stub(|target| match target {
+            "/chunked" => "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n".to_string(),
+            _ => http_response(200, "OK", &[], b"abcde"),
+        }).await;
+        let service = stub_service(port, "download-limit");
+        let path = service.update_dir().join("asset");
+        let url = &service.config().api_base_url;
+        fs::write(&path, b"previous").unwrap();
+        assert!(matches!(
+            service.fetch_to_file(url, &path, 4, 0, None).await,
+            Err(UpdateError::DownloadTooLarge(5))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"previous");
+        fs::remove_file(&path).unwrap();
+        let chunked = format!("{url}/chunked");
+        assert!(matches!(
+            service.fetch_to_file(&chunked, &path, 4, 0, None).await,
+            Err(UpdateError::DownloadTooLarge(5))
+        ));
+        assert!(!path.exists());
+        assert_eq!(
+            service
+                .fetch_to_file(&chunked, &path, 5, 0, None)
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"abcde");
+        fs::remove_dir_all(service.update_dir()).unwrap();
+    }
+
+    #[tokio::test]
     async fn fetch_latest_release_skips_releases_without_an_asset_for_this_arch() {
         // Newest release (v0.9.0) ships only the OTHER arch's asset; the
         // older release (v0.8.0) has this arch's asset. The check must
@@ -2847,7 +3003,8 @@ mod tests {
                 &[("Content-Type", "application/json")],
                 body.as_bytes(),
             )
-        });
+        })
+        .await;
         let info = stub_service(port, "stub-arch")
             .check_for_updates(false)
             .await
@@ -2873,7 +3030,8 @@ mod tests {
                 &[("Content-Type", "application/json")],
                 body.as_bytes(),
             )
-        });
+        })
+        .await;
         // No cache exists, so the failure surfaces as check_error with an
         // empty tag (the shape the API route must turn into an error, not
         // a false "no update" — R-M14).
@@ -2909,7 +3067,8 @@ mod tests {
                     body.as_bytes(),
                 )
             }
-        });
+        })
+        .await;
         let info = stub_service(port, "stub-redirect")
             .check_for_updates(false)
             .await
@@ -2928,7 +3087,8 @@ mod tests {
                 )],
                 b"",
             )
-        });
+        })
+        .await;
         let info2 = stub_service(port2, "stub-loop")
             .check_for_updates(false)
             .await
@@ -3085,6 +3245,72 @@ mod tests {
             redact_update_url("https://objects.githubusercontent.com/a/b?sig=secret"),
             "https://objects.githubusercontent.com/a/b"
         );
+    }
+
+    #[test]
+    fn probe_spawn_failure_cleans_both_output_files() {
+        let dir = test_dir("probe-spawn-failure");
+        let out = dir.join("probe.out");
+        let err = dir.join("probe.err");
+        let result = run_probe_with_output_paths(
+            Command::new(dir.join("missing-executable")),
+            Duration::from_secs(1),
+            &out,
+            &err,
+        );
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        assert!(!out.exists(), "spawn failure left stdout behind");
+        assert!(!err.exists(), "spawn failure left stderr behind");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn probe_second_output_failure_cleans_only_its_own_file() {
+        let dir = test_dir("probe-second-output-failure");
+        let out = dir.join("probe.out");
+        let err = dir.join("probe.err");
+        fs::write(&err, b"existing output from another operation").unwrap();
+        let result = run_probe_with_output_paths(
+            Command::new(dir.join("missing-executable")),
+            Duration::from_secs(1),
+            &out,
+            &err,
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(!out.exists(), "second create failure left stdout behind");
+        assert_eq!(
+            fs::read(&err).unwrap(),
+            b"existing output from another operation"
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_releases_both_outputs_after_reading_status_and_diagnostics() {
+        let dir = test_dir("probe-result");
+        for code in [0, 7] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                &format!("printf result; printf diagnostic >&2; exit {code}"),
+            ]);
+            let result = run_probe_with_output_paths(
+                cmd,
+                Duration::from_secs(3),
+                &dir.join("stdout"),
+                &dir.join("stderr"),
+            )
+            .unwrap();
+            assert_eq!(result, (code == 0, "result".into(), "diagnostic".into()));
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

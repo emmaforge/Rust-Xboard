@@ -2,13 +2,12 @@ import { useQuery } from '@tanstack/react-query';
 import { useMemo, useState } from 'react';
 import { adminPathParams, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
 import { LogCleanupDialog, type LogCleanupRange } from '@/components/LogCleanupDialog';
-import { PageHero } from '@/components/layout/PageHero';
 import { Button } from '@/components/ui/button';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import { DetailDrawer, DetailField, ResultBadge } from '@/components/ui/detail-drawer';
 import { Input, Select } from '@/components/ui/input';
 import { formatDateTime } from '@/lib/format';
-import { t } from '@/i18n';
+import { useT } from '@/i18n';
 
 export function LoginLogsPage() {
   const [page, setPage] = useState(1);
@@ -16,6 +15,7 @@ export function LoginLogsPage() {
   const [successFilter, setSuccessFilter] = useState<'all' | 'success' | 'failure'>('all');
   const [selectedLog, setSelectedLog] = useState<Schemas['UserLoginLogItemDto'] | null>(null);
   const [cleanupOpen, setCleanupOpen] = useState(false);
+  const t = useT();
 
   const logsQuery = useQuery({
     queryKey: ['admin', 'user-login-logs', page, keyword.trim(), successFilter],
@@ -42,17 +42,17 @@ export function LoginLogsPage() {
         accessorKey: 'created_at',
         header: t('loginLogs.k001'),
         cell: ({ row }) => (
-          <span className="text-sm text-secondary">{formatDateTime(row.original.created_at)}</span>
+          <span className="text-xs text-secondary">{formatDateTime(row.original.created_at)}</span>
         ),
       },
       {
         accessorKey: 'email',
         header: t('loginLogs.k002'),
         cell: ({ row }) => (
-          <span className="text-sm font-medium">
+          <span className="text-xs font-medium">
             {row.original.email}
             {row.original.user_id === null && (
-              <span className="ml-1 text-secondary">{t('loginLogs.k003')}</span>
+              <span className="ml-1 text-muted">{t('loginLogs.k003')}</span>
             )}
           </span>
         ),
@@ -61,14 +61,14 @@ export function LoginLogsPage() {
         accessorKey: 'ip',
         header: t('loginLogs.k004'),
         cell: ({ row }) => (
-          <span className="font-mono text-sm text-secondary">{row.original.ip}</span>
+          <span className="font-mono text-xs text-secondary">{row.original.ip}</span>
         ),
       },
       {
         accessorKey: 'device',
         header: t('loginLogs.k005'),
         cell: ({ row }) => (
-          <span className="text-sm text-secondary">{row.original.device}</span>
+          <span className="text-xs text-secondary">{row.original.device}</span>
         ),
       },
       {
@@ -80,66 +80,26 @@ export function LoginLogsPage() {
         accessorKey: 'failure_reason',
         header: t('loginLogs.k007'),
         cell: ({ row }) => (
-          <span className="text-sm text-secondary">{row.original.failure_reason ?? '—'}</span>
+          <span className="text-xs text-secondary">{row.original.failure_reason ?? '—'}</span>
         ),
       },
     ],
-    [],
+    [t],
   );
 
-  const rows = logsQuery.data?.data ?? [];
-  const pageSuccess = rows.filter((r) => r.success).length;
-  const pageFailure = rows.length - pageSuccess;
-
   return (
-    <div className="space-y-6">
-      <PageHero
-        title={t('loginLogs.k008')}
-        description={t('loginLogs.k013')}
-        statValue={logsQuery.data?.total ?? '—'}
-        statLabel={t('loginLogs.k008')}
-      />
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-xl font-semibold text-foreground">{t('loginLogs.k008')}</h1>
+        <p className="text-xs text-secondary">
+          {t('loginLogs.k013')}
+        </p>
+      </div>
 
-      <div className="grid items-start gap-5 lg:grid-cols-[300px_minmax(0,1fr)]">
-        {/* Ledger rail: page tally + time span, filters stacked beneath */}
-        <aside className="space-y-5 lg:sticky lg:top-24">
-          <div className="xb-hero-stat overflow-hidden rounded-[1.25rem] p-6">
-            <p className="xb-hero-stat-label text-sm font-semibold">{t('loginLogs.k006')}</p>
-            <div className="mt-4 grid grid-cols-2 divide-x divide-white/15">
-              <div className="pr-4">
-                <div className="font-display text-4xl font-[750] tabular-nums">{pageSuccess}</div>
-                <div className="xb-hero-stat-label mt-1 text-sm">{t('loginLogs.k011')}</div>
-              </div>
-              <div className="pl-4">
-                <div className="font-display text-4xl font-[750] tabular-nums">{pageFailure}</div>
-                <div className="xb-hero-stat-label mt-1 text-sm">{t('loginLogs.k012')}</div>
-              </div>
-            </div>
-            <div className="mt-6 space-y-0 border-t border-white/15 pt-4">
-              <div className="flex gap-3">
-                <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full bg-brand-bright" aria-hidden="true" />
-                <div className="min-w-0 pb-4">
-                  <div className="xb-hero-stat-label text-sm">{t('loginLogs.k001')}</div>
-                  <div className="truncate text-[0.9375rem] font-semibold tabular-nums">
-                    {rows[0] ? formatDateTime(rows[0].created_at) : '—'}
-                  </div>
-                </div>
-              </div>
-              <div className="flex gap-3">
-                <span className="mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full border-2 border-brand-bright" aria-hidden="true" />
-                <div className="min-w-0">
-                  <div className="xb-hero-stat-label text-sm">{t('loginLogs.k001')}</div>
-                  <div className="truncate text-[0.9375rem] font-semibold tabular-nums">
-                    {rows.length > 0 ? formatDateTime(rows[rows.length - 1].created_at) : '—'}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="space-y-3 rounded-[1.25rem] border border-border bg-surface p-5">
-        <div>
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="w-72">
           <Input
+            aria-label={t('loginLogs.k009')}
             placeholder={t('loginLogs.k009')}
             value={keyword}
             onChange={(e) => {
@@ -149,7 +109,8 @@ export function LoginLogsPage() {
           />
         </div>
         <Select
-          className="w-full"
+          className="w-36"
+          aria-label={t('loginLogs.k006')}
           value={successFilter}
           onChange={(e) => {
             setSuccessFilter(e.target.value as 'all' | 'success' | 'failure');
@@ -160,33 +121,38 @@ export function LoginLogsPage() {
           <option value="success">{t('loginLogs.k011')}</option>
           <option value="failure">{t('loginLogs.k012')}</option>
         </Select>
-        <Button type="button" variant="outline" className="w-full" onClick={() => setCleanupOpen(true)}>
+        <Button type="button" variant="outline" onClick={() => setCleanupOpen(true)}>
           {t('logCleanup.k001')}
         </Button>
-          </div>
-        </aside>
-
-        <div className="min-w-0 space-y-4">
-          <div className="xb-section-rule">
-            <h2>{t('loginLogs.k008')}</h2>
-            <span className="text-sm font-semibold text-secondary tabular-nums">
-              {logsQuery.data?.total ?? 0}
-            </span>
-          </div>
-      <DataTable
-        columns={columns}
-        data={logsQuery.data?.data ?? []}
-        isLoading={logsQuery.isLoading}
-        onRowClick={setSelectedLog}
-        pagination={{
-          page,
-          pageSize: 15,
-          total: logsQuery.data?.total ?? 0,
-          onPageChange: setPage,
-        }}
-      />
-        </div>
       </div>
+
+      {logsQuery.isError && (
+        <div role="alert" className="flex items-center justify-between gap-3 text-danger">
+          {t('common.loadFailed')}
+          <Button
+            type="button"
+            variant="outline"
+            disabled={logsQuery.isFetching}
+            onClick={() => void logsQuery.refetch()}
+          >
+            {t('login.k027')}
+          </Button>
+        </div>
+      )}
+      {(!logsQuery.isError || logsQuery.data) && (
+        <DataTable
+          columns={columns}
+          data={logsQuery.data?.data ?? []}
+          isLoading={logsQuery.isLoading}
+          onRowClick={setSelectedLog}
+          pagination={{
+            page,
+            pageSize: 15,
+            total: logsQuery.data?.total ?? 0,
+            onPageChange: setPage,
+          }}
+        />
+      )}
 
       {/* Manual log cleanup: preview count first, delete only on confirm. */}
       <LogCleanupDialog
@@ -202,8 +168,8 @@ export function LoginLogsPage() {
           )
         }
         onDeleted={() => {
-          setPage(1);
-          void logsQuery.refetch();
+          if (page === 1) void logsQuery.refetch();
+          else setPage(1);
         }}
       />
 
@@ -220,36 +186,36 @@ export function LoginLogsPage() {
             </DetailField>
             <DetailField label={t('loginLogs.k014')}>
               {selectedLog.user_id === null ? (
-                <span className="text-sm text-secondary">
+                <span className="text-xs text-muted">
                   — {t('loginLogs.k003')}
                 </span>
               ) : (
-                <span className="font-mono text-sm">#{selectedLog.user_id}</span>
+                <span className="font-mono text-xs">#{selectedLog.user_id}</span>
               )}
             </DetailField>
             <DetailField label={t('loginLogs.k004')}>
-              <span className="font-mono text-sm">{selectedLog.ip}</span>
+              <span className="font-mono text-xs">{selectedLog.ip}</span>
             </DetailField>
             <DetailField label={t('loginLogs.k005')}>
-              <span className="text-sm">{selectedLog.device}</span>
+              <span className="text-xs">{selectedLog.device}</span>
             </DetailField>
             <DetailField label={t('loginLogs.k015')}>
               {selectedLog.user_agent ? (
-                <pre className="max-h-48 overflow-auto rounded-xl border border-border bg-subtle/50 p-3 font-mono text-sm whitespace-pre-wrap break-all">
+                <pre className="max-h-48 overflow-auto rounded-xl border border-border bg-subtle/50 p-3 font-mono text-xs whitespace-pre-wrap break-all">
                   {selectedLog.user_agent}
                 </pre>
               ) : (
-                <span className="text-sm text-secondary">—</span>
+                <span className="text-xs text-muted">—</span>
               )}
             </DetailField>
             <DetailField label={t('loginLogs.k006')}>
               <ResultBadge success={selectedLog.success} />
             </DetailField>
             <DetailField label={t('loginLogs.k007')}>
-              <span className="text-sm">{selectedLog.failure_reason ?? '—'}</span>
+              <span className="text-xs">{selectedLog.failure_reason ?? '—'}</span>
             </DetailField>
             <DetailField label={t('loginLogs.k001')}>
-              <span className="text-sm">{formatDateTime(selectedLog.created_at)}</span>
+              <span className="text-xs">{formatDateTime(selectedLog.created_at)}</span>
             </DetailField>
           </>
         )}

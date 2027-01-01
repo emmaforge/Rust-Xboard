@@ -785,6 +785,82 @@ impl PassportStore for InMemoryHarness {
     }
 }
 
+#[test]
+fn app_state_builders_do_not_modify_sibling_clones() {
+    let jwt = JwtManager::new("integration-test-jwt-secret-key-32b!", 3600).unwrap();
+    let auth = AuthService::new(Arc::new(InMemoryHarness::default()), jwt);
+    let original = AppState::from_auth_only(auth);
+    let mut modified = original
+        .clone()
+        .with_concurrency_limits(80, 8, 4)
+        .with_cors_allowed_origins(vec!["https://example.com".into()]);
+    modified.static_dirs.themes_dir = "changed".into();
+    assert_eq!(
+        (
+            original.max_concurrent_requests,
+            original.node_report_max_concurrency,
+            original.heavy_query_max_concurrency
+        ),
+        (2048, 64, 64)
+    );
+    assert_eq!(
+        (
+            modified.max_concurrent_requests,
+            modified.node_report_max_concurrency,
+            modified.heavy_query_max_concurrency
+        ),
+        (80, 8, 4)
+    );
+    assert!(original.cors_allowed_origins.is_empty());
+    assert_ne!(
+        original.static_dirs.themes_dir,
+        modified.static_dirs.themes_dir
+    );
+    assert!(Arc::ptr_eq(
+        &original.trusted_proxies,
+        &modified.trusted_proxies
+    ));
+    let direct = AppState {
+        max_concurrent_requests: 10,
+        ..original.clone()
+    };
+    let AppState {
+        static_dirs,
+        max_concurrent_requests,
+        ..
+    } = direct;
+    assert_eq!(max_concurrent_requests, 10);
+    assert_eq!(static_dirs.themes_dir, original.static_dirs.themes_dir);
+    let moved = modified.static_dirs;
+    assert_ne!(moved.themes_dir, original.static_dirs.themes_dir);
+    for (error, expected) in [
+        (original.guest_service().err(), "GuestService"),
+        (original.passport_service().err(), "PassportService"),
+        (original.admin_service().err(), "AdminService"),
+        (original.client_service().err(), "ClientService"),
+        (original.server_node_service().err(), "ServerNodeService"),
+        (original.plan_service().err(), "PlanService"),
+        (original.coupon_service().err(), "CouponService"),
+        (original.payment_service().err(), "PaymentService"),
+        (original.order_service().err(), "OrderService"),
+        (original.gift_card_service().err(), "GiftCardService"),
+        (original.ticket_service().err(), "TicketService"),
+        (original.user_center_service().err(), "UserCenterService"),
+        (original.telegram_service().err(), "TelegramService"),
+        (original.two_factor_service().err(), "TwoFactorService"),
+    ] {
+        let Some(AppError::Internal(err)) = error else {
+            panic!("expected {expected} initialization error")
+        };
+        assert_eq!(err.to_string(), format!("{expected} is not initialized"));
+    }
+    let limits =
+        original.with_rate_limiter(xboard_api::rate_limit::ApiRateLimiter::new(1, 1, 1, 1));
+    let shared = Arc::new(limits.clone());
+    assert_eq!(shared.rate_limiter.check_path("127.0.0.1", "/"), Ok(()));
+    assert_eq!(limits.rate_limiter.check_path("127.0.0.1", "/"), Err(2));
+}
+
 fn setup_test_app() -> (
     Router,
     utoipa::openapi::OpenApi,
@@ -1486,6 +1562,36 @@ async fn legacy_login_rehash_lockout_magic_link_and_password_reset_work() {
     )
     .await;
     assert_eq!(st_quick, StatusCode::OK);
+    // Header-only clients still send a valid body. A supplied auth_data
+    // string takes precedence, even when the string is empty.
+    for (media, body, expected) in [
+        ("application/json", "{}", StatusCode::OK),
+        (
+            "application/x-www-form-urlencoded",
+            "redirect=order",
+            StatusCode::OK,
+        ),
+        (
+            "application/json",
+            r#"{"auth_data":""}"#,
+            StatusCode::UNAUTHORIZED,
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/passport/auth/getQuickLoginUrl")
+                    .header("content-type", media)
+                    .header("authorization", old_bearer.as_str())
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
     let quick_url = quick_json["data"].as_str().unwrap();
     let verify_code = quick_url
         .split("verify=")

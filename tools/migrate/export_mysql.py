@@ -61,6 +61,7 @@ import tarfile
 import tempfile
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from itertools import chain
 from pathlib import Path
 
 try:
@@ -499,7 +500,7 @@ class DumpParser:
                 if m:
                     self._note_db(m.group(1))
                 continue
-            if stripped.startswith("DROP TABLE"):
+            if not buf and stripped.startswith("DROP TABLE"):
                 continue
             buf.append(line)
             i = 0
@@ -2635,13 +2636,6 @@ def transform_order(row: dict, ctx: Ctx) -> dict:
     plan_id = as_int(row.get("plan_id"), ctx, rid, "plan_id")
     if plan_id is None:
         raise Quarantine("missing_plan_id")
-    if plan_id not in ctx.ids["plans"]:
-        # Preserved verbatim; the importer remaps to the orphan-plan
-        # sentinel (id 0, "已删除套餐") and reports the order. Never
-        # dropped, never pointed at a wrong plan.
-        ctx.orphans["orders_missing_plan"].append(
-            {"order_id": rid, "missing_plan_id": plan_id})
-        ctx.bump("orders_orphan_plan")
     otype = as_int(row.get("type"), ctx, rid, "type")
     if otype is None or otype not in (1, 2, 3, 4):
         raise Quarantine("unknown_order_type")
@@ -3900,6 +3894,13 @@ def pass2_export(opts: Opts, ctx: Ctx, writer: BundleWriter,
             fps.add(efp)
         ctx.count(kind, "exported")
         writer.write_record(kind, rec, rid)
+        if (kind == "orders" and opts.resume_dir is None
+                and rec["plan_id"] not in ctx.ids["plans"]):
+            # The importer remaps the original plan ID to its sentinel.
+            # Only orders written to the bundle need this verification.
+            ctx.orphans["orders_missing_plan"].append(
+                {"order_id": rec["id"], "missing_plan_id": rec["plan_id"]})
+            ctx.bump("orders_orphan_plan")
     # stat_users aggregation: emit one row per group now that all
     # retained rows have been folded (see flush_stat_users_agg).
     ctx.flush_stat_users_agg(writer)
@@ -3910,6 +3911,37 @@ def pass2_export(opts: Opts, ctx: Ctx, writer: BundleWriter,
 # ---------------------------------------------------------------------------
 # Manifest + report
 # ---------------------------------------------------------------------------
+
+def _record_resumed_orphan_orders(ctx: Ctx, writer: BundleWriter,
+                                  old_order_files: list[dict]) -> None:
+    # Orders are carried forward, but reference tables are written afresh.
+    # Use the final bundle contents instead of trusting an old declaration or
+    # counting only the newly written orders.
+    plan_ids = {plan["id"] for plan in writer.bundle_json.get("plans", [])}
+    new_order_files = (f for f in writer.all_files() if f["kind"] == "orders")
+    orphans = ctx.orphans["orders_missing_plan"]
+    root = writer.out_dir.resolve()
+    for entry in chain(old_order_files, new_order_files):
+        name = entry["path"]
+        path = root / name
+        if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root):
+            raise DumpError(f"cannot read order chunk during resume: {name}")
+        with path.open("rb") as chunk:
+            for lineno, line in enumerate(chunk, 1):
+                if not line.strip():
+                    continue
+                try:
+                    order = json.loads(line)
+                    if (not isinstance(order, dict) or type(order.get("id")) is not int
+                            or type(order.get("plan_id")) is not int):
+                        raise ValueError("missing integer order or plan ID")
+                except ValueError as exc:
+                    raise DumpError(f"invalid order in resumed chunk {name}:{lineno}") from exc
+                if order["plan_id"] not in plan_ids:
+                    orphans.append({"order_id": order["id"], "missing_plan_id": order["plan_id"]})
+    if orphans:
+        ctx.bump("orders_orphan_plan", len(orphans))
+
 
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -4952,6 +4984,8 @@ def cmd_export(args) -> int:
     writer = BundleWriter(work_dir, opts.chunk_rows, resume_files)
     pass2_export(opts, ctx, writer, resume_max_id)
     writer.close()
+    if old_manifest is not None:
+        _record_resumed_orphan_orders(ctx, writer, resume_files.get("orders", []))
     # bundle.json (small reference tables).
     _write_private_file(
         work_dir / "bundle.json",

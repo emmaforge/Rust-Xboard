@@ -194,6 +194,47 @@ async fn seed_ticket(
 }
 
 #[tokio::test]
+async fn shared_images_survive_until_every_reference_expires() {
+    let Some(pool) = connect_pg_schema("test_ticket_image_shared").await else {
+        return;
+    };
+    let dir = ScratchDir::new("shared");
+    let shared = dir.image("11111111111111111111111111111111");
+    let other = dir.image("22222222222222222222222222222222");
+    let path = dir.path.join("11111111111111111111111111111111.jpg");
+    let owner = path.with_extension("owner");
+    std::fs::write(&owner, "42").unwrap();
+    seed_ticket(&pool, 1, 1, 40, &[shared.clone(), other]).await;
+    seed_ticket(&pool, 2, 0, 60, std::slice::from_ref(&shared)).await;
+    seed_ticket(&pool, 3, 1, 10, &[shared]).await;
+    // Force the cleanup to visit a second batch with duplicate references.
+    sqlx::query(
+        "INSERT INTO v2_ticket_message SELECT n, 1, images FROM v2_ticket_message
+                 CROSS JOIN generate_series(4,504) n WHERE id=1",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let settings = settings_with(Some(30));
+    let cleanup = || cleanup_old_closed_ticket_images_with_settings(&pool, &dir.path, &settings);
+    assert_eq!(cleanup().await.unwrap(), 1);
+    assert!(path.exists() && owner.exists());
+    sqlx::query("UPDATE v2_ticket SET status=1 WHERE id=2")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cleanup().await.unwrap(), 0);
+    assert!(path.exists() && owner.exists());
+    sqlx::query("UPDATE v2_ticket SET updated_at=NOW()-interval '40 days' WHERE id=3")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(cleanup().await.unwrap(), 1);
+    assert!(!path.exists() && !owner.exists());
+    assert_eq!(cleanup().await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn retention_setting_drives_cleanup_cutoff() {
     let Some(pool) = connect_pg_schema("test_ticket_image_retention").await else {
         return;

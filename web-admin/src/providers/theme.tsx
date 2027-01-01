@@ -1,18 +1,8 @@
-import {
-  createContext,
-  type ReactNode,
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useState,
-} from 'react';
+import { type ReactNode, useEffect, useState } from 'react';
+import { ThemeContext, useAppearance, type ThemeMode } from '../../../web-shared/appearance';
+export { useTheme, type ThemeMode, type ThemePreference } from '../../../web-shared/appearance';
 import { adminPathParams, apiClient, readStoredAdminAuth, unwrapEnvelope } from '@/api/client';
 
-export type ThemeMode = 'light' | 'dark';
-/** User preference: 'system' follows the device (prefers-color-scheme)
- * live; 'light'/'dark' are manual overrides. Default is 'system'. */
-export type ThemePreference = 'system' | ThemeMode;
 
 const THEME_STORAGE_KEY = 'xboard_admin_theme';
 const THEME_COLOR_STORAGE_KEY = 'xboard_admin_theme_color';
@@ -41,78 +31,76 @@ const BRAND_PALETTES: Record<
   string,
   { light: BrandPalette; dark: BrandPalette }
 > = {
-  // EZ cobalt: admin default, matched to the EZ user frontend.
-  // Key stays 'green' for stored theme_color compatibility.
   green: {
     light: {
-      brand: '#2459c9',
-      brandHover: '#1d4db0',
-      brandSoft: 'rgba(36, 89, 201, 0.10)',
+      brand: '#0f766e',
+      brandHover: '#0b5a54',
+      brandSoft: 'rgba(15, 118, 110, 0.15)',
       brandFg: '#ffffff',
-      brandDeep: '#18408f',
-      brandBright: '#7aa5e8',
+      brandDeep: '#0f766e',
+      brandBright: '#0f766e',
     },
     dark: {
-      brand: '#356bd6',
-      brandHover: '#4a7ede',
-      brandSoft: 'rgba(111, 157, 240, 0.16)',
-      brandFg: '#ffffff',
-      brandDeep: '#2459c9',
-      brandBright: '#9ec2ff',
+      brand: '#5fb3ba',
+      brandHover: '#7cc4cb',
+      brandSoft: 'rgba(95, 179, 186, 0.16)',
+      brandFg: '#06272b',
+      brandDeep: '#5fb3ba',
+      brandBright: '#5fb3ba',
     },
   },
   blue: {
     light: {
-      brand: '#2f5d8a',
-      brandHover: '#264a6e',
-      brandSoft: 'rgba(47, 93, 138, 0.10)',
+      brand: '#0066ff',
+      brandHover: '#004fc4',
+      brandSoft: 'rgba(0, 102, 255, 0.14)',
       brandFg: '#ffffff',
-      brandDeep: '#2f5d8a',
-      brandBright: '#93b8d8',
+      brandDeep: '#0066ff',
+      brandBright: '#0066ff',
     },
     dark: {
-      brand: '#7aa8cf',
-      brandHover: '#93b8d8',
-      brandSoft: 'rgba(122, 168, 207, 0.16)',
-      brandFg: '#10222f',
-      brandDeep: '#264a6e',
-      brandBright: '#93b8d8',
+      brand: '#60a5fa',
+      brandHover: '#93c5fd',
+      brandSoft: 'rgba(96, 165, 250, 0.14)',
+      brandFg: '#0b1526',
+      brandDeep: '#60a5fa',
+      brandBright: '#60a5fa',
     },
   },
   black: {
     light: {
-      brand: '#2b2b29',
-      brandHover: '#1a1a18',
-      brandSoft: 'rgba(43, 43, 41, 0.08)',
+      brand: '#0f172a',
+      brandHover: '#1e293b',
+      brandSoft: 'rgba(15, 23, 42, 0.08)',
       brandFg: '#ffffff',
-      brandDeep: '#2b2b29',
-      brandBright: '#c9c7bf',
+      brandDeep: '#0f172a',
+      brandBright: '#0f172a',
     },
     dark: {
-      brand: '#e8e6e0',
-      brandHover: '#f2f1ec',
-      brandSoft: 'rgba(232, 230, 224, 0.14)',
-      brandFg: '#1a1a18',
-      brandDeep: '#2b2b29',
-      brandBright: '#c9c7bf',
+      brand: '#e2e8f0',
+      brandHover: '#f1f5f9',
+      brandSoft: 'rgba(226, 232, 240, 0.12)',
+      brandFg: '#0f172a',
+      brandDeep: '#e2e8f0',
+      brandBright: '#e2e8f0',
     },
   },
   darkblue: {
     light: {
-      brand: '#3a4a7a',
-      brandHover: '#2e3a61',
-      brandSoft: 'rgba(58, 74, 122, 0.10)',
+      brand: '#1e40af',
+      brandHover: '#1e3a8a',
+      brandSoft: 'rgba(30, 64, 175, 0.1)',
       brandFg: '#ffffff',
-      brandDeep: '#3a4a7a',
-      brandBright: '#a3b0d8',
+      brandDeep: '#1e40af',
+      brandBright: '#1e40af',
     },
     dark: {
-      brand: '#93a3cf',
-      brandHover: '#a3b0d8',
-      brandSoft: 'rgba(147, 163, 207, 0.16)',
-      brandFg: '#141b2e',
-      brandDeep: '#2e3a61',
-      brandBright: '#a3b0d8',
+      brand: '#818cf8',
+      brandHover: '#a5b4fc',
+      brandSoft: 'rgba(129, 140, 248, 0.14)',
+      brandFg: '#101736',
+      brandDeep: '#818cf8',
+      brandBright: '#818cf8',
     },
   },
 };
@@ -159,80 +147,22 @@ export function setAdminThemeColor(color: string): void {
   window.dispatchEvent(new CustomEvent<string>(ADMIN_THEME_COLOR_EVENT, { detail: color }));
 }
 
-function readInitialPreference(): ThemePreference {
-  try {
-    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'system' || saved === 'light' || saved === 'dark') return saved;
-  } catch {
-    // ignore
-  }
-  return 'system';
-}
-
-function readSystemTheme(): ThemeMode {
-  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-}
-
-interface ThemeContextValue {
-  /** Resolved mode actually applied. */
-  theme: ThemeMode;
-  preference: ThemePreference;
-  setPreference: (preference: ThemePreference) => void;
-  toggleTheme: () => void;
-}
-
-const ThemeContext = createContext<ThemeContextValue | null>(null);
-
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [preference, setPreference] = useState<ThemePreference>(readInitialPreference);
-  const [systemTheme, setSystemTheme] = useState<ThemeMode>(readSystemTheme);
-  const theme: ThemeMode = preference === 'system' ? systemTheme : preference;
+  const value = useAppearance(THEME_STORAGE_KEY);
   const [color, setColor] = useState<string>(readCachedColor);
+  useEffect(() => applyBrandColor(value.theme, color), [value.theme, color]);
 
   useEffect(() => {
-    const root = document.documentElement;
-    if (theme === 'dark') {
-      root.classList.add('dark');
-    } else {
-      root.classList.remove('dark');
-    }
-    root.style.colorScheme = theme;
-    applyBrandColor(theme, color);
-  }, [theme, color]);
-
-  // Persist only the preference — never the resolved mode, otherwise a
-  // system-derived value would silently become a manual override.
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, preference);
-    } catch {
-      // ignore
-    }
-  }, [preference]);
-
-  // Live-follow device appearance changes while preference is 'system'
-  // (resolved theme recomputes; manual overrides ignore this).
-  useEffect(() => {
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = () => setSystemTheme(mq.matches ? 'dark' : 'light');
-    onChange();
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
-  }, []);
-
-  useEffect(() => {
+    let cancelled = false;
     const onColor = (event: Event) => {
       const detail = (event as CustomEvent<string>).detail;
-      if (typeof detail === 'string') setColor(detail);
+      if (typeof detail !== 'string') return;
+      // A save or switch made after startup takes priority over the initial read.
+      cancelled = true;
+      setColor(detail);
     };
     window.addEventListener(ADMIN_THEME_COLOR_EVENT, onColor);
-    return () => window.removeEventListener(ADMIN_THEME_COLOR_EVENT, onColor);
-  }, []);
-
-  useEffect(() => {
-    if (!readStoredAdminAuth()) return;
-    let cancelled = false;
-    void (async () => {
+    if (readStoredAdminAuth()) void (async () => {
       try {
         const data = unwrapEnvelope(
           await apiClient.GET('/api/v2/{secure_path}/theme/getThemes', {
@@ -250,23 +180,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     })();
     return () => {
       cancelled = true;
+      window.removeEventListener(ADMIN_THEME_COLOR_EVENT, onColor);
     };
   }, []);
 
-  const toggleTheme = useCallback(() => {
-    setPreference((prev) => (prev === 'system' ? 'light' : prev === 'light' ? 'dark' : 'system'));
-  }, []);
-
-  const value = useMemo(
-    () => ({ theme, preference, setPreference, toggleTheme }),
-    [theme, preference, toggleTheme],
-  );
-
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
-}
-
-export function useTheme(): ThemeContextValue {
-  const ctx = useContext(ThemeContext);
-  if (!ctx) throw new Error('useTheme must be used within ThemeProvider');
-  return ctx;
 }

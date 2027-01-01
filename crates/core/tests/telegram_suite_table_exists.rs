@@ -8,25 +8,22 @@
 //! the first time the alerts switch was ever turned on, and would have
 //! broken `risk_denies_recent`, the TG `cmd_failures` report and the
 //! order-audit callback too — all four share this one function.
-//! The fix is the `::text` cast on the query.
+//! The query returns a boolean, avoiding a regclass decode.
 //!
 //! PostgreSQL-backed; skipped without `TEST_DATABASE_URL` (same
 //! convention as the other PG-backed regression files). Creates a
-//! scratch table in `public`, asserts `table_exists` returns true for
+//! scratch table in a private schema, asserts `table_exists` returns true for
 //! it and false for a table that does not exist, then drops the scratch
 //! table. No real Bot, no real Telegram API call.
 
-use sqlx::PgPool;
-use xboard_core::services::telegram_suite::store::table_exists;
+#[path = "support/pg.rs"]
+mod pg;
 
-fn pg_pool() -> Option<PgPool> {
-    let url = std::env::var("TEST_DATABASE_URL").ok()?;
-    Some(PgPool::connect_lazy(&url).expect("TEST_DATABASE_URL must be a valid Postgres URL"))
-}
+use xboard_core::services::telegram_suite::store::table_exists;
 
 #[tokio::test]
 async fn table_exists_returns_true_for_existing_and_false_for_missing() {
-    let Some(pool) = pg_pool() else {
+    let Some(pool) = pg::test_pool("test_tg_table_exists_1").await else {
         return;
     };
 

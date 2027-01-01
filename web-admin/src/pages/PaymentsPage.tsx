@@ -1,21 +1,21 @@
 import {
   closestCenter,
   DndContext,
-  type DragEndEvent,
+  KeyboardSensor,
   PointerSensor,
   useSensor,
   useSensors,
 } from '@dnd-kit/core';
 import {
-  arrayMove,
   SortableContext,
+  sortableKeyboardCoordinates,
   useSortable,
   verticalListSortingStrategy,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, Edit3, GripVertical, Plus, Trash2 } from 'lucide-react';
-import { type FormEvent, useEffect, useRef, useState } from 'react';
+import { type FormEvent, useEffect, useId, useRef, useState } from 'react';
 import {
   ApiRequestError,
   adminPathParams,
@@ -24,7 +24,7 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
+import { LoadError } from '@/components/LoadError';
 import { Switch } from '@/components/ui/controls';
 import {
   Dialog,
@@ -39,87 +39,89 @@ import { copyTextToClipboard } from '@/lib/clipboard';
 import { centsToYuanString, formatCents, parseYuanToCents } from '@/lib/format';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
-import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
+import { useAdminSort } from '@/lib/use-admin-sort';
+
+const paymentsKey = ['admin', 'payments'] as const;
+function requirePaymentReceipt(value: unknown) {
+  if (value !== true) throw new ApiRequestError(t('payments.unconfirmed'));
+}
 
 function SortablePaymentRow({
   item,
+  actionsDisabled,
   onToggle,
   onEdit,
   onDelete,
   onCopyUrl,
 }: {
   item: Schemas['AdminPaymentDto'];
+  actionsDisabled: boolean;
   onToggle: (id: number) => void;
-  onEdit: (item: Schemas['AdminPaymentDto']) => void;
+  onEdit: (item: Schemas['AdminPaymentDto'], opener: HTMLButtonElement) => void;
   onDelete: (id: number) => void;
   onCopyUrl: (url: string) => void;
 }) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({
     id: item.id,
+    disabled: actionsDisabled,
   });
 
   return (
-    <article
+    <tr
       ref={setNodeRef}
       style={{ transform: CSS.Transform.toString(transform), transition }}
-      className={`flex flex-col gap-5 px-6 py-6 sm:px-7 lg:flex-row lg:items-center ${
-        isDragging ? 'bg-subtle opacity-80' : item.enable ? '' : 'opacity-60'
-      }`}
+      className={isDragging ? 'bg-subtle opacity-80 transition-colors duration-150' : 'hover:bg-subtle/35 transition-colors duration-150'}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-4">
+      <td className="px-3 py-3 w-10">
         <button
+          ref={setActivatorNodeRef}
           type="button"
-          aria-label={item.name}
-          className="flex h-11 w-11 shrink-0 cursor-grab items-center justify-center rounded-xl text-secondary hover:bg-subtle hover:text-foreground active:cursor-grabbing"
+          aria-label={t('payments.reorder', { name: item.name })}
+          className="text-muted hover:text-foreground cursor-grab active:cursor-grabbing rounded-md focus-visible:outline-2 focus-visible:outline-brand aria-disabled:opacity-50"
           {...attributes}
           {...listeners}
         >
-          <GripVertical className="h-5 w-5" />
+          <GripVertical className="h-4 w-4" />
         </button>
-        <span
-          className={`h-12 w-1.5 shrink-0 rounded-full ${item.enable ? 'bg-brand' : 'bg-subtle'}`}
-          aria-hidden="true"
-        />
-        <div className="min-w-0">
-          <h2 className="truncate text-[1.375rem] leading-tight font-[750] tracking-[-0.02em] text-foreground">
-            {item.name}
-          </h2>
-          <p className="mt-1 text-sm font-semibold text-secondary tabular-nums">
-            #{item.id} · {item.enable ? t('common.enable') : t('marketing.k102')}
-          </p>
-        </div>
-      </div>
-
-      <div className="shrink-0 lg:w-52 lg:border-l lg:border-border lg:pl-6">
-        <p className="text-sm font-semibold text-secondary">{t('payments.k009')}</p>
-        <p className="mt-1 text-lg font-[750] text-foreground tabular-nums">
-          {item.handling_fee_fixed ? formatCents(item.handling_fee_fixed) : '¥0.00'}
-          <span className="font-semibold text-secondary"> + {item.handling_fee_percent ?? 0}%</span>
-        </p>
-      </div>
-
-      <div className="flex shrink-0 flex-wrap items-center gap-2">
-        <Button
+      </td>
+      <td className="px-3 py-3 font-mono text-xs text-secondary">#{item.id}</td>
+      <td className="px-3 py-3 font-medium text-foreground">
+        {item.name}
+        {!item.enable && <span className="block text-xs font-normal text-muted">{t('marketing.k102')}</span>}
+      </td>
+      <td className="px-3 py-3">
+        <span className="rounded bg-brand-soft px-2 py-0.5 text-xs font-semibold text-brand">
+          {driverDisplayName(item.payment)}
+        </span>
+      </td>
+      <td className="px-3 py-3 text-xs text-secondary">
+        {item.handling_fee_fixed ? formatCents(item.handling_fee_fixed) : '¥0.00'} +{' '}
+        {item.handling_fee_percent ?? 0}%
+      </td>
+      <td className="px-3 py-3">
+        <button
           type="button"
-          variant="outline"
-          className="h-11 px-4"
           onClick={() => onCopyUrl(item.notify_url)}
+          className="inline-flex items-center gap-1.5 font-mono text-xs text-brand hover:underline cursor-pointer"
         >
-          <Copy className="h-4 w-4" />
+          <Copy className="h-3 w-3" />
           <span>{t('payments.k001')}</span>
-        </Button>
-        <label className="inline-flex min-h-11 cursor-pointer items-center gap-2.5 rounded-xl border border-border px-3.5 text-sm font-semibold">
-          <Switch checked={item.enable} onCheckedChange={() => onToggle(item.id)} />
-          <span>{t('common.enable')}</span>
-        </label>
-        <Button aria-label={t('common.edit')} title={t('common.edit')} type="button" variant="ghost" size="icon" className="h-11 w-11" onClick={() => onEdit(item)}>
-          <Edit3 className="h-4.5 w-4.5" />
-        </Button>
-        <Button aria-label={t('common.delete')} title={t('common.delete')} type="button" variant="ghost" size="icon" className="h-11 w-11" onClick={() => onDelete(item.id)}>
-          <Trash2 className="h-4.5 w-4.5 text-danger" />
-        </Button>
-      </div>
-    </article>
+        </button>
+      </td>
+      <td className="px-3 py-3">
+        <Switch aria-label={t('common.enable')} disabled={actionsDisabled} checked={item.enable} onCheckedChange={() => onToggle(item.id)} />
+      </td>
+      <td className="px-3 py-3 text-right">
+        <div className="inline-flex items-center gap-1">
+          <Button aria-label={t('common.edit')} aria-disabled={actionsDisabled} title={t('common.edit')} type="button" variant="ghost" size="icon" className="aria-disabled:opacity-50" onClick={e => onEdit(item, e.currentTarget)}>
+            <Edit3 className="h-3.5 w-3.5" />
+          </Button>
+          <Button aria-label={t('common.delete')} disabled={actionsDisabled} title={t('common.delete')} type="button" variant="ghost" size="icon" onClick={() => onDelete(item.id)}>
+            <Trash2 className="h-3.5 w-3.5 text-danger" />
+          </Button>
+        </div>
+      </td>
+    </tr>
   );
 }
 
@@ -144,9 +146,12 @@ export function PaymentsPage() {
   const toast = useToast();
   const queryClient = useQueryClient();
 
-  const [items, setItems] = useState<Schemas['AdminPaymentDto'][]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editing, setEditing] = useState<Schemas['AdminPaymentDto'] | null>(null);
+  const editorOpener = useRef<HTMLButtonElement | null>(null);
+  const addButton = useRef<HTMLButtonElement | null>(null);
+  const writeInProgress = useRef(false);
+  const fieldId = useId();
 
   const [name, setName] = useState('');
   const [driver, setDriver] = useState('AlipayF2f');
@@ -156,10 +161,13 @@ export function PaymentsPage() {
   const [feePercent, setFeePercent] = useState('');
   const [driverConfig, setDriverConfig] = useState<Record<string, string>>({});
 
-  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }));
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  );
 
   const paymentsQuery = useQuery({
-    queryKey: ['admin', 'payments'],
+    queryKey: paymentsKey,
     queryFn: async () =>
       unwrapEnvelope(
         await apiClient.GET('/api/v2/{secure_path}/payment/fetch', {
@@ -189,10 +197,6 @@ export function PaymentsPage() {
       ),
     enabled: drawerOpen && Boolean(driver),
   });
-
-  useEffect(() => {
-    if (paymentsQuery.data) setItems(paymentsQuery.data);
-  }, [paymentsQuery.data]);
 
   // C7-P1-4: refill only when driver/editing identity changes;
   // a refetch must not overwrite unsaved credential edits.
@@ -228,52 +232,40 @@ export function PaymentsPage() {
     setDriverConfig(nextCfg);
   }, [driver, editing, formSchemaQuery.data]);
 
-  const invalidate = () => {
-    void queryClient.invalidateQueries({ queryKey: ['admin', 'payments'] });
-  };
+  const invalidate = () => queryClient.invalidateQueries({ queryKey: paymentsKey });
 
-  const sortMutation = useMutation({
-    mutationFn: async (ids: number[]) =>
-      unwrapEnvelope(
-        await apiClient.POST('/api/v2/{secure_path}/payment/sort', {
-          params: { path: adminPathParams() },
-          body: { ids },
-        }),
-      ),
-    onSuccess: (affected) => {
-      invalidate();
-      if (affected === 0) {
-        toast.error(t('payments.k027'));
-        return;
-      }
-      toast.success(t('payments.k002', { count: affected }));
-    },
-    onError: () => invalidate(),
+  const sortMutation = useAdminSort(paymentsQuery.data, {
+    queryKey: paymentsKey,
+    resource: 'payment',
+    success: count => t('payments.k002', { count }),
+    empty: t('payments.k027'),
+    partial: t('payments.partialSort'),
   });
+  const items = sortMutation.rows;
 
   const toggleMutation = useMutation({
-    mutationFn: async (id: number) =>
-      unwrapEnvelope(
+    mutationFn: async (id: number) => {
+      requirePaymentReceipt(unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/payment/show', {
           params: { path: adminPathParams() },
           body: { id },
         }),
-      ),
-    onSuccess: invalidate,
+      ));
+    },
+    onSettled: invalidate,
   });
 
   const dropMutation = useMutation({
-    mutationFn: async (id: number) =>
-      unwrapEnvelope(
+    mutationFn: async (id: number) => {
+      requirePaymentReceipt(unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/payment/drop', {
           params: { path: adminPathParams() },
           body: { id },
         }),
-      ),
-    onSuccess: () => {
-      invalidate();
-      toast.success(t('payments.k003'));
+      ));
     },
+    onSuccess: () => toast.success(t('payments.k003')),
+    onSettled: invalidate,
   });
 
   const saveMutation = useMutation({
@@ -357,7 +349,7 @@ export function PaymentsPage() {
         storedNonObjectConfig !== undefined && !configEdited
           ? storedNonObjectConfig
           : configOut;
-      return unwrapEnvelope(
+      requirePaymentReceipt(unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/payment/save', {
           params: { path: adminPathParams() },
           body: {
@@ -371,29 +363,32 @@ export function PaymentsPage() {
             config: configPayload,
           },
         }),
-      );
+      ));
     },
-    onSuccess: () => {
+    onSuccess: async () => {
       setDrawerOpen(false);
-      invalidate();
       toast.success(t('payments.k004'));
+      await invalidate();
     },
     onError: (err) => {
-      toast.error(err instanceof ApiRequestError ? err.message : t('nodeGroups.k003'));
+      toast.error(err instanceof ApiRequestError ? err.message : t('common.requestFailed'));
     },
   });
 
-  // Round-14 C14-P2-6: one mutex for sort/toggle/drop/save.
-  const paymentMutex = useActionMutex();
-  const paymentPending = useMutexPendingList(paymentMutex, 'payments', [
-    sortMutation.isPending,
-    toggleMutation.isPending,
-    dropMutation.isPending,
-    saveMutation.isPending,
-  ]);
+  const paymentPending = sortMutation.isPending || toggleMutation.isPending || dropMutation.isPending || saveMutation.isPending;
+  const actionsDisabled = paymentPending || paymentsQuery.isError;
+  // Lock before dispatch so two actions in the same event turn cannot issue overlapping writes.
+  const runWrite = async (action: () => Promise<unknown> | undefined) => {
+    if (writeInProgress.current || actionsDisabled) return;
+    writeInProgress.current = true;
+    try { await action(); }
+    catch { /* React Query reports mutation errors. */ }
+    finally { writeInProgress.current = false; }
+  };
 
-  const openModal = (item: Schemas['AdminPaymentDto'] | null) => {
-    if (paymentPending) return;
+  const openModal = (item: Schemas['AdminPaymentDto'] | null, opener: HTMLButtonElement) => {
+    if (actionsDisabled || writeInProgress.current) return;
+    editorOpener.current = opener;
     // C7-P1-4: never carry the previous channel's config in.
     setDriverConfig({});
     filledKeyRef.current = null;
@@ -419,40 +414,31 @@ export function PaymentsPage() {
     setDrawerOpen(true);
   };
 
-  const handleDragEnd = (e: DragEndEvent) => {
-    if (paymentPending) return;
-    const { active, over } = e;
-    if (!over || active.id === over.id) return;
-    const oldIdx = items.findIndex((i) => i.id === active.id);
-    const newIdx = items.findIndex((i) => i.id === over.id);
-    if (oldIdx < 0 || newIdx < 0) return;
-    const next = arrayMove(items, oldIdx, newIdx);
-    setItems(next);
-    sortMutation.mutate(next.map((i) => i.id));
-  };
-
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (paymentPending || !name.trim()) return;
-    saveMutation.mutate();
+    if (!name.trim()) return;
+    void runWrite(() => saveMutation.mutateAsync());
   };
 
   return (
-    <div className="space-y-6">
-      <PageHero
-        title={t('payments.k005')}
-        description={t('payments.k024')}
-        statValue={items.filter((i) => i.enable).length}
-        statLabel={t('common.enable')}
-        actions={
-          <Button type="button" disabled={paymentPending} onClick={() => openModal(null)}>
+    <div className="space-y-5">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold text-foreground">{t('payments.k005')}</h1>
+          <p className="text-xs text-secondary">
+            {t('payments.k026')}
+          </p>
+        </div>
+
+        <Button asChild className="aria-disabled:opacity-50">
+          <button ref={addButton} type="button" aria-disabled={actionsDisabled} onClick={e => openModal(null, e.currentTarget)}>
             <Plus className="h-4 w-4" />
             <span>{t('payments.k006')}</span>
-          </Button>
-        }
-      />
+          </button>
+        </Button>
+      </div>
 
-      <section className="grid grid-cols-1 divide-y divide-border min-[480px]:grid-cols-3 min-[480px]:divide-x min-[480px]:divide-y-0 overflow-hidden rounded-[1.75rem] border border-border bg-surface">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
         {[
           { label: t('payments.k005'), value: items.length },
           { label: t('common.enable'), value: items.filter((i) => i.enable).length },
@@ -461,52 +447,84 @@ export function PaymentsPage() {
             value: items.filter((i) => !i.enable).length,
           },
         ].map((cell) => (
-          <div key={cell.label} className="px-5 py-5 sm:px-7">
-            <p className="font-display text-3xl leading-none font-[750] tracking-[-0.02em] text-foreground tabular-nums">
-              {cell.value}
-            </p>
-            <p className="mt-2 text-sm font-semibold text-secondary">{cell.label}</p>
+          <div key={cell.label} className="rounded-xl border border-border bg-surface p-4">
+            <span className="text-xs text-secondary">{cell.label}</span>
+            <p className="mt-1 text-xl font-semibold tabular-nums">{cell.value}</p>
           </div>
         ))}
-      </section>
+      </div>
 
       {items.length > 0 && !items.some((i) => i.enable) && (
-        <p role="alert" className="rounded-xl border border-danger/40 bg-danger/10 px-5 py-4 font-semibold text-danger">{t('operator.noChannel')}</p>
+        <p role="alert" className="rounded-xl border border-danger/40 bg-danger/10 px-4 py-3 text-xs font-medium text-danger">{t('operator.noChannel')}</p>
       )}
-      <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
-        {items.length === 0 ? (
-          <div className="px-6 py-16 text-center text-base font-medium text-secondary">
-            {t('payments.k025')}
-          </div>
-        ) : (
-          <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-            <SortableContext items={items.map((i) => i.id)} strategy={verticalListSortingStrategy}>
-              <div className="divide-y divide-border">
-                {items.map((item) => (
-                  <SortablePaymentRow
-                    key={item.id}
-                    item={item}
-                    onToggle={(id) => { if (!paymentPending) toggleMutation.mutate(id); }}
-                    onEdit={openModal}
-                    onDelete={(id) => { if (!paymentPending && window.confirm(t('common.confirmDelete'))) dropMutation.mutate(id); }}
-                    onCopyUrl={async (url) => {
-                      const ok = await copyTextToClipboard(url);
-                      if (ok) {
-                        toast.success(t('payments.k011'));
-                      } else {
-                        toast.error(t('settings.k102'));
-                      }
-                    }}
-                  />
-                ))}
-              </div>
-            </SortableContext>
-          </DndContext>
-        )}
-      </section>
 
-      <Dialog open={drawerOpen} onOpenChange={(o) => { if (!o && saveMutation.isPending) return; setDrawerOpen(o); }}>
-        <DrawerContent className="max-w-xl" disableOverlayDismiss>
+      {paymentsQuery.isError && <LoadError query={paymentsQuery} />}
+      <div className="overflow-hidden rounded-xl border border-border bg-surface" aria-busy={paymentsQuery.isFetching}>
+        <div className="overflow-x-auto">
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            onDragEnd={event => void runWrite(() => sortMutation.move(event))}
+          >
+            <table className="w-full text-left text-sm">
+              <thead>
+                <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary">
+                  <th className="px-3 py-3 w-10" />
+                  <th className="px-3 py-3">ID</th>
+                  <th className="px-3 py-3">{t('payments.k007')}</th>
+                  <th className="px-3 py-3">{t('payments.k008')}</th>
+                  <th className="px-3 py-3">{t('payments.k009')}</th>
+                  <th className="px-3 py-3">{t('payments.k010')}</th>
+                  <th className="px-3 py-3">{t('common.enable')}</th>
+                  <th className="px-3 py-3 text-right">{t('common.actions')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border tabular-nums">
+                {items.length === 0 ? (
+                  !paymentsQuery.isError && !paymentsQuery.isLoading && (
+                    <tr>
+                      <td colSpan={8} className="px-4 py-10 text-center text-secondary">
+                        {t('payments.k025')}
+                      </td>
+                    </tr>
+                  )
+                ) : (
+                  <SortableContext
+                    items={items.map((i) => i.id)}
+                    strategy={verticalListSortingStrategy}
+                  >
+                    {items.map((item) => (
+                      <SortablePaymentRow
+                        key={item.id}
+                        item={item}
+                        actionsDisabled={actionsDisabled}
+                        onToggle={id => void runWrite(() => toggleMutation.mutateAsync(id))}
+                        onEdit={openModal}
+                        onDelete={id => void runWrite(() => window.confirm(t('common.confirmDelete')) ? dropMutation.mutateAsync(id) : undefined)}
+                        onCopyUrl={async (url) => {
+                          const ok = await copyTextToClipboard(url);
+                          if (ok) {
+                            toast.success(t('payments.k011'));
+                          } else {
+                            toast.error(t('settings.k102'));
+                          }
+                        }}
+                      />
+                    ))}
+                  </SortableContext>
+                )}
+              </tbody>
+            </table>
+          </DndContext>
+        </div>
+      </div>
+
+      <Dialog open={drawerOpen} onOpenChange={open => { if (open || !writeInProgress.current) setDrawerOpen(open); }}>
+        <DrawerContent className="max-w-xl" disableOverlayDismiss onCloseAutoFocus={event => {
+          event.preventDefault();
+          const opener = editorOpener.current;
+          (opener?.isConnected ? opener : addButton.current)?.focus();
+        }}>
           <DialogHeader>
             <DialogTitle>{editing ? t('payments.k012') : t('payments.k013')}</DialogTitle>
             <DialogDescription>
@@ -519,8 +537,9 @@ export function PaymentsPage() {
             <fieldset disabled={saveMutation.isPending} className="space-y-4 min-w-0">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <Label>{t('payments.k014')}</Label>
+                <Label htmlFor={`${fieldId}-name`}>{t('payments.k014')}</Label>
                 <Input
+                  id={`${fieldId}-name`}
                   required
                   placeholder={t('payments.k015')}
                   value={name}
@@ -529,8 +548,8 @@ export function PaymentsPage() {
               </div>
 
               <div className="space-y-1.5">
-                <Label>{t('payments.k016')}</Label>
-                <Select value={driver} onChange={(e) => { setDriverConfig({}); filledKeyRef.current = null; setDriver(e.target.value); }}>
+                <Label htmlFor={`${fieldId}-driver`}>{t('payments.k016')}</Label>
+                <Select id={`${fieldId}-driver`} value={driver} onChange={(e) => { setDriverConfig({}); filledKeyRef.current = null; setDriver(e.target.value); }}>
                   {!(methodsQuery.data ?? []).includes(driver) && driver && (
                     <option value={driver}>{driver}</option>
                   )}
@@ -545,8 +564,10 @@ export function PaymentsPage() {
               </div>
 
               <div className="space-y-1.5">
-                <Label>{t('payments.k017')}</Label>
+                <Label htmlFor={`${fieldId}-fixed`}>{t('payments.k017')}</Label>
                 <Input
+                  id={`${fieldId}-fixed`}
+                  inputMode="decimal"
                   placeholder="0.00"
                   value={feeFixedYuan}
                   onChange={(e) => setFeeFixedYuan(e.target.value)}
@@ -554,8 +575,10 @@ export function PaymentsPage() {
               </div>
 
               <div className="space-y-1.5">
-                <Label>{t('payments.k018')}</Label>
+                <Label htmlFor={`${fieldId}-percent`}>{t('payments.k018')}</Label>
                 <Input
+                  id={`${fieldId}-percent`}
+                  inputMode="decimal"
                   placeholder="2.5"
                   value={feePercent}
                   onChange={(e) => setFeePercent(e.target.value)}
@@ -563,13 +586,15 @@ export function PaymentsPage() {
               </div>
 
               <div className="space-y-1.5">
-                <Label>{t('payments.k019')}</Label>
-                <Input value={icon} onChange={(e) => setIcon(e.target.value)} />
+                <Label htmlFor={`${fieldId}-icon`}>{t('payments.k019')}</Label>
+                <Input id={`${fieldId}-icon`} inputMode="url" value={icon} onChange={(e) => setIcon(e.target.value)} />
               </div>
 
               <div className="space-y-1.5">
-                <Label>{t('payments.k020')}</Label>
+                <Label htmlFor={`${fieldId}-notify`}>{t('payments.k020')}</Label>
                 <Input
+                  id={`${fieldId}-notify`}
+                  inputMode="url"
                   placeholder="https://pay-callback.example.com"
                   value={notifyDomain}
                   onChange={(e) => setNotifyDomain(e.target.value)}
@@ -588,18 +613,19 @@ export function PaymentsPage() {
               )}
             {/* Dynamic Driver Credential Fields */}
             <div className="space-y-3 border-t border-border pt-4">
-              <h3 className="text-base font-[700] text-foreground">
+              <h3 className="text-xs font-semibold text-foreground uppercase">
                 {t('payments.k023', { v0: driverDisplayName(driver) })}
               </h3>
 
-              {formSchemaQuery.isLoading ? (
-                <p className="text-sm font-medium text-secondary">{t('payments.k021')}</p>
+              {formSchemaQuery.isError ? <LoadError query={formSchemaQuery} /> : formSchemaQuery.isLoading ? (
+                <p className="text-xs text-secondary">{t('payments.k021')}</p>
               ) : (
-                Object.entries(formSchemaQuery.data ?? {}).map(([fieldKey, meta]) => (
+                Object.entries(formSchemaQuery.data ?? {}).map(([fieldKey, meta], index) => (
                   <div key={fieldKey} className="space-y-1.5">
-                    <Label>{meta.label || fieldKey}</Label>
+                    <Label htmlFor={`${fieldId}-credential-${index}`}>{meta.label || fieldKey}</Label>
                     {meta.type === 'select' && meta.options.length > 0 ? (
                       <Select
+                        id={`${fieldId}-credential-${index}`}
                         value={driverConfig[fieldKey] ?? ''}
                         onChange={(e) =>
                           setDriverConfig((prev) => ({ ...prev, [fieldKey]: e.target.value }))
@@ -622,6 +648,7 @@ export function PaymentsPage() {
                       </Select>
                     ) : (
                       <Input
+                        id={`${fieldId}-credential-${index}`}
                         placeholder={meta.placeholder || fieldKey}
                         className="font-mono text-xs"
                         value={driverConfig[fieldKey] ?? ''}
@@ -631,7 +658,7 @@ export function PaymentsPage() {
                       />
                     )}
                     {meta.description && (
-                      <p className="text-[13px] font-medium text-secondary">{meta.description}</p>
+                      <p className="text-[11px] text-muted">{meta.description}</p>
                     )}
                   </div>
                 ))
@@ -639,10 +666,10 @@ export function PaymentsPage() {
             </div>
 
             <div className="flex justify-end gap-2 border-t border-border pt-4">
-              <Button type="button" variant="outline" disabled={saveMutation.isPending} onClick={() => { if (!saveMutation.isPending) setDrawerOpen(false); }}>
+              <Button type="button" variant="outline" onClick={() => { if (!writeInProgress.current) setDrawerOpen(false); }}>
                 {t('users.k091')}
               </Button>
-              <Button type="submit" disabled={paymentPending || !formSchemaQuery.isSuccess}>
+              <Button type="submit" disabled={actionsDisabled || !formSchemaQuery.isSuccess}>
                 {t('payments.k022')}
               </Button>
             </div>

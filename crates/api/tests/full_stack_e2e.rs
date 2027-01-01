@@ -46,10 +46,10 @@ use xboard_core::services::node_registry::NodeRegistry;
 use xboard_core::services::order::{
     AdminOrderAssignRequest, CheckoutPrepareResult, OrderPolicyConfig, OrderSaveRequest,
     OrderService, OrderStore, OrderWithPlanList, OrderWithRelations, PaidOutcome,
-    compute_discounts, generate_order_no,
+    compute_discounts, currency_matches, generate_order_no,
 };
 use xboard_core::services::passport::{CreateUserSpec, PassportService, PassportStore};
-use xboard_core::services::payment::{PaymentService, PaymentStore};
+use xboard_core::services::payment::{PaymentService, PaymentStore, compute_handling_amount};
 use xboard_core::services::plan::{PlanService, PlanStore};
 use xboard_core::services::random_hex_32;
 use xboard_core::services::risk::{RiskDecisionKind, RiskEvaluation, RiskEvaluationInput};
@@ -86,11 +86,13 @@ struct FullStackDb {
     plans: Vec<Plan>,
     users: Vec<User>,
     orders: Vec<Order>,
+    checkout_currency: HashMap<String, Option<String>>,
     payments: Vec<Payment>,
     coupons: Vec<Coupon>,
     sessions: Vec<PersonalAccessToken>,
     sent_emails: Vec<(String, String, String)>,
     tg_messages: Vec<(i64, String)>,
+    heartbeat_during_alert: Option<(String, String)>,
     traffic_dedup: std::collections::HashSet<(i64, String)>,
     next_id: i64,
 }
@@ -763,7 +765,7 @@ impl OrderStore for FullStackHarness {
         user_id: i64,
         trade_no: String,
         payment: Option<Payment>,
-        _currency: Option<String>,
+        currency: Option<String>,
     ) -> BoxFuture<'_, AppResult<CheckoutPrepareResult>> {
         Box::pin(async move {
             let mut db = self.db.lock().await;
@@ -818,11 +820,18 @@ impl OrderStore for FullStackHarness {
 
             let pay = payment
                 .ok_or_else(|| AppError::business(400, 400, "Payment method is not available"))?;
-            db.orders[idx].payment_id = Some(pay.id);
-            let total = db.orders[idx].total_amount;
+            db.checkout_currency.insert(trade_no, currency);
+            let order = &mut db.orders[idx];
+            order.payment_id = Some(pay.id);
+            order.handling_amount = compute_handling_amount(
+                order.total_amount,
+                pay.handling_fee_fixed,
+                pay.handling_fee_percent_bps,
+            );
             Ok(CheckoutPrepareResult::RequiresGateway {
-                order: Box::new(db.orders[idx].clone()),
-                payable_total_amount: total,
+                order: Box::new(order.clone()),
+                payable_total_amount: order.amount_with_handling(),
+                checkout_attempt_id: None,
             })
         })
     }
@@ -833,7 +842,7 @@ impl OrderStore for FullStackHarness {
         callback_no: String,
         paid_amount_cents: Option<i64>,
         verified_payment_id: Option<i64>,
-        _verified_currency: Option<String>,
+        verified_currency: Option<String>,
         verified_user_id: Option<i64>,
         _policy: OrderPolicyConfig,
         now: DateTime<Utc>,
@@ -844,27 +853,23 @@ impl OrderStore for FullStackHarness {
             let Some(idx) = db.orders.iter().position(|o| o.trade_no == trade_no) else {
                 return Err(AppError::NotFound("Order not found".to_string()));
             };
-            // AQ-L1: same owner check as the PG implementation.
-            // F-AT-4: like production, a mismatch records
-            // `AmountMismatchRecorded` (the caller acks the
-            // gateway) instead of a bare 400 — this harness has
-            // no reconciliation table, so `reconciliation_id`
-            // is 0; the durable row is pinned by the PG test.
-            if let Some(uid) = verified_user_id
-                && uid != db.orders[idx].user_id
-            {
-                let expected = db.orders[idx]
-                    .total_amount
-                    .saturating_add(db.orders[idx].handling_amount.unwrap_or(0));
-                return Ok(PaidOutcome::AmountMismatchRecorded {
-                    order_id: db.orders[idx].id,
-                    trade_no: db.orders[idx].trade_no.clone(),
+            // This harness models one checkout per order. PG tests cover
+            // multiple attempts and durable reconciliation rows.
+            let order = &db.orders[idx];
+            let expected = order.amount_with_handling();
+            let mismatch = |reason: &str| {
+                Ok(PaidOutcome::AmountMismatchRecorded {
+                    order_id: order.id,
+                    trade_no: order.trade_no.clone(),
                     reconciliation_id: 0,
                     paid_amount_cents: paid_amount_cents.unwrap_or(0).max(0),
                     expected_amount_cents: expected,
-                    reason: "user_mismatch".to_string(),
+                    reason: reason.to_owned(),
                     inserted: true,
-                });
+                })
+            };
+            if verified_user_id.is_some_and(|uid| uid != order.user_id) {
+                return mismatch("user_mismatch");
             }
             if let Some(vpid) = verified_payment_id {
                 match db.orders[idx].payment_id {
@@ -885,11 +890,15 @@ impl OrderStore for FullStackHarness {
                 return Ok(PaidOutcome::already_processed(db.orders[idx].status));
             }
             if let Some(paid_cents) = paid_amount_cents {
-                let expected = db.orders[idx]
-                    .total_amount
-                    .saturating_add(db.orders[idx].handling_amount.unwrap_or(0));
-                if paid_cents < expected {
-                    return Err(AppError::business(400, 400, "Payment amount mismatch"));
+                if paid_cents != expected {
+                    return mismatch("amount_mismatch");
+                }
+                let currency = db
+                    .checkout_currency
+                    .get(&trade_no)
+                    .and_then(Option::as_deref);
+                if !currency_matches(currency, verified_currency.as_deref()) {
+                    return mismatch("currency_mismatch");
                 }
             }
             let order_id = db.orders[idx].id;
@@ -1668,7 +1677,11 @@ impl TelegramTransport for FullStackHarness {
     ) -> BoxFuture<'a, AppResult<()>> {
         let msg = text.to_string();
         Box::pin(async move {
-            self.db.lock().await.tg_messages.push((chat_id, msg));
+            let mut db = self.db.lock().await;
+            db.tg_messages.push((chat_id, msg));
+            if let Some((key, value)) = db.heartbeat_during_alert.take() {
+                db.kv_cache.insert(key, value);
+            }
             Ok(())
         })
     }
@@ -1885,9 +1898,16 @@ impl OpsCliStore for FullStackHarness {
         })
     }
 
-    fn delete_cache_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, AppResult<()>> {
+    fn delete_cache_i64_if_equal<'a>(
+        &'a self,
+        key: &'a str,
+        expected: i64,
+    ) -> BoxFuture<'a, AppResult<()>> {
         Box::pin(async move {
-            self.db.lock().await.kv_cache.remove(key);
+            let mut db = self.db.lock().await;
+            if db.kv_cache.get(key).and_then(|v| v.parse::<i64>().ok()) == Some(expected) {
+                db.kv_cache.remove(key);
+            }
             Ok(())
         })
     }
@@ -2220,6 +2240,131 @@ fn make_server(
     }
 }
 
+fn monthly_plan(now: DateTime<Utc>) -> Plan {
+    let mut plan_prices = BTreeMap::new();
+    plan_prices.insert("monthly".to_string(), 2_900);
+    plan_prices.insert("quarterly".to_string(), 7_900);
+    plan_prices.insert("yearly".to_string(), 29_900);
+    plan_prices.insert("reset_traffic".to_string(), 1_000);
+
+    Plan {
+        id: 1,
+        group_id: Some(1),
+        transfer_enable: 100 * GB,
+        name: "Pro Monthly 100G".to_string(),
+        prices: Json(plan_prices),
+        sell: true,
+        speed_limit: Some(500),
+        device_limit: Some(3),
+        show: true,
+        sort: Some(1),
+        renew: true,
+        content: Some("IPLC Dedicated Lines".to_string()),
+        tags: Json(vec!["HOT".to_string()]),
+        reset_traffic_method: None,
+        capacity_limit: None,
+        force_update: false,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn full_stack_gateway_requires_exact_total_and_currency() {
+    let harness = FullStackHarness::default();
+    let now = Utc::now();
+    {
+        let mut db = harness.db.lock().await;
+        db.users.push(User {
+            id: 7,
+            ..User::default()
+        });
+        db.plans.push(monthly_plan(now));
+    }
+    let order = harness
+        .create_order_tx(
+            7,
+            OrderSaveRequest {
+                plan_id: 1,
+                period: "month_price".into(),
+                coupon_code: None,
+            },
+            OrderPolicyConfig::default(),
+            now,
+        )
+        .await
+        .unwrap();
+    let payment = Payment {
+        id: 5,
+        uuid: "local".into(),
+        payment: "local".into(),
+        name: "Local".into(),
+        icon: None,
+        config: Json(json!({})),
+        notify_domain: None,
+        handling_fee_fixed: Some(1),
+        handling_fee_percent_bps: Some(100),
+        enable: true,
+        sort: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let prepared = harness
+        .prepare_checkout_tx(7, order.trade_no.clone(), Some(payment), Some("CNY".into()))
+        .await
+        .unwrap();
+    let CheckoutPrepareResult::RequiresGateway {
+        payable_total_amount,
+        ..
+    } = prepared
+    else {
+        panic!("expected gateway checkout");
+    };
+    // 2,900 cents plus 1% and one cent.
+    assert_eq!(payable_total_amount, 2930);
+    let settle = |amount, currency: &str| {
+        harness.mark_paid_and_open_tx(
+            order.trade_no.clone(),
+            format!("local-{amount}-{currency}"),
+            Some(amount),
+            Some(5),
+            Some(currency.to_owned()),
+            Some(7),
+            OrderPolicyConfig::default(),
+            now,
+        )
+    };
+    for (amount, currency, expected_reason) in [
+        (2929, "CNY", "amount_mismatch"),
+        (2931, "CNY", "amount_mismatch"),
+        (2930, "USD", "currency_mismatch"),
+    ] {
+        assert!(matches!(settle(amount, currency).await.unwrap(),
+            PaidOutcome::AmountMismatchRecorded {
+                paid_amount_cents, expected_amount_cents: 2930, reason, ..
+            } if paid_amount_cents == amount && reason == expected_reason
+        ));
+        let db = harness.db.lock().await;
+        assert_eq!(db.orders[0].status, Order::STATUS_PENDING);
+        assert!(db.orders[0].callback_no.is_none());
+        assert!(db.orders[0].paid_at.is_none());
+        assert!(db.users[0].plan_id.is_none());
+        assert!(db.users[0].expired_at.is_none());
+    }
+    assert!(matches!(
+        settle(2930, " cny ").await.unwrap(),
+        PaidOutcome::Opened { .. }
+    ));
+    assert!(matches!(
+        settle(2930, " cny ").await.unwrap(),
+        PaidOutcome::AlreadyProcessed { .. }
+    ));
+    let db = harness.db.lock().await;
+    assert_eq!(db.orders[0].status, Order::STATUS_COMPLETED);
+    assert_eq!(db.users[0].plan_id, Some(1));
+    assert_eq!(db.users[0].expired_at, Some(now + Duration::days(30)));
+}
+
 // =============================================================================
 // E2E Test 1: Full Closed-Loop Journey
 // =============================================================================
@@ -2288,32 +2433,7 @@ async fn full_stack_closed_loop_e2e() {
             created_at: now,
             updated_at: now,
         });
-        let mut plan_prices = BTreeMap::new();
-        plan_prices.insert("monthly".to_string(), 2_900);
-        plan_prices.insert("quarterly".to_string(), 7_900);
-        plan_prices.insert("yearly".to_string(), 29_900);
-        plan_prices.insert("reset_traffic".to_string(), 1_000);
-
-        db.plans.push(Plan {
-            id: 1,
-            group_id: Some(1),
-            transfer_enable: 100 * GB,
-            name: "Pro Monthly 100G".to_string(),
-            prices: Json(plan_prices),
-            sell: true,
-            speed_limit: Some(500),
-            device_limit: Some(3),
-            show: true,
-            sort: Some(1),
-            renew: true,
-            content: Some("IPLC Dedicated Lines".to_string()),
-            tags: Json(vec!["HOT".to_string()]),
-            reset_traffic_method: None,
-            capacity_limit: None,
-            force_update: false,
-            created_at: now,
-            updated_at: now,
-        });
+        db.plans.push(monthly_plan(now));
 
         // 1. VLESS Reality
         db.servers.push(make_server(
@@ -3479,6 +3599,30 @@ async fn ops_cli_commands_and_v2b_migration_e2e() {
     // Second run immediately after must NOT send duplicate alerts
     let check2 = stack.ops_cli.check_offline_servers(now_ts).await.unwrap();
     assert!(check2.offline_alerted.is_empty());
+
+    // A heartbeat committed while Telegram delivers the stale alert survives its cleanup.
+    let key = "SERVER_VLESS_LAST_CHECK_AT_100".to_string();
+    {
+        let mut db = stack.harness.db.lock().await;
+        db.kv_cache.insert(key.clone(), (now_ts - 2400).to_string());
+        db.heartbeat_during_alert = Some((key.clone(), now_ts.to_string()));
+    }
+    let recovered = stack.ops_cli.check_offline_servers(now_ts).await.unwrap();
+    assert_eq!(recovered.offline_alerted.len(), 1);
+    assert_eq!(
+        stack.harness.db.lock().await.kv_cache.get(&key),
+        Some(&now_ts.to_string())
+    );
+    assert!(
+        stack
+            .ops_cli
+            .check_offline_servers(now_ts)
+            .await
+            .unwrap()
+            .offline_alerted
+            .is_empty()
+    );
+    assert_eq!(stack.harness.db.lock().await.tg_messages.len(), 2);
 
     let _ = tokio::fs::remove_dir_all(&stack.spa_tmp).await;
 }

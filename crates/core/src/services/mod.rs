@@ -31,6 +31,33 @@ use rand::RngExt;
 
 use crate::models::normalize_email;
 
+/// One-based page containing the last item. Empty lists still have page 1.
+pub fn last_page(total: i64, per_page: i64) -> i64 {
+    (total.max(1) - 1) / per_page.max(1) + 1
+}
+
+/// Replaces both subscription credentials and returns the UUID and node group
+/// from the same row version, including when another writer holds its lock.
+pub(crate) async fn rotate_user_credentials(
+    db: &sqlx::PgPool,
+    user_id: i64,
+    new_uuid: uuid::Uuid,
+    new_token: &str,
+) -> Result<Option<(uuid::Uuid, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH prior AS (
+             SELECT id, uuid, group_id FROM v2_user WHERE id = $3 FOR UPDATE
+         )
+         UPDATE v2_user AS u SET uuid = $1, token = $2, updated_at = NOW()
+         FROM prior WHERE u.id = prior.id RETURNING prior.uuid, prior.group_id",
+    )
+    .bind(new_uuid)
+    .bind(new_token)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await
+}
+
 /// Round-22 A22-P2-1 (`round22_money_graph_lock`): global
 /// lock-order scheme for the money graph. The declared row
 /// order is coupon -> plan -> group -> order rows (id order)
@@ -74,8 +101,8 @@ use crate::models::normalize_email;
 /// user-first aligned).
 /// Nested-call rule: a participant must not start another
 /// participant transaction before committing/rolling back
-/// (open-after-callback and top-up dispatch already run
-/// after commit/rollback).
+/// (open-after-callback starts after commit, and top-up
+/// dispatch uses the existing open transaction).
 pub(crate) async fn money_graph_lock_round22(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<(), sqlx::Error> {
@@ -296,70 +323,98 @@ pub fn random_upper_alphanum(len: usize) -> String {
 /// Parses a yuan value (`serde_json::Value` number or string like `19.9`, `"19.90"`, `20`) into exact
 /// integer cents (`i64`) without floating-point arithmetic.
 pub fn parse_yuan_value_to_cents(val: &serde_json::Value) -> Option<i64> {
-    let raw = match val {
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::String(s) => s.trim().to_string(),
-        _ => return None,
-    };
-    parse_decimal_str_scaled(&raw, 2)
+    parse_decimal_value_scaled(val, 2)
 }
 
-/// Parses a decimal string with exact scaling (`10^scale`) using integer math (`scale=2` for cents,
-/// `scale=4` for basis points, `scale=2` for percentage bps where `1.5%` -> `150` bps).
+fn parse_decimal_value_scaled(val: &serde_json::Value, scale: u32) -> Option<i64> {
+    match val {
+        serde_json::Value::String(s) => parse_decimal_str_scaled(s, scale),
+        serde_json::Value::Number(n) => parse_decimal_str_scaled(&n.to_string(), scale),
+        _ => None,
+    }
+}
+
+/// Rounds a decimal to `scale` places, ties away from zero. Payment receipts
+/// use the stricter `payments::parse_major_to_cents` instead.
 pub fn parse_decimal_str_scaled(raw: &str, scale: u32) -> Option<i64> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (neg, unsigned) = match trimmed.strip_prefix('-') {
+    let raw = raw.trim();
+    let (negative, digits) = match raw.strip_prefix('-') {
         Some(rest) => (true, rest),
-        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+        None => (false, raw.strip_prefix('+').unwrap_or(raw)),
     };
-    let factor = 10_i128.pow(scale);
-    let (whole_str, frac_str) = match unsigned.split_once('.') {
-        Some((w, f)) => (w, f),
-        None => (unsigned, ""),
-    };
-    if whole_str.is_empty() && frac_str.is_empty() {
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if whole.is_empty() && fraction.is_empty() {
         return None;
     }
-    let whole: i128 = if whole_str.is_empty() {
-        0
-    } else {
-        whole_str.parse().ok()?
-    };
-    let mut frac_digits = String::with_capacity(scale as usize);
-    let mut extra_digit = None;
-    for (idx, ch) in frac_str.chars().enumerate() {
-        if !ch.is_ascii_digit() {
+
+    let keep = fraction.len().min(scale as usize);
+    let (kept, rest) = fraction.as_bytes().split_at(keep);
+    let mut value = 0_u64;
+    for digit in whole.bytes().chain(kept.iter().copied()) {
+        if !digit.is_ascii_digit() {
             return None;
         }
-        if idx < scale as usize {
-            frac_digits.push(ch);
-        } else if idx == scale as usize {
-            extra_digit = ch.to_digit(10);
-        }
+        value = value
+            .checked_mul(10)?
+            .checked_add(u64::from(digit - b'0'))?;
     }
-    while frac_digits.len() < scale as usize {
-        frac_digits.push('0');
+    if !rest.iter().all(u8::is_ascii_digit) {
+        return None;
     }
-    let mut frac: i128 = if frac_digits.is_empty() {
-        0
-    } else {
-        frac_digits.parse().ok()?
-    };
-    if extra_digit.is_some_and(|d| d >= 5) {
-        frac += 1;
+    if value != 0 && keep < scale as usize {
+        value = value.checked_mul(10_u64.checked_pow(scale - keep as u32)?)?;
     }
-    let mut total = whole.checked_mul(factor)?.checked_add(frac)?;
-    if neg {
-        total = -total;
+    if rest.first().is_some_and(|&d| d >= b'5') {
+        value = value.checked_add(1)?;
     }
-    i64::try_from(total).ok()
+    let value = i128::from(value);
+    i64::try_from(if negative { -value } else { value }).ok()
 }
 
 /// Default withdraw methods (`App\Utils\Dict::WITHDRAW_METHOD_WHITELIST_DEFAULT`).
 pub const DEFAULT_WITHDRAW_METHODS: &[&str] = &["支付宝", "USDT", "Paypal"];
+
+#[cfg(test)]
+mod decimal_tests {
+    use super::{parse_decimal_str_scaled as scaled, parse_yuan_value_to_cents as yuan};
+    use crate::payments::parse_major_to_cents;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_invalid_decimals_including_repeated_signs() {
+        for s in [
+            "", ".", "+", "-", "1.250x", "1.0.1", "1e2", "--1.25", "+-1", "++1", "-+1",
+        ] {
+            assert_eq!(yuan(&json!(s)), None, "{s}");
+        }
+        for v in [json!(null), json!(false), json!([]), json!({})] {
+            assert_eq!(yuan(&v), None);
+        }
+    }
+
+    #[test]
+    fn decimal_rounding_and_receipt_precision_stay_distinct() {
+        assert_eq!(yuan(&json!(19.9)), Some(1990));
+        assert_eq!(yuan(&json!(" +19.995 ")), Some(2000));
+        assert_eq!(yuan(&json!("-.005")), Some(-1));
+        assert_eq!(scaled("1.", 4), Some(10000));
+        assert_eq!(scaled(".5", 0), Some(1));
+        assert_eq!(scaled("-1.499", 0), Some(-1));
+        assert_eq!(scaled("0.00005", 4), Some(1));
+        assert!(parse_major_to_cents("19.995").is_err());
+        assert_eq!(parse_major_to_cents("19.9900").unwrap(), 1999);
+        assert_eq!(scaled("92233720368547758.074", 2), Some(i64::MAX));
+        assert_eq!(scaled("92233720368547758.075", 2), None);
+        assert_eq!(scaled("-92233720368547758.075", 2), Some(i64::MIN));
+        assert_eq!(scaled("-92233720368547758.085", 2), None);
+    }
+
+    #[test]
+    fn decimal_scale_overflow_is_checked() {
+        assert_eq!(scaled("1", 39), None);
+        assert_eq!(scaled("1", u32::MAX), None);
+    }
+}
 
 #[cfg(test)]
 mod cache_key_tests_round14 {

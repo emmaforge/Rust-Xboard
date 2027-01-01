@@ -1,6 +1,6 @@
 import { pollingInterval } from '@/lib/polling';
 import { useQuery } from '@tanstack/react-query';
-import { Link, useNavigate } from '@tanstack/react-router';
+import { Link } from '@tanstack/react-router';
 import {
   Activity,
   AlertTriangle,
@@ -14,7 +14,7 @@ import {
   TrendingUp,
   Users,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -27,6 +27,7 @@ import {
   YAxis,
 } from 'recharts';
 import { adminPathParams, apiClient, unwrapEnvelope } from '@/api/client';
+import { LoadError } from '@/components/LoadError';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -105,18 +106,18 @@ type IncomeRangeKey = 'all' | RangeKey;
 // Range preset labels are built inside the component with t() so they follow
 // the current locale (module-level constants would freeze the load-time language).
 
-/** 浏览器本地自然日起 offset 天后的日期（YYYY-MM-DD）。与 getOrder 的 start_date/end_date 同一口径。后端把日期串按上海日解析；管理员浏览器在东八区时，本地日与上海日一致。 */
-function localDayDateString(offsetDays: number): string {
-  // Beijing calendar day (backend parses date strings as Shanghai days).
-  const d = new Date(Date.now() + 8 * 3600 * 1000 + offsetDays * 86400 * 1000);
+/** 北京自然日起 offset 天后的日期，与后端上海日解析口径一致，不随浏览器时区变化。 */
+function localDayDateString(offsetDays: number, baseDate?: string): string {
+  const d = baseDate ? new Date(`${baseDate}T00:00:00Z`) : new Date(Date.now() + 8 * 3600 * 1000);
+  d.setUTCDate(d.getUTCDate() + offsetDays);
   const y = d.getUTCFullYear();
   const m = String(d.getUTCMonth() + 1).padStart(2, '0');
   const day = String(d.getUTCDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
 }
 
-function localMonthDateString(yearOffset: number, monthOffset: number, day: number): string {
-  const nowBj = new Date(Date.now() + 8 * 3600 * 1000);
+function localMonthDateString(yearOffset: number, monthOffset: number, day: number, baseDate: string): string {
+  const nowBj = new Date(`${baseDate}T00:00:00Z`);
   const d = new Date(Date.UTC(nowBj.getUTCFullYear() + yearOffset, nowBj.getUTCMonth() + monthOffset, day));
   const y = d.getUTCFullYear();
   const m = String(d.getUTCMonth() + 1).padStart(2, '0');
@@ -130,32 +131,32 @@ interface IncomeRangeParams {
 }
 
 /**
- * 共享的日期范围换算：返回闭区间 [startDate, endDate]（YYYY-MM-DD，浏览器本地自然日）。
+ * 共享的日期范围换算：返回北京自然日闭区间 [startDate, endDate]（YYYY-MM-DD）。
  * 自定义需起止都填且开始不晚于结束，否则 valid=false，不发请求。
  */
 function resolveDateRange(
   key: RangeKey,
   customStart: string,
   customEnd: string,
+  today: string,
 ): { startDate: string; endDate: string; valid: boolean } {
-  const today = localDayDateString(0);
   switch (key) {
     case 'today':
       return { startDate: today, endDate: today, valid: true };
     case 'yesterday': {
-      const yesterday = localDayDateString(-1);
+      const yesterday = localDayDateString(-1, today);
       return { startDate: yesterday, endDate: yesterday, valid: true };
     }
     case 'last7':
-      return { startDate: localDayDateString(-6), endDate: today, valid: true };
+      return { startDate: localDayDateString(-6, today), endDate: today, valid: true };
     case 'last30':
-      return { startDate: localDayDateString(-29), endDate: today, valid: true };
+      return { startDate: localDayDateString(-29, today), endDate: today, valid: true };
     case 'thisMonth':
-      return { startDate: localMonthDateString(0, 0, 1), endDate: today, valid: true };
+      return { startDate: localMonthDateString(0, 0, 1, today), endDate: today, valid: true };
     case 'lastMonth':
       return {
-        startDate: localMonthDateString(0, -1, 1),
-        endDate: localMonthDateString(0, 0, 0),
+        startDate: localMonthDateString(0, -1, 1, today),
+        endDate: localMonthDateString(0, 0, 0, today),
         valid: true,
       };
     case 'custom': {
@@ -172,22 +173,21 @@ function resolveIncomeRange(
   key: IncomeRangeKey,
   customStart: string,
   customEnd: string,
+  today: string,
 ): { params: IncomeRangeParams; valid: boolean } {
   if (key === 'all') return { params: {}, valid: true };
-  const { startDate, endDate, valid } = resolveDateRange(key, customStart, customEnd);
+  const { startDate, endDate, valid } = resolveDateRange(key, customStart, customEnd, today);
   return { params: valid ? { start_date: startDate, end_date: endDate } : {}, valid };
 }
 
-/** 浏览器本地日期（YYYY-MM-DD）转 Unix 秒：该日本地 00:00 对应的时间戳。 */
+/** 北京日期（YYYY-MM-DD）转该日 00:00 的 Unix 秒。 */
 function localDateToUnix(dateStr: string): number {
   const [y, m, d] = dateStr.split('-').map(Number);
   // Beijing midnight of that calendar day.
   return Math.floor(Date.UTC(y, m - 1, d) / 1000) - 8 * 3600;
 }
 
-/** 浏览器本地日期（YYYY-MM-DD）转 Unix 秒：次日本地 00:00 对应的时间戳。
- *  不用 `localDateToUnix(date) + 86400`——夏令时切换当天只有 23 或 25 小时，
- *  写死 86400 会让窗口差一小时；用日历加一天算下一个本地午夜。 */
+/** 北京日期（YYYY-MM-DD）转次日 00:00 的 Unix 秒，日历计算处理月末及闰日。 */
 function localNextDayUnix(dateStr: string): number {
   const [y, m, d] = dateStr.split('-').map(Number);
   return Math.floor(Date.UTC(y, m - 1, d + 1) / 1000) - 8 * 3600;
@@ -198,13 +198,11 @@ function resolveRankRange(
   key: RangeKey,
   customStart: string,
   customEnd: string,
+  today: string,
 ): { params: { start_at?: number; end_at?: number }; valid: boolean } {
-  const { startDate, endDate, valid } = resolveDateRange(key, customStart, customEnd);
+  const { startDate, endDate, valid } = resolveDateRange(key, customStart, customEnd, today);
   if (!valid) return { params: {}, valid: false };
-  // The date strings are LOCAL calendar days (see resolveDateRange), so
-  // local-midnight conversion is correct here. (Previously the strings were
-  // UTC dates parsed as local midnight, which skewed day boundaries by the
-  // local offset — the J-L2 sibling.)
+  // Both date strings and timestamp boundaries use the backend's Beijing day.
   const start_at = localDateToUnix(startDate);
   const end_at = localNextDayUnix(endDate);
   return { params: { start_at, end_at }, valid: true };
@@ -212,21 +210,24 @@ function resolveRankRange(
 
 /** 三个区块共用的范围快捷项（收入趋势、节点排行、用户排行各用各的状态，互不联动）。 */
 function RangePresetPills<T extends string>({
+  label,
   presets,
   value,
   onChange,
 }: {
+  label: string;
   presets: { key: T; label: string }[];
   value: T;
   onChange: (key: T) => void;
 }) {
   return (
-    <div className="inline-flex flex-wrap rounded-xl border border-border/80 bg-subtle/85 p-1 text-xs">
+    <div role="group" aria-label={label} className="inline-flex flex-wrap rounded-xl border border-border/80 bg-subtle/85 p-1 text-xs">
       {presets.map(({ key, label }) => (
         <button
           key={key}
           type="button"
           onClick={() => onChange(key)}
+          aria-pressed={value === key}
           className={cn(
             'rounded-lg px-2.5 py-1 font-medium transition-[background-color,color,box-shadow] duration-150 cursor-pointer',
             value === key
@@ -252,21 +253,24 @@ function CustomDateRangeInputs({
   onStartChange: (value: string) => void;
   onEndChange: (value: string) => void;
 }) {
+  const startId = useId();
+  const endId = useId();
   return (
     <div className="mb-5 flex flex-wrap items-end gap-3">
-      <div className="space-y-1.5">
-        <Label>{t('dashboard.k009')}</Label>
-        <Input type="date" value={start} onChange={(e) => onStartChange(e.target.value)} />
+      <div className="min-w-0 space-y-1.5">
+        <Label htmlFor={startId}>{t('dashboard.k009')}</Label>
+        <Input id={startId} type="date" value={start} onChange={(e) => onStartChange(e.target.value)} />
       </div>
-      <div className="space-y-1.5">
-        <Label>{t('dashboard.k010')}</Label>
-        <Input type="date" value={end} onChange={(e) => onEndChange(e.target.value)} />
+      <div className="min-w-0 space-y-1.5">
+        <Label htmlFor={endId}>{t('dashboard.k010')}</Label>
+        <Input id={endId} type="date" value={end} onChange={(e) => onEndChange(e.target.value)} />
       </div>
-      {start && end && start > end && (
-        <p className="pb-2 text-xs text-danger">{t('dashboard.k011')}</p>
-      )}
     </div>
   );
+}
+
+function ChartNotice({ message }: { message: string }) {
+  return <p role="status" className="flex h-72 items-center justify-center text-sm text-secondary">{message}</p>;
 }
 
 interface ServerRankPoint {
@@ -329,13 +333,26 @@ function GrowthBadge({ value }: { value: number }) {
 }
 
 export function DashboardPage() {
-  const navigate = useNavigate();
-  // Queue-status cards "近期已处理任务" / "异常失败任务" jump to the
-  // persistent job-run log (system logs page, runs tab) with the
-  // success/failure filter preset — including when the failure count is 0
-  // (the runs tab then shows its "暂无失败任务" empty state).
-  const openJobRuns = (success: boolean) =>
-    navigate({ to: '/system/logs', search: { tab: 'runs', success } });
+  const [beijingToday, setBeijingToday] = useState(() => localDayDateString(0));
+  const [userRankWidth, setUserRankWidth] = useState(0);
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>;
+    const updateDay = () => {
+      const today = localDayDateString(0);
+      setBeijingToday(today);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(updateDay, Math.max(1, localNextDayUnix(today) * 1000 - Date.now()) + 50);
+    };
+    const onVisible = () => { if (document.visibilityState === 'visible') updateDay(); };
+    updateDay();
+    window.addEventListener('focus', updateDay);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', updateDay);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
   // 收入趋势默认「全部」，与原来无参调用一致（返回全部历史日结）。
   const [incomeRange, setIncomeRange] = useState<IncomeRangeKey>('all');
   const [customStartDate, setCustomStartDate] = useState('');
@@ -381,8 +398,8 @@ export function DashboardPage() {
   });
 
   const incomeRangeResolved = useMemo(
-    () => resolveIncomeRange(incomeRange, customStartDate, customEndDate),
-    [incomeRange, customStartDate, customEndDate],
+    () => resolveIncomeRange(incomeRange, customStartDate, customEndDate, beijingToday),
+    [incomeRange, customStartDate, customEndDate, beijingToday],
   );
 
   const orderTrendQuery = useQuery({
@@ -400,13 +417,13 @@ export function DashboardPage() {
   });
 
   const nodeRankResolved = useMemo(
-    () => resolveRankRange(nodeRankRange, nodeCustomStart, nodeCustomEnd),
-    [nodeRankRange, nodeCustomStart, nodeCustomEnd],
+    () => resolveRankRange(nodeRankRange, nodeCustomStart, nodeCustomEnd, beijingToday),
+    [nodeRankRange, nodeCustomStart, nodeCustomEnd, beijingToday],
   );
 
   // 节点排行走 getRanking?type=server_traffic_rank：与原来的
   // getServerLastRank/getServerYesterdayRank 同一聚合（v2_stat_server 日聚合，
-  // [start_at, end_at) 本地自然日窗口），但支持任意范围。
+  // [start_at, end_at) 北京自然日窗口），但支持任意范围。
   // 注意 type 取值是 server_traffic_rank（statistical.rs 实际 match 的字符串），
   // 接口文档之前写的 server_rank 是错的，已随本次一起修正。
   const nodeRankQuery = useQuery({
@@ -429,8 +446,8 @@ export function DashboardPage() {
   // 另注意：之前昨日查询传的是 start_time/end_time，但后端 StatRankingQuery 的字段名
   // 是 start_at/end_at，旧参数会被静默忽略、实际一直查的今日窗口；本次改用正确的参数名。
   const userRankResolved = useMemo(
-    () => resolveRankRange(userRankRange, userCustomStart, userCustomEnd),
-    [userRankRange, userCustomStart, userCustomEnd],
+    () => resolveRankRange(userRankRange, userCustomStart, userCustomEnd, beijingToday),
+    [userRankRange, userCustomStart, userCustomEnd, beijingToday],
   );
 
   const userRankQuery = useQuery({
@@ -497,10 +514,17 @@ export function DashboardPage() {
   );
 
   const handleRefreshAll = () => {
+    const today = localDayDateString(0);
+    setBeijingToday(today);
+    // A changed window fetches through its new query key; do not refetch stale dates.
+    const unchanged = (current: object, next: object) => JSON.stringify(current) === JSON.stringify(next);
     void statsQuery.refetch();
-    void orderTrendQuery.refetch();
-    void nodeRankQuery.refetch();
-    void userRankQuery.refetch();
+    if (incomeRangeResolved.valid && unchanged(incomeRangeResolved.params,
+      resolveIncomeRange(incomeRange, customStartDate, customEndDate, today).params)) void orderTrendQuery.refetch();
+    if (nodeRankResolved.valid && unchanged(nodeRankResolved.params,
+      resolveRankRange(nodeRankRange, nodeCustomStart, nodeCustomEnd, today).params)) void nodeRankQuery.refetch();
+    if (userRankResolved.valid && unchanged(userRankResolved.params,
+      resolveRankRange(userRankRange, userCustomStart, userCustomEnd, today).params)) void userRankQuery.refetch();
     void queueStatsQuery.refetch();
     void failedJobsQuery.refetch();
     void systemStatusQuery.refetch();
@@ -508,122 +532,129 @@ export function DashboardPage() {
 
   return (
     <div className="space-y-6">
-      {/* Hero masthead: soft pine-tinted paper (round 5). The KPI strip
-          directly below carries every figure once, correctly labelled --
-          the old ink slab duplicated today-income/online/tickets and
-          showed totalUsers under the "new users this month" label.
-          Unique hero content kept: scheduler state + refresh. */}
-      <section className="xb-soft-panel overflow-hidden rounded-[1.25rem]">
-        <div className="grid gap-4 p-5 sm:p-6 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
-          <div className="min-w-0">
-            <div className="mb-3 h-1 w-10 rounded-full bg-brand" aria-hidden="true" />
-            <h1 className="text-[26px] leading-[1.2] font-[750] tracking-[-0.02em] text-foreground">{t('dashboard.k013')}</h1>
-            <p className="mt-2 max-w-xl text-sm leading-relaxed text-secondary">
-              {t('dashboard.k068')}
-            </p>
-          </div>
-          <div className="flex shrink-0 flex-wrap items-center gap-2.5">
-            {systemStatusQuery.data && (
-              <span className="inline-flex min-h-11 shrink-0 items-center gap-2 whitespace-nowrap rounded-xl border border-border bg-surface px-3.5 py-1.5 text-sm font-medium text-secondary shadow-2xs">
-                <span
-                  className={cn(
-                    'h-2 w-2 rounded-full',
-                    systemStatusQuery.data.schedule ? 'bg-success' : 'bg-warning',
-                  )}
-                />
-                <span>{t('dashboard.k067', { v0: systemStatusQuery.data.schedule ? t('dashboard.k014') : t('dashboard.k015') })}</span>
-              </span>
-            )}
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              disabled={statsQuery.isFetching}
-              onClick={handleRefreshAll}
-              className="min-h-11 shrink-0"
-            >
-              <RefreshCw className={cn('h-3.5 w-3.5', statsQuery.isFetching && 'animate-spin')} />
-              <span>{t('dashboard.k016')}</span>
-            </Button>
-          </div>
+      {/* Header */}
+      <div className="flex flex-col gap-3 md:flex-row md:items-end md:justify-between">
+        <div className="min-w-0">
+          <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('dashboard.k013')}</h1>
+          <p className="mt-1 text-sm text-secondary">
+            {t('dashboard.k068')}
+          </p>
         </div>
-      </section>
 
-      {/* KPI ledger strip: asymmetric, month income leads */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-12">
-        <div className="xb-surface rounded-2xl p-5 lg:col-span-3">
+        <div className="flex shrink-0 flex-wrap items-center gap-2.5">
+          {systemStatusQuery.data && (
+            <span className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl border border-border bg-surface px-3.5 py-1.5 text-xs font-medium text-secondary shadow-2xs">
+              <span
+                className={cn(
+                  'h-2 w-2 rounded-full',
+                  systemStatusQuery.data.schedule ? 'bg-success' : 'bg-warning',
+                )}
+              />
+              <span>{t('dashboard.k067', { v0: systemStatusQuery.data.schedule ? t('dashboard.k014') : t('dashboard.k015') })}</span>
+            </span>
+          )}
+          {systemStatusQuery.isError && (
+            <div role="alert" className="flex max-w-full flex-wrap items-center gap-2 text-xs text-danger">
+              <span>{t(systemStatusQuery.data ? 'dashboard.systemRefreshFailed' : 'dashboard.k069')}</span>
+              <Button type="button" size="sm" variant="outline" disabled={systemStatusQuery.isFetching}
+                onClick={() => void systemStatusQuery.refetch()}>{t('login.k027')}</Button>
+            </div>
+          )}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={statsQuery.isFetching}
+            onClick={handleRefreshAll}
+            className="shrink-0"
+          >
+            <RefreshCw className={cn('h-3.5 w-3.5', statsQuery.isFetching && 'animate-spin')} />
+            <span>{t('dashboard.k016')}</span>
+          </Button>
+        </div>
+      </div>
+      {statsQuery.isError && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 text-sm text-danger">
+          <p>{t(s ? 'dashboard.statsRefreshFailed' : 'common.loadFailed')}</p>
+          <Button type="button" variant="outline" disabled={statsQuery.isFetching}
+            onClick={() => void statsQuery.refetch()}>{t('login.k027')}</Button>
+        </div>
+      )}
+      {/* Primary KPI grid */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="xb-surface rounded-2xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-secondary">
             <span>{t('dashboard.k017')}</span>
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-soft text-brand">
               <Coins className="h-4 w-4" />
             </div>
           </div>
-          <div className="mt-3 flex items-baseline justify-between gap-2">
+          <div className="mt-3 flex flex-wrap items-baseline justify-between gap-2">
             <span className="font-display text-2xl font-bold text-foreground tabular-nums">
-              {formatCents(s?.todayIncome)}
+              {s ? formatCents(s.todayIncome) : '—'}
             </span>
             {s && <GrowthBadge value={s.dayIncomeGrowth} />}
           </div>
           <p className="mt-2.5 text-xs text-muted tabular-nums">
-            {t('dashboard.k066', { v0: formatBytes(s?.todayTraffic.total) })}
+            {s ? t('dashboard.k066', { v0: formatBytes(s.todayTraffic.total) }) : '—'}
           </p>
         </div>
 
-        <div className="xb-surface rounded-2xl p-5 lg:col-span-4">
+        <div className="xb-surface rounded-2xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-secondary">
             <span>{t('dashboard.k018')}</span>
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-success/12 text-success">
               <TrendingUp className="h-4 w-4" />
             </div>
           </div>
-          <div className="mt-3 flex items-baseline justify-between gap-2">
+          <div className="mt-3 flex flex-wrap items-baseline justify-between gap-2">
             <span className="font-display text-2xl font-bold text-foreground tabular-nums">
-              {formatCents(s?.currentMonthIncome)}
+              {s ? formatCents(s.currentMonthIncome) : '—'}
             </span>
             {s && <GrowthBadge value={s.monthIncomeGrowth} />}
           </div>
           <p className="mt-2.5 text-xs text-muted tabular-nums">
-            {t('dashboard.k065', { v0: formatCents(s?.lastMonthIncome), v1: formatCents(s?.commissionPendingTotal) })}
+            {s ? t('dashboard.k065', { v0: formatCents(s.lastMonthIncome), v1: formatCents(s.commissionPendingTotal) }) : '—'}
           </p>
         </div>
 
-        <div className="xb-surface rounded-2xl p-5 lg:col-span-2">
+        <div className="xb-surface rounded-2xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-secondary">
             <span>{t('dashboard.k019')}</span>
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-soft text-brand">
               <Users className="h-4 w-4" />
             </div>
           </div>
-          <div className="mt-3 flex items-baseline justify-between gap-2">
+          <div className="mt-3 flex flex-wrap items-baseline justify-between gap-2">
             <span className="font-display text-2xl font-bold text-foreground tabular-nums">
-              {s?.currentMonthNewUsers ?? 0}
+              {s?.currentMonthNewUsers ?? '—'}
             </span>
             {s && <GrowthBadge value={s.userGrowth} />}
           </div>
           <p className="mt-2.5 text-xs text-muted tabular-nums">
-            {t('dashboard.k064', { v0: s?.totalUsers ?? 0, v1: s?.activeUsers ?? 0 })}
+            {s ? t('dashboard.k064', { v0: s.totalUsers, v1: s.activeUsers }) : '—'}
           </p>
         </div>
 
-        <div className="xb-surface rounded-2xl p-5 lg:col-span-3">
+        <div className="xb-surface rounded-2xl p-5">
           <div className="flex items-center justify-between text-xs font-medium text-secondary">
             <span>{t('dashboard.k020')}</span>
             <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-brand-soft text-brand">
               <Activity className="h-4 w-4" />
             </div>
           </div>
-          <div className="mt-3 flex items-baseline justify-between gap-2 tabular-nums">
+          <div className="mt-3 flex flex-wrap items-baseline justify-between gap-2 tabular-nums">
             <span className="font-display text-2xl font-bold text-foreground">
-              {s?.onlineUsers ?? 0}{' '}
+              {s?.onlineUsers ?? '—'}{' '}
               <span className="font-sans text-xs font-normal text-secondary">{t('dashboard.k021')}</span>
             </span>
-            <span className="text-xs font-medium text-secondary">{t('dashboard.k063', { v0: s?.onlineNodes ?? 0 })}</span>
+            {s && <span className="text-xs font-medium text-secondary">{t('dashboard.k063', { v0: s.onlineNodes })}</span>}
           </div>
           <div className="mt-2.5 flex items-center justify-between text-xs text-muted tabular-nums">
-            <span>{t('dashboard.k062', { v0: s?.onlineDevices ?? 0 })}</span>
+            {s && <span>{t('dashboard.k062', { v0: s.onlineDevices })}</span>}
             <Link to="/tickets" className="inline-flex items-center gap-1 font-medium text-brand hover:underline">
               <MessageSquare className="h-3 w-3" />
-              <span>{t('dashboard.k061', { v0: s?.ticketPendingTotal ?? 0 })}</span>
+              <span>{s ? t('dashboard.k061', { v0: s.ticketPendingTotal }) : t('shell.k013')}</span>
             </Link>
           </div>
         </div>
@@ -632,16 +663,19 @@ export function DashboardPage() {
       {/* Charts Row: Revenue Trend + Node Traffic Ranking */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Daily Revenue & Commission Trend */}
-        <section className="xb-surface min-w-0 overflow-hidden rounded-2xl p-6 lg:col-span-8">
+        <section aria-labelledby="revenue-trend-title" className="xb-surface min-w-0 overflow-hidden rounded-2xl p-6 lg:col-span-7">
           <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-base font-bold text-foreground">{t('dashboard.k022')}</h2>
-              <p className="mt-0.5 text-xs text-secondary tabular-nums">
-                {t('dashboard.k060', { v0: formatCents(orderTrendQuery.data?.summary.paid_total), v1: orderTrendQuery.data?.summary.paid_count ?? 0, v2: formatCents(orderTrendQuery.data?.summary.commission_total) })}
-              </p>
+              <h2 id="revenue-trend-title" className="text-base font-bold text-foreground">{t('dashboard.k022')}</h2>
+              {incomeRangeResolved.valid && orderTrendQuery.data && (
+                <p className="mt-0.5 text-xs text-secondary tabular-nums">
+                  {t('dashboard.k060', { v0: formatCents(orderTrendQuery.data.summary.paid_total), v1: orderTrendQuery.data.summary.paid_count, v2: formatCents(orderTrendQuery.data.summary.commission_total) })}
+                </p>
+              )}
             </div>
 
             <RangePresetPills
+              label={t('dashboard.k022')}
               presets={INCOME_RANGE_LABELS}
               value={incomeRange}
               onChange={setIncomeRange}
@@ -658,15 +692,13 @@ export function DashboardPage() {
           )}
 
           {!incomeRangeResolved.valid ? (
-            <div className="flex h-72 items-center justify-center text-sm text-secondary">
-              {customStartDate && customEndDate
-                ? t('dashboard.k011')
-                : t('dashboard.k023')}
-            </div>
+            <ChartNotice message={t(customStartDate && customEndDate ? 'dashboard.k011' : 'dashboard.k023')} />
+          ) : orderTrendQuery.isError ? (
+            <LoadError query={orderTrendQuery} />
+          ) : orderTrendQuery.isPending ? (
+            <ChartNotice message={t('common.loading')} />
           ) : orderChartData.length === 0 ? (
-            <div className="flex h-72 items-center justify-center text-sm text-secondary">
-              {t('dashboard.k059')}
-            </div>
+            <ChartNotice message={t('dashboard.k059')} />
           ) : (
             <div className="h-72 w-full min-w-0">
               <ResponsiveContainer width="100%" height="100%" minWidth={0}>
@@ -716,14 +748,15 @@ export function DashboardPage() {
         </section>
 
         {/* Node Traffic Ranking Bar Chart */}
-        <section className="xb-surface min-w-0 overflow-hidden rounded-2xl p-6 lg:col-span-4">
+        <section aria-labelledby="node-ranking-title" className="xb-surface min-w-0 overflow-hidden rounded-2xl p-6 lg:col-span-5">
           <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Server className="h-4 w-4 text-brand" />
-              <h2 className="text-base font-bold text-foreground">{t('dashboard.k026')}</h2>
+              <h2 id="node-ranking-title" className="text-base font-bold text-foreground">{t('dashboard.k026')}</h2>
             </div>
 
             <RangePresetPills
+              label={t('dashboard.k026')}
               presets={RANK_RANGE_LABELS}
               value={nodeRankRange}
               onChange={setNodeRankRange}
@@ -740,15 +773,13 @@ export function DashboardPage() {
           )}
 
           {!nodeRankResolved.valid ? (
-            <div className="flex h-72 items-center justify-center text-sm text-secondary">
-              {nodeCustomStart && nodeCustomEnd
-                ? t('dashboard.k011')
-                : t('dashboard.k023')}
-            </div>
+            <ChartNotice message={t(nodeCustomStart && nodeCustomEnd ? 'dashboard.k011' : 'dashboard.k023')} />
+          ) : nodeRankQuery.isError ? (
+            <LoadError query={nodeRankQuery} />
+          ) : nodeRankQuery.isPending ? (
+            <ChartNotice message={t('common.loading')} />
           ) : nodeRankChartData.length === 0 ? (
-            <div className="flex h-72 items-center justify-center text-sm text-secondary">
-              {t('dashboard.k058')}
-            </div>
+            <ChartNotice message={t('dashboard.k058')} />
           ) : (
             <div className="h-72 w-full min-w-0">
               <ResponsiveContainer width="100%" height="100%" minWidth={0}>
@@ -788,7 +819,7 @@ export function DashboardPage() {
                     dataKey="uploadGB"
                     name={t('dashboard.k028')}
                     stackId="traffic"
-                    fill="var(--chart-2)"
+                    fill="#93c5fd"
                     radius={[0, 5, 5, 0]}
                   />
                 </BarChart>
@@ -798,15 +829,15 @@ export function DashboardPage() {
         </section>
       </div>
 
-      {/* User ranking beside traffic totals */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-      <section className="xb-surface min-w-0 overflow-hidden rounded-2xl p-6 lg:col-span-8">
+      {/* User Traffic Ranking Bar Chart */}
+      <section aria-labelledby="user-ranking-title" className="xb-surface min-w-0 overflow-hidden rounded-2xl p-6">
         <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Users className="h-4 w-4 text-brand" />
-            <h2 className="text-base font-bold text-foreground">{t('dashboard.k029')}</h2>
+            <h2 id="user-ranking-title" className="text-base font-bold text-foreground">{t('dashboard.k029')}</h2>
           </div>
           <RangePresetPills
+            label={t('dashboard.k029')}
             presets={RANK_RANGE_LABELS}
             value={userRankRange}
             onChange={setUserRankRange}
@@ -823,18 +854,16 @@ export function DashboardPage() {
         )}
 
         {!userRankResolved.valid ? (
-          <div className="flex h-72 items-center justify-center text-sm text-secondary">
-            {userCustomStart && userCustomEnd
-              ? t('dashboard.k011')
-              : t('dashboard.k023')}
-          </div>
+          <ChartNotice message={t(userCustomStart && userCustomEnd ? 'dashboard.k011' : 'dashboard.k023')} />
+        ) : userRankQuery.isError ? (
+          <LoadError query={userRankQuery} />
+        ) : userRankQuery.isPending ? (
+          <ChartNotice message={t('common.loading')} />
         ) : userRankChartData.length === 0 ? (
-          <div className="flex h-72 items-center justify-center text-sm text-secondary">
-            {t('dashboard.k057')}
-          </div>
+          <ChartNotice message={t('dashboard.k057')} />
         ) : (
           <div className="h-72 w-full min-w-0">
-            <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+            <ResponsiveContainer width="100%" height="100%" minWidth={0} onResize={width => setUserRankWidth(width)}>
               <BarChart
                 data={userRankChartData}
                 layout="vertical"
@@ -845,22 +874,27 @@ export function DashboardPage() {
                 <YAxis
                   type="category"
                   dataKey="name"
-                  width={220}
+                  width={userRankWidth < 480 ? 96 : 220}
                   interval={0}
                   tick={{ fontSize: 11, fill: 'var(--fg)' }}
                   tickFormatter={(value: string) =>
-                    value.length > 28 ? `${value.slice(0, 28)}…` : value
+                    value.length > (userRankWidth < 480 ? 12 : 28)
+                      ? `${value.slice(0, userRankWidth < 480 ? 12 : 28)}…` : value
                   }
                   axisLine={false}
                   tickLine={false}
                 />
                 <Tooltip
+                  position={userRankWidth < 480 ? { x: 0 } : undefined}
                   contentStyle={{
                     backgroundColor: 'var(--surface)',
                     borderColor: 'var(--border)',
                     borderRadius: '0.75rem',
                     boxShadow: 'var(--shadow-elevated)',
                     fontSize: '12px',
+                    maxWidth: Math.max(120, Math.min(320, userRankWidth - 8)),
+                    whiteSpace: 'normal',
+                    overflowWrap: 'anywhere',
                   }}
                 />
                 <Bar
@@ -874,7 +908,7 @@ export function DashboardPage() {
                   dataKey="uploadGB"
                   name={t('dashboard.k028')}
                   stackId="traffic"
-                  fill="var(--chart-2)"
+                  fill="#93c5fd"
                   radius={[0, 5, 5, 0]}
                 />
               </BarChart>
@@ -883,7 +917,8 @@ export function DashboardPage() {
         )}
       </section>
 
-      <div className="grid grid-cols-1 gap-4 lg:col-span-4">
+      {/* Traffic Totals Footer Strip */}
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <div className="xb-surface rounded-2xl p-5 tabular-nums">
           <span className="text-xs font-medium text-secondary">{t('dashboard.k030')}</span>
           <p className="mt-1.5 font-display text-lg font-bold text-foreground">
@@ -915,10 +950,6 @@ export function DashboardPage() {
         </div>
       </div>
 
-      </div>
-
-      {/* Queue + failed jobs side by side */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
       {/* Queue Status: same endpoints and wording as /system (SystemPage) */}
       <section className="xb-surface min-w-0 overflow-hidden rounded-2xl p-6">
         <div className="mb-5 flex flex-wrap items-center justify-between gap-2">
@@ -941,8 +972,10 @@ export function DashboardPage() {
 
         {queueStatsQuery.isError ? (
           <p className="text-sm text-secondary">{t('dashboard.k035')}</p>
+        ) : queueStatsQuery.isPending ? (
+          <ChartNotice message={t('common.loading')} />
         ) : (
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-5">
             <div className="rounded-xl border border-border bg-surface p-4">
               <span className="text-xs text-secondary">{t('dashboard.k036')}</span>
               <p className="mt-1 text-lg font-semibold text-foreground">
@@ -961,40 +994,26 @@ export function DashboardPage() {
                 {Math.round(queueStatsQuery.data?.jobsPerMinute ?? 0)}
               </p>
             </div>
-            <div
-              role="button"
-              tabIndex={0}
-              onClick={() => openJobRuns(true)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  openJobRuns(true);
-                }
-              }}
-              className="rounded-xl border border-border bg-surface p-4 tabular-nums cursor-pointer transition-colors hover:border-brand/60 hover:bg-brand-soft/40"
+            <Link
+              to="/system/logs"
+              search={{ tab: 'runs', success: true }}
+              className="block rounded-xl border border-border bg-surface p-4 tabular-nums transition-colors hover:border-brand/60 hover:bg-brand-soft/40"
             >
               <span className="text-xs text-secondary">{t('dashboard.k039')}</span>
               <p className="mt-1 text-lg font-semibold text-foreground">
                 {queueStatsQuery.data?.recentJobs ?? 0}
               </p>
-            </div>
-            <div
-              role="button"
-              tabIndex={0}
-              onClick={() => openJobRuns(false)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  openJobRuns(false);
-                }
-              }}
-              className="rounded-xl border border-border bg-surface p-4 tabular-nums cursor-pointer transition-colors hover:border-brand/60 hover:bg-brand-soft/40"
+            </Link>
+            <Link
+              to="/system/logs"
+              search={{ tab: 'runs', success: false }}
+              className="block rounded-xl border border-border bg-surface p-4 tabular-nums transition-colors hover:border-brand/60 hover:bg-brand-soft/40"
             >
               <span className="text-xs text-secondary">{t('dashboard.k040')}</span>
               <p className="mt-1 text-lg font-semibold text-danger">
                 {queueStatsQuery.data?.failedJobs ?? 0}
               </p>
-            </div>
+            </Link>
           </div>
         )}
 
@@ -1019,6 +1038,8 @@ export function DashboardPage() {
 
         {failedJobsQuery.isError ? (
           <p className="text-sm text-secondary">{t('dashboard.k051')}</p>
+        ) : failedJobsQuery.isPending ? (
+          <ChartNotice message={t('common.loading')} />
         ) : (failedJobsQuery.data?.data.length ?? 0) === 0 ? (
           <div className="flex h-24 items-center justify-center text-sm text-secondary">
             {t('dashboard.k053')}
@@ -1046,7 +1067,6 @@ export function DashboardPage() {
           </ul>
         )}
       </section>
-      </div>
     </div>
   );
 }

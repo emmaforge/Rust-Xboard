@@ -1118,54 +1118,6 @@ async fn fetch_release_by_tag(
     Err(upd::UpdateError::NoReleaseFound.into())
 }
 
-async fn download_bytes(
-    config: &UpdateCliConfig,
-    client: &reqwest::Client,
-    url: &str,
-    max_bytes: u64,
-) -> Result<Vec<u8>, ApplyError> {
-    use futures_util::StreamExt;
-    upd::validate_update_url_with_loopback(
-        url,
-        upd::loopback_update_allowed(&config.engine.api_base_url),
-    )?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| upd::UpdateError::Http(e.to_string()))?;
-    if !resp.status().is_success() {
-        return Err(upd::UpdateError::Http(format!(
-            "GET {} -> HTTP {}",
-            upd::redact_update_url(url),
-            resp.status()
-        ))
-        .into());
-    }
-    if let Some(len) = resp.content_length()
-        && len > max_bytes
-    {
-        return Err(upd::UpdateError::DownloadTooLarge(len).into());
-    }
-    // M48: streamed cap (chunked bodies included).
-    let mut stream = resp.bytes_stream();
-    let mut out: Vec<u8> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(600);
-    while let Some(chunk) = stream.next().await {
-        if Instant::now() > deadline {
-            return Err(upd::UpdateError::Http("download deadline exceeded".to_string()).into());
-        }
-        let chunk = chunk.map_err(|e| upd::UpdateError::Http(e.to_string()))?;
-        if out.len() as u64 + chunk.len() as u64 > max_bytes {
-            return Err(
-                upd::UpdateError::DownloadTooLarge(out.len() as u64 + chunk.len() as u64).into(),
-            );
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
-}
-
 /// Re-verify a staged directory: the tarball hash must match its entry in
 /// the saved `SHA256SUMS.txt`, and that file's signature must verify.
 /// Never trust a staged dir blindly — `apply` calls this even when
@@ -1187,34 +1139,18 @@ pub fn verify_staged_dir(
         if meta.len() > cap {
             return Err(upd::UpdateError::DownloadTooLarge(meta.len()).into());
         }
-        Ok(fs::read(path).map_err(|_| upd::UpdateError::MissingChecksumFiles)?)
+        Ok(upd::read_private_file_limited(path, cap)
+            .map_err(|_| upd::UpdateError::MissingChecksumFiles)?)
     };
     let sums_bytes = read_capped(&sums_path, upd::MAX_CHECKSUM_FILE_BYTES)?;
     let sig_bytes = read_capped(&sig_path, 4096)?;
-    upd::verify_signature(
+    let expected = upd::signed_asset_checksum(
+        asset_name,
         &sums_bytes,
         &sig_bytes,
         &config.engine.signing_public_key_hex,
     )?;
-    let sums_text = String::from_utf8(sums_bytes).map_err(|_| {
-        upd::UpdateError::InvalidChecksumFile("SHA256SUMS.txt is not valid UTF-8".to_string())
-    })?;
-    let sha256 = {
-        let entries = upd::parse_sha256sums(&sums_text)?;
-        let expected = entries
-            .get(asset_name)
-            .ok_or_else(|| upd::UpdateError::ChecksumEntryMissing(asset_name.to_string()))?;
-        let actual = upd::sha256_file(&tarball_path)?;
-        if &actual != expected {
-            return Err(upd::UpdateError::HashMismatch {
-                asset: asset_name.to_string(),
-                expected: expected.clone(),
-                actual,
-            }
-            .into());
-        }
-        actual
-    };
+    let sha256 = upd::verify_asset_file(&tarball_path, asset_name, expected)?;
     let tag = staged_dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1461,14 +1397,40 @@ fn extract_tarball_inner(tarball: &Path, dest: &Path, max_bytes: u64) -> Result<
     Ok(())
 }
 
-/// Download a release (latest applicable, or `--tag`), verify it via the
-/// engine, save the checksum files into the staged dir (so `apply` can
-/// re-verify later without network), and extract the payload. Idempotent:
-/// an already-staged bundle is re-verified and re-extracted, not
-/// re-downloaded.
+/// Always recheck the files on disk, including after a fresh download.
+/// Extraction replaces the entire payload and rejects invalid destinations.
+fn verify_and_extract(
+    config: &UpdateCliConfig,
+    tag: &str,
+    asset_name: &str,
+) -> Result<upd::StagedUpdate, ApplyError> {
+    record_progress(config, Some(tag), "verifying");
+    let dir = config.staged_dir(tag);
+    let mut staged = verify_staged_dir(config, &dir, asset_name)?;
+    let payload = dir.join("payload");
+    extract_tarball(&dir.join(asset_name), &payload)?;
+    staged.binaries = vec![payload.join("xboard-api"), payload.join("xboard-cli")];
+    upd::write_staged_manifest(&dir, &staged)?;
+    Ok(staged)
+}
+
+enum StagePurpose {
+    Download,
+    Apply,
+}
+
+/// A standalone download must leave a usable offline bundle and a final state.
 pub async fn download_and_stage(
     config: &UpdateCliConfig,
     tag: Option<&str>,
+) -> Result<upd::StagedUpdate, ApplyError> {
+    stage_online(config, tag, StagePurpose::Download).await
+}
+
+async fn stage_online(
+    config: &UpdateCliConfig,
+    tag: Option<&str>,
+    purpose: StagePurpose,
 ) -> Result<upd::StagedUpdate, ApplyError> {
     // F-M13: hold the update lock for the WHOLE download+verify+
     // extract (re-entrant when apply already holds it), so a
@@ -1496,68 +1458,39 @@ pub async fn download_and_stage(
     upd::ensure_update_target_newer(&info.tag, info.prerelease, config.engine.allow_prerelease)?;
     let staged_dir = config.staged_dir(&info.tag);
     let asset_name = upd::expected_asset_name(&info.tag, std::env::consts::ARCH)?;
-    let tarball_path = staged_dir.join(&asset_name);
-    let manifest_path = staged_dir.join(upd::STAGED_MANIFEST_NAME);
-    if tarball_path.exists() && manifest_path.exists() {
-        // Already staged: re-verify (never trust it blindly) and re-extract.
-        eprintln!("re-verifying previously staged bundle for {}...", info.tag);
-        record_progress(config, Some(&info.tag), "verifying");
-        let staged = verify_staged_dir(config, &staged_dir, &asset_name)?;
-        let payload_dir = staged_dir.join("payload");
-        let _ = fs::remove_dir_all(&payload_dir);
-        extract_tarball(&tarball_path, &payload_dir)?;
-        let mut staged = staged;
-        staged.binaries = vec![
-            payload_dir.join("xboard-api"),
-            payload_dir.join("xboard-cli"),
-        ];
-        upd::write_staged_manifest(&staged_dir, &staged)?;
-        return Ok(staged);
+    let standalone = matches!(purpose, StagePurpose::Download);
+    let result: Result<_, ApplyError> = async {
+        // Older downloads could publish the manifest before saving the
+        // checksum files. Only an explicit download may replace that bundle.
+        let cached = staged_dir.join(&asset_name).try_exists()?
+            && staged_dir.join(upd::STAGED_MANIFEST_NAME).try_exists()?
+            && (!standalone
+                || (staged_dir.join(upd::SHA256SUMS_NAME).try_exists()?
+                    && staged_dir.join(upd::SHA256SUMS_SIG_NAME).try_exists()?));
+        if cached {
+            eprintln!("re-verifying previously staged bundle for {}...", info.tag);
+        } else {
+            record_progress(config, Some(&info.tag), "downloading");
+            service.download_release(&info, None).await?;
+        }
+        let staged = verify_and_extract(config, &info.tag, &asset_name)?;
+        if standalone {
+            let record =
+                upd::UpdateStateRecord::new(upd::UpdateState::Staged, Some(info.tag.clone()), None);
+            upd::write_update_state(config.update_dir(), &record)?;
+        }
+        Ok(staged)
     }
-
-    record_progress(config, Some(&info.tag), "downloading");
-    service.download_release(&info, None).await?;
-    // The engine verifies in memory but does not persist the checksum
-    // files; save them so `apply` can re-verify offline later.
-    let sums_asset = info
-        .assets
-        .iter()
-        .find(|a| a.name == upd::SHA256SUMS_NAME)
-        .ok_or(upd::UpdateError::MissingChecksumFiles)?;
-    let sig_asset = info
-        .assets
-        .iter()
-        .find(|a| a.name == upd::SHA256SUMS_SIG_NAME)
-        .ok_or(upd::UpdateError::MissingChecksumFiles)?;
-    let client = github_client(config)?;
-    let sums_bytes = download_bytes(
-        config,
-        &client,
-        &sums_asset.download_url,
-        upd::MAX_CHECKSUM_FILE_BYTES,
-    )
-    .await?;
-    let sig_bytes = download_bytes(
-        config,
-        &client,
-        &sig_asset.download_url,
-        upd::MAX_CHECKSUM_FILE_BYTES,
-    )
-    .await?;
-    upd::write_private_file_atomic(&staged_dir.join(upd::SHA256SUMS_NAME), &sums_bytes)?;
-    upd::write_private_file_atomic(&staged_dir.join(upd::SHA256SUMS_SIG_NAME), &sig_bytes)?;
-    // Re-verify from the files just written (proves the on-disk state).
-    record_progress(config, Some(&info.tag), "verifying");
-    let staged = verify_staged_dir(config, &staged_dir, &asset_name)?;
-    let payload_dir = staged_dir.join("payload");
-    extract_tarball(&tarball_path, &payload_dir)?;
-    let mut staged = staged;
-    staged.binaries = vec![
-        payload_dir.join("xboard-api"),
-        payload_dir.join("xboard-cli"),
-    ];
-    upd::write_staged_manifest(&staged_dir, &staged)?;
-    Ok(staged)
+    .await;
+    if standalone && let Err(err) = &result {
+        record_shared_state(
+            config,
+            upd::UpdateState::Failed,
+            Some(info.tag),
+            Some(err.to_string()),
+        );
+    }
+    result
 }
 
 // =============================================================================
@@ -1717,10 +1650,7 @@ pub fn pg_dump_missing_error(restart: RestartStrategy) -> ApplyError {
 /// F-M13: run a command with a hard timeout and capped stderr.
 /// stderr goes to a temp file (no pipe deadlock, no unbounded memory);
 /// on timeout the child is killed. Returns (success, stderr_tail).
-fn run_command_timeout(
-    mut cmd: Command,
-    timeout: Duration,
-) -> Result<(bool, String), std::io::Error> {
+fn run_command_timeout(cmd: Command, timeout: Duration) -> Result<(bool, String), std::io::Error> {
     // Round-9 F9-P2-5: unpredictable name + O_EXCL (a planted
     // symlink at a predictable /tmp name must not be followed).
     let stderr_path = std::env::temp_dir().join(format!(
@@ -1728,15 +1658,15 @@ fn run_command_timeout(
         std::process::id(),
         xboard_core::services::random_hex_32()
     ));
-    let mut stderr_opts = fs::OpenOptions::new();
-    stderr_opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Round-10 F10-P2-8: stderr may carry DB URLs/secrets.
-        stderr_opts.mode(0o600);
-    }
-    let stderr_file = stderr_opts.open(&stderr_path)?;
+    run_command_with_stderr(cmd, timeout, &stderr_path)
+}
+
+fn run_command_with_stderr(
+    mut cmd: Command,
+    timeout: Duration,
+    stderr_path: &Path,
+) -> std::io::Result<(bool, String)> {
+    let (_stderr, stderr_file) = upd::PrivateTempFile::create(stderr_path)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(stderr_file));
@@ -1749,21 +1679,26 @@ fn run_command_timeout(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn()?;
+    let spawned = cmd.spawn();
+    drop(cmd);
+    let mut child = spawned?;
     let start = Instant::now();
     let status = loop {
-        match child.try_wait()? {
-            Some(status) => break status,
-            None => {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Err(err) => {
+                kill_process_group_round16(&mut child);
+                return Err(err);
+            }
+            Ok(None) => {
                 // Round-16 F16-P2-4 (`round16_command_output_cap`):
                 // size-watch the stderr temp file while running.
-                let over_cap = fs::metadata(&stderr_path)
+                let over_cap = fs::metadata(stderr_path)
                     .map(|m| m.len() > 16 * 1024 * 1024)
                     .unwrap_or(false);
                 if start.elapsed() > timeout || over_cap {
                     kill_process_group_round16(&mut child);
-                    let tail = read_tail_capped(&stderr_path, 8192);
-                    let _ = fs::remove_file(&stderr_path);
+                    let tail = read_tail_capped(stderr_path, 8192);
                     return Ok((
                         false,
                         if over_cap {
@@ -1777,8 +1712,7 @@ fn run_command_timeout(
             }
         }
     };
-    let tail = read_tail_capped(&stderr_path, 8192);
-    let _ = fs::remove_file(&stderr_path);
+    let tail = read_tail_capped(stderr_path, 8192);
     Ok((status.success(), tail))
 }
 
@@ -1867,17 +1801,9 @@ fn run_pg_backup(config: &UpdateCliConfig, output_path: &Path) -> Result<(), App
     ));
     // Pre-create O_EXCL 0600 so pg_dump writes our regular file,
     // never a planted symlink at a guessed name.
-    {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        opts.open(&tmp_path)
-            .map_err(|e| ApplyError::BackupFailed(format!("could not create dump temp: {e}")))?;
-    }
+    let (dump, handle) = upd::PrivateTempFile::create(&tmp_path)
+        .map_err(|e| ApplyError::BackupFailed(format!("could not create dump temp: {e}")))?;
+    drop(handle);
     let mut cmd = upd::build_pg_backup_command(&clean_url, &tmp_path);
     cmd.env("PGPASSWORD", password);
     if let Some(mode) = db_url_sslmode(&db_url) {
@@ -1886,7 +1812,6 @@ fn run_pg_backup(config: &UpdateCliConfig, output_path: &Path) -> Result<(), App
     let (ok, stderr) = run_command_timeout(cmd, Duration::from_secs(1800))
         .map_err(|e| ApplyError::BackupFailed(format!("could not execute pg_dump: {e}")))?;
     if !ok {
-        let _ = fs::remove_file(&tmp_path);
         return Err(ApplyError::BackupFailed(format!(
             "pg_dump failed: {stderr}"
         )));
@@ -1899,16 +1824,13 @@ fn run_pg_backup(config: &UpdateCliConfig, output_path: &Path) -> Result<(), App
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
     }
-    if let Err(e) = verify_pg_backup_readable(&tmp_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
+    verify_pg_backup_readable(&tmp_path)?;
     // Round-16 F16-P2-3 (`round16_pg_dump_sync`): sync dump
     // before publishing and parent after (table A4).
     File::open(&tmp_path)
         .and_then(|f| f.sync_all())
         .map_err(|e| ApplyError::BackupFailed(format!("could not sync pg backup: {e}")))?;
-    fs::rename(&tmp_path, output_path)
+    dump.publish(output_path)
         .map_err(|e| ApplyError::BackupFailed(format!("could not publish pg backup: {e}")))?;
     if let Some(parent) = output_path.parent() {
         fsync_dir(parent)
@@ -3545,21 +3467,25 @@ fn supervisor_pause_marker(config: &UpdateCliConfig) -> PathBuf {
 
 /// Pause the entrypoint supervisor before a PG restore (Docker only).
 /// Returns true when a marker was written (the caller must resume it).
-/// Other strategies have no supervisor loop, so nothing is paused.
-fn pause_supervisor_for_restore(config: &UpdateCliConfig) -> bool {
+/// Other strategies have no supervisor loop. A Docker write failure must stop
+/// the operation before the API is signalled or the database is changed.
+fn pause_supervisor_for_restore(config: &UpdateCliConfig) -> Result<bool, ApplyError> {
     if !matches!(config.restart, RestartStrategy::Docker) {
-        return false;
+        return Ok(false);
     }
     let marker = supervisor_pause_marker(config);
-    if let Some(parent) = marker.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let content = format!(
         "{}\n{}",
         std::process::id(),
         chrono::Utc::now().to_rfc3339()
     );
-    fs::write(&marker, content).is_ok()
+    upd::write_private_file_atomic(&marker, content.as_bytes()).map_err(|err| {
+        ApplyError::Io(format!(
+            "could not pause the API supervisor via {}: {err}",
+            marker.display()
+        ))
+    })?;
+    Ok(true)
 }
 
 /// Remove a pause marker written by [`pause_supervisor_for_restore`].
@@ -4454,22 +4380,10 @@ async fn resolve_staged(
         let asset = upd::expected_asset_name(want, std::env::consts::ARCH)?;
         if staged_dir.join(&asset).exists() && staged_dir.join(upd::STAGED_MANIFEST_NAME).exists() {
             eprintln!("re-verifying previously staged bundle for {want}...");
-            record_progress(config, Some(want), "verifying");
-            let staged = verify_staged_dir(config, &staged_dir, &asset)?;
-            let payload_dir = staged_dir.join("payload");
-            let _ = fs::remove_dir_all(&payload_dir);
-            extract_tarball(&staged_dir.join(&asset), &payload_dir)?;
-            let mut staged = staged;
-            staged.binaries = vec![
-                payload_dir.join("xboard-api"),
-                payload_dir.join("xboard-cli"),
-            ];
-            upd::write_staged_manifest(&staged_dir, &staged)?;
-            return Ok(staged);
+            return verify_and_extract(config, want, &asset);
         }
-        return download_and_stage(config, Some(want)).await;
     }
-    download_and_stage(config, None).await
+    stage_online(config, tag, StagePurpose::Apply).await
 }
 
 #[cfg(test)]
@@ -4885,7 +4799,13 @@ async fn apply_update_inner(
     // restore_db was explicitly requested (expand-then-contract
     // policy, stated in the error/record).
     record_progress(config, Some(&staged.tag), "migrating");
-    let paused = pause_supervisor_for_restore(config);
+    let paused = pause_supervisor_for_restore(config).map_err(|err| {
+        // Swaps and their backups are already recorded. Keep that recovery evidence,
+        // but do not enter an automatic rollback that could also signal the unpaused API.
+        ApplyError::MigrationFailed(format!(
+            "{err}; API not stopped and migrations not run; repair the pause marker path and retry rollback"
+        ))
+    })?;
     if let Err(err) = stop_api(config) {
         if paused {
             resume_supervisor(config);
@@ -5034,6 +4954,20 @@ async fn rollback_swap_steps(
     state: &mut ApplyStateFile,
 ) {
     record_progress(config, state.target_tag.as_deref(), "rolling_back");
+    // A Docker rollback must not reach its restore or restart tail without a paused
+    // supervisor, including a binary-only rollback after an apply pause failure.
+    let paused = match pause_supervisor_for_restore(config) {
+        Ok(paused) => paused,
+        Err(err) => {
+            state.state = upd::UpdateState::Failed;
+            state.error = Some(format!(
+                "rollback refused: {err}; API not stopped and PG restore not attempted; repair the pause marker path and retry rollback"
+            ));
+            eprintln!("CRITICAL: {}", state.error.as_deref().unwrap_or_default());
+            save_state_terminal_round15(state, &config.apply_state_path(), "rollback");
+            return;
+        }
+    };
     // Merge caller steps into the persisted record, preserving
     // invert-started evidence from a previous attempt.
     if state.swap_steps.len() == steps.len() {
@@ -5257,7 +5191,6 @@ async fn rollback_swap_steps(
         && rollback_side_effects_allowed_round16(precheck_ok, invert_err.as_deref())
         && state.pg_restored != Some(true)
     {
-        let paused = pause_supervisor_for_restore(config);
         let stopped = stop_api(config);
         let res = match stopped {
             Ok(()) => restore_pg_backup(config, state).await,
@@ -5265,9 +5198,6 @@ async fn rollback_swap_steps(
                 "could not stop the API before PG restore: {err}"
             ))),
         };
-        if paused {
-            resume_supervisor(config);
-        }
         match res {
             Ok(()) => {
                 state.pg_restored = Some(true);
@@ -5297,7 +5227,9 @@ async fn rollback_swap_steps(
             "CRITICAL: rollback invert incomplete; pg_restore NOT run and acceptance marker NOT cleared. Fix the invert failure and retry rollback."
         );
     }
-    resume_supervisor(config);
+    if paused {
+        resume_supervisor(config);
+    }
     if state.pg_restored == Some(true)
         && rollback_side_effects_allowed_round16(precheck_ok, invert_err.as_deref())
     {
@@ -6299,11 +6231,18 @@ mod tests {
             body: Some("notes".to_string()),
             html_url: Some("https://example.invalid/r".to_string()),
             published_at: Some("2026-12-06T00:00:00Z".to_string()),
-            assets: vec![GithubAssetJson {
-                name: "xboard-rust-v0.3.0-linux-amd64.tar.gz".to_string(),
-                download_url: "https://example.invalid/a.tgz".to_string(),
-                size: 2,
-            }],
+            assets: vec![
+                GithubAssetJson {
+                    name: "xboard-rust-v0.3.0-linux-amd64.tar.gz".to_string(),
+                    download_url: "https://example.invalid/amd64.tgz".to_string(),
+                    size: 2,
+                },
+                GithubAssetJson {
+                    name: "xboard-rust-v0.3.0-linux-arm64.tar.gz".to_string(),
+                    download_url: "https://example.invalid/arm64.tgz".to_string(),
+                    size: 3,
+                },
+            ],
         };
         let info = info_from_github_release(rel, "0.2.0").unwrap();
         assert!(info.has_update);
@@ -6311,8 +6250,177 @@ mod tests {
         assert_eq!(info.tag, "v0.3.0");
         assert_eq!(info.latest_version, "0.3.0");
         assert_eq!(info.release_notes.as_deref(), Some("notes"));
-        let picked = upd::select_asset_for_arch(&info, std::env::consts::ARCH).unwrap();
-        assert_eq!(picked.name, "xboard-rust-v0.3.0-linux-amd64.tar.gz");
+        for (arch, suffix, size) in [("x86_64", "amd64", 2), ("aarch64", "arm64", 3)] {
+            let picked = upd::select_asset_for_arch(&info, arch).unwrap();
+            assert_eq!(
+                picked.name,
+                format!("xboard-rust-v0.3.0-linux-{suffix}.tar.gz")
+            );
+            assert_eq!(
+                picked.download_url,
+                format!("https://example.invalid/{suffix}.tgz")
+            );
+            assert_eq!(picked.size, size);
+        }
+    }
+
+    #[tokio::test]
+    async fn download_stage_fetches_each_file_once_then_verifies_offline() {
+        check_download_stage(ExistingStage::None).await;
+    }
+
+    #[tokio::test]
+    async fn download_stage_repairs_missing_signature_only_on_explicit_download() {
+        check_download_stage(ExistingStage::MissingSignature).await;
+    }
+
+    #[tokio::test]
+    async fn download_stage_cached_recheck_publishes_terminal_state() {
+        check_download_stage(ExistingStage::Complete).await;
+    }
+
+    enum ExistingStage {
+        None,
+        MissingSignature,
+        Complete,
+    }
+
+    async fn check_download_stage(existing: ExistingStage) {
+        use axum::{Router, http::StatusCode, routing::get};
+        use std::sync::{Arc, Mutex};
+
+        let tag = "v9.9.9";
+        let asset = upd::expected_asset_name(tag, std::env::consts::ARCH).unwrap();
+        let tarball = build_tarball(
+            &[
+                ("release/xboard-api", b"API"),
+                ("release/xboard-cli", b"CLI"),
+            ],
+            false,
+        );
+        let root = tarball.parent().unwrap();
+        let mut cfg = test_config(root);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        cfg.engine.api_base_url = format!("http://{}", listener.local_addr().unwrap());
+        let signing = SigningKey::from_bytes(&[7; 32]);
+        cfg.engine.signing_public_key_hex = hex::encode(signing.verifying_key().to_bytes());
+        let bytes = fs::read(&tarball).unwrap();
+        let sums = format!("{}  {asset}\n", upd::sha256_hex(&bytes)).into_bytes();
+        let sig = signing.sign(&sums).to_bytes().to_vec();
+        let stage = cfg.staged_dir(tag);
+        let complete = matches!(existing, ExistingStage::Complete);
+        if !matches!(existing, ExistingStage::None) {
+            fs::create_dir_all(&stage).unwrap();
+            fs::write(stage.join(&asset), &bytes).unwrap();
+            fs::write(stage.join(upd::STAGED_MANIFEST_NAME), b"{}").unwrap();
+            fs::write(stage.join(upd::SHA256SUMS_NAME), &sums).unwrap();
+            if complete {
+                fs::write(stage.join(upd::SHA256SUMS_SIG_NAME), &sig).unwrap();
+            } else {
+                assert!(matches!(
+                    resolve_staged(&cfg, Some(tag)).await,
+                    Err(ApplyError::Engine(upd::UpdateError::MissingChecksumFiles))
+                ));
+            }
+        }
+
+        let files = HashMap::from([
+            (asset.clone(), bytes),
+            (upd::SHA256SUMS_NAME.to_owned(), sums),
+            (upd::SHA256SUMS_SIG_NAME.to_owned(), sig),
+        ]);
+        let assets = files
+            .iter()
+            .map(|(name, body)| {
+                serde_json::json!({
+                    "name": name, "size": body.len(),
+                    "browser_download_url": format!("{}/{name}", cfg.engine.api_base_url),
+                })
+            })
+            .collect::<Vec<_>>();
+        let list = axum::Json(serde_json::json!([{"tag_name":tag,"assets":assets}]));
+        let remaining = Arc::new(Mutex::new(files));
+        let responses = remaining.clone();
+        let router = Router::new()
+            .route(
+                "/repos/emmaforge/rust-xboard/releases",
+                get(move || async move { list }),
+            )
+            .route(
+                "/{name}",
+                get(
+                    move |axum::extract::Path(name): axum::extract::Path<String>| {
+                        let file = responses.lock().unwrap().remove(&name);
+                        async move { file.ok_or(StatusCode::SERVICE_UNAVAILABLE) }
+                    },
+                ),
+            );
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move { axum::serve(listener, router).await.unwrap() });
+        if matches!(existing, ExistingStage::MissingSignature) {
+            assert!(matches!(
+                resolve_staged(&cfg, None).await,
+                Err(ApplyError::Engine(upd::UpdateError::MissingChecksumFiles))
+            ));
+            assert_eq!(remaining.lock().unwrap().len(), 3);
+        }
+        let staged = download_and_stage(&cfg, Some(tag)).await.unwrap();
+        assert_eq!(
+            remaining.lock().unwrap().len(),
+            if complete { 3 } else { 0 }
+        );
+        assert_eq!(upd::read_staged_manifest(&stage).unwrap(), staged);
+        let record = upd::read_update_state(cfg.update_dir()).unwrap().unwrap();
+        assert_eq!(record.state, upd::UpdateState::Staged, "{record:?}");
+        assert_eq!(record.tag.as_deref(), Some(tag));
+        let lock_path = cfg.update_dir().join(upd::LOCK_FILE_NAME);
+        assert!(!lock_path.exists());
+        if complete {
+            // Existing but invalid metadata must fail without replacing the bundle.
+            let path = stage.join(upd::SHA256SUMS_SIG_NAME);
+            let saved = fs::read(&path).unwrap();
+            fs::write(&path, [0; 64]).unwrap();
+            assert!(matches!(
+                download_and_stage(&cfg, Some(tag)).await,
+                Err(ApplyError::Engine(upd::UpdateError::SignatureInvalid))
+            ));
+            assert_eq!(remaining.lock().unwrap().len(), 3);
+            assert_eq!(
+                upd::read_update_state(cfg.update_dir())
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                upd::UpdateState::Failed
+            );
+            fs::write(path, saved).unwrap();
+        }
+        // Resolving the latest release during apply keeps its outer lock and progress.
+        let outer = upd::acquire_update_lock(cfg.update_dir()).unwrap();
+        assert_eq!(
+            resolve_staged(&cfg, None).await.unwrap().sha256,
+            staged.sha256
+        );
+        assert!(lock_path.exists());
+        assert_eq!(
+            upd::read_update_state(cfg.update_dir())
+                .unwrap()
+                .unwrap()
+                .state,
+            upd::UpdateState::Applying
+        );
+        fs::write(&staged.binaries[0], b"stale").unwrap();
+        tasks.shutdown().await;
+        let offline = resolve_staged(&cfg, Some(tag)).await.unwrap();
+        assert_eq!(fs::read(&offline.binaries[0]).unwrap(), b"API");
+        assert_eq!(fs::read(&offline.binaries[1]).unwrap(), b"CLI");
+        fs::write(stage.join(&asset), b"changed").unwrap();
+        assert!(matches!(
+            resolve_staged(&cfg, Some(tag)).await,
+            Err(ApplyError::Engine(upd::UpdateError::HashMismatch { .. }))
+        ));
+        drop(outer);
+        assert!(!lock_path.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -7508,14 +7616,103 @@ mod tests {
         let root = tmpdir("pause-marker");
         let mut cfg = test_config(&root);
         cfg.restart = RestartStrategy::Docker;
-        assert!(pause_supervisor_for_restore(&cfg));
+        assert!(pause_supervisor_for_restore(&cfg).unwrap());
         assert!(supervisor_pause_marker(&cfg).exists());
         resume_supervisor(&cfg);
         assert!(!supervisor_pause_marker(&cfg).exists());
 
         cfg.restart = RestartStrategy::Direct;
-        assert!(!pause_supervisor_for_restore(&cfg));
+        assert!(!pause_supervisor_for_restore(&cfg).unwrap());
         assert!(!supervisor_pause_marker(&cfg).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_pause_failure_does_not_stop_api_or_restore_database() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct FakeApi(std::process::Child);
+        impl Drop for FakeApi {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let root = tmpdir("docker-pause-write-failure");
+        let mut cfg = test_config(&root);
+        cfg.restart = RestartStrategy::Docker;
+        fs::create_dir_all(&cfg.bin_dir).unwrap();
+        fs::create_dir_all(cfg.update_dir()).unwrap();
+        fs::create_dir_all(cfg.pid_file.parent().unwrap()).unwrap();
+        // A directory at the marker path deterministically rejects the write, even as root.
+        fs::create_dir(supervisor_pause_marker(&cfg)).unwrap();
+        let api = FakeApi(
+            Command::new("/bin/bash")
+                .args(["-c", "exec -a xboard-api sleep 30"])
+                .spawn()
+                .unwrap(),
+        );
+        fs::write(&cfg.pid_file, api.0.id().to_string()).unwrap();
+        for _ in 0..50 {
+            if pid_is_xboard_api(api.0.id()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            pid_is_xboard_api(api.0.id()),
+            "fake API did not become ready"
+        );
+
+        let tools = root.join("tools");
+        fs::create_dir(&tools).unwrap();
+        let called = root.join("pg-restore.called");
+        let restore = tools.join("pg_restore");
+        // Never contacts PostgreSQL. The pidfile sentinel also prevents a broken implementation
+        // from waiting for a Docker supervisor that this local fixture deliberately does not run.
+        fs::write(
+            &restore,
+            "#!/bin/sh\nprintf invoked > \"$XBOARD_TEST_RESTORE_CALLED\"\nprintf 1 > \"$XBOARD_TEST_API_PIDFILE\"\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&restore, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut state = round16_state(Vec::new());
+        let dump = root.join("backup.dump");
+        fs::write(&dump, b"local substitute only").unwrap();
+        state.pg_backup = Some(dump);
+        temp_env::with_vars(
+            [
+                ("XBOARD_SYSTEM_BIN_DIR", Some(tools.to_str().unwrap())),
+                ("XBOARD_TEST_RESTORE_CALLED", Some(called.to_str().unwrap())),
+                (
+                    "XBOARD_TEST_API_PIDFILE",
+                    Some(cfg.pid_file.to_str().unwrap()),
+                ),
+                (
+                    "MIGRATION_DATABASE_URL",
+                    Some("postgresql://local@127.0.0.1:1/unused"),
+                ),
+            ],
+            || round16_block_on(rollback_swap_steps(&cfg, &[], true, &mut state)),
+        );
+        let api_still_running = pid_alive(api.0.id());
+        drop(api);
+        assert!(
+            api_still_running,
+            "pause write failure must not stop the running API"
+        );
+        assert!(
+            !called.exists(),
+            "pause write failure must not invoke pg_restore"
+        );
+        assert_eq!(state.state, upd::UpdateState::Failed);
+        assert!(
+            state.error.as_deref().unwrap_or_default().contains("pause"),
+            "pause failure must remain visible: {:?}",
+            state.error
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     // ---- Host (systemd) path -------------------------------------------
@@ -7615,13 +7812,14 @@ mod tests {
                 assert_eq!(RestartStrategy::from_env(), want, "for {raw}");
             });
         }
-        // Unset + no /.dockerenv in this sandbox => Direct. A systemd
-        // host gets Systemd only via the unit's explicit
-        // UPDATE_RESTART_STRATEGY — auto-detection cannot tell a
-        // systemd host from a no-systemd host, so it does not try.
+        // With no explicit strategy, only the Docker marker affects the default.
+        let expected = if Path::new("/.dockerenv").exists() {
+            RestartStrategy::Docker
+        } else {
+            RestartStrategy::Direct
+        };
         temp_env::with_vars([("UPDATE_RESTART_STRATEGY", None::<&str>)], || {
-            assert!(!Path::new("/.dockerenv").exists());
-            assert_eq!(RestartStrategy::from_env(), RestartStrategy::Direct);
+            assert_eq!(RestartStrategy::from_env(), expected);
         });
     }
 
@@ -7681,7 +7879,7 @@ mod tests {
                 assert!(logged.contains("reset-failed -- xboard-migrate.service"));
                 // The supervisor pause is Docker-only: nothing is paused on a
                 // systemd host (systemd does not relaunch a stopped unit).
-                assert!(!pause_supervisor_for_restore(&cfg));
+                assert!(!pause_supervisor_for_restore(&cfg).unwrap());
             },
         );
     }
@@ -8622,6 +8820,76 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round12_command_spawn_error_removes_stderr() {
+        let root = tmpdir("command-spawn-cleanup");
+        let path = root.join("stderr");
+        let missing = Command::new(root.join("missing-executable"));
+        let err = run_command_with_stderr(missing, Duration::from_secs(1), &path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+        // Normal nonzero exit still reports its bounded stderr and cleans up.
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "printf 'local failure' >&2; exit 7"]);
+        let (ok, stderr) = run_command_with_stderr(command, Duration::from_secs(2), &path).unwrap();
+        assert!(!ok);
+        assert_eq!(stderr, "local failure");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        fs::remove_dir(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn round12_backup_publish_error_removes_private_temp() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tmpdir("backup-publish-cleanup");
+        let cfg = test_config(&root);
+        let fakebin = round17_fake_pg_bin(&root, 1);
+        let backup_dir = root.join("backup");
+        let output = backup_dir.join("db-backup.dump");
+        fs::create_dir_all(&output).unwrap();
+        fs::write(output.join("keep"), b"original target").unwrap();
+        temp_env::with_vars(
+            [
+                ("XBOARD_SYSTEM_BIN_DIR", Some(fakebin.to_str().unwrap())),
+                (
+                    "MIGRATION_DATABASE_URL",
+                    Some("postgresql://local@127.0.0.1:1/unused"),
+                ),
+            ],
+            || {
+                let err = run_pg_backup(&cfg, &output).unwrap_err();
+                assert!(
+                    matches!(&err, ApplyError::BackupFailed(message) if message.contains("could not publish pg backup")),
+                    "{err}"
+                );
+                assert_eq!(fs::read(output.join("keep")).unwrap(), b"original target");
+                assert_eq!(fs::read_dir(&backup_dir).unwrap().count(), 1);
+                assert!(
+                    !fakebin.join("pg-restore.log").exists(),
+                    "only --list is permitted"
+                );
+
+                // A successful retry replaces the target and retains the published 0600 dump.
+                fs::remove_file(output.join("keep")).unwrap();
+                fs::remove_dir(&output).unwrap();
+                fs::write(&output, b"previous backup").unwrap();
+                run_pg_backup(&cfg, &output).unwrap();
+                assert_eq!(fs::read(&output).unwrap(), b"FAKE-DUMP");
+                assert_eq!(
+                    fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+                assert_eq!(fs::read_dir(&backup_dir).unwrap().count(), 1);
+                assert!(!fakebin.join("pg-restore.log").exists());
+            },
+        );
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

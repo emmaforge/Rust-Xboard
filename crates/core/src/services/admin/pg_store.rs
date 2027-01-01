@@ -30,10 +30,11 @@ use crate::services::admin::dto::{
     SubscribeUserStatDto, SubscribeUserStatsQuery, UserLoginLogItemDto, UserLoginLogQuery,
 };
 use crate::services::admin::store::{
-    AdminStore, BoxFuture, GeneratedUserSpec, GiftCardCodeWithMeta, GiftCardTemplateWithStats,
-    GiftCardUsageWithMeta, NewCouponSpec, NewGiftCardCodeSpec, NormalizedPaymentSave,
-    OrderDetailRecord, OrderWithPlan, PlanWithStats, PluginUpsert, ServerRuntimeState,
-    TicketDetailRecord, TicketWithUser, UserWithRelations,
+    AdminStore, BoxFuture, EnabledServerGroups, GeneratedUserSpec, GiftCardCodeWithMeta,
+    GiftCardTemplateWithStats, GiftCardUsageWithMeta, NewCouponSpec, NewGiftCardCodeSpec,
+    NormalizedPaymentSave, OrderDetailRecord, OrderWithPlan, PlanWithStats, PluginUpsert,
+    ReplacedUserCredentials, ServerRuntimeState, TicketDetailRecord, TicketWithUser,
+    UserWithRelations,
 };
 use crate::services::admin_ops::validate_admin_commission_transition;
 use crate::services::cache_keys;
@@ -107,6 +108,58 @@ pub struct PgRedisAdminStore {
 }
 
 impl PgRedisAdminStore {
+    // Closing all related notifications and recording the triggering receipt must
+    // happen together. A second UPDATE on pending rows would miss that receipt.
+    async fn close_clawback_receipts(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        order_id: i64,
+        admin_id: Option<i64>,
+        req: &OrderClawbackRequest,
+        note: String,
+    ) -> AppResult<()> {
+        sqlx::query(
+            r#"
+            UPDATE v2_payment_reconciliation
+            SET status = 'refunded', handled_by = $2, handled_at = NOW(),
+                gateway_refund_no = CASE WHEN id = $5 THEN $3
+                    ELSE COALESCE(gateway_refund_no, $3) END,
+                refund_amount = CASE WHEN id = $5 THEN COALESCE($6, refund_amount)
+                    ELSE refund_amount END,
+                notes = COALESCE(notes, '') || $4, updated_at = NOW()
+            WHERE order_id = $1 AND status = 'pending_refund'
+              AND (starts_with(reason, 'gateway_refund') OR starts_with(reason, 'gateway_dispute'))
+            "#,
+        )
+        .bind(order_id)
+        .bind(admin_id)
+        .bind(req.gateway_refund_no.trim())
+        .bind(note)
+        .bind(req.reconciliation_id)
+        .bind(req.refund_amount)
+        .execute(&mut **tx)
+        .await?;
+        crate::services::admin_ops::close_open_failed_recon_tx(tx, order_id, "order clawed back")
+            .await
+    }
+
+    async fn lock_gift_plans(
+        tx: &mut sqlx::Transaction<'_, Postgres>,
+        ids: &[i64],
+    ) -> AppResult<()> {
+        if !ids.is_empty() {
+            let present: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM v2_plan WHERE id = ANY($1) ORDER BY id FOR KEY SHARE",
+            )
+            .bind(ids)
+            .fetch_all(&mut **tx)
+            .await?;
+            if let Some(pid) = ids.iter().find(|id| present.binary_search(id).is_err()) {
+                return Err(AppError::validation(format!("套餐不存在: {pid}")));
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
         Self { db, redis }
     }
@@ -996,6 +1049,8 @@ impl AdminStore for PgRedisAdminStore {
                             let pat = format!("%{}%", escape_like_pattern(kw.trim()));
                             $qb.push(" AND (a.uri ILIKE ");
                             $qb.push_bind(pat.clone());
+                            $qb.push(" ESCAPE '\\' OR a.action ILIKE ");
+                            $qb.push_bind(pat.clone());
                             $qb.push(" ESCAPE '\\' OR CAST(a.request_data AS TEXT) ILIKE ");
                             $qb.push_bind(pat);
                             $qb.push(" ESCAPE '\\')");
@@ -1730,14 +1785,15 @@ impl AdminStore for PgRedisAdminStore {
                     .bind(user_id)
                     .fetch_optional(&self.db)
                     .await?;
-            let rows: Vec<(String, Option<String>, i64, DateTime<Utc>)> = sqlx::query_as(
+            type IpGroup = (Option<String>, Option<String>, i64, DateTime<Utc>);
+            let rows: Vec<IpGroup> = sqlx::query_as(
                 r#"
                 SELECT ip, MAX(ip_region), COUNT(*)::bigint, MAX(created_at)
                 FROM v2_subscribe_log
                 WHERE user_id = $1 AND success = TRUE
                   AND created_at >= NOW() - ($2 * INTERVAL '1 hour')
                 GROUP BY ip
-                ORDER BY COUNT(*) DESC, MAX(created_at) DESC
+                ORDER BY COUNT(*) DESC, MAX(created_at) DESC, ip ASC
                 "#,
             )
             .bind(user_id)
@@ -1745,16 +1801,17 @@ impl AdminStore for PgRedisAdminStore {
             .fetch_all(&self.db)
             .await?;
             let total_pulls: i64 = rows.iter().map(|r| r.2).sum();
+            // Match COUNT(DISTINCT ip) in the ranking. Unknown pulls still count.
+            let unique_ips = rows.iter().filter(|r| r.0.is_some()).count() as i64;
             let ips = rows
                 .into_iter()
                 .map(|(ip, region, pull_count, last_pull)| SubscribeIpStat {
-                    ip,
+                    ip: ip.unwrap_or_else(|| "未知 IP".to_owned()),
                     region,
                     pull_count,
                     last_pull,
                 })
                 .collect::<Vec<_>>();
-            let unique_ips = ips.len() as i64;
             Ok(SubscribeUserIpDetailDto {
                 user_id,
                 email,
@@ -1856,62 +1913,50 @@ impl AdminStore for PgRedisAdminStore {
             let page_size = q.page_size.unwrap_or(10).clamp(1, 100);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
-            let mut count_qb: QueryBuilder<Postgres> = QueryBuilder::new(
-                "SELECT COUNT(*)::BIGINT FROM v2_subscription_risk_events e WHERE 1=1",
-            );
-            let mut data_qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            let mut count_qb = QueryBuilder::<Postgres>::new("SELECT COUNT(*)");
+            let mut data_qb = QueryBuilder::new(
                 "SELECT e.id, e.user_id, u.email, e.ip, e.user_agent, e.decision, \
-                 e.reason, e.response_status::BIGINT, e.blocked_until, e.created_at \
-                 FROM v2_subscription_risk_events e LEFT JOIN v2_user u ON u.id = e.user_id WHERE 1=1",
+                 e.reason, e.response_status::BIGINT, e.blocked_until, e.created_at",
             );
-            macro_rules! push_subscribe_risk_filters {
-                ($qb:expr) => {
-                    if let Some(uid) = q.user_id {
-                        $qb.push(" AND e.user_id = ");
-                        $qb.push_bind(uid);
+            for qb in [&mut count_qb, &mut data_qb] {
+                qb.push(" FROM v2_subscription_risk_events e LEFT JOIN v2_user u ON u.id = e.user_id WHERE TRUE");
+                if let Some(uid) = q.user_id {
+                    qb.push(" AND e.user_id = ").push_bind(uid);
+                }
+                for (predicate, value) in [
+                    (" AND e.decision = ", q.decision.as_deref()),
+                    (" AND e.reason = ", q.reason.as_deref()),
+                ] {
+                    if let Some(value) = value.map(str::trim).filter(|s| !s.is_empty()) {
+                        qb.push(predicate).push_bind(value);
                     }
-                    if let Some(ref decision) = q.decision {
-                        let decision = decision.trim();
-                        if !decision.is_empty() {
-                            $qb.push(" AND e.decision = ");
-                            $qb.push_bind(decision.to_string());
-                        }
-                    }
-                    if let Some(ref reason) = q.reason {
-                        let reason = reason.trim();
-                        if !reason.is_empty() {
-                            $qb.push(" AND e.reason = ");
-                            $qb.push_bind(reason.to_string());
-                        }
-                    }
-                    if let Some(start) = q.start_ts {
-                        $qb.push(" AND e.created_at >= ");
-                        $qb.push_bind(start);
-                    }
-                    if let Some(end) = q.end_ts {
-                        $qb.push(" AND e.created_at <= ");
-                        $qb.push_bind(end);
-                    }
-                    if let Some(ref kw) = q.keyword {
-                        if !kw.trim().is_empty() {
-                            let pat = format!("%{}%", escape_like_pattern(kw.trim()));
-                            $qb.push(" AND (u.email ILIKE ");
-                            $qb.push_bind(pat.clone());
-                            $qb.push(" ESCAPE '\\' OR e.ip ILIKE ");
-                            $qb.push_bind(pat);
-                            $qb.push(" ESCAPE '\\')");
-                        }
-                    }
-                };
+                }
+                if let Some(start) = q.start_ts {
+                    qb.push(" AND e.created_at >= ").push_bind(start);
+                }
+                if let Some(end) = q.end_ts {
+                    qb.push(" AND e.created_at <= ").push_bind(end);
+                }
+                if let Some(kw) = q
+                    .keyword
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let pat = format!("%{}%", escape_like_pattern(kw));
+                    qb.push(" AND (u.email ILIKE ")
+                        .push_bind(pat.clone())
+                        .push(" ESCAPE '\\' OR e.ip ILIKE ")
+                        .push_bind(pat)
+                        .push(" ESCAPE '\\')");
+                }
             }
-            push_subscribe_risk_filters!(count_qb);
-            push_subscribe_risk_filters!(data_qb);
-
             let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
-            data_qb.push(" ORDER BY e.id DESC LIMIT ");
-            data_qb.push_bind(page_size);
-            data_qb.push(" OFFSET ");
-            data_qb.push_bind(offset);
+            data_qb
+                .push(" ORDER BY e.id DESC LIMIT ")
+                .push_bind(page_size)
+                .push(" OFFSET ")
+                .push_bind(offset);
 
             #[derive(sqlx::FromRow)]
             struct Row {
@@ -1961,52 +2006,38 @@ impl AdminStore for PgRedisAdminStore {
             let page_size = q.page_size.unwrap_or(10).clamp(1, 100);
             let offset = current.saturating_sub(1).saturating_mul(page_size);
 
-            let mut count_qb: QueryBuilder<Postgres> = QueryBuilder::new(
-                "SELECT COUNT(*)::BIGINT FROM v2_subscription_risk_burns b WHERE 1=1",
+            let mut count_qb = QueryBuilder::<Postgres>::new("SELECT COUNT(*)");
+            let mut data_qb = QueryBuilder::new(
+                "SELECT b.user_id, u.email, b.first_success_at, b.expires_at, b.rotated_at, b.cancelled_at",
             );
-            let mut data_qb: QueryBuilder<Postgres> = QueryBuilder::new(
-                "SELECT b.user_id, u.email, b.first_success_at, b.expires_at, \
-                 b.rotated_at, b.cancelled_at \
-                 FROM v2_subscription_risk_burns b LEFT JOIN v2_user u ON u.id = b.user_id WHERE 1=1",
-            );
-            macro_rules! push_subscribe_risk_burn_filters {
-                ($qb:expr) => {
-                    if let Some(uid) = q.user_id {
-                        $qb.push(" AND b.user_id = ");
-                        $qb.push_bind(uid);
-                    }
-                    if let Some(ref status) = q.status {
-                        match status.trim() {
-                            "pending" => {
-                                $qb.push(" AND b.rotated_at IS NULL AND b.cancelled_at IS NULL");
-                            }
-                            "rotated" => {
-                                $qb.push(" AND b.rotated_at IS NOT NULL");
-                            }
-                            "cancelled" => {
-                                $qb.push(" AND b.cancelled_at IS NOT NULL");
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(ref kw) = q.keyword {
-                        if !kw.trim().is_empty() {
-                            let pat = format!("%{}%", escape_like_pattern(kw.trim()));
-                            $qb.push(" AND u.email ILIKE ");
-                            $qb.push_bind(pat);
-                            $qb.push(" ESCAPE '\\'");
-                        }
-                    }
-                };
+            for qb in [&mut count_qb, &mut data_qb] {
+                qb.push(" FROM v2_subscription_risk_burns b LEFT JOIN v2_user u ON u.id = b.user_id WHERE TRUE");
+                if let Some(uid) = q.user_id {
+                    qb.push(" AND b.user_id = ").push_bind(uid);
+                }
+                qb.push(match q.status.as_deref().map(str::trim) {
+                    Some("pending") => " AND b.rotated_at IS NULL AND b.cancelled_at IS NULL",
+                    Some("rotated") => " AND b.rotated_at IS NOT NULL",
+                    Some("cancelled") => " AND b.cancelled_at IS NOT NULL",
+                    _ => "",
+                });
+                if let Some(kw) = q
+                    .keyword
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    qb.push(" AND u.email ILIKE ")
+                        .push_bind(format!("%{}%", escape_like_pattern(kw)))
+                        .push(" ESCAPE '\\'");
+                }
             }
-            push_subscribe_risk_burn_filters!(count_qb);
-            push_subscribe_risk_burn_filters!(data_qb);
-
             let total: i64 = count_qb.build_query_scalar().fetch_one(&self.db).await?;
-            data_qb.push(" ORDER BY b.expires_at DESC LIMIT ");
-            data_qb.push_bind(page_size);
-            data_qb.push(" OFFSET ");
-            data_qb.push_bind(offset);
+            data_qb
+                .push(" ORDER BY b.expires_at DESC, b.user_id ASC LIMIT ")
+                .push_bind(page_size)
+                .push(" OFFSET ")
+                .push_bind(offset);
 
             #[derive(sqlx::FromRow)]
             struct Row {
@@ -2307,6 +2338,38 @@ impl AdminStore for PgRedisAdminStore {
         })
     }
 
+    fn enabled_server_groups(&self) -> BoxFuture<'_, AppResult<EnabledServerGroups>> {
+        Box::pin(async move {
+            let rows = sqlx::query_as::<_, (i64, Json<Vec<Value>>)>(
+                "SELECT id, group_ids FROM v2_server WHERE COALESCE(enabled, TRUE)
+                 ORDER BY sort ASC NULLS LAST, id ASC",
+            )
+            .fetch_all(&self.db)
+            .await?;
+            Ok(rows
+                .into_iter()
+                .map(|(id, groups)| {
+                    (
+                        id,
+                        crate::services::server::parse_server_group_ids(&groups.0),
+                    )
+                })
+                .collect())
+        })
+    }
+
+    fn servers_by_ids(&self, ids: &[i64]) -> BoxFuture<'_, AppResult<Vec<Server>>> {
+        let ids = ids.to_vec();
+        Box::pin(async move {
+            Ok(sqlx::query_as(
+                "SELECT * FROM v2_server WHERE id = ANY($1) ORDER BY sort ASC NULLS LAST, id ASC",
+            )
+            .bind(ids)
+            .fetch_all(&self.db)
+            .await?)
+        })
+    }
+
     fn list_servers_sorted(&self, sorts: &[SortClause]) -> BoxFuture<'_, AppResult<Vec<Server>>> {
         // Clone the borrowed clauses: the pinned future must own its inputs.
         let sorts = sorts.to_vec();
@@ -2345,7 +2408,37 @@ impl AdminStore for PgRedisAdminStore {
     }
 
     fn save_server(&self, spec: &NormalizedServerSave) -> BoxFuture<'_, AppResult<bool>> {
-        let s = spec.clone();
+        fn bind_server(
+            s: NormalizedServerSave,
+            sql: &'static str,
+        ) -> sqlx::query::Query<'static, Postgres, sqlx::postgres::PgArguments> {
+            sqlx::query(sql)
+                .bind(s.server_type)
+                .bind(s.code)
+                .bind(s.parent_id)
+                .bind(s.machine_id)
+                .bind(Json(s.group_ids))
+                .bind(Json(s.route_ids))
+                .bind(s.name)
+                .bind(s.rate_bps)
+                .bind(s.rate_time_enable)
+                .bind(s.rate_time_ranges.map(Json))
+                .bind(s.transfer_enable)
+                .bind(Json(s.tags))
+                .bind(s.excludes.map(Json))
+                .bind(s.ips.map(Json))
+                .bind(s.host)
+                .bind(s.port)
+                .bind(s.server_port)
+                .bind(Json(s.protocol_settings))
+                .bind(s.custom_outbounds.map(Json))
+                .bind(s.custom_routes.map(Json))
+                .bind(s.cert_config.map(Json))
+                .bind(s.show)
+                .bind(s.enabled)
+        }
+
+        let mut s = spec.clone();
         let db = self.db.clone();
         Box::pin(async move {
             if let Some(id) = s.id {
@@ -2379,20 +2472,21 @@ impl AdminStore for PgRedisAdminStore {
                         "流量上限存量保全与现有节点不一致（可能已被其他管理员修改，请刷新后重试）",
                     ));
                 }
-                let cert_config = match &s.cert_incoming {
+                s.cert_config = match &s.cert_incoming {
                     Some(incoming) => Some(super::cert_config::merge_cert_config_for_save(
                         cur_cert.as_ref().map(|j| &j.0),
                         incoming,
                     )),
-                    None => s.cert_config.clone(),
+                    None => s.cert_config,
                 };
-                let show = if s.preserve_show { cur_show } else { s.show };
-                let enabled = if s.preserve_enabled {
-                    cur_enabled.unwrap_or(true)
-                } else {
-                    s.enabled
-                };
-                let res = sqlx::query(
+                if s.preserve_show {
+                    s.show = cur_show;
+                }
+                if s.preserve_enabled {
+                    s.enabled = cur_enabled.unwrap_or(true);
+                }
+                let res = bind_server(
+                    s,
                     r#"
                     UPDATE v2_server SET
                         "type" = $1, code = $2, parent_id = $3, machine_id = $4,
@@ -2406,29 +2500,6 @@ impl AdminStore for PgRedisAdminStore {
                     WHERE id = $24
                     "#,
                 )
-                .bind(&s.server_type)
-                .bind(&s.code)
-                .bind(s.parent_id)
-                .bind(s.machine_id)
-                .bind(Json(&s.group_ids))
-                .bind(Json(&s.route_ids))
-                .bind(&s.name)
-                .bind(s.rate_bps)
-                .bind(s.rate_time_enable)
-                .bind(s.rate_time_ranges.map(Json))
-                .bind(s.transfer_enable)
-                .bind(Json(&s.tags))
-                .bind(s.excludes.map(Json))
-                .bind(s.ips.map(Json))
-                .bind(&s.host)
-                .bind(&s.port)
-                .bind(s.server_port)
-                .bind(Json(&s.protocol_settings))
-                .bind(s.custom_outbounds.map(Json))
-                .bind(s.custom_routes.map(Json))
-                .bind(cert_config.map(Json))
-                .bind(show)
-                .bind(enabled)
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
@@ -2438,7 +2509,8 @@ impl AdminStore for PgRedisAdminStore {
                 }
                 tx.commit().await?;
             } else {
-                sqlx::query(
+                bind_server(
+                    s,
                     r#"
                     INSERT INTO v2_server (
                         "type", code, parent_id, machine_id, group_ids, route_ids, name,
@@ -2453,29 +2525,6 @@ impl AdminStore for PgRedisAdminStore {
                     )
                     "#,
                 )
-                .bind(&s.server_type)
-                .bind(&s.code)
-                .bind(s.parent_id)
-                .bind(s.machine_id)
-                .bind(Json(&s.group_ids))
-                .bind(Json(&s.route_ids))
-                .bind(&s.name)
-                .bind(s.rate_bps)
-                .bind(s.rate_time_enable)
-                .bind(s.rate_time_ranges.map(Json))
-                .bind(s.transfer_enable)
-                .bind(Json(&s.tags))
-                .bind(s.excludes.map(Json))
-                .bind(s.ips.map(Json))
-                .bind(&s.host)
-                .bind(&s.port)
-                .bind(s.server_port)
-                .bind(Json(&s.protocol_settings))
-                .bind(s.custom_outbounds.map(Json))
-                .bind(s.custom_routes.map(Json))
-                .bind(s.cert_config.map(Json))
-                .bind(s.show)
-                .bind(s.enabled)
                 .execute(&self.db)
                 .await?;
             }
@@ -2491,25 +2540,11 @@ impl AdminStore for PgRedisAdminStore {
         enabled: Option<bool>,
     ) -> BoxFuture<'_, AppResult<bool>> {
         Box::pin(async move {
-            let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
-                "UPDATE v2_server SET config_version = config_version + 1, updated_at = NOW()",
-            );
-            if let Some(s) = show {
-                qb.push(", show = ");
-                qb.push_bind(s);
-            }
-            if let Some(e) = enabled {
-                qb.push(", enabled = ");
-                qb.push_bind(e);
-            }
-            if let Some(mid) = machine_id {
-                qb.push(", machine_id = ");
-                qb.push_bind(mid);
-            }
-            qb.push(" WHERE id = ");
-            qb.push_bind(id);
-            let res = qb.build().execute(&self.db).await?;
-            if res.rows_affected() == 0 {
+            if self
+                .batch_update_servers(&[id], show, enabled, machine_id)
+                .await?
+                == 0
+            {
                 return Err(AppError::business(404, 400202, "服务器不存在"));
             }
             Ok(true)
@@ -3684,55 +3719,12 @@ impl AdminStore for PgRedisAdminStore {
                             .fetch_optional(&mut *tx)
                             .await?;
                 }
-                // Round-10 A10-P2-4: repeat clawback closes ALL
-                // pending gateway rows for the order (same as the
-                // first clawback), not just the triggering row --
-                // rows that arrived after the first clawback must
-                // not each demand a manual repeat.
-                sqlx::query(
-                    r#"
-                    UPDATE v2_payment_reconciliation
-                    SET status = 'refunded', handled_by = $2, handled_at = NOW(),
-                        gateway_refund_no = COALESCE(gateway_refund_no, $3),
-                        notes = COALESCE(notes, '') || $4,
-                        updated_at = NOW()
-                    WHERE order_id = $1 AND status = 'pending_refund'
-                      AND (reason LIKE 'gateway_refund%' OR reason LIKE 'gateway_dispute%')
-                    "#,
-                )
-                .bind(order.id)
-                .bind(admin_id)
-                .bind(&gateway_refund_no)
-                .bind(format!("; closed by clawback #{clawback_id} (repeat)"))
-                .execute(&mut *tx)
-                .await?;
-                // R2/D-M1: a repeat clawback still closes the (already
-                // validated eligible) reconciliation row that led here.
-                if let Some(recon_id) = req.reconciliation_id {
-                    sqlx::query(
-                        r#"
-                        UPDATE v2_payment_reconciliation
-                        SET status = 'refunded', handled_by = $2, handled_at = NOW(),
-                            gateway_refund_no = $3,
-                            refund_amount = COALESCE($4, refund_amount),
-                            updated_at = NOW()
-                        WHERE id = $1 AND status = 'pending_refund'
-                        "#,
-                    )
-                    .bind(recon_id)
-                    .bind(admin_id)
-                    .bind(&gateway_refund_no)
-                    .bind(req.refund_amount)
-                    .execute(&mut *tx)
-                    .await?;
-                }
-                // A15-P2-1 (`round15_close_terminal_paths`):
-                // repeat clawback also closes imported
-                // open_failed rows (terminal order).
-                crate::services::admin_ops::close_open_failed_recon_tx(
+                Self::close_clawback_receipts(
                     &mut tx,
                     order.id,
-                    "order clawed back",
+                    admin_id,
+                    &req,
+                    format!("; closed by clawback #{clawback_id} (repeat)"),
                 )
                 .await?;
                 tx.commit().await?;
@@ -3927,12 +3919,6 @@ impl AdminStore for PgRedisAdminStore {
             .fetch_one(&mut *tx)
             .await?;
 
-            let (mut balance, mut balance_debt): (i64, i64) =
-                sqlx::query_as("SELECT balance, balance_debt FROM v2_user WHERE id = $1")
-                    .bind(order.user_id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-
             // --- Entitlement rollback ---------------------------------
             // (snapshot read + FK pre-locks moved above the user
             // locks, round-19 A19-P2-1)
@@ -3986,7 +3972,7 @@ impl AdminStore for PgRedisAdminStore {
                 entitlement_action = "discounted_commission_only".to_string();
             } else if order.order_type == Order::TYPE_TOPUP {
                 // Top-up never granted entitlements; claw the credit.
-                balance_deduct = balance_deduct.saturating_add(order.total_amount);
+                balance_deduct = order.total_amount;
                 entitlement_action = "topup_balance_clawed".to_string();
             } else if period == Some(crate::models::PlanPeriod::ResetTraffic) {
                 if later_order_exists {
@@ -4088,24 +4074,23 @@ impl AdminStore for PgRedisAdminStore {
             // Surplus credit granted by this order is clawed; the
             // balance portion the user paid from balance is restored
             // (the gateway refund only returns the external payment).
+            use crate::services::order::add_cents;
             if !commission_only {
                 balance_deduct =
-                    balance_deduct.saturating_add(order.surplus_credit.unwrap_or(0).max(0));
+                    add_cents(balance_deduct, order.surplus_credit.unwrap_or(0).max(0))?;
             }
             let balance_restore = if commission_only {
                 0
             } else {
                 order.balance_amount.unwrap_or(0).max(0)
             };
-            let (new_balance, new_debt, balance_clawed, balance_debt_added, balance_restored) =
+            let (balance, balance_debt, balance_clawed, balance_debt_added, balance_restored) =
                 crate::services::admin::dto::clawback_balance_math(
-                    balance,
-                    balance_debt,
+                    user.balance,
+                    user.balance_debt,
                     balance_deduct,
                     balance_restore,
-                );
-            balance = new_balance;
-            balance_debt = new_debt;
+                )?;
 
             // Restore surplus-replaced orders to completed — except
             // any that were themselves clawed back (R2/D-M5: a restored
@@ -4171,29 +4156,25 @@ impl AdminStore for PgRedisAdminStore {
             for (inviter_id, amount) in &commission_rows {
                 // R2/D-M6: a deleted inviter must not roll back the
                 // whole clawback; record the unrecoverable amount.
-                if !users.contains_key(inviter_id) && *inviter_id != order.user_id {
-                    commission_missing_inviter = commission_missing_inviter.saturating_add(*amount);
-                    continue;
-                }
-                let Some((comm_balance, comm_debt)): Option<(i64, i64)> = sqlx::query_as(
-                    "SELECT commission_balance, commission_debt FROM v2_user WHERE id = $1",
-                )
-                .bind(inviter_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                else {
-                    commission_missing_inviter = commission_missing_inviter.saturating_add(*amount);
+                // Commission rows are grouped by inviter. Each user was locked
+                // once, and the buyer update above leaves commission untouched.
+                let inviter = if *inviter_id == user.id {
+                    &user
+                } else if let Some(inviter) = users.get(inviter_id) {
+                    inviter
+                } else {
+                    commission_missing_inviter = add_cents(commission_missing_inviter, *amount)?;
                     continue;
                 };
                 let (nb, nd, clawed, debt_added, _) =
                     crate::services::admin::dto::clawback_balance_math(
-                        comm_balance,
-                        comm_debt,
+                        inviter.commission_balance,
+                        inviter.commission_debt,
                         *amount,
                         0,
-                    );
-                commission_clawed = commission_clawed.saturating_add(clawed);
-                commission_debt_total = commission_debt_total.saturating_add(debt_added);
+                    )?;
+                commission_clawed = add_cents(commission_clawed, clawed)?;
+                commission_debt_total = add_cents(commission_debt_total, debt_added)?;
                 sqlx::query(
                     "UPDATE v2_user SET commission_balance = $1, commission_debt = $2, updated_at = NOW() WHERE id = $3",
                 )
@@ -4264,53 +4245,12 @@ impl AdminStore for PgRedisAdminStore {
             .execute(&mut *tx)
             .await?;
 
-            // Round-9 A9-P2-6: one refund can leave several pending
-            // rows (charge.refunded cumulative + refund.* per-refund
-            // + dispute stages). Close them all in this transaction
-            // so they stop re-alerting and double-counting.
-            sqlx::query(
-                r#"
-                UPDATE v2_payment_reconciliation
-                SET status = 'refunded', handled_by = $2, handled_at = NOW(),
-                    gateway_refund_no = COALESCE(gateway_refund_no, $3),
-                    notes = COALESCE(notes, '') || $4,
-                    updated_at = NOW()
-                WHERE order_id = $1 AND status = 'pending_refund'
-                  AND (reason LIKE 'gateway_refund%' OR reason LIKE 'gateway_dispute%')
-                "#,
-            )
-            .bind(order.id)
-            .bind(admin_id)
-            .bind(&gateway_refund_no)
-            .bind(format!("; closed by clawback #{clawback_id}"))
-            .execute(&mut *tx)
-            .await?;
-
-            // Close the reconciliation row that led here, if any.
-            if let Some(recon_id) = req.reconciliation_id {
-                sqlx::query(
-                    r#"
-                    UPDATE v2_payment_reconciliation
-                    SET status = 'refunded', handled_by = $2, handled_at = NOW(),
-                        gateway_refund_no = $3,
-                        refund_amount = COALESCE($4, refund_amount),
-                        updated_at = NOW()
-                    WHERE id = $1 AND status = 'pending_refund'
-                    "#,
-                )
-                .bind(recon_id)
-                .bind(admin_id)
-                .bind(&gateway_refund_no)
-                .bind(req.refund_amount)
-                .execute(&mut *tx)
-                .await?;
-            }
-
-            // A15-P2-1: clawback is terminal for open_failed.
-            crate::services::admin_ops::close_open_failed_recon_tx(
+            Self::close_clawback_receipts(
                 &mut tx,
                 order.id,
-                "order clawed back",
+                admin_id,
+                &req,
+                format!("; closed by clawback #{clawback_id}"),
             )
             .await?;
             tx.commit().await?;
@@ -5025,18 +4965,10 @@ impl AdminStore for PgRedisAdminStore {
         id: i64,
         new_token: &str,
         new_uuid: Uuid,
-    ) -> BoxFuture<'_, AppResult<bool>> {
-        let tok = new_token.to_string();
+    ) -> BoxFuture<'_, AppResult<Option<ReplacedUserCredentials>>> {
+        let token = new_token.to_owned();
         Box::pin(async move {
-            let res = sqlx::query(
-                "UPDATE v2_user SET token = $1, uuid = $2, updated_at = NOW() WHERE id = $3",
-            )
-            .bind(&tok)
-            .bind(new_uuid)
-            .bind(id)
-            .execute(&self.db)
-            .await?;
-            Ok(res.rows_affected() > 0)
+            Ok(crate::services::rotate_user_credentials(&self.db, id, new_uuid, &token).await?)
         })
     }
 
@@ -5536,6 +5468,10 @@ impl AdminStore for PgRedisAdminStore {
         })
     }
 
+    fn checks_gift_plans_on_write(&self) -> bool {
+        true
+    }
+
     fn create_gift_template(
         &self,
         req: &GiftCardTemplateCreateRequest,
@@ -5543,6 +5479,9 @@ impl AdminStore for PgRedisAdminStore {
     ) -> BoxFuture<'_, AppResult<GiftCardTemplate>> {
         let r = req.clone();
         Box::pin(async move {
+            let mut tx = self.db.begin().await?;
+            let ids = super::AdminService::gift_create_plan_ids(&r);
+            Self::lock_gift_plans(&mut tx, &ids).await?;
             let row: GiftCardTemplate = sqlx::query_as(
                 r#"
                 INSERT INTO v2_gift_card_template (
@@ -5567,8 +5506,9 @@ impl AdminStore for PgRedisAdminStore {
             .bind(r.theme_color.as_deref().unwrap_or("#1890ff"))
             .bind(r.sort.unwrap_or(0))
             .bind(admin_id)
-            .fetch_one(&self.db)
+            .fetch_one(&mut *tx)
             .await?;
+            tx.commit().await?;
             Ok(row)
         })
     }
@@ -5594,69 +5534,23 @@ impl AdminStore for PgRedisAdminStore {
             // CURRENT row under its lock, in the same
             // transaction as the update.
             let mut tx = db.begin().await?;
-            if !carry.is_empty() {
-                type GiftCarryRow = (
-                    Option<Json<Value>>,
-                    Json<Value>,
-                    Option<Json<Value>>,
-                    Option<Json<Value>>,
-                );
-                let row: Option<GiftCarryRow> = sqlx::query_as(
-                    "SELECT conditions, rewards, limits, special_config \
-                     FROM v2_gift_card_template WHERE id = $1 FOR UPDATE",
-                )
-                .bind(r.id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                let Some((cur_conditions, cur_rewards, cur_limits, cur_special)) = row else {
-                    tx.rollback().await?;
-                    return Err(AppError::NotFound("模板不存在".to_string()));
-                };
-                let mismatch = carry.iter().any(|name| match name.as_str() {
-                    "conditions" => {
-                        r.conditions.clone().flatten() != cur_conditions.clone().map(|j| j.0)
-                            || r.conditions.is_none()
-                    }
-                    "rewards" => r.rewards.as_ref() != Some(&cur_rewards.0),
-                    "limits" => {
-                        r.limits.clone().flatten() != cur_limits.clone().map(|j| j.0)
-                            || r.limits.is_none()
-                    }
-                    "special_config" => {
-                        r.special_config.clone().flatten() != cur_special.clone().map(|j| j.0)
-                            || r.special_config.is_none()
-                    }
-                    _ => true,
-                });
-                if mismatch {
-                    tx.rollback().await?;
-                    return Err(AppError::validation(
-                        "礼品卡模板存量保全与现有模板不一致（可能已被其他管理员修改，请刷新后重试）",
-                    ));
-                }
-            } else {
-                // Still lock the row so concurrent template
-                // updates serialize with carry re-verification.
-                let exists: Option<i64> = sqlx::query_scalar(
-                    "SELECT id FROM v2_gift_card_template WHERE id = $1 FOR UPDATE",
-                )
-                .bind(r.id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if exists.is_none() {
-                    tx.rollback().await?;
-                    return Err(AppError::NotFound("模板不存在".to_string()));
-                }
-            }
+            let current: GiftCardTemplate =
+                sqlx::query_as("SELECT * FROM v2_gift_card_template WHERE id = $1 FOR UPDATE")
+                    .bind(r.id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or_else(|| AppError::NotFound("模板不存在".to_string()))?;
+            let (_, ids) = super::AdminService::gift_edit(&r, &current, &carry)?;
+            Self::lock_gift_plans(&mut tx, &ids).await?;
             let mut qb: QueryBuilder<Postgres> =
                 QueryBuilder::new("UPDATE v2_gift_card_template SET updated_at = NOW()");
-            if let Some(ref v) = r.name {
+            if let Some(v) = r.name {
                 qb.push(", name = ");
-                qb.push_bind(v.clone());
+                qb.push_bind(v);
             }
-            if let Some(ref v) = r.description {
+            if let Some(v) = r.description {
                 qb.push(", description = ");
-                qb.push_bind(v.clone());
+                qb.push_bind(v);
             }
             if let Some(v) = r.card_type {
                 qb.push(", \"type\" = ");
@@ -5666,35 +5560,35 @@ impl AdminStore for PgRedisAdminStore {
                 qb.push(", status = ");
                 qb.push_bind(v);
             }
-            if let Some(ref v) = r.conditions {
+            if let Some(v) = r.conditions {
                 qb.push(", conditions = ");
-                qb.push_bind(v.clone().map(Json));
+                qb.push_bind(v.map(Json));
             }
-            if let Some(ref v) = r.rewards {
+            if let Some(v) = r.rewards {
                 qb.push(", rewards = ");
-                qb.push_bind(Json(v.clone()));
+                qb.push_bind(Json(v));
             }
-            if let Some(ref v) = r.limits {
+            if let Some(v) = r.limits {
                 qb.push(", limits = ");
-                qb.push_bind(v.clone().map(Json));
+                qb.push_bind(v.map(Json));
             }
-            if let Some(ref v) = r.special_config {
+            if let Some(v) = r.special_config {
                 qb.push(", special_config = ");
-                qb.push_bind(v.clone().map(Json));
+                qb.push_bind(v.map(Json));
             }
-            if let Some(ref v) = r.icon {
+            if let Some(v) = r.icon {
                 qb.push(", icon = ");
-                qb.push_bind(v.clone());
+                qb.push_bind(v);
             }
-            if let Some(ref v) = r.background_image {
+            if let Some(v) = r.background_image {
                 qb.push(", background_image = ");
-                qb.push_bind(v.clone());
+                qb.push_bind(v);
             }
-            if let Some(ref v) = r.theme_color {
+            if let Some(v) = r.theme_color {
                 qb.push(", theme_color = ");
                 // T8: explicit null clears to the default color
                 // (column is NOT NULL).
-                qb.push_bind(v.clone().unwrap_or_else(|| "#1890ff".to_string()));
+                qb.push_bind(v.unwrap_or_else(|| "#1890ff".to_string()));
             }
             if let Some(v) = r.sort {
                 qb.push(", sort = ");

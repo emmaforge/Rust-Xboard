@@ -320,6 +320,10 @@ fn job_execution_timeout(queue_name: &str) -> Duration {
     }
 }
 
+fn retry_delay(attempt: usize) -> Duration {
+    Duration::from_millis((100_u64 << attempt.saturating_sub(1).min(5)).min(2000))
+}
+
 async fn execute_with_retries(
     deps: &JobExecutorDeps,
     metrics: &JobMetricsRegistry,
@@ -359,8 +363,7 @@ async fn execute_with_retries(
                 );
                 last_err = Some(err);
                 if attempt < attempts {
-                    let backoff_ms = 100_u64.saturating_mul(1_u64 << (attempt - 1));
-                    tokio::time::sleep(Duration::from_millis(backoff_ms.min(2000))).await;
+                    tokio::time::sleep(retry_delay(attempt)).await;
                 }
             }
         }
@@ -1040,49 +1043,36 @@ impl JobDispatcher {
         let queue = job.queue_name();
         match &self.backend {
             DispatcherBackend::InMemory { tx, dedup_keys } => {
+                const TTL: Duration = Duration::from_secs(86_400);
+                let keys = || dedup_keys.lock().unwrap_or_else(|e| e.into_inner());
+                // A duplicate should still return immediately when the queue is full.
+                if let Some(key) = dedup_key
+                    && keys().get(key).is_some_and(|seen| seen.elapsed() < TTL)
+                {
+                    return Ok(false);
+                }
+                let permit = tx.reserve().await.map_err(|_| {
+                    self.metrics.record_failed(
+                        queue,
+                        "JobDispatcher",
+                        "worker channel closed",
+                        false,
+                    );
+                    AppError::Internal(anyhow::anyhow!("Job worker channel is closed"))
+                })?;
+                // No suspension between claiming the key, counting and publishing.
                 if let Some(key) = dedup_key {
-                    // L11: dedup keys expire after 24h (matching the
-                    // Redis/PG dedup horizons) instead of growing
-                    // forever; expired entries are purged on insert.
-                    let inserted = dedup_keys
-                        .lock()
-                        .map(|mut map| {
-                            let now = Instant::now();
-                            map.retain(|_, seen| {
-                                now.duration_since(*seen) < Duration::from_secs(86_400)
-                            });
-                            if map.contains_key(key) {
-                                false
-                            } else {
-                                map.insert(key.to_string(), now);
-                                true
-                            }
-                        })
-                        .unwrap_or(false);
-                    if !inserted {
+                    let mut map = keys();
+                    let now = Instant::now();
+                    map.retain(|_, seen| now.duration_since(*seen) < TTL);
+                    if map.contains_key(key) {
                         return Ok(false);
                     }
+                    map.insert(key.to_string(), now);
                 }
                 self.metrics.record_enqueued(queue);
-                match tx.send(job).await {
-                    Ok(()) => Ok(true),
-                    Err(_) => {
-                        if let Some(key) = dedup_key
-                            && let Ok(mut map) = dedup_keys.lock()
-                        {
-                            map.remove(key);
-                        }
-                        self.metrics.record_failed(
-                            queue,
-                            "JobDispatcher",
-                            "worker channel closed",
-                            true,
-                        );
-                        Err(AppError::Internal(anyhow::anyhow!(
-                            "Job worker channel is closed"
-                        )))
-                    }
-                }
+                permit.send(job);
+                Ok(true)
             }
             DispatcherBackend::Postgres { db, notify } => {
                 let job_name = job.job_name();
@@ -1127,7 +1117,7 @@ impl JobDispatcher {
                     }
                     Err(err) => {
                         self.metrics
-                            .record_failed(queue, job_name, &err.to_string(), true);
+                            .record_failed(queue, job_name, &err.to_string(), false);
                         // Durable run record (enqueue failure: never ran).
                         let _ = insert_job_run(
                             db,
@@ -1173,7 +1163,7 @@ impl JobDispatcher {
                             queue,
                             "JobDispatcher",
                             "try_dispatch inflight limit reached",
-                            true,
+                            false,
                         );
                         AppError::Internal(anyhow::anyhow!("try_dispatch inflight limit reached"))
                     })?;
@@ -1193,28 +1183,15 @@ impl JobDispatcher {
 impl JobWorkerPool {
     /// Signals workers to stop accepting new jobs and drains all in-flight tasks up to `timeout`,
     /// aborting only tasks that remain stuck past the deadline.
-    pub async fn drain(mut self, timeout: Duration) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(true);
-        }
-        let handles = std::mem::take(&mut self.handles);
-        let abort_handles: Vec<_> = handles
-            .iter()
-            .map(tokio::task::JoinHandle::abort_handle)
-            .collect();
-        let join_fut = async {
-            for handle in handles {
-                let _ = handle.await;
-            }
-        };
-        if tokio::time::timeout(timeout, join_fut).await.is_err() {
+    pub async fn drain(self, timeout: Duration) {
+        if tokio::time::timeout(timeout, self.join_all())
+            .await
+            .is_err()
+        {
             warn!(
                 timeout_secs = timeout.as_secs(),
                 "Timed out waiting for background job workers to drain; aborting remaining workers"
             );
-            for abort_handle in abort_handles {
-                abort_handle.abort();
-            }
         }
     }
 
@@ -1223,9 +1200,10 @@ impl JobWorkerPool {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
-        for handle in self.handles {
+        for handle in &mut self.handles {
             let _ = handle.await;
         }
+        self.handles.clear();
     }
 
     /// Aborts worker tasks immediately during forced shutdown.
@@ -1239,9 +1217,150 @@ impl JobWorkerPool {
     }
 }
 
+impl Drop for JobWorkerPool {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            // Implicit shutdown lets in-flight workers finish, just like join_all.
+            let _ = tx.send(true);
+        } else {
+            // A cancelled or timed-out join still owns its unfinished workers.
+            self.abort_all();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xboard_core::services::admin::store::SystemMetricsProvider;
+
+    fn order() -> AsyncJob {
+        AsyncJob::OrderHandle {
+            trade_no: "t1".into(),
+        }
+    }
+
+    #[test]
+    fn queue_retry_delay_stays_capped() {
+        for (n, ms) in [
+            (1, 100),
+            (2, 200),
+            (5, 1600),
+            (6, 2000),
+            (65, 2000),
+            (usize::MAX, 2000),
+        ] {
+            assert_eq!(retry_delay(n), Duration::from_millis(ms));
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_cancelled_dispatch_preserves_depth_and_allows_retry() {
+        let (dispatcher, mut rx) = memory_queue(1);
+        assert!(dispatcher.dispatch_unique(order(), "first").await.unwrap());
+        assert!(!dispatcher.dispatch_unique(order(), "first").await.unwrap());
+        let mut blocked = Box::pin(dispatcher.dispatch_unique(order(), "second"));
+        assert!(futures_util::poll!(&mut blocked).is_pending());
+        drop(blocked);
+        assert_eq!(dispatcher.metrics.queue_workload().await[0].length, 1);
+        rx.try_recv().unwrap();
+        assert!(dispatcher.dispatch_unique(order(), "second").await.unwrap());
+        rx.try_recv().unwrap();
+        drop(rx);
+        assert!(dispatcher.dispatch_unique(order(), "third").await.is_err());
+        assert_eq!(dispatcher.metrics.queue_workload().await[0].length, 2);
+    }
+
+    #[tokio::test]
+    async fn queue_concurrent_waiters_recheck_key_after_reservation() {
+        let (dispatcher, mut rx) = memory_queue(1);
+        dispatcher.dispatch(order()).await.unwrap();
+        let mut a = Box::pin(dispatcher.dispatch_unique(order(), "same"));
+        let mut b = Box::pin(dispatcher.dispatch_unique(order(), "same"));
+        assert!(futures_util::poll!(&mut a).is_pending());
+        assert!(futures_util::poll!(&mut b).is_pending());
+        rx.try_recv().unwrap();
+        assert!(a.await.unwrap());
+        rx.try_recv().unwrap();
+        assert!(!b.await.unwrap());
+        assert!(rx.is_empty());
+        assert_eq!(dispatcher.metrics.queue_workload().await[0].length, 2);
+    }
+
+    #[tokio::test]
+    async fn queue_rejected_pg_dispatch_preserves_existing_depth() {
+        let db = PgPool::connect_lazy("postgresql://localhost/postgres").unwrap();
+        db.close().await;
+        let dispatcher = JobDispatcher {
+            backend: DispatcherBackend::Postgres {
+                db,
+                notify: Arc::new(Notify::new()),
+            },
+            metrics: Arc::new(JobMetricsRegistry::new()),
+            try_semaphore: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        dispatcher.metrics.record_enqueued(order().queue_name());
+        assert!(dispatcher.try_dispatch(order()).is_err());
+        let after_limit = dispatcher.metrics.queue_workload().await[0].length;
+        assert!(dispatcher.dispatch(order()).await.is_err());
+        let after_close = dispatcher.metrics.queue_workload().await[0].length;
+        assert_eq!((after_limit, after_close), (1, 1));
+        assert_eq!(dispatcher.metrics.queue_stats().await.failed_jobs, 2);
+    }
+
+    #[tokio::test]
+    async fn queue_dropping_pg_pool_stops_reaper_and_workers() {
+        let db = PgPool::connect_lazy("postgresql://localhost/postgres").unwrap();
+        db.close().await;
+        let (_dispatcher, pool) = JobDispatcher::spawn_with_pg(
+            crate::tests::worker_deps(),
+            db,
+            Arc::new(JobMetricsRegistry::new()),
+            2,
+            1,
+        )
+        .await;
+        let tasks: Vec<_> = pool.handles.iter().map(JoinHandle::abort_handle).collect();
+        drop(pool);
+        let stopped = tokio::time::timeout(Duration::from_millis(500), async {
+            while tasks.iter().any(|task| !task.is_finished()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        for task in tasks {
+            task.abort();
+        }
+        stopped.unwrap();
+    }
+
+    #[tokio::test]
+    async fn queue_cancelled_shutdown_aborts_unfinished_workers() {
+        for mode in ["drain", "join", "timeout"] {
+            let (mut tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let pool = JobWorkerPool {
+                shutdown_tx: Some(watch::channel(false).0),
+                handles: vec![tokio::spawn(async move {
+                    let _ = rx.await;
+                })],
+            };
+            if mode == "timeout" {
+                pool.drain(Duration::ZERO).await;
+            } else {
+                let mut shutdown = Box::pin(async move {
+                    if mode == "drain" {
+                        pool.drain(Duration::from_secs(30)).await
+                    } else {
+                        pool.join_all().await
+                    }
+                });
+                assert!(futures_util::poll!(&mut shutdown).is_pending());
+            }
+            tokio::time::timeout(Duration::from_secs(1), tx.closed())
+                .await
+                .unwrap();
+        }
+    }
 
     #[test]
     fn r6_job_execution_timeout_by_queue() {
@@ -1268,9 +1387,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn r6_long_dedup_keys_do_not_collide_on_prefix() {
-        let (tx, _rx) = mpsc::channel::<AsyncJob>(16);
+    fn memory_queue(capacity: usize) -> (JobDispatcher, mpsc::Receiver<AsyncJob>) {
+        let (tx, rx) = mpsc::channel(capacity);
         let dispatcher = JobDispatcher {
             backend: DispatcherBackend::InMemory {
                 tx,
@@ -1279,10 +1397,14 @@ mod tests {
             metrics: Arc::new(JobMetricsRegistry::new()),
             try_semaphore: Arc::new(tokio::sync::Semaphore::new(TRY_DISPATCH_MAX_INFLIGHT)),
         };
+        (dispatcher, rx)
+    }
+
+    #[tokio::test]
+    async fn r6_long_dedup_keys_do_not_collide_on_prefix() {
+        let (dispatcher, _rx) = memory_queue(16);
         let prefix = "k".repeat(200);
-        let job = || AsyncJob::OrderHandle {
-            trade_no: "t1".to_string(),
-        };
+        let job = order;
         assert!(
             dispatcher
                 .dispatch_unique(job(), &format!("{prefix}:a"))

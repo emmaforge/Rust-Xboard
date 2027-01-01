@@ -14,7 +14,6 @@ import {
   type Schemas,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
 import { Input, Select, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useToast } from '@/providers/toast';
@@ -114,6 +113,16 @@ function themeDraft(theme: ThemeInfo): Record<string, string> {
   return next;
 }
 
+function updatedConfig(stored: unknown, initial: Record<string, string>, draft: Record<string, string>) {
+  const edits = Object.entries(draft).filter(([key, value]) => initial[key] !== value);
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) {
+    return edits.length ? Object.fromEntries(edits) : stored;
+  }
+  // Preserve unknown and non-string settings unless explicitly edited.
+  const entries = Object.entries(stored).filter(([key]) => !isCustomHtmlField(key));
+  return Object.fromEntries([...entries, ...edits]);
+}
+
 function ThemeConfigEditor({
   theme,
   isActive,
@@ -124,7 +133,7 @@ function ThemeConfigEditor({
 }: {
   theme: ThemeInfo;
   isActive: boolean;
-  onSaved: () => void;
+  onSaved: (config: unknown) => void;
   // Round-14 C14-P2-1: config save registers in the shared
   // mutex under this theme's own id; cleanup unregisters only
   // that entry, so switching selection mid-save cannot clear
@@ -137,68 +146,25 @@ function ThemeConfigEditor({
   const [draft, setDraft] = useState<Record<string, string>>(() => themeDraft(theme));
   const externalDraftJson = JSON.stringify(themeDraft(theme));
 
-  const initialDraftRef = useRef<string | null>(null);
-  if (initialDraftRef.current === null) {
-    initialDraftRef.current = JSON.stringify(draft);
-  }
+  const initial = useRef(draft);
   const saveMutation = useMutation({
     mutationFn: async (snapshot: Record<string, string>) =>
       unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/theme/saveThemeConfig', {
           params: { path: adminPathParams() },
-          // R3 C-L2: preserve non-string stored values verbatim —
-      // the draft only holds string fields, and sending it alone
-      // washed number/bool/object config to ''.
-      body: {
-        name: theme.name,
-        // Round-25 (`round25_theme_config_preserve`):
-        // every stored key carries back (unknown string
-        // keys, manifest fields stored as number/bool);
-        // only fields the admin actually edited overwrite.
-        config: (() => {
-          const initial = JSON.parse(
-            initialDraftRef.current ?? '{}',
-          ) as Record<string, string>;
-          const edited = Object.entries(snapshot).filter(
-            ([k, v]) => initial[k] !== v,
-          );
-          // Round-26 C26-P2-1 form5
-          // (`round26_theme_config_nonobject`): non-object
-          // stored config carries verbatim while untouched
-          // (Object.entries on a string used to explode it
-          // into numeric keys); edited fields rebuild.
-          if (
-            !(theme.config && typeof theme.config === 'object' &&
-              !Array.isArray(theme.config))
-          ) {
-            return edited.length === 0
-              ? theme.config
-              : Object.fromEntries(edited);
-          }
-          const out: Record<string, unknown> = {
-            ...Object.fromEntries(
-              Object.entries(theme.config as Record<string, unknown>).filter(
-                ([k]) => !isCustomHtmlField(k),
-              ),
-            ),
-          };
-          for (const [k, v] of edited) out[k] = v;
-          return out;
-        })(),
-      },
+          body: {
+            name: theme.name,
+            config: updatedConfig(theme.config, initial.current, snapshot),
+          },
         }),
       ),
-    onSuccess: (_data, snapshot) => {
-      // C16-P2-2 (`round16_theme_dirty_key`): the submitted
-      // snapshot becomes the clean baseline; inputs were
-      // disabled in flight, so no newer edit can be lost.
-      initialDraftRef.current = JSON.stringify(snapshot);
+    onSuccess: (config) => {
+      const saved = themeDraft({ ...theme, config });
+      initial.current = saved;
+      setDraft(saved);
       toast.success(t('themes.k028', { v0: theme.name }));
-      // Only the ACTIVE theme drives admin palette (C-L2).
-      if (isActive && typeof snapshot.theme_color === 'string') {
-        setAdminThemeColor(snapshot.theme_color);
-      }
-      onSaved();
+      if (isActive && typeof saved.theme_color === 'string') setAdminThemeColor(saved.theme_color);
+      onSaved(config);
     },
     onError: (err) =>
       toast.error(err instanceof ApiRequestError ? err.message : t('nodeGroups.k003')),
@@ -208,14 +174,14 @@ function ThemeConfigEditor({
   useMutexPending(mutex, `theme-config:${theme.name}`, saveMutation.isPending);
   // C15-P2-4 (`round15_theme_dirty_guard`): dirty draft blocks
   // upload/switch/delete/select in the parent (save stays live).
-  const dirty = JSON.stringify(draft) !== initialDraftRef.current;
+  const dirty = JSON.stringify(draft) !== JSON.stringify(initial.current);
   // External refresh (window-focus refetch / another admin)
   // syncs a CLEAN editor only; a dirty draft is never remounted
   // or overwritten (`round16_theme_dirty_key`).
   useEffect(() => {
-    if (!dirty && externalDraftJson !== initialDraftRef.current) {
-      initialDraftRef.current = externalDraftJson;
-      setDraft(JSON.parse(externalDraftJson) as Record<string, string>);
+    if (!dirty && externalDraftJson !== JSON.stringify(initial.current)) {
+      initial.current = JSON.parse(externalDraftJson) as Record<string, string>;
+      setDraft(initial.current);
     }
   }, [dirty, externalDraftJson]);
   useEffect(() => {
@@ -224,7 +190,7 @@ function ThemeConfigEditor({
   }, [dirty, onDirtyChange]);
 
   if (theme.configs.length === 0) {
-    return <p className="text-sm text-secondary">{t('themes.k002')}</p>;
+    return <p className="text-sm text-muted">{t('themes.k002')}</p>;
   }
 
   return (
@@ -241,7 +207,7 @@ function ThemeConfigEditor({
         const set = (next: string) =>
           setDraft((prev) => ({ ...prev, [field.field_name]: next }));
         return (
-          <div key={field.field_name} className="space-y-2 border-t border-border pt-4 first:border-t-0 first:pt-0">
+          <div key={field.field_name} className="space-y-1.5">
             <Label htmlFor={`theme-config-${field.field_name}`}>
               {field.label || field.field_name}
             </Label>
@@ -402,14 +368,14 @@ export function ThemesPage() {
 
   return (
     <div className="space-y-6">
-      
-      <PageHero
-        title={t('themes.k008')}
-        description={t('themes.k023')}
-        statValue={themes.length}
-        statLabel={active}
-        actions={<>
-<div>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold">{t('themes.k008')}</h1>
+          <p className="mt-1 text-sm text-muted">
+            {t('themes.k023')}
+          </p>
+        </div>
+        <div>
           <input
             ref={fileRef}
             type="file"
@@ -425,23 +391,22 @@ export function ThemesPage() {
             {uploading ? t('themes.k009') : t('themes.k010')}
           </Button>
         </div>
-</>}
-      />
+      </div>
 
-      <div className="flex items-start gap-4 rounded-[1.25rem] border border-warning/50 bg-warning/5 p-5 text-[0.9375rem] leading-relaxed">
-        <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-warning/15"><ShieldAlert className="h-5 w-5 text-warning" /></span>
+      <div className="flex items-start gap-3 rounded-xl border border-warning/40 bg-warning/5 p-4 text-sm">
+        <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-warning" />
         <p className="text-secondary">
           {t('themes.k022')}
         </p>
       </div>
 
       {themesQuery.isPending ? (
-        <p className="text-sm text-secondary">{t('themes.k011')}</p>
+        <p className="text-sm text-muted">{t('themes.k011')}</p>
       ) : themesQuery.isError ? (
         <p className="text-sm text-danger">{t('themes.k012')}</p>
       ) : (
-        <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_430px]">
-          <div className="grid gap-4 sm:grid-cols-2">
+        <div className="grid gap-4 lg:grid-cols-2">
+          <div className="space-y-3">
             {themes.map((theme) => {
               const isActive = theme.name === active;
               return (
@@ -451,55 +416,45 @@ export function ThemesPage() {
                   tabIndex={0}
                   aria-pressed={selectedName === theme.name}
                   onClick={() => { if (!themeActionPending && !(configDirty && selectedName !== theme.name)) setSelectedName(theme.name); }}
-                  onKeyDown={(e) => { if (!themeActionPending && !(configDirty && selectedName !== theme.name) && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); setSelectedName(theme.name); } }}
-                  className={`flex min-h-56 w-full cursor-pointer flex-col rounded-[1.25rem] border-2 p-5 text-left transition-colors ${
+                  onKeyDown={(e) => { if (e.target === e.currentTarget && !themeActionPending && !(configDirty && selectedName !== theme.name) && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); setSelectedName(theme.name); } }}
+                  className={`w-full cursor-pointer rounded-xl border p-4 text-left transition-colors ${
                     selectedName === theme.name
                       ? 'border-brand bg-brand-soft/40'
-                      : 'border-border bg-surface hover:border-brand/60'
+                      : 'border-border bg-surface hover:border-muted/50'
                   }`}
                 >
-                  <div
-                    className={`flex h-14 w-14 items-center justify-center rounded-2xl font-display text-2xl font-[750] ${
-                      isActive ? 'bg-ink text-ink-fg' : 'bg-brand-soft text-brand'
-                    }`}
-                    aria-hidden="true"
-                  >
-                    {theme.name.slice(0, 1).toUpperCase()}
-                  </div>
-                  <div className="mt-4 flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <Palette className="h-4 w-4 shrink-0 text-brand" />
-                        <span className="truncate text-lg font-bold tracking-[-0.01em]">{theme.name}</span>
-                      </div>
-                      <span className="mt-0.5 block font-mono text-sm text-secondary">v{theme.version}</span>
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Palette className="h-4 w-4 text-brand" />
+                      <span className="font-medium">{theme.name}</span>
+                      <span className="text-xs text-muted">v{theme.version}</span>
                     </div>
-                    <div className="flex flex-wrap items-center justify-end gap-1.5">
+                    <div className="flex items-center gap-1.5">
                       {theme.is_system && (
-                        <span className="rounded-full border border-border bg-subtle px-2.5 py-1 text-sm font-semibold text-foreground">
+                        <span className="rounded bg-subtle px-2 py-0.5 text-xs text-secondary">
                           {t('themes.k021')}
                         </span>
                       )}
                       {isActive && (
-                        <span className="rounded-full bg-brand px-2.5 py-1 text-sm font-semibold text-brand-fg">
+                        <span className="rounded bg-success/10 px-2 py-0.5 text-xs text-success">
                           {t('themes.k020')}
                         </span>
                       )}
                       {!theme.integrity_ok && (
-                        <span className="rounded-full bg-danger/10 px-2.5 py-1 text-sm font-semibold text-danger">
+                        <span className="rounded bg-danger/10 px-2 py-0.5 text-xs text-danger">
                           {t('themes.k019')}
                         </span>
                       )}
                     </div>
                   </div>
                   {theme.description && (
-                    <p className="mt-2 text-[0.9375rem] leading-relaxed text-secondary">{theme.description}</p>
+                    <p className="mt-1.5 text-sm text-secondary">{theme.description}</p>
                   )}
-                  <div className="flex-1" aria-hidden="true" />
-                  <div className="mt-4 flex flex-wrap gap-2 border-t border-border pt-4 [margin-top:auto]" onClick={(e) => e.stopPropagation()}>
+                  <div className="mt-3 flex flex-wrap gap-2" onClick={(e) => e.stopPropagation()}>
                     {!isActive && theme.integrity_ok && (
                       <Button
                         type="button"
+                        size="sm"
                         disabled={themeActionPending || configDirty}
                         onClick={() => { if (!themeActionPending && !configDirty) switchMutation.mutate(theme.name); }}
                       >
@@ -509,6 +464,7 @@ export function ThemesPage() {
                     {theme.can_delete && (
                       <Button
                         type="button"
+                        size="sm"
                         variant="outline"
                         disabled={themeActionPending || configDirty}
                         onClick={() => {
@@ -525,7 +481,7 @@ export function ThemesPage() {
                       </Button>
                     )}
                     {!theme.integrity_ok && !theme.is_system && (
-                      <span className="self-center text-sm text-danger">
+                      <span className="self-center text-xs text-danger">
                         {t('themes.k017')}
                       </span>
                     )}
@@ -535,11 +491,11 @@ export function ThemesPage() {
             })}
           </div>
 
-          <div className="rounded-[1.25rem] border border-border bg-surface p-6 xl:sticky xl:top-24">
+          <div className="rounded-xl border border-border bg-surface p-4">
             {selected ? (
               <>
-                <h2 className="text-xl font-bold tracking-[-0.01em]">{t('themes.k016', { v0: selected.name })}</h2>
-                <p className="mt-1.5 text-sm leading-relaxed text-secondary">
+                <h2 className="font-medium">{t('themes.k016', { v0: selected.name })}</h2>
+                <p className="mt-1 text-xs text-muted">
                   {t('themes.k015')}
                 </p>
                 <div className="mt-4">
@@ -547,7 +503,18 @@ export function ThemesPage() {
                     key={selected.name}
                     theme={selected}
                     isActive={selected.name === active}
-                    onSaved={invalidate}
+                    onSaved={(config) => {
+                      // Publish the acknowledged value before the background refetch.
+                      queryClient.setQueryData<Schemas['ThemeListResponse']>(['admin', 'themes'], (old) =>
+                        old && {
+                          ...old,
+                          themes: old.themes.map((item) =>
+                            item.name === selected.name ? { ...item, config } : item,
+                          ),
+                        },
+                      );
+                      invalidate();
+                    }}
                     actionPending={themeActionPending}
                     mutex={themeMutex}
                     onDirtyChange={setConfigDirty}
@@ -555,7 +522,7 @@ export function ThemesPage() {
                 </div>
               </>
             ) : (
-              <p className="text-sm text-secondary">
+              <p className="text-sm text-muted">
                 {t('themes.k014')}
               </p>
             )}

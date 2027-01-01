@@ -42,7 +42,8 @@ use xboard_core::services::statistical::{
     StatisticalStore,
 };
 use xboard_core::services::telegram::{
-    TelegramBotCommand, TelegramBotInfo, TelegramService, TelegramStore, TelegramTransport,
+    PgTelegramStore, TelegramBotCommand, TelegramBotInfo, TelegramService, TelegramStore,
+    TelegramTransport,
 };
 use xboard_core::services::telegram_suite::service::cst_now;
 use xboard_core::services::traffic_reset_admin::{
@@ -55,6 +56,9 @@ use xboard_core::services::two_factor::{
 };
 use xboard_core::settings::{SettingService, SettingStore};
 use xboard_jobs::metrics::JobMetricsRegistry;
+
+#[path = "../../core/tests/support/pg.rs"]
+mod pg;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -2645,16 +2649,13 @@ impl AdminStore for InMemoryAdminHarness {
         id: i64,
         new_token: &str,
         new_uuid: Uuid,
-    ) -> BoxFuture<'_, AppResult<bool>> {
+    ) -> BoxFuture<'_, AppResult<Option<(Uuid, Option<i64>)>>> {
         let mut users = self.users.lock().unwrap();
-        let ok = if let Some(u) = users.iter_mut().find(|u| u.id == id) {
+        let prior = users.iter_mut().find(|u| u.id == id).map(|u| {
             u.token = new_token.to_string();
-            u.uuid = new_uuid;
-            true
-        } else {
-            false
-        };
-        Box::pin(async move { Ok(ok) })
+            (std::mem::replace(&mut u.uuid, new_uuid), u.group_id)
+        });
+        Box::pin(async move { Ok(prior) })
     }
     fn set_user_invite(
         &self,
@@ -3162,6 +3163,12 @@ impl AdminStore for InMemoryAdminHarness {
 }
 
 fn build_test_app() -> (Router, Arc<InMemoryAdminHarness>, String, String, PathBuf) {
+    build_test_app_with_suite(None)
+}
+
+fn build_test_app_with_suite(
+    suite_pool: Option<sqlx::PgPool>,
+) -> (Router, Arc<InMemoryAdminHarness>, String, String, PathBuf) {
     let harness = InMemoryAdminHarness::new_seeded();
     let settings = SettingService::with_store(harness.clone(), Duration::from_secs(1));
     // WS3: each test app gets an isolated temp themes dir (returned so the
@@ -3214,8 +3221,12 @@ fn build_test_app() -> (Router, Arc<InMemoryAdminHarness>, String, String, PathB
         mail.clone(),
         traffic_reset.clone(),
     );
+    let telegram_store: Arc<dyn TelegramStore> = match suite_pool {
+        Some(pool) => Arc::new(PgTelegramStore::new(pool)),
+        None => harness.clone(),
+    };
     let telegram = TelegramService::new(
-        harness.clone(),
+        telegram_store,
         harness.clone(),
         settings.clone(),
         Some(Arc::new(admin_ops.clone())),
@@ -3279,6 +3290,104 @@ async fn send_json(
     let val = serde_json::from_slice(&bytes)
         .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
     (status, val)
+}
+
+#[tokio::test]
+async fn pg_telegram_suite_lists_preserve_filters_and_pagination() {
+    let Some(pool) = pg::test_pool("test_http_telegram_suite").await else {
+        eprintln!("TEST_DATABASE_URL absent: skipping Telegram Suite PG fixture");
+        return;
+    };
+    sqlx::raw_sql(
+        "INSERT INTO v2_plugin_telegram_suite_delivery
+            (dedupe_key, channel, recipient, kind, status, created_at, updated_at)
+         VALUES ('fixture-1', 'tg', '88002', 'report', 'sent', 1, 1),
+                ('fixture-2', 'tg', '88002', 'report', 'failed', 2, 2),
+                ('fixture-3', 'tg', '88002', 'reminder', 'sent', 3, 3),
+                ('fixture-4', 'tg', '88002', 'report', 'sent', 4, 4);
+         INSERT INTO v2_plugin_telegram_suite_audit
+            (action, target_user_id, created_at)
+         VALUES ('checkin', 2, 1), ('checkin', 3, 2), ('broadcast', 2, 3), ('checkin', 2, 4);
+         INSERT INTO v2_plugin_telegram_suite_checkin (user_id, checkin_date, created_at)
+         VALUES (2, '2026-12-30', 1), (3, '2026-12-31', 2);
+         INSERT INTO v2_plugin_telegram_suite_jackpot
+            (period_type, period_key, user_id, reward_type, reward_amount, created_at)
+         VALUES ('day', '2026-12-30', 2, 'balance', 50, 1);
+         INSERT INTO v2_plugin_telegram_suite_broadcast
+            (actor_telegram_id, content, status, created_at, updated_at)
+         VALUES (88001, 'fixture message', 'completed', 1, 1);
+         INSERT INTO v2_plugin_telegram_suite_report (period_type, period_key, content, created_at)
+         VALUES ('day', '2026-12-30', 'fixture report', 1);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (app, harness, admin_jwt, _, themes) = build_test_app_with_suite(Some(pool.clone()));
+    let request = async |method, path: &str, body| {
+        let uri = format!("/api/v2/secret-admin-x9/system/telegram-suite/{path}");
+        let (status, response) = send_json(&app, method, &uri, Some(&admin_jwt), body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {response}");
+        response["data"].clone()
+    };
+
+    for (path, filters, body) in [
+        (
+            "delivery",
+            "status=sent&kind=report",
+            json!({"status":"sent", "kind":"report"}),
+        ),
+        (
+            "audit",
+            "action=checkin&user_id=2",
+            json!({"action":"checkin", "user_id":2}),
+        ),
+    ] {
+        let defaults = request(Method::GET, path, None).await;
+        assert_eq!(defaults, request(Method::POST, path, None).await);
+        assert_suite_page(&defaults, 1, 20, 4, &[4, 3, 2, 1]);
+
+        for (current, size, normalized_page, normalized_size, ids) in [
+            (0, 0, 1, 1, &[4][..]),
+            (2, 1, 2, 1, &[1][..]),
+            (1, 101, 1, 100, &[4, 1][..]),
+            (3, 1, 3, 1, &[][..]),
+            (i64::MAX, 20, i64::MAX, 20, &[][..]),
+        ] {
+            let uri = format!("{path}?{filters}&current={current}&page_size={size}");
+            let get = request(Method::GET, &uri, None).await;
+            let mut post_body = body.clone();
+            post_body["current"] = json!(current);
+            post_body["page_size"] = json!(size);
+            assert_eq!(get, request(Method::POST, path, Some(post_body)).await);
+            assert_suite_page(&get, normalized_page, normalized_size, 2, ids);
+        }
+    }
+
+    for (path, expected_field, expected_value) in [
+        ("checkins?user_id=2", "user_id", json!(2)),
+        ("jackpots", "reward_amount", json!(50)),
+        ("broadcasts", "status", json!("completed")),
+        ("reports", "content", json!("fixture report")),
+    ] {
+        let page = request(Method::GET, path, None).await;
+        assert_suite_page(&page, 1, 20, 1, &[1]);
+        assert_eq!(page["list"][0][expected_field], expected_value);
+    }
+    assert!(harness.tg_messages.lock().unwrap().is_empty());
+    pool.close().await;
+    std::fs::remove_dir_all(themes).unwrap();
+}
+
+fn assert_suite_page(page: &Value, current: i64, size: i64, total: i64, ids: &[i64]) {
+    assert_eq!(page["current"], current);
+    assert_eq!(page["page_size"], size);
+    assert_eq!(page["total"], total);
+    let rows = page["list"].as_array().unwrap();
+    assert_eq!(rows.len(), ids.len());
+    for (row, id) in rows.iter().zip(ids) {
+        assert_eq!(row["id"], *id);
+    }
 }
 
 #[tokio::test]
@@ -5402,6 +5511,128 @@ fn seed_enabled_telegram_plugin(harness: &Arc<InMemoryAdminHarness>) {
 }
 
 #[tokio::test]
+async fn admin_web_reset_secret_preserves_single_and_batch_responses() {
+    let (app, harness, admin_jwt, _, themes) = build_test_app();
+    let credentials = || {
+        let users = harness.users.lock().unwrap();
+        let user = users.iter().find(|user| user.id == 2).unwrap();
+        (user.uuid, user.token.clone())
+    };
+
+    let before = credentials();
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/secret-admin-x9/user/resetSecret",
+        Some(&admin_jwt),
+        Some(json!({"id": 2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"], true);
+    let after_single = credentials();
+    assert_ne!(after_single.0, before.0);
+    assert_ne!(after_single.1, before.1);
+
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/v2/secret-admin-x9/user/batchResetSecret",
+        Some(&admin_jwt),
+        Some(json!({"ids": [2, 999]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"],
+        json!({
+            "items": [
+                {"id": 2, "success": true, "error": null},
+                {"id": 999, "success": false, "error": "用户不存在"}
+            ],
+            "succeeded": 1,
+            "failed": 1
+        })
+    );
+    let after_batch = credentials();
+    assert_ne!(after_batch.0, after_single.0);
+    assert_ne!(after_batch.1, after_single.1);
+    std::fs::remove_dir_all(themes).unwrap();
+}
+
+#[tokio::test]
+async fn admin_and_telegram_subscription_base_fallbacks() {
+    for (sub, app_url, expected) in [
+        (" ,  ", "  ", ""),
+        (
+            "",
+            "https://panel.example.org/portal/",
+            "https://panel.example.org/s/member_sub_token_002",
+        ),
+        (
+            " ,https://first.example.org/,https://second.example.org",
+            "https://panel.example.org",
+            "https://first.example.org/s/member_sub_token_002",
+        ),
+    ] {
+        let (app, harness, admin_jwt, _, themes) = build_test_app();
+        seed_enabled_telegram_plugin(&harness);
+        harness.users.lock().unwrap()[1].telegram_id = Some(88002);
+        {
+            let mut settings = harness.settings.lock().unwrap();
+            settings.insert("app_url".into(), Some(app_url.into()));
+            settings.insert("subscribe_url".into(), Some(sub.into()));
+            settings.insert("telegram_webhook_secret".into(), Some("test-hook".into()));
+        }
+        let (status, profile) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/secret-admin-x9/user/getUserInfoById?id=2",
+            Some(&admin_jwt),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, csv) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/secret-admin-x9/user/dumpCSV",
+            Some(&admin_jwt),
+            Some(json!({"scope":"all"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let response = app.oneshot(Request::builder().method(Method::POST)
+            .uri("/api/v1/guest/telegram/webhook")
+            .header("Content-Type", "application/json")
+            .header("X-Telegram-Bot-Api-Secret-Token", "test-hook")
+            .body(Body::from(json!({"update_id":1, "message":{
+                "chat":{"id":88002,"type":"private"},"from":{"id":88002},"text":"/getlatesturl"
+            }}).to_string())).unwrap()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        std::fs::remove_dir_all(themes).unwrap();
+        assert_eq!(profile["data"]["subscribe_url"], expected);
+        let member = csv
+            .as_str()
+            .unwrap()
+            .lines()
+            .find(|l| l.contains("member@example.com"))
+            .unwrap();
+        assert_eq!(
+            member.rsplit_once(',').unwrap().1.trim_matches('"'),
+            expected
+        );
+        let messages = harness.tg_messages.lock().unwrap();
+        let text = &messages.iter().find(|(chat, _)| *chat == 88002).unwrap().1;
+        if expected.is_empty() {
+            assert!(text.contains("暂时无法生成") && !text.contains("member_sub_token_002"));
+        } else {
+            assert!(text.contains(expected));
+        }
+    }
+}
+
+#[tokio::test]
 async fn telegram_webhook_commands_and_admin_ticket_reply_e2e() {
     let (app, harness, _, _, _) = build_test_app();
     seed_enabled_telegram_plugin(&harness);
@@ -5830,6 +6061,67 @@ fn openapi_3_0_3_spec_contains_all_domains_and_valid_refs() {
         .as_object()
         .expect("components.schemas");
 
+    let bearer = json!([{"bearer_auth": []}]);
+    let mut user_count = 0;
+    for (path, item) in paths
+        .iter()
+        .filter(|(path, _)| path.starts_with("/api/v1/user/"))
+    {
+        for operation in item.as_object().unwrap().values() {
+            assert_eq!(operation["security"], bearer, "{path}");
+            user_count += 1;
+        }
+    }
+    assert_eq!(user_count, 44);
+    assert_eq!(
+        paths["/api/v1/passport/auth/logout"]["post"]["security"],
+        bearer
+    );
+    let quick = &paths["/api/v1/passport/auth/getQuickLoginUrl"]["post"];
+    assert_eq!(quick["security"], json!([{"bearer_auth": []}, {}]));
+    let form = "application/x-www-form-urlencoded";
+    assert_eq!(quick["requestBody"]["required"], true);
+    for media in ["application/json", form] {
+        assert_eq!(
+            quick["requestBody"]["content"][media]["schema"]["$ref"],
+            "#/components/schemas/QuickLoginUrlRequest"
+        );
+    }
+    for path in [
+        "/api/v1/user/ticket/upload",
+        "/api/v2/{secure_path}/ticket/upload",
+    ] {
+        let request = &paths[path]["post"]["requestBody"];
+        assert_eq!(request["required"], true);
+        assert_eq!(
+            request["content"]["multipart/form-data"]["schema"]["$ref"],
+            "#/components/schemas/TicketImageUploadRequest"
+        );
+    }
+    let upload = &schemas["TicketImageUploadRequest"];
+    assert_eq!(upload["required"], json!(["file"]));
+    assert_eq!(upload["properties"]["file"]["type"], "string");
+    assert_eq!(upload["properties"]["file"]["format"], "binary");
+    let notify = &paths["/api/v1/guest/payment/notify/{method}/{uuid}"]["post"];
+    assert!(notify.get("security").is_none());
+    assert_ne!(notify["requestBody"]["required"], true);
+    let payload = &notify["requestBody"]["content"];
+    assert_eq!(payload["text/plain"]["schema"], json!({"type":"string"}));
+    assert_ne!(payload[form]["schema"]["nullable"], true);
+    assert_eq!(
+        payload[form]["schema"]["additionalProperties"]["type"],
+        "string"
+    );
+    assert!(payload["application/json"].is_object());
+    let types = &schemas["GiftCardTypesResponse"]["properties"]["types"];
+    assert_eq!(types["additionalProperties"]["type"], "string");
+    assert!(
+        types["description"]
+            .as_str()
+            .unwrap()
+            .contains("decimal strings")
+    );
+
     // Recursively verify zero OpenAPI 3.1 type arrays and every $ref resolves cleanly
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Kind {
@@ -5845,6 +6137,12 @@ fn openapi_3_0_3_spec_contains_all_domains_and_valid_refs() {
                 }
             }
             Value::Object(map) => {
+                if kind == Kind::Schema {
+                    assert!(
+                        !map.contains_key("propertyNames"),
+                        "OpenAPI 3.0.3 map keys are strings"
+                    );
+                }
                 if kind == Kind::Schema
                     && let Some(t) = map.get("type")
                 {
@@ -7288,8 +7586,208 @@ fn update_status_reflects_cli_shaped_state_file() {
     });
 }
 
+fn completed_update_download(dir: &std::path::Path) -> PathBuf {
+    use ed25519_dalek::{Signer, SigningKey};
+    use xboard_core::services::update as upd;
+
+    // Reproduce the two manifests written by the CLI after extraction.
+    // The API only starts a stub. File verification belongs to the updater.
+    let tag = "v98.0.0";
+    let stage = dir.join(tag);
+    let payload = stage.join("payload");
+    std::fs::create_dir_all(&payload).unwrap();
+    let asset = upd::expected_asset_name(tag, std::env::consts::ARCH).unwrap();
+    let binaries = vec![payload.join("xboard-api"), payload.join("xboard-cli")];
+    for path in &binaries {
+        std::fs::write(path, b"fixture").unwrap();
+    }
+    std::fs::write(stage.join(&asset), b"archive").unwrap();
+    let sha256 = upd::sha256_hex(b"archive");
+    let sums = format!("{sha256}  {asset}\n");
+    let signature = SigningKey::from_bytes(&[7; 32]).sign(sums.as_bytes());
+    std::fs::write(stage.join(upd::SHA256SUMS_NAME), sums).unwrap();
+    std::fs::write(stage.join(upd::SHA256SUMS_SIG_NAME), signature.to_bytes()).unwrap();
+    upd::write_staged_manifest(
+        &stage,
+        &upd::StagedUpdate {
+            tag: tag.to_owned(),
+            asset_name: asset,
+            sha256,
+            staged_dir: stage.clone(),
+            binaries,
+            verified_at: Utc::now().to_rfc3339(),
+        },
+    )
+    .unwrap();
+    upd::write_update_state(
+        dir,
+        &upd::UpdateStateRecord::new(upd::UpdateState::Staged, Some(tag.to_owned()), None),
+    )
+    .unwrap();
+    stage
+}
+
+fn write_update_download_outcome(dir: &std::path::Path, failed: bool) {
+    use xboard_core::services::update as upd;
+    if failed {
+        let state = upd::UpdateStateRecord::new(
+            upd::UpdateState::Failed,
+            Some("v98.0.0".to_owned()),
+            Some("download failed".to_owned()),
+        );
+        upd::write_update_state(dir, &state).unwrap();
+    } else {
+        completed_update_download(dir);
+    }
+}
+
+#[test]
+fn update_ready_stage_does_not_hide_newer_claim() {
+    check_newer_update_claim(false);
+}
+
+#[test]
+fn update_ready_stage_failed_download_does_not_hide_newer_claim() {
+    check_newer_update_claim(true);
+}
+
+#[test]
+fn update_ready_stage_newer_download_failure_replaces_older_error() {
+    run_update_test(&[], |dir| async move {
+        write_update_download_outcome(&dir, true);
+        let (app, harness, jwt, _, _) = build_test_app();
+        harness.settings.lock().unwrap().extend([
+            ("update.state".into(), Some("failed".into())),
+            ("update.error".into(), Some("old error".into())),
+            ("update.target_tag".into(), Some("v97.0.0".into())),
+            (
+                "update.updated_at".into(),
+                Some((Utc::now() - chrono::Duration::minutes(5)).to_rfc3339()),
+            ),
+        ]);
+        let (status, body) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/secret-admin-x9/update/status",
+            Some(&jwt),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["state"], "failed", "{body}");
+        assert_eq!(body["data"]["target_version"], "v98.0.0");
+        assert_eq!(body["data"]["error"], "download failed", "{body}");
+    });
+}
+
+fn check_newer_update_claim(failed: bool) {
+    run_update_test(&[], |dir| async move {
+        write_update_download_outcome(&dir, failed);
+        let (app, harness, jwt, _, _) = build_test_app();
+        harness.settings.lock().unwrap().extend([
+            ("update.state".into(), Some("applying".into())),
+            ("update.target_tag".into(), Some("v99.0.0".into())),
+            ("update.updated_at".into(), Some(Utc::now().to_rfc3339())),
+            ("update.progress".into(), Some("update step started".into())),
+        ]);
+        let (status, body) = send_json(
+            &app,
+            Method::GET,
+            "/api/v2/secret-admin-x9/update/status",
+            Some(&jwt),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["state"], "applying", "{body}");
+        assert_eq!(body["data"]["target_version"], "v99.0.0");
+        assert_eq!(body["data"]["progress"], "update step started");
+        assert!(body["data"]["error"].is_null());
+    });
+}
+
+#[test]
+fn update_ready_stage_does_not_restore_consumed_rollback() {
+    check_download_rollback(false, "rolled_back");
+}
+
+#[test]
+fn update_ready_stage_failed_download_keeps_rollback_consumed() {
+    check_download_rollback(true, "rolled_back");
+}
+
+#[test]
+fn update_ready_stage_preserves_available_rollback() {
+    check_download_rollback(false, "applied");
+}
+
+fn check_download_rollback(failed: bool, prior_state: &str) {
+    run_update_test(&[("XBOARD_UPDATE_CLI", "/bin/true")], |dir| async move {
+        let prior = json!({
+            "state": prior_state,
+            "previous_version": "0.1.0",
+            "updated_at": (Utc::now() - chrono::Duration::seconds(5)).to_rfc3339(),
+        });
+        std::fs::write(dir.join("apply.json"), prior.to_string()).unwrap();
+        write_update_download_outcome(&dir, failed);
+        let (app, harness, jwt, _, _) = build_test_app();
+        harness
+            .two_factor_store
+            .set_password(1, (bcrypt::hash("update-pw-1", 4).unwrap(), None, None));
+        let (status, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/v2/secret-admin-x9/update/rollback",
+            Some(&jwt),
+            Some(json!({"password":"update-pw-1"})),
+        )
+        .await;
+        if prior_state == "applied" {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["data"]["tag"], "0.1.0");
+            assert!(dir.join("update-cli.log").exists());
+            return;
+        }
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("已经回滚"),
+            "{body}"
+        );
+        assert!(!dir.join("update-cli.log").exists());
+    });
+}
+
+#[test]
+fn update_ready_stage_allows_execute_once_after_release() {
+    check_update_execute(ExecuteFixture::Ready);
+}
+
+#[test]
+fn update_ready_stage_reports_new_spawn_failure() {
+    check_update_execute(ExecuteFixture::MissingCli);
+}
+
 #[test]
 fn update_execute_spawns_configured_cli_stub_and_returns_immediately() {
+    check_update_execute(ExecuteFixture::Empty);
+}
+
+enum ExecuteFixture {
+    Empty,
+    Ready,
+    MissingCli,
+}
+
+fn check_update_execute(fixture: ExecuteFixture) {
+    let missing_cli = matches!(fixture, ExecuteFixture::MissingCli);
+    let cli = if missing_cli {
+        "/bin/true/missing"
+    } else {
+        "/bin/true"
+    };
     run_update_test(
         &[
             // Fake channel (never fetched: an explicit newer tag skips check).
@@ -7305,7 +7803,7 @@ fn update_execute_spawns_configured_cli_stub_and_returns_immediately() {
             // proves the API spawns the configured binary and returns without
             // awaiting it — a real `xboard-cli update apply` is never
             // spawned in tests.
-            ("XBOARD_UPDATE_CLI", "/bin/true"),
+            ("XBOARD_UPDATE_CLI", cli),
         ],
         |dir| async move {
             let (app, harness, admin_jwt, _member_jwt, _themes_dir) = build_test_app();
@@ -7313,6 +7811,63 @@ fn update_execute_spawns_configured_cli_stub_and_returns_immediately() {
                 .two_factor_store
                 .set_password(1, (bcrypt::hash("update-pw-1", 4).unwrap(), None, None));
             let base = "/api/v2/secret-admin-x9/update";
+
+            harness
+                .settings
+                .lock()
+                .unwrap()
+                .insert("update.error".into(), Some("old error".into()));
+            if !matches!(fixture, ExecuteFixture::Empty) {
+                use xboard_core::services::update as upd;
+                let stage = completed_update_download(&dir);
+                let assert_busy = async || {
+                    let (status, body) = send_json(
+                        &app,
+                        Method::POST,
+                        &format!("{base}/execute"),
+                        Some(&admin_jwt),
+                        Some(json!({ "tag":"v99.0.0", "password":"update-pw-1" })),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+                    assert!(
+                        body["message"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains("正在进行"),
+                        "{body}"
+                    );
+                    assert!(!dir.join("update-cli.log").exists());
+                };
+                let lock = upd::acquire_update_lock(&dir).unwrap();
+                assert_busy().await;
+                drop(lock);
+                assert!(!dir.join(upd::LOCK_FILE_NAME).exists());
+
+                let signature = stage.join(upd::SHA256SUMS_SIG_NAME);
+                let bytes = std::fs::read(&signature).unwrap();
+                std::fs::remove_file(&signature).unwrap();
+                assert_busy().await;
+                std::fs::write(&signature, bytes).unwrap();
+
+                let manifest = upd::read_staged_manifest(&stage).unwrap();
+                let mut archive_only = manifest.clone();
+                archive_only.binaries = vec![stage.join(&manifest.asset_name)];
+                upd::write_staged_manifest(&stage, &archive_only).unwrap();
+                assert_busy().await;
+                upd::write_staged_manifest(&stage, &manifest).unwrap();
+                let (status, body) = send_json(
+                    &app,
+                    Method::GET,
+                    &format!("{base}/status"),
+                    Some(&admin_jwt),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["data"]["state"], "staged");
+                assert_eq!(body["data"]["target_version"], "v98.0.0");
+            }
 
             let (status, body) = send_json(
                 &app,
@@ -7322,6 +7877,24 @@ fn update_execute_spawns_configured_cli_stub_and_returns_immediately() {
                 Some(json!({ "tag": "v99.0.0", "password": "update-pw-1" })),
             )
             .await;
+            if missing_cli {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+                assert!(!dir.join("update-cli.log").exists());
+                let (status, body) = send_json(
+                    &app,
+                    Method::GET,
+                    &format!("{base}/status"),
+                    Some(&admin_jwt),
+                    None,
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+                assert_eq!(body["data"]["state"], "failed", "{body}");
+                assert_eq!(body["data"]["target_version"], "v99.0.0");
+                assert!(body["data"]["error"].as_str().unwrap().contains("无法启动"));
+                assert!(body["data"]["progress"].is_null(), "{body}");
+                return;
+            }
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["data"]["state"], "applying");
             assert_eq!(body["data"]["tag"], "v99.0.0");
@@ -7345,6 +7918,7 @@ fn update_execute_spawns_configured_cli_stub_and_returns_immediately() {
             assert_eq!(status, StatusCode::OK, "{body}");
             assert_eq!(body["data"]["state"], "applying");
             assert_eq!(body["data"]["target_version"], "v99.0.0", "{body}");
+            assert!(body["data"]["error"].is_null(), "{body}");
 
             // A second execute while the (stub) update is "in progress" is refused.
             let (status, _) = send_json(

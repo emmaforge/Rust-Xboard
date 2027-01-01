@@ -135,23 +135,7 @@ impl PaymentGateway for CoinPaymentsGateway {
             let ipn_secret = require_config_str(config, "coinpayments_ipn_secret")?;
             let expected_currency = require_config_str(config, "coinpayments_currency")?;
 
-            // T4/P1-1: settlement params must be exactly the signed
-            // data. Query params are unsigned and never participate.
-            // Raw body (real IPN) is parsed strictly: duplicate fields
-            // are rejected so signed bytes and parsed map cannot
-            // diverge. Form-only fallback (no raw body) uses form
-            // alone, still never query.
-            let params = if !req.raw_body.is_empty() {
-                let mut m = BTreeMap::new();
-                for (k, v) in url::form_urlencoded::parse(&req.raw_body) {
-                    if m.insert(k.into_owned(), v.into_owned()).is_some() {
-                        return Err(AppError::business(400, 400, "Duplicate IPN field"));
-                    }
-                }
-                m
-            } else {
-                req.form.clone()
-            };
+            let params = ipn_fields(req)?;
             if params.get("merchant").map(String::as_str) != Some(merchant_id) {
                 return Err(AppError::business(
                     400,
@@ -236,36 +220,19 @@ impl PaymentGateway for CoinPaymentsGateway {
                     );
                 }
 
-                // B-L-14: `amount1` is the created amount in currency1; the amount
-                // actually received is reported in `received_amount`, denominated
-                // in currency2 ("The amount of currency2 received at the time the
-                // IPN was generated" — legacy CoinPayments IPN docs,
-                // legacy.coinpayments.net/merchant-tools-ipn). A partially-funded
-                // transaction must not settle on `amount1` alone: require the
-                // received coin amount to cover the expected coin amount `amount2`.
-                // `status == 2` is the gateway-documented ship condition (NOT
-                // 0-conf) and is intentionally unchanged: status 1 is already
-                // confirmed reception, status 2 is post-confirmation queued
-                // payout. No `confirms`/`received_confirms` threshold is imposed:
-                // the gateway's own status is the authority on confirmation, and
-                // inventing a threshold would be guessing. Still UNVERIFIED live:
-                // needs a sandbox IPN for a partial payment.
-                let amount2 = params
-                    .get("amount2")
-                    .map(String::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| AppError::business(400, 400, "Missing amount2"))?;
-                let received_amount = params
-                    .get("received_amount")
-                    .map(String::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| AppError::business(400, 400, "Missing received_amount"))?;
-                if !decimal_str_gte(received_amount, amount2) {
-                    return Err(AppError::business(
-                        400,
-                        400,
-                        "CoinPayments received_amount short of amount2",
-                    ));
+                // The quote (amount1) is payable only on exact, positive receipt
+                // in currency2. Status 2 and >=100 are both terminal IPNs.
+                let expected = coin_amount(&params, "amount2")?;
+                let received = coin_amount(&params, "received_amount")?;
+                if expected == ("", "") || received != expected {
+                    return Ok(NotifyOutcome::Reconciliation {
+                        reason: COIN_AMOUNT_MISMATCH.into(),
+                        trade_no: Some(trade_no),
+                        callback_no,
+                        amount_cents: 0, // actual fiat value unknown, never infer a conversion
+                        currency: Some(currency1),
+                        custom_result: "IPN OK".into(),
+                    });
                 }
 
                 Ok(NotifyOutcome::Verified(VerifiedNotify {
@@ -287,46 +254,71 @@ impl PaymentGateway for CoinPaymentsGateway {
     }
 }
 
-/// Returns true iff non-negative decimal string `a >= b`, compared exactly
-/// with arbitrary precision. Crypto amounts carry up to 8 decimals, which
-/// `parse_major_to_cents` cannot represent, so this compares the integer
-/// part (by length, then lexicographically) and the zero-padded fractional
-/// part as strings. Anything unparsable returns false (fail closed).
-fn decimal_str_gte(a: &str, b: &str) -> bool {
-    fn split(s: &str) -> Option<(String, String)> {
-        let t = s.trim().strip_prefix('+').unwrap_or(s.trim());
-        if t.is_empty() || t.starts_with('-') {
-            return None;
+pub const COIN_AMOUNT_MISMATCH: &str = "coin_amount_mismatch";
+
+// Both verification and reconciliation use the same body, never query fields.
+fn ipn_fields(req: &NotifyRequest) -> AppResult<BTreeMap<String, String>> {
+    if req.raw_body.is_empty() {
+        return Ok(req.form.clone());
+    }
+    let mut fields = BTreeMap::new();
+    for (k, v) in url::form_urlencoded::parse(&req.raw_body) {
+        if fields.insert(k.into_owned(), v.into_owned()).is_some() {
+            return Err(AppError::business(400, 400, "Duplicate IPN field"));
         }
-        let (int, frac) = match t.split_once('.') {
-            Some((i, f)) => (i, f),
-            None => (t, ""),
-        };
-        if int.is_empty()
-            || !int.bytes().all(|c| c.is_ascii_digit())
-            || !frac.bytes().all(|c| c.is_ascii_digit())
+    }
+    Ok(fields)
+}
+
+/// Canonical unsigned decimal pair without rounding, padding or float conversion.
+fn coin_amount<'a>(
+    fields: &'a BTreeMap<String, String>,
+    key: &str,
+) -> AppResult<(&'a str, &'a str)> {
+    let raw = fields
+        .get(key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::business(400, 400, format!("Missing {key}")))?;
+    let value = raw.strip_prefix('+').unwrap_or(raw);
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if whole.is_empty()
+        || !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+    {
+        return Err(AppError::business(400, 400, format!("Invalid {key}")));
+    }
+    Ok((
+        whole.trim_start_matches('0'),
+        fraction.trim_end_matches('0'),
+    ))
+}
+
+/// Only after verification. Preserve the reported decimal strings and distinguish
+/// the fiat quote from the unknown fiat value of a non-matching coin receipt.
+pub fn mismatch_detail(req: &NotifyRequest) -> AppResult<String> {
+    let fields = ipn_fields(req)?;
+    let value = |key| fields.get(key).map(|s| s.trim()).unwrap_or("?");
+    let currency = |key| {
+        let s = value(key);
+        if !s.is_empty()
+            && s.len() <= 32
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
         {
-            return None;
+            s
+        } else {
+            "?"
         }
-        Some((int.trim_start_matches('0').to_string(), frac.to_string()))
-    }
-    let (Some((ai, af)), Some((bi, bf))) = (split(a), split(b)) else {
-        return false;
     };
-    if ai.len() != bi.len() {
-        return ai.len() > bi.len();
-    }
-    if ai != bi {
-        return ai > bi;
-    }
-    let width = af.len().max(bf.len());
-    let mut ap = af;
-    let mut bp = bf;
-    while ap.len() < width {
-        ap.push('0');
-    }
-    while bp.len() < width {
-        bp.push('0');
-    }
-    ap >= bp
+    Ok(format!(
+        "; quoted={} {}, amount2={}, received_amount={}, currency2={}, fiat paid unknown",
+        value("amount1"),
+        currency("currency1"),
+        value("amount2"),
+        value("received_amount"),
+        currency("currency2")
+    ))
 }

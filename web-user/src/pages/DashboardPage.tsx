@@ -1,3 +1,4 @@
+import { useCommConfig, useSubscription, useUserInfo } from '@/api/queries';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import {
@@ -15,7 +16,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { SafeQrCode } from '@/components/SafeQrCode';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Markdown } from '@/components/Markdown';
 import { apiClient, type Schemas, unwrapEnvelope, unwrapRaw } from '@/api/client';
 import { Button } from '@/components/ui/button';
@@ -42,6 +43,16 @@ import { useToast } from '@/providers/toast';
 
 const SEEN_NOTICE_STORAGE_KEY = 'xboard_seen_notice_ids';
 
+function readSeenNotices(): Record<string, number[]> {
+  try {
+    const data = JSON.parse(localStorage.getItem(SEEN_NOTICE_STORAGE_KEY) ?? '{}');
+    if (data && typeof data === 'object' && !Array.isArray(data)) return data;
+  } catch {
+    // Storage may be blocked or contain malformed JSON.
+  }
+  return {};
+}
+
 const CLIENT_TARGETS: readonly { id: ClientSchemeTarget; label: string; platform: string }[] = [
   { id: 'clash', label: 'Clash', platform: 'Windows / macOS / Android' },
   { id: 'mihomo', label: 'Mihomo', platform: 'Clash Meta Core' },
@@ -59,10 +70,7 @@ export function DashboardPage() {
   const [qrOpen, setQrOpen] = useState(false);
   const [activeNotice, setActiveNotice] = useState<Schemas['NoticeDto'] | null>(null);
 
-  const subQuery = useQuery({
-    queryKey: ['user', 'subscribe'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/getSubscribe')),
-  });
+  const subQuery = useSubscription();
 
   const statQuery = useQuery({
     queryKey: ['user', 'stat'],
@@ -79,43 +87,47 @@ export function DashboardPage() {
     queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/stat/getTrafficLog')),
   });
 
-  const userInfoQuery = useQuery({
-    queryKey: ['user', 'info'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/info')),
-  });
-  const commConfigQuery = useQuery({
-    queryKey: ['user', 'comm', 'config'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/comm/config')),
-    staleTime: 120_000,
-  });
+  const userInfoQuery = useUserInfo();
+  const commConfigQuery = useCommConfig();
   const currencySymbol = commConfigQuery.data?.currency_symbol ?? '¥';
 
   const notices = noticesQuery.data?.data ?? [];
 
-  // Auto-popup unread latest announcement once per notice ID
+  const email = subQuery.data?.email;
   useEffect(() => {
-    // Seen notices are scoped per account email so identity switches on
-    // a shared browser do not hide/show another user's announcements.
-    const email = subQuery.data?.email;
-    if (!email || notices.length === 0) return;
-    try {
-      const raw = window.localStorage.getItem(SEEN_NOTICE_STORAGE_KEY);
-      const parsed: unknown = raw ? JSON.parse(raw) : {};
-      const seen: Record<string, number[]> =
-        typeof parsed === 'object' && parsed !== null ? (parsed as Record<string, number[]>) : {};
+    if (!email || !notices.length) return;
+    const ids = readSeenNotices()[email];
+    const seen = new Set(Array.isArray(ids) ? ids : []);
+    const unread = notices.find(n => !seen.has(n.id));
+    if (unread) setActiveNotice(unread);
+  }, [notices, email]);
+
+  const closeNotice = () => {
+    if (email && activeNotice) {
+      const seen = readSeenNotices();
       const mine = Array.isArray(seen[email]) ? seen[email] : [];
-      const unread = notices.filter((n) => !mine.includes(n.id));
-      if (unread.length > 0) setActiveNotice(unread[0] ?? null);
-    } catch {
-      // ignore storage failure
+      seen[email] = Array.from(new Set([...mine, activeNotice.id])).slice(-200);
+      try {
+        localStorage.setItem(SEEN_NOTICE_STORAGE_KEY, JSON.stringify(seen));
+      } catch {
+        // A blocked write must not prevent dismissal.
+      }
     }
-  }, [notices, subQuery.data?.email]);
+    setActiveNotice(null);
+  };
+
+  const copyTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copyTimer.current), []);
+  useEffect(() => {
+    if (!subQuery.data?.subscribe_url || !subQuery.data.plan_id) setQrOpen(false);
+  }, [subQuery.data?.subscribe_url, subQuery.data?.plan_id]);
 
   const handleCopySubUrl = async (url: string) => {
     if (await copyTextToClipboard(url)) {
       setCopiedSub(true);
       toast.success(t('common.copied'));
-      window.setTimeout(() => setCopiedSub(false), 2000);
+      window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopiedSub(false), 2000);
     } else {
       toast.error(t('Request failed, please try again later'));
     }
@@ -137,9 +149,13 @@ export function DashboardPage() {
   const progressTone =
     usedPercent >= 92 ? 'bg-danger' : usedPercent >= 78 ? 'bg-warning' : 'bg-brand';
 
-  const pendingOrders = statQuery.data?.[0] ?? 0;
-  const openTickets = statQuery.data?.[1] ?? 0;
-  const invitedUsers = statQuery.data?.[2] ?? 0;
+  const stats = [
+    { to: '/topup', title: 'common.balance', icon: Wallet,
+      value: userInfoQuery.data ? formatCents(userInfoQuery.data.balance, currencySymbol) : null },
+    { to: '/orders', title: 'dash.pendingOrders', icon: Receipt, value: statQuery.data?.[0] },
+    { to: '/tickets', title: 'dash.openTickets', icon: MessageSquare, value: statQuery.data?.[1] },
+    { to: '/invites', title: 'dash.invitedUsers', icon: Users, value: statQuery.data?.[2] },
+  ] as const;
 
   const trafficLogs = useMemo(
     () => [...(trafficQuery.data ?? [])].sort((a, b) => b.record_at - a.record_at).slice(0, 10),
@@ -155,20 +171,27 @@ export function DashboardPage() {
   }, [trafficLogs]);
 
   return (
-    <div className="space-y-7">
-      {/* Page Header */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('dash.welcome')}</h1>
-          {sub?.email && <p className="mt-1 text-sm text-secondary">{sub.email}</p>}
+    <div className="space-y-5 sm:space-y-6">
+      <header className="flex flex-wrap items-end justify-between gap-x-5 gap-y-3">
+        <div className="min-w-0">
+          <h1 className="font-display text-[clamp(1.5rem,3vw,2rem)] font-bold leading-tight tracking-[-0.025em] text-foreground">{t('dash.welcome')}</h1>
+          {sub?.email && <p className="mt-1 break-all text-sm text-secondary"><bdi>{sub.email}</bdi></p>}
         </div>
-        <Button asChild variant="outline" size="sm">
-          <Link to="/plans">
-            <CreditCard className="h-4 w-4 text-brand" />
-            <span>{t('nav.plans')}</span>
-          </Link>
-        </Button>
-      </div>
+        <div className="flex max-w-full flex-wrap gap-2">
+          <Button asChild variant="outline" className="h-10">
+            <Link to="/plans">
+              <CreditCard className="size-4 shrink-0 text-brand" />
+              <span>{t('nav.plans')}</span>
+            </Link>
+          </Button>
+          <Button asChild variant="ghost" className="h-10">
+            <Link to="/orders">
+              <Receipt className="size-4 shrink-0" />
+              <span>{t('nav.orders')}</span>
+            </Link>
+          </Button>
+        </div>
+      </header>
 
       {/* Subscription Quota & Quick Import Stage */}
       {subQuery.isError && !sub ? (
@@ -178,11 +201,7 @@ export function DashboardPage() {
           {t('common.loading')}
         </div>
       ) : !hasPlan || !sub ? (
-        <div className="xb-surface relative overflow-hidden rounded-2xl p-7 sm:p-9">
-          <div
-            className="pointer-events-none absolute -top-24 -right-24 h-64 w-64 rounded-full bg-brand/10 blur-3xl"
-            aria-hidden="true"
-          />
+        <div className="xb-surface rounded-2xl p-5 sm:p-7">
           <h2 className="text-xl font-bold text-foreground">{t('dash.noPlanTitle')}</h2>
           <p className="mt-2 max-w-xl text-sm text-secondary leading-relaxed">
             {t('dash.noPlanDesc')}
@@ -197,22 +216,17 @@ export function DashboardPage() {
           </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        <div className="grid min-w-0 grid-cols-1 gap-4 xl:grid-cols-12">
           {/* Left: Subscription Pass & Quota Meter */}
-          <section className="xb-surface relative overflow-hidden rounded-2xl p-6 sm:p-7 lg:col-span-7 flex flex-col justify-between gap-7">
-            <div
-              className="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-brand/[0.06] to-transparent"
-              aria-hidden="true"
-            />
-
-            <div className="relative flex flex-wrap items-start justify-between gap-4">
+          <section className={sub.subscribe_url ? 'xb-surface min-w-0 p-4 sm:p-6 xl:col-span-7' : 'xb-surface min-w-0 p-4 sm:p-6 xl:col-span-full'}>
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <p className="text-xs font-medium text-secondary">{t('dash.currentPlan')}</p>
-                <h2 className="mt-1 text-2xl font-bold text-foreground">
+                <h2 className="mt-1 text-2xl font-bold tracking-tight text-foreground [overflow-wrap:anywhere]">
                   {sub.plan?.name ?? `#${sub.plan_id}`}
                 </h2>
               </div>
-              <div className="text-start sm:text-end">
+              <div className="min-w-0 text-start sm:text-end">
                 <p className="text-xs font-medium text-secondary">{t('dash.expireAt')}</p>
                 <p className="mt-1 text-sm font-semibold text-foreground tabular-nums">
                   {sub.expired_at ? formatDate(sub.expired_at) : t('dash.permanent')}
@@ -223,21 +237,36 @@ export function DashboardPage() {
                   )}
                 </p>
                 {sub.reset_day !== null && sub.reset_day !== undefined && sub.reset_day > 0 && (
-                  <p className="mt-0.5 text-xs font-medium text-brand tabular-nums">
+                  <p className="mt-0.5 text-xs font-medium text-secondary tabular-nums">
                     {t('dash.resetInDays', { days: sub.reset_day })}
                   </p>
                 )}
               </div>
             </div>
 
-            <div className="relative space-y-3">
-              <div className="flex items-baseline justify-between gap-3">
+            {sub.subscribe_url ? (
+              <div className="mt-4 flex flex-wrap items-stretch gap-2.5" data-subscription-actions>
+                <Button type="button" className="min-h-11 min-w-0 whitespace-normal" onClick={() => void handleCopySubUrl(sub.subscribe_url)}>
+                  {copiedSub ? <Check className="size-4 shrink-0" /> : <Copy className="size-4 shrink-0" />}
+                  <span>{t('dash.copySubLink')}</span>
+                </Button>
+                <Button type="button" variant="outline" className="min-h-11 min-w-0 whitespace-normal" onClick={() => setQrOpen(true)}>
+                  <QrCode className="size-4 shrink-0" />
+                  <span>{t('dash.showQrCode')}</span>
+                </Button>
+              </div>
+            ) : (
+              <p className="mt-4 text-sm leading-relaxed text-secondary">{t('dash.subUrlNotConfigured')}</p>
+            )}
+
+            <div className="mt-4 space-y-2.5 rounded-xl bg-subtle px-3 py-3 sm:px-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
                 <span className="text-sm font-medium text-secondary">
                   {t('dash.remainingTraffic')}
                 </span>
                 <span
-                  dir="ltr"
-                  className="inline-block font-display text-3xl sm:text-4xl font-bold tracking-tight text-foreground tabular-nums"
+                  dir={unlimitedTraffic ? undefined : "ltr"}
+                  className="inline-block font-display text-2xl font-bold tracking-tight text-foreground tabular-nums [overflow-wrap:anywhere] sm:text-3xl"
                 >
                   {unlimitedTraffic ? t('dash.unlimitedTraffic') : formatBytes(remainingBytes)}
                 </span>
@@ -245,7 +274,8 @@ export function DashboardPage() {
 
               <Progress
                 value={usedPercent}
-                className="h-3"
+                className="h-2"
+                aria-label={t('dash.remainingTraffic')}
                 indicatorClassName={progressTone}
               />
 
@@ -265,7 +295,7 @@ export function DashboardPage() {
               </div>
             </div>
 
-            <div className="relative grid grid-cols-2 gap-4 border-t border-border/80 pt-4 text-sm">
+            <div className="mt-4 grid grid-cols-2 gap-4 text-sm">
               <div>
                 <span className="text-xs text-secondary">{t('dash.speedLimit')}</span>
                 <p className="mt-0.5 font-semibold text-foreground tabular-nums">
@@ -287,44 +317,11 @@ export function DashboardPage() {
             </div>
           </section>
 
-          {/* Right: One-Click Client Launchpad */}
-          <section className="xb-surface rounded-2xl p-6 sm:p-7 lg:col-span-5 flex flex-col justify-between gap-5">
-            <div>
-              <h2 className="text-lg font-bold text-foreground">{t('dash.quickImport')}</h2>
-              <p className="mt-1 text-sm text-secondary leading-relaxed">
-                {t('dash.quickImportDesc')}
-              </p>
-
-              {sub.subscribe_url ? (
-                <>
-                  <div className="mt-5 flex items-center gap-2.5">
-                    <Button
-                      type="button"
-                      className="flex-1"
-                      onClick={() => void handleCopySubUrl(sub.subscribe_url)}
-                    >
-                      {copiedSub ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
-                      <span>{t('dash.copySubLink')}</span>
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={() => setQrOpen(true)}
-                    >
-                      <QrCode className="h-4 w-4" />
-                      <span>{t('dash.showQrCode')}</span>
-                    </Button>
-                  </div>
-                </>
-              ) : (
-                <p className="mt-5 text-sm text-secondary leading-relaxed">
-                  {t('dash.subUrlNotConfigured')}
-                </p>
-              )}
-            </div>
-
-            {sub.subscribe_url && (
-              <div className="grid grid-cols-2 gap-2.5">
+          {sub.subscribe_url && (
+          <section className="xb-surface min-w-0 p-4 sm:p-6 xl:col-span-5">
+            <h2 className="text-lg font-bold text-foreground">{t('dash.quickImport')}</h2>
+            <p className="mt-1 text-sm leading-relaxed text-secondary">{t('dash.quickImportDesc')}</p>
+            <div className="mt-4 grid grid-cols-2 gap-2.5">
               {CLIENT_TARGETS.map((client) => (
                 <a
                   key={client.id}
@@ -333,22 +330,22 @@ export function DashboardPage() {
                     sub.subscribe_url,
                     commConfigQuery.data?.app_name?.trim() || undefined,
                   )}
-                  className="group flex items-center justify-between rounded-xl border border-border/85 bg-subtle/45 px-3.5 py-2.5 text-start transition-[border-color,background-color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-brand/50 hover:bg-brand-soft"
+                  className="group flex min-h-14 min-w-0 items-center justify-between gap-2 rounded-lg border border-border bg-surface px-2.5 py-2 text-start transition-colors hover:border-brand/50 hover:bg-brand-soft sm:px-3"
                 >
                   <div className="min-w-0">
-                    <p className="truncate text-xs font-semibold text-foreground group-hover:text-brand">
+                    <p className="break-words text-xs font-semibold text-foreground group-hover:text-brand">
                       {client.label}
                     </p>
-                    <p dir="ltr" className="truncate text-[11px] text-muted text-start rtl:text-end">
+                    <p dir="ltr" className="break-words text-[11px] text-secondary text-start rtl:text-end">
                       {client.platform}
                     </p>
                   </div>
                   <ExternalLink className="h-3.5 w-3.5 shrink-0 text-muted group-hover:text-brand transition-colors duration-150" />
                 </a>
               ))}
-              </div>
-            )}
+            </div>
           </section>
+          )}
         </div>
       )}
 
@@ -361,76 +358,32 @@ export function DashboardPage() {
         />
       )}
       {/* Interactive Stat Strip */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Link
-          to="/topup"
-          className="xb-surface-interactive flex items-center justify-between rounded-2xl p-5"
-        >
-          <div>
-            <p className="text-xs font-medium text-secondary">{t('common.balance')}</p>
-            <p className="mt-1.5 font-display text-2xl font-bold text-foreground tabular-nums">
-              {formatCents(userInfoQuery.data?.balance ?? 0, currencySymbol)}
-            </p>
-            <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-brand">
-              <Wallet className="h-3.5 w-3.5" />
-              <span>{t('topup.title')}</span>
-            </p>
-          </div>
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-soft text-brand">
-            <Wallet className="h-4.5 w-4.5" />
-          </div>
-        </Link>
-
-        <Link
-          to="/orders"
-          className="xb-surface-interactive flex items-center justify-between rounded-2xl p-5"
-        >
-          <div>
-            <p className="text-xs font-medium text-secondary">{t('dash.pendingOrders')}</p>
-            <p className="mt-1.5 font-display text-2xl font-bold text-foreground tabular-nums">
-              {pendingOrders}
-            </p>
-          </div>
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-soft text-brand">
-            <Receipt className="h-4.5 w-4.5" />
-          </div>
-        </Link>
-
-        <Link
-          to="/tickets"
-          className="xb-surface-interactive flex items-center justify-between rounded-2xl p-5"
-        >
-          <div>
-            <p className="text-xs font-medium text-secondary">{t('dash.openTickets')}</p>
-            <p className="mt-1.5 font-display text-2xl font-bold text-foreground tabular-nums">
-              {openTickets}
-            </p>
-          </div>
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-soft text-brand">
-            <MessageSquare className="h-4.5 w-4.5" />
-          </div>
-        </Link>
-
-        <Link
-          to="/invites"
-          className="xb-surface-interactive flex items-center justify-between rounded-2xl p-5"
-        >
-          <div>
-            <p className="text-xs font-medium text-secondary">{t('dash.invitedUsers')}</p>
-            <p className="mt-1.5 font-display text-2xl font-bold text-foreground tabular-nums">
-              {invitedUsers}
-            </p>
-          </div>
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-soft text-brand">
-            <Users className="h-4.5 w-4.5" />
-          </div>
-        </Link>
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-4 lg:grid-cols-4">
+        {stats.map(({ to, title, value, icon: Icon }) => (
+          <Link key={to} to={to} className="xb-surface-interactive flex min-w-0 items-start justify-between gap-2 rounded-xl p-3 sm:p-4">
+            <div>
+              <p className="text-xs font-medium text-secondary">{t(title)}</p>
+              <p className="mt-1 break-words font-display text-xl font-bold text-foreground tabular-nums sm:text-2xl">
+                {value ?? '—'}
+              </p>
+              {to === '/topup' && (
+                <p className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-brand">
+                  <Wallet className="h-3.5 w-3.5" />
+                  <span>{t('topup.title')}</span>
+                </p>
+              )}
+            </div>
+            <div className="grid size-7 shrink-0 place-items-center rounded-lg bg-subtle text-secondary sm:size-8">
+              <Icon className="size-4" />
+            </div>
+          </Link>
+        ))}
       </div>
 
       {/* Announcements & Daily Traffic Log */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
         {/* Announcements List */}
-        <section className="xb-surface rounded-2xl p-6 lg:col-span-5">
+        <section className="xb-surface min-w-0 rounded-2xl p-4 sm:p-6 lg:col-span-5">
           <div className="flex items-center gap-2.5 mb-4">
             <Bell className="h-4.5 w-4.5 text-brand" />
             <h2 className="text-base font-bold text-foreground">{t('dash.announcements')}</h2>
@@ -466,7 +419,7 @@ export function DashboardPage() {
         </section>
 
         {/* Daily Traffic Log */}
-        <section className="xb-surface rounded-2xl p-6 lg:col-span-7">
+        <section className="xb-surface min-w-0 rounded-2xl p-4 sm:p-6 lg:col-span-7">
           <h2 className="mb-4 text-base font-bold text-foreground">
             {t('dash.trafficLogTitle')}
           </h2>
@@ -547,27 +500,7 @@ export function DashboardPage() {
       {/* Announcement Popup Modal */}
       <Dialog
         open={activeNotice !== null}
-        onOpenChange={(open) => {
-          if (!open) {
-            const email = subQuery.data?.email;
-            if (email && activeNotice) {
-              try {
-                const raw = window.localStorage.getItem(SEEN_NOTICE_STORAGE_KEY);
-                const parsed: unknown = raw ? JSON.parse(raw) : {};
-                const seen: Record<string, number[]> =
-                  typeof parsed === 'object' && parsed !== null
-                    ? (parsed as Record<string, number[]>)
-                    : {};
-                const mine = Array.isArray(seen[email]) ? seen[email] : [];
-                seen[email] = Array.from(new Set([...mine, activeNotice.id])).slice(-200);
-                window.localStorage.setItem(SEEN_NOTICE_STORAGE_KEY, JSON.stringify(seen));
-              } catch {
-                // ignore storage failure
-              }
-            }
-            setActiveNotice(null);
-          }
-        }}
+        onOpenChange={open => { if (!open) closeNotice(); }}
       >
         <DialogContent className="max-w-xl max-h-[85dvh] overflow-y-auto">
           {activeNotice && (

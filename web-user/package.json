@@ -8,7 +8,7 @@
     "dev": "vite",
     "gen:api": "node scripts/gen-api.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/clipboard.test.mjs tests/captcha.test.mjs tests/use-action-mutex.test.mjs",
+    "test": "node --experimental-strip-types --test tests/format.test.mjs tests/clipboard.test.mjs tests/captcha.test.mjs tests/provider.test.mjs tests/use-action-mutex.test.mjs",
     "build": "tsc -b && vite build",
     "preview": "vite preview"
   },
@@ -46,7 +46,7 @@
     "vite": "^8.4.0"
   },
   "engines": {
-    "node": ">=20",
-    "pnpm": ">=12"
+    "node": "^22.13.0 || >=23.5.0",
+    "pnpm": ">=12.10.0"
   }
 }

@@ -721,6 +721,7 @@ impl OrderStore for TransactionalHarness {
             let prepared = CheckoutPrepareResult::RequiresGateway {
                 order: Box::new(order.clone()),
                 payable_total_amount: payable,
+                checkout_attempt_id: None,
             };
             // F-AT-5: snapshot the checkout currency for the
             // settlement-time currency check (B-L-1). Done after
@@ -804,9 +805,7 @@ impl OrderStore for TransactionalHarness {
                 if let Some(uid) = verified_user_id
                     && uid != order.user_id
                 {
-                    let expected = order
-                        .total_amount
-                        .saturating_add(order.handling_amount.unwrap_or(0));
+                    let expected = order.amount_with_handling();
                     return Ok(PaidOutcome::AmountMismatchRecorded {
                         order_id: order.id,
                         trade_no: order.trade_no.clone(),
@@ -840,9 +839,7 @@ impl OrderStore for TransactionalHarness {
                 // caller acks the gateway); the durable row is
                 // pinned by the PG tests.
                 if let Some(paid_cents) = paid_amount_cents {
-                    let expected = order
-                        .total_amount
-                        .saturating_add(order.handling_amount.unwrap_or(0));
+                    let expected = order.amount_with_handling();
                     if paid_cents != expected {
                         return Ok(PaidOutcome::AmountMismatchRecorded {
                             order_id: order.id,
@@ -3492,6 +3489,28 @@ async fn gift_card_template_conditions_filter_users() {
 // =============================================================================
 // Test 4: Full User Center Endpoints + ETag 304 + Knowledge Redaction + OpenAPI Check
 // =============================================================================
+
+#[tokio::test]
+async fn user_center_reset_without_base_returns_success_and_empty_string() {
+    let env = setup_env().await;
+    let auth = bearer_for(&env.jwt, 2, "buyer@example.com", Some(501));
+    let mut previous = {
+        let mut db = env.harness.db.lock().await;
+        db.settings_db.remove("app_url");
+        db.settings_cache = None;
+        db.users[1].clone()
+    };
+    for path in ["/api/v1/user/resetSecurity", "/api/v2/user/resetSecurity"] {
+        let (status, body) = send_json(&env.app, "GET", path, Some(&auth), None).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(body["status"], "success");
+        assert_eq!(body["data"], "");
+        let current = env.harness.db.lock().await.users[1].clone();
+        assert_ne!(current.uuid, previous.uuid);
+        assert_ne!(current.token, previous.token);
+        previous = current;
+    }
+}
 
 #[tokio::test]
 async fn all_user_center_endpoints_and_openapi_spec_work() {

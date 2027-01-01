@@ -1,7 +1,8 @@
+import { useCommConfig, useSubscription, useUserInfo } from '@/api/queries';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, ExternalLink, KeyRound, RefreshCw, Send, Trash2 } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
-import { ApiRequestError, apiClient, unwrapEnvelope } from '@/api/client';
+import { ApiRequestError, apiClient, unwrapEnvelope, unwrapSuccess } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/controls';
 import {
@@ -19,7 +20,6 @@ import { useI18n } from '@/providers/i18n';
 import { useToast } from '@/providers/toast';
 import { QueryError } from '@/components/ui/query-state';
 import { isSafeHttpsUrl } from '@/lib/safeUrl';
-import { useState as useStateAlias } from 'react';
 
 export function ProfilePage() {
   const { t } = useI18n();
@@ -30,29 +30,18 @@ export function ProfilePage() {
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
-  const [bindRevealed, setBindRevealed] = useStateAlias(false);
-  // Round-9 C9-P2-7: auto-hide the bind command after 180s.
+  const [bindRevealed, setBindRevealed] = useState(false);
   useEffect(() => {
     if (!bindRevealed) return;
     const timer = window.setTimeout(() => setBindRevealed(false), 180_000);
     return () => window.clearTimeout(timer);
   }, [bindRevealed]);
 
-  const userQuery = useQuery({
-    queryKey: ['user', 'info'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/info')),
-  });
+  const userQuery = useUserInfo();
 
-  const subQuery = useQuery({
-    queryKey: ['user', 'subscribe'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/getSubscribe')),
-  });
+  const subQuery = useSubscription();
 
-  const commConfigQuery = useQuery({
-    queryKey: ['user', 'comm', 'config'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/comm/config')),
-    staleTime: 120_000,
-  });
+  const commConfigQuery = useCommConfig();
 
   const botQuery = useQuery({
     queryKey: ['user', 'telegram-bot'],
@@ -66,9 +55,12 @@ export function ProfilePage() {
     queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/getActiveSession')),
   });
 
+  const saveError = (error: unknown) =>
+    toast.error(error instanceof ApiRequestError ? t(error.message) : t('Save failed'));
+
   const prefMutation = useMutation({
     mutationFn: async (payload: { remind_expire?: boolean; remind_traffic?: boolean }) =>
-      unwrapEnvelope(
+      unwrapSuccess(
         await apiClient.POST('/api/v1/user/update', {
           body: payload,
         }),
@@ -77,18 +69,12 @@ export function ProfilePage() {
       void queryClient.invalidateQueries({ queryKey: ['user', 'info'] });
       toast.success(t('profile.prefSaved'));
     },
-    onError: (err) => {
-      toast.error(
-        err instanceof ApiRequestError ? t(err.message) : t('Save failed'),
-      );
-    },
+    onError: saveError,
   });
 
   const passwordMutation = useMutation({
-    // C16-P2-3 (`round16_dialog_input_disable`): snapshot vars;
-    // success clears only fields unchanged since submit.
     mutationFn: async (vars: { oldPassword: string; newPassword: string; confirmPassword: string }) =>
-      unwrapEnvelope(
+      unwrapSuccess(
         await apiClient.POST('/api/v1/user/changePassword', {
           body: {
             old_password: vars.oldPassword,
@@ -103,20 +89,24 @@ export function ProfilePage() {
       void queryClient.invalidateQueries({ queryKey: ['user', 'sessions'] });
       toast.success(t('profile.passwordSaved'));
     },
-    onError: (err) => {
-      toast.error(
-        err instanceof ApiRequestError ? t(err.message) : t('Save failed'),
-      );
-    },
+    onError: saveError,
   });
 
   const resetSecurityMutation = useMutation({
     mutationFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/resetSecurity')),
-    onSuccess: async (newSubUrl) => {
-      setResetConfirmOpen(false);
+    // Refresh even after an uncertain reply. The server may have committed the change.
+    onSettled: () => {
       setBindRevealed(false);
       void queryClient.invalidateQueries({ queryKey: ['user', 'subscribe'] });
       void queryClient.invalidateQueries({ queryKey: ['user', 'info'] });
+    },
+    onSuccess: async (newSubUrl) => {
+      setResetConfirmOpen(false);
+      if (!newSubUrl.trim()) {
+        toast.success(t('profile.resetSubSuccess'));
+        toast.toast(t('dash.subUrlNotConfigured'));
+        return;
+      }
       // Best effort: the reset already succeeded; a failed copy must not
       // surface as a reset error (non-secure HTTP contexts fall back
       // to the legacy textarea path inside the helper).
@@ -133,7 +123,7 @@ export function ProfilePage() {
 
   const revokeSessionMutation = useMutation({
     mutationFn: async (sessionId: string) =>
-      unwrapEnvelope(
+      unwrapSuccess(
         await apiClient.POST('/api/v1/user/removeActiveSession', {
           body: { session_id: sessionId },
         }),
@@ -184,7 +174,7 @@ export function ProfilePage() {
         <h1 className="text-2xl font-bold tracking-tight text-foreground">{t('profile.title')}</h1>
         {user?.email && <p className="mt-1 text-sm text-secondary">{user.email}</p>}
       </div>
-      {(userQuery.isError || subQuery.isError) && !user && (
+      {((userQuery.isError && !user) || (subQuery.isError && !sub)) && (
         <QueryError
           onRetry={() => {
             void userQuery.refetch();
@@ -204,50 +194,29 @@ export function ProfilePage() {
           </div>
 
           <form onSubmit={handlePasswordSubmit} className="space-y-4">
-            {/* C16-P2-3 (`round16_dialog_input_disable`) */}
             <fieldset disabled={passwordMutation.isPending} className="space-y-4 min-w-0">
-            <div className="space-y-1.5">
-              <Label htmlFor="prof-old-pw">{t('profile.oldPassword')}</Label>
-              <Input
-                id="prof-old-pw"
-                type="password"
-                autoComplete="current-password"
-                required
-                value={oldPassword}
-                onChange={(e) => setOldPassword(e.target.value)}
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="prof-new-pw">{t('profile.newPassword')}</Label>
-              <Input
-                id="prof-new-pw"
-                type="password"
-                autoComplete="new-password"
-                minLength={8}
-                required
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="prof-confirm-pw">{t('auth.confirmPassword')}</Label>
-              <Input
-                id="prof-confirm-pw"
-                type="password"
-                autoComplete="new-password"
-                minLength={8}
-                required
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-              />
-            </div>
-
-            <Button type="submit" disabled={passwordMutation.isPending}>
-              {t('common.save')}
-            </Button>
-                      </fieldset>
+              {([
+                ['old', 'profile.oldPassword', oldPassword, setOldPassword],
+                ['new', 'profile.newPassword', newPassword, setNewPassword],
+                ['confirm', 'auth.confirmPassword', confirmPassword, setConfirmPassword],
+              ] as const).map(([field, label, value, update]) => (
+                <div key={field} className="space-y-1.5">
+                  <Label htmlFor={`prof-${field}-pw`}>{t(label)}</Label>
+                  <Input
+                    id={`prof-${field}-pw`}
+                    type="password"
+                    autoComplete={field === 'old' ? 'current-password' : 'new-password'}
+                    minLength={field === 'old' ? undefined : 8}
+                    required
+                    value={value}
+                    onChange={e => update(e.target.value)}
+                  />
+                </div>
+              ))}
+              <Button type="submit" disabled={passwordMutation.isPending}>
+                {t('common.save')}
+              </Button>
+            </fieldset>
           </form>
         </section>
 
@@ -281,27 +250,20 @@ export function ProfilePage() {
               {t('profile.notifications')}
             </h2>
 
-            <div className="flex items-center justify-between gap-4">
-              <span className="text-sm text-foreground">{t('profile.remindExpire')}</span>
-              <Switch
-                checked={Boolean(user?.remind_expire)}
-                disabled={!user || prefMutation.isPending}
-                onCheckedChange={(checked) =>
-                  prefMutation.mutate({ remind_expire: checked })
-                }
-              />
-            </div>
-
-            <div className="flex items-center justify-between gap-4 border-t border-border pt-4">
-              <span className="text-sm text-foreground">{t('profile.remindTraffic')}</span>
-              <Switch
-                checked={Boolean(user?.remind_traffic)}
-                disabled={!user || prefMutation.isPending}
-                onCheckedChange={(checked) =>
-                  prefMutation.mutate({ remind_traffic: checked })
-                }
-              />
-            </div>
+            {([
+              ['remind_expire', 'profile.remindExpire'],
+              ['remind_traffic', 'profile.remindTraffic'],
+            ] as const).map(([field, label]) => (
+              <div key={field} className="flex items-center justify-between gap-4 [&+div]:border-t [&+div]:border-border [&+div]:pt-4">
+                <span className="text-sm text-foreground">{t(label)}</span>
+                <Switch
+                  aria-label={t(label)}
+                  checked={Boolean(user?.[field])}
+                  disabled={!user || prefMutation.isPending}
+                  onCheckedChange={checked => prefMutation.mutate({ [field]: checked })}
+                />
+              </div>
+            ))}
           </section>
         </div>
       </div>
@@ -334,7 +296,7 @@ export function ProfilePage() {
                 {bindRevealed ? bindCommand : '/bind ••••••••••••'}
               </code>
               <Button type="button" variant="ghost" size="sm" onClick={() => setBindRevealed((v) => !v)}>
-                <span>{bindRevealed ? t('login.hidePassword') : t('login.showPassword')}</span>
+                <span>{bindRevealed ? t('profile.hideCommand') : t('profile.showCommand')}</span>
               </Button>
               <Button
                 type="button"
@@ -349,6 +311,7 @@ export function ProfilePage() {
           </div>
         )}
 
+        {bindCommand && botUsername && <p className="text-xs text-secondary">{t('profile.telegramStep2')}</p>}
         <div className="flex flex-wrap items-center gap-3 pt-1">
           {botUsername && (
             <Button asChild size="sm">
@@ -422,7 +385,7 @@ export function ProfilePage() {
       </section>
 
       {/* Confirm Reset Subscription Dialog */}
-      <Dialog open={resetConfirmOpen} onOpenChange={setResetConfirmOpen}>
+      <Dialog open={resetConfirmOpen} onOpenChange={open => { if (!resetSecurityMutation.isPending) setResetConfirmOpen(open); }}>
         <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>{t('profile.resetConfirmTitle')}</DialogTitle>
@@ -432,6 +395,7 @@ export function ProfilePage() {
             <Button
               type="button"
               variant="outline"
+              disabled={resetSecurityMutation.isPending}
               onClick={() => setResetConfirmOpen(false)}
             >
               {t('common.cancel')}

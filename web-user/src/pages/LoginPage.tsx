@@ -1,9 +1,9 @@
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation } from '@tanstack/react-query';
 import { Link, useNavigate } from '@tanstack/react-router';
 import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { ApiRequestError, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
 import { CaptchaWidget, type CaptchaWidgetHandle } from '@/components/CaptchaWidget';
-import { LoginShell } from '@/components/layout/LoginShell';
+import { AuthShell, ConfigError, useGuestConfig } from '@/components/layout/AuthShell';
 import { captchaRequestFields, resolveCaptchaConfig } from '@/lib/captcha';
 import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -48,11 +48,7 @@ export function LoginPage() {
   };
   const [twoFactorCode, setTwoFactorCode] = useState('');
 
-  const guestConfig = useQuery({
-    queryKey: ['guest', 'comm', 'config'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/guest/comm/config')),
-    staleTime: 30_000,
-  });
+  const guestConfig = useGuestConfig();
 
   const magicExchangeStartedRef = useRef(false);
   const tRef = useRef(t);
@@ -288,15 +284,7 @@ export function LoginPage() {
   };
 
   return (
-    <LoginShell
-      description={guestConfig.data?.app_description}
-      logo={guestConfig.data?.logo}
-      appName={guestConfig.data?.app_name}
-      background={guestConfig.data?.frontend_background_url}
-      backgroundMobile={guestConfig.data?.frontend_background_url_mobile}
-      loading={guestConfig.isLoading}
-      configReady={guestConfig.isSuccess}
-    >
+    <AuthShell config={guestConfig}>
       <div className="mb-7">
         <h1 className="text-2xl sm:text-[1.75rem] font-bold tracking-tight text-foreground">
           {t('auth.signInTitle')}
@@ -304,23 +292,7 @@ export function LoginPage() {
         <p className="mt-1.5 text-sm text-secondary leading-relaxed">{t('auth.signInSubtitle')}</p>
       </div>
 
-      {/* P3-M3: the guest config failed to load, so the page cannot
-          tell whether human verification is required — submitting
-          would send no token and fail with a bare captcha error.
-          Show the failure with a retry and block both submits until
-          the config loads. */}
-      {guestConfig.isError && (
-        <div className="mb-6 space-y-1.5">
-          <p className="text-sm text-danger">{t('auth.configLoadFailed')}</p>
-          <button
-            type="button"
-            className="text-sm font-medium text-brand hover:underline"
-            onClick={() => void guestConfig.refetch()}
-          >
-            {t('auth.captchaRetry')}
-          </button>
-        </div>
-      )}
+      <ConfigError config={guestConfig} />
 
       {twoFactorToken ? (
         <form
@@ -460,6 +432,6 @@ export function LoginPage() {
           {t('auth.goRegister')}
         </Link>
       </div>
-    </LoginShell>
+    </AuthShell>
   );
 }

@@ -24,6 +24,7 @@ as INTEGER 0/1 -- the same values the bundle carries.
 
 Run:  python3 -m unittest test_verify -v
 """
+import base64
 import io
 import json
 import os
@@ -33,7 +34,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -263,6 +264,302 @@ def run_verify(bundle, db_path=None, bundle_only=False, extra_args=None):
     with redirect_stdout(buf):
         code = verify.main(argv)
     return code, buf.getvalue()
+
+
+class TestGeneratedImportRows(unittest.TestCase):
+    # Synthetic shape of CoreContext's generated setting.
+    PATH = "admin-" + "aZ09" * 4
+    SENTINEL_CONTENT = "该套餐在原面板已删除；此为迁移占位套餐，不可售卖、不可见。"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="verify-generated-")
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.bundle = self.tmp / "bundle"
+        self.db = self.tmp / "target.db"
+
+    def export_and_import_standin(self, source_setting=None, *, generated=True):
+        fixtures = HERE / "tests" / "fixtures"
+        dump = self.tmp / "dump.sql"
+        text = "\n".join((fixtures / name).read_text(encoding="utf-8")
+                         for name in ("v1_kinds.sql", "payments_coupons.sql",
+                                      "orders.sql"))
+        source_keys = ((source_setting,) if isinstance(source_setting, str)
+                       else source_setting or ())
+        for row_id, key in enumerate(source_keys, 9):
+            text += ("\nINSERT INTO `v2_settings` (`id`, `name`, `value`) "
+                     f"VALUES ({row_id}, '{key}', '{self.PATH}');\n")
+        dump.write_text(text, encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "export_mysql.py"), "--dump", str(dump),
+             "--out", str(self.bundle), "--no-archive", "--chunk-rows", "2",
+             "--stat-days", "0", "--audit-log-days", "0",
+             "--mail-log-days", "0", "--load-history-days", "0"],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("self-check: OK", proc.stdout)
+        _, manifest, rows, _ = verify.load_bundle(self.bundle)
+        self.assertEqual(manifest["orphans"]["orders_missing_plan"],
+                         [{"order_id": 101, "missing_plan_id": 999}])
+        self.assertNotIn(0, {r["id"] for r in rows["plans"]})
+        load_full_standin(self.db, self.bundle)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("""INSERT INTO v2_plan
+                (id, transfer_enable, name, prices, sell, show, renew,
+                 content, tags, created_at, updated_at)
+                VALUES (0, 0, '已删除套餐', '{}', 0, 0, 0, ?, '[]', ?, ?)""",
+                         (self.SENTINEL_CONTENT, 1798765200, 1798765200))
+            conn.execute("UPDATE v2_order SET plan_id=0 WHERE id=101")
+            conn.execute("UPDATE v2_order SET coupon_id=NULL, payment_id=NULL "
+                         "WHERE id=106")
+            conn.execute("UPDATE v2_order SET invite_user_id=NULL, payment_id=NULL "
+                         "WHERE id=107")
+            conn.execute("UPDATE v2_server SET machine_id=NULL WHERE id=3")
+            if generated:
+                conn.execute("INSERT INTO v2_settings (name, value) VALUES (?, ?)",
+                             ("secure_path", self.PATH))
+
+    def assert_no_admin_path(self, *outputs, path=None):
+        value = self.PATH if path is None else path
+        for output in outputs:
+            self.assertFalse(value in output, "admin path leaked")
+            self.assertFalse(base64.b64encode(value.encode()).decode() in output,
+                             "encoded admin path leaked")
+
+    def assert_verification(self, exit_code, *checks):
+        report = self.tmp / "report.json"
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            code, out = run_verify(self.bundle, self.db, extra_args=["--out", str(report)])
+        self.assert_no_admin_path(out, stderr.getvalue(), report.read_text(encoding="utf-8"))
+        self.assertEqual(code, exit_code, out)
+        for check in checks:
+            self.assertIn(check, out)
+        return out
+
+    def mutate_target(self, *statements):
+        with sqlite3.connect(self.db) as conn:
+            for statement in statements:
+                if isinstance(statement, str):
+                    conn.execute(statement)
+                else:
+                    conn.execute(*statement)
+
+    def mutate_manifest(self, orphans):
+        path = self.bundle / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["orphans"]["orders_missing_plan"] = orphans
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    def test_exporter_bundle_matches_the_imported_target(self):
+        self.export_and_import_standin()
+        out = self.assert_verification(
+            0, "[PASS] sentinel.plan.import_fields", "import_sentinel=1",
+            "generated_secure_path=1")
+        for check in ("orders.hash.bundle_vs_target",
+                      "plans.counts.bundle_vs_target",
+                      "settings.counts.bundle_vs_target",
+                      "settings.hash.bundle_vs_target"):
+            with self.subTest(check=check):
+                self.assertNotIn(f"[FAIL] {check}", out)
+                self.assertIn(f"[PASS] {check}", out)
+        with sqlite3.connect(self.db) as conn:
+            for kind, table, adjustment in (
+                    ("plans", "v2_plan", "import_sentinel=1"),
+                    ("settings", "v2_settings", "generated_secure_path=1")):
+                actual = conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+                self.assertIn(f"[PASS] {kind}.counts.bundle_vs_target -- "
+                              f"bundle_rows={actual - 1} target={actual} {adjustment}", out)
+
+    def test_missing_duplicate_and_forged_orphan_declarations_fail(self):
+        self.export_and_import_standin()
+        valid = {"order_id": 101, "missing_plan_id": 999}
+        for entries, failed_check in (
+                ([], "sentinel.orphans.source"),
+                ([valid, valid], "sentinel.orphan.entry"),
+                ([valid, dict(valid, missing_plan_id=998)], "sentinel.orphan.entry"),
+                ([dict(valid, order_id=100)], "sentinel.orphans.source"),
+                ([dict(valid, order_id=99999)], "sentinel.orphans.source"),
+                ([dict(valid, missing_plan_id=998)], "sentinel.orphans.source"),
+                ([dict(valid, missing_plan_id=1)], "sentinel.orphans.source"),
+                ([dict(valid, missing_plan_id=None)], "sentinel.orphan.entry")):
+            with self.subTest(entries=entries):
+                self.mutate_manifest(entries)
+                self.assert_verification(1, f"[FAIL] {failed_check}",
+                                         "[FAIL] orders.hash.bundle_vs_target",
+                                         "[FAIL] plans.counts.bundle_vs_target")
+
+    def test_conflicting_original_plan_aliases_fail_closed(self):
+        self.export_and_import_standin()
+        self.mutate_manifest([{"order_id": 101, "missing_plan_id": 999,
+                               "old_plan_id": 998}])
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            code, out = run_verify(self.bundle, self.db)
+        self.assertEqual(code, 2, out)
+        self.assertIn("conflicting original plans", stderr.getvalue())
+        self.assert_no_admin_path(out, stderr.getvalue())
+
+    def test_wrong_target_mapping_and_undeclared_target_order_fail(self):
+        self.export_and_import_standin()
+        self.mutate_target("UPDATE v2_order SET plan_id=1 WHERE id=101")
+        self.assert_verification(1, "[FAIL] sentinel.orders_remapped",
+                                 "[FAIL] sentinel.orders_count")
+        self.mutate_target("UPDATE v2_order SET plan_id=0 WHERE id IN (100, 101)")
+        self.assert_verification(1, "[FAIL] sentinel.orders_count",
+                                 "[FAIL] orders.hash.bundle_vs_target")
+
+    def test_original_plan_present_in_target_is_rejected(self):
+        self.export_and_import_standin()
+        self.mutate_target("INSERT INTO v2_plan (id, name) VALUES (999, 'Extra')")
+        self.assert_verification(1, "[FAIL] sentinel.orphan.101.old_plan",
+                                 "[FAIL] orders.hash.bundle_vs_target")
+
+    def test_forged_placeholder_fields_are_not_ignored(self):
+        self.export_and_import_standin()
+        original_db = self.tmp / "original.db"
+        shutil.copyfile(self.db, original_db)
+        for field, value in (("show", None), ("sell", 1), ("name", "Fake"),
+                             ("group_id", 1), ("transfer_enable", 128),
+                             ("prices", '{"monthly":0}'), ("prices", '[]'),
+                             ("renew", 1), ("content", "Different"),
+                             ("tags", '{}'), ("speed_limit", 1),
+                             ("device_limit", 1), ("sort", 0),
+                             ("reset_traffic_method", 0), ("capacity_limit", 0),
+                             ("created_at", None), ("updated_at", 1798765201)):
+            with self.subTest(field=field, value=value):
+                shutil.copyfile(original_db, self.db)
+                self.mutate_target((f"UPDATE v2_plan SET {field}=? WHERE id=0", (value,)))
+                self.assert_verification(1, "[FAIL] sentinel.plan.",
+                                         "[FAIL] plans.counts.bundle_vs_target")
+
+    def test_placeholder_cannot_replace_a_business_plan(self):
+        self.export_and_import_standin()
+        self.mutate_target("DELETE FROM v2_plan WHERE id=3")
+        self.assert_verification(1, "[FAIL] plans.counts.bundle_vs_target",
+                                 "[FAIL] plans.hash.bundle_vs_target")
+        self.mutate_target("INSERT INTO v2_plan (id, name) VALUES (888, 'Extra')")
+        self.assert_verification(1, "[PASS] plans.counts.bundle_vs_target",
+                                 "[FAIL] plans.hash.bundle_vs_target")
+
+    def test_verified_placeholder_is_excluded_inside_a_plan_chunk(self):
+        self.export_and_import_standin()
+        _, manifest, rows, _ = verify.load_bundle(self.bundle)
+        self.mutate_target("UPDATE v2_plan SET id=-3 WHERE id=3")
+        source_plans = [dict(r, id=-3) if r["id"] == 3 else r for r in rows["plans"]]
+        target = verify.SqliteTarget(self.db)
+        self.addCleanup(target.close)
+        verifier = verify.Verifier(target)
+        verifier.check_sentinel(manifest, dict(rows, plans=source_plans))
+        verifier.check_kind("plans", source_plans)
+        self.assertFalse(verifier.failed)
+        checks = {c["name"]: c for c in verifier.checks}
+        self.assertIn("import_sentinel=1", checks["plans.counts.bundle_vs_target"]["detail"])
+        self.assertEqual(checks["plans.hash.bundle_vs_target.chunk -3..2"]["status"], "pass")
+        verifier.check_sentinel(None)
+        verifier.check_kind("plans", source_plans)
+        self.assertTrue(any(c["name"] == "plans.counts.bundle_vs_target"
+                            for c in verifier.failed))
+
+    def test_order_projection_does_not_mask_other_columns(self):
+        self.export_and_import_standin()
+        self.mutate_target("UPDATE v2_order SET total_amount=total_amount+1 WHERE id=101")
+        self.assert_verification(1, "[PASS] sentinel.orders_remapped",
+                                 "[FAIL] orders.hash.bundle_vs_target",
+                                 "[FAIL] orders.money.total_amount")
+
+    def test_source_entry_keys_are_compared_without_an_allowance(self):
+        for source_key in ("secure_path", "frontend_admin_path", " Frontend_Admin_Path "):
+            with self.subTest(source_key=source_key):
+                self.export_and_import_standin(source_key, generated=False)
+                out = self.assert_verification(0, "[PASS] settings.hash.bundle_vs_target")
+                self.assertNotIn("generated_secure_path=1", out)
+                if source_key == "secure_path":
+                    self.mutate_target(("UPDATE v2_settings SET value=? "
+                                        "WHERE name='secure_path'", (self.PATH.upper(),)))
+                else:
+                    self.mutate_target(("INSERT INTO v2_settings (name, value) VALUES (?, ?)",
+                                        ("secure_path", self.PATH)))
+                self.assert_verification(1, "[FAIL] settings.hash.bundle_vs_target")
+                self.db.unlink()
+                shutil.rmtree(self.bundle)
+
+    def test_both_source_entry_keys_are_still_compared(self):
+        self.export_and_import_standin(("secure_path", "frontend_admin_path"),
+                                        generated=False)
+        self.assert_verification(0, "[PASS] settings.hash.bundle_vs_target")
+        self.mutate_target("DELETE FROM v2_settings WHERE name='frontend_admin_path'")
+        self.assert_verification(1, "[FAIL] settings.counts.bundle_vs_target",
+                                 "[FAIL] settings.hash.bundle_vs_target")
+
+    def test_settings_allowance_requires_exact_key_set(self):
+        self.export_and_import_standin()
+        self.mutate_target("INSERT INTO v2_settings (name, value) VALUES ('extra', 'extra')")
+        self.assert_verification(1, "[FAIL] settings.counts.bundle_vs_target",
+                                 "[FAIL] settings.hash.bundle_vs_target")
+        self.mutate_target("DELETE FROM v2_settings WHERE name='app_name'")
+        self.assert_verification(1, "[FAIL] settings.counts.bundle_vs_target",
+                                 "[FAIL] settings.hash.bundle_vs_target")
+        self.mutate_target("DELETE FROM v2_settings WHERE name='extra'")
+        self.assert_verification(1, "[PASS] settings.counts.bundle_vs_target",
+                                 "[FAIL] settings.hash.bundle_vs_target")
+
+    def test_invalid_generated_setting_value_or_metadata_fails(self):
+        self.export_and_import_standin()
+        for column, value in (("value", None), ("value", ""), ("value", r"\N"),
+                              ("value", self.PATH[:-1]), ("value", self.PATH + "\n"),
+                              ("value", self.PATH + "0"), ("value", self.PATH[:-1] + "é"),
+                              ("value", self.PATH.upper()), ("value", json.dumps(self.PATH)),
+                              ('"group"', ""), ('"group"', r"\N"), ('"group"', "null"),
+                              ('"type"', "string"), ('"type"', r"\N")):
+            with self.subTest(column=column, case=len(value) if value else value):
+                self.mutate_target(('UPDATE v2_settings SET value=?, "group"=NULL, "type"=NULL '
+                                    "WHERE name='secure_path'", (self.PATH,)))
+                self.mutate_target((f"UPDATE v2_settings SET {column}=? "
+                                    "WHERE name='secure_path'", (value,)))
+                self.assert_verification(1, "[FAIL] settings.counts.bundle_vs_target",
+                                         "[FAIL] settings.hash.bundle_vs_target")
+                if column == "value" and value and len(value) >= 10:
+                    self.assert_no_admin_path(
+                        (self.tmp / "report.json").read_text(encoding="utf-8"), path=value)
+
+    def test_other_setting_values_remain_in_the_hash(self):
+        self.export_and_import_standin()
+        self.mutate_target("UPDATE v2_settings SET value='changed' WHERE name <> 'secure_path'")
+        self.assert_verification(1, "[PASS] settings.counts.bundle_vs_target",
+                                 "[FAIL] settings.hash.bundle_vs_target")
+
+    def test_generated_setting_with_an_empty_source_kind(self):
+        self.export_and_import_standin()
+        self.mutate_target("DELETE FROM v2_settings WHERE name <> 'secure_path'")
+        target = verify.SqliteTarget(self.db)
+        self.addCleanup(target.close)
+        verifier = verify.Verifier(target)
+        verifier.check_kind("settings", [])
+        self.assertFalse(verifier.failed)
+        self.assertEqual(verifier.checks[0]["detail"],
+                         "bundle_rows=0 target=1 generated_secure_path=1")
+        self.assertEqual(verifier.checks[1]["detail"], "0 rows")
+
+    def test_manifest_cannot_report_settings_as_money(self):
+        # The first setting is the one reached by the old money loop.
+        self.export_and_import_standin("aa_private_setting", generated=False)
+        path = self.bundle / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["kinds"]["settings"]["money_columns"] = ["value"]
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        for bundle_only in (True, False):
+            with self.subTest(bundle_only=bundle_only):
+                stderr = io.StringIO()
+                report = self.tmp / "report.json"
+                with redirect_stderr(stderr):
+                    code, out = run_verify(
+                        self.bundle, self.db, bundle_only=bundle_only,
+                        extra_args=["--out", str(report)])
+                self.assert_no_admin_path(
+                    out, stderr.getvalue(), report.read_text(encoding="utf-8"))
+                self.assertEqual(code, 1, out)
+                self.assertIn("[FAIL] settings.money_columns", out)
 
 
 class VerifyTests(unittest.TestCase):
@@ -551,7 +848,7 @@ class VerifyTests(unittest.TestCase):
                 self.assertEqual(seen["env"].get("PGPASSWORD"), "s3cret-pw")
                 self.assertEqual(seen["env"].get("PGUSER"), "readonly")
                 self.assertEqual(seen["env"].get("PGSSLMODE"), "require")
-                self.assertIn("BEGIN TRANSACTION READ ONLY",
+                self.assertIn("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
                               "".join(seen["stdin"]))
                 # Passwordless DSN: no PGPASSWORD is added.
                 target = verify.PsqlTarget(
@@ -1265,13 +1562,16 @@ class TestRound2R4Verify(unittest.TestCase):
         import sqlite3, tempfile, os
         fd, db_path = tempfile.mkstemp(suffix=".db")
         os.close(fd)
+        self.addCleanup(Path(db_path).unlink, missing_ok=True)
         conn = sqlite3.connect(db_path)
+        self.addCleanup(conn.close)
         conn.execute(
             "CREATE TABLE v2_coupon (id INTEGER, limit_use INTEGER)")
         conn.execute("INSERT INTO v2_coupon VALUES (9, 5)")
         conn.commit()
         conn.close()
         v = verify.Verifier(target=verify.SqliteTarget(db_path))
+        self.addCleanup(v.target.close)
         bundle = [{"id": 1, "coupon_id": 9, "status": 3,
                    "callback_no": None,
                    "coupon_limit_deducted": False,
@@ -4332,6 +4632,571 @@ class TestRound2R4Verify(unittest.TestCase):
         v.check_kind("users", [], {"count": 0, "hash_fields": [["id", "int"]]})
         names = {c["name"]: c["status"] for c in v.checks}
         self.assertEqual(names.get("users.hash_fields"), "fail")
+
+
+class TestTargetIsoTimestamps(unittest.TestCase):
+    def test_timezone_aware_iso_values_decode_to_the_same_instant(self):
+        for raw in ("2023-11-14T22:13:20Z", "2023-11-14T22:13:20+00:00",
+                    "2023-11-15T06:13:20+08:00", "1700000000", 1700000000):
+            with self.subTest(raw=raw):
+                self.assertEqual(verify._decode_value(raw, "ts"), 1700000000)
+        self.assertIsNone(verify._decode_value(None, "ts"))
+        self.assertIsNone(verify._decode_value("2023-11-14T22:13:20", "ts"))
+        with self.assertRaises(verify.TargetError):
+            verify._decode_value("unknown date", "ts")
+
+    def test_sqlite_target_reads_iso_timestamp_cells(self):
+        with tempfile.TemporaryDirectory(prefix="verify-iso-") as directory:
+            db = Path(directory) / "target.db"
+            with sqlite3.connect(db) as conn:
+                conn.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, occurred_at TEXT)")
+                conn.executemany("INSERT INTO events VALUES (?, ?)", (
+                    (1, "2023-11-14T22:13:20Z"),
+                    (2, "2023-11-15T06:13:20+08:00")))
+            conn.close()
+            target = verify.SqliteTarget(db)
+            try:
+                rows = target.fetch_chunk("events", (
+                    ("id", "id", "int"), ("occurred_at", "occurred_at", "ts")),
+                    "id", 1, 2)
+                self.assertEqual(rows, [
+                    {"id": 1, "occurred_at": 1700000000},
+                    {"id": 2, "occurred_at": 1700000000}])
+            finally:
+                target.conn.close()
+
+
+class TestVerifierCompatibility(unittest.TestCase):
+    def test_legacy_orphan_declarations_survive_empty_exporter_fields(self):
+        legacy = [{"order_id": 103, "old_plan_id": 999}]
+        expected = [{"order_id": 103, "missing_plan_id": 999}]
+        for extra in ({}, {"orphans": {}},
+                      {"orphans": {"orders_missing_plan": []}}):
+            with self.subTest(extra=extra):
+                manifest = {"orphan_plan_orders": legacy, **extra}
+                self.assertEqual(verify._normalize_orphans(manifest)["orders_missing_plan"], expected)
+        with self.assertRaises(verify.BundleError):
+            verify._normalize_orphans({"orphan_plan_orders": legacy,
+                                       "orphans": {"orders_missing_plan": expected}})
+
+    def test_scaled_rates_keep_rounding_and_saturate_finite_limits(self):
+        for raw, expected in ((1.25, 12500), (-1.25, -12500),
+                              (0.00025, 3), (1e308, 9_000_000_000_000_000_000),
+                              (-1e308, -9_000_000_000_000_000_000)):
+            with self.subTest(raw=raw, helper="multiplier"):
+                self.assertEqual(verify._decimal_to_bps_round26(raw), expected)
+        for raw, expected in ((1.25, 125), (0.125, 13), (-1.25, 0),
+                              (1e308, 10000), (-1e308, 0)):
+            with self.subTest(raw=raw, helper="percent"):
+                self.assertEqual(verify._percent_to_bps_round26(raw), expected)
+
+    def test_iso_target_retains_the_bundle_timestamp_range(self):
+        from datetime import datetime
+        for raw in ("2101-01-01T00:00:00Z", "9999-12-31T23:59:59Z"):
+            epoch = int(datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp())
+            with self.subTest(raw=raw):
+                self.assertEqual(verify.ts_or_none(epoch), epoch)
+                self.assertEqual(verify._decode_value(raw, "ts"), epoch)
+
+
+class TestTargetLifecycle(unittest.TestCase):
+    class ProcessFixture:
+        def __init__(self, output="", timeout_once=False):
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO(output)
+            self.timeout_once = timeout_once
+            self.wait_calls = 0
+            self.kill_calls = 0
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            self.wait_calls += 1
+            if self.timeout_once and self.wait_calls == 1:
+                raise subprocess.TimeoutExpired("local-process-fixture", timeout)
+            return 0
+
+        def kill(self):
+            self.kill_calls += 1
+
+    def test_psql_eof_keeps_an_ordinary_diagnostic(self):
+        target = verify.PsqlTarget("dbname=local_fixture")
+        target._proc = self.ProcessFixture("psql: local fixture connection ended\n")
+        self.addCleanup(target.close)
+        with self.assertRaisesRegex(verify.TargetError, "local fixture connection ended"):
+            target._raw("SELECT 1")
+
+    def test_psql_session_requests_a_repeatable_read_only_snapshot(self):
+        from unittest.mock import patch
+        marker = verify.PsqlTarget._MARKER
+        process = self.ProcessFixture(f"{marker}\n{marker}\n1\n{marker}\n")
+        target = verify.PsqlTarget("dbname=local_fixture")
+        self.addCleanup(target.close)
+        with patch.object(verify.subprocess, "Popen", return_value=process):
+            self.assertEqual(target.count("v2_user"), 1)
+        self.assertIn("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;",
+                      process.stdin.getvalue())
+
+    def test_psql_close_reaps_processes_and_closes_both_pipes(self):
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout):
+                process = self.ProcessFixture(timeout_once=timeout)
+                target = verify.PsqlTarget("dbname=local_fixture")
+                target._proc = process
+                target.close()
+                self.assertEqual(process.wait_calls, 2 if timeout else 1)
+                self.assertEqual(process.kill_calls, 1 if timeout else 0)
+                self.assertTrue(process.stdin.closed)
+                self.assertTrue(process.stdout.closed)
+                target.close()
+
+    def test_main_closes_sqlite_after_normal_verification(self):
+        from unittest.mock import patch
+        loaded = (1, None, {}, {"bundle_file": "local-fixture"})
+        target = verify.SqliteTarget(":memory:")
+        try:
+            with patch.object(verify, "load_bundle", return_value=loaded), \
+                    patch.object(verify, "SqliteTarget", return_value=target), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(verify.main(["--bundle", "local-fixture", "--target", "sqlite",
+                                              "--sqlite-db", ":memory:"]), 0)
+            with self.assertRaises(sqlite3.ProgrammingError):
+                target.conn.execute("SELECT 1")
+        finally:
+            target.conn.close()
+
+    def test_main_closes_target_after_a_file_read_error(self):
+        from unittest.mock import Mock, patch
+        target = Mock(kind="sqlite")
+        loaded = (1, None, {}, {"bundle_file": "local-fixture"})
+        with patch.object(verify, "load_bundle", return_value=loaded), \
+                patch.object(verify, "SqliteTarget", return_value=target), \
+                patch.object(verify.Verifier, "check_manifest_integrity",
+                             side_effect=OSError("local fixture read failed")):
+            with self.assertRaisesRegex(OSError, "local fixture read failed"):
+                verify.main(["--bundle", "local-fixture", "--target", "sqlite",
+                             "--sqlite-db", ":memory:"])
+        target.close.assert_called_once_with()
+
+
+class TestPsqlDsnParameters(unittest.TestCase):
+    def test_multi_host_uri_keeps_each_host_and_port_position(self):
+        for authority, hosts, ports in (
+            ("FIRST.invalid:05432,second.invalid:5433", "FIRST.invalid,second.invalid", "05432,5433"),
+            ("first.invalid,second.invalid:5433,third.invalid:", "first.invalid,second.invalid,third.invalid", ",5433,"),
+            ("first.invalid,second.invalid", "first.invalid,second.invalid", ","),
+            ("[::1]:5432,[fe80::2%25fixture]:5433", "::1,fe80::2%fixture", "5432,5433"),
+            ("%2Ftmp%2FLocalPG:5432,[::2],SECOND.invalid:5433", "/tmp/LocalPG,::2,SECOND.invalid", "5432,,5433"),
+            (",first.invalid,", ",first.invalid,", ",,"),
+        ):
+            with self.subTest(authority=authority):
+                self.assertEqual(verify.PsqlTarget._dsn_env(
+                    f"postgresql://reader:authority-fixture@{authority}/fixture"),
+                    ({"PGUSER": "reader", "PGPASSWORD": "authority-fixture", "PGHOST": hosts,
+                      "PGPORT": ports, "PGDATABASE": "fixture"}, None))
+
+    def test_multi_host_uri_query_overrides_authority_and_preserves_dbname(self):
+        lead = "postgresql://reader:authority-fixture@first.invalid:5432,second.invalid:5433"
+        self.assertEqual(verify.PsqlTarget._dsn_env(lead + "//fixture#name"), (
+            {"PGUSER": "reader", "PGPASSWORD": "authority-fixture", "PGHOST": "first.invalid,second.invalid",
+             "PGPORT": "5432,5433", "PGDATABASE": "/fixture#name"}, None))
+        self.assertEqual(verify.PsqlTarget._dsn_env(lead + "/fixture"
+            "?host=override.invalid&port=%35%34%33%32&user=query-reader&dbname=literal%3Dname"
+            "&password=first-fixture&password=last+fixture"), (
+            {"PGUSER": "query-reader", "PGPASSWORD": "last+fixture", "PGHOST": "override.invalid",
+             "PGPORT": "5432", "PGDATABASE": "literal=name"}, None))
+
+    def test_multi_host_uri_fallback_passes_both_hosts_and_no_password_on_argv(self):
+        from unittest.mock import patch
+        prefix = "postgresql://reader:authority-fixture@[::1]:5432,second.invalid:5433/fixture"
+        for final, expected in (("last%2Bfixture", "last+fixture"), ("", "")):
+            with self.subTest(explicit_empty=not expected):
+                dsn = prefix + "?target_session_attrs=read-write&password=first-fixture&password=" + final
+                target = verify.PsqlTarget(dsn)
+                marker = target._MARKER
+                process = TestTargetLifecycle.ProcessFixture(f"{marker}\n{marker}\n1\n{marker}\n")
+                with patch.dict(os.environ, {"MIGRATE_VERIFY_DSN": dsn, "PGPASSWORD": "inherited-fixture"}, clear=True), \
+                        patch.object(verify.subprocess, "Popen", return_value=process) as popen:
+                    try:
+                        self.assertEqual(target.count("v2_user"), 1)
+                        args, kwargs = popen.call_args
+                        self.assertEqual(args[0][1:3], ["-d",
+                            "postgresql://reader@[::1]:5432,second.invalid:5433/fixture"
+                            "?target_session_attrs=read-write"])
+                        self.assertEqual(kwargs["env"], {"PGPASSWORD": expected})
+                    finally:
+                        target.close()
+
+    def test_multi_host_uri_keeps_explicit_empty_authority_password(self):
+        lead = "postgresql://reader:@first.invalid:5432,second.invalid:5433/fixture"
+        env, argv = verify.PsqlTarget._dsn_env(lead)
+        self.assertIsNone(argv)
+        self.assertEqual(env["PGPASSWORD"], "")
+        self.assertEqual(verify.PsqlTarget._dsn_env(lead + "?target_session_attrs=read-write"),
+            ({"PGPASSWORD": ""}, "postgresql://reader@first.invalid:5432,second.invalid:5433/fixture"
+             "?target_session_attrs=read-write"))
+
+    def test_bad_uri_escape_or_bracket_is_rejected_without_the_original_dsn(self):
+        from unittest.mock import patch
+        for suffix in ("reader:credential-fixture@[::1/fixture",
+                       "reader:credential-fixture@localhost/fixture?password=bad%ZZ",
+                       "reader:credential-fixture@localhost/fixture?password=bad%00",
+                       "reader:credential-fixture@localhost/fixture?password=bad%FF"):
+            with self.subTest(suffix=suffix), patch.object(verify.subprocess, "Popen") as popen:
+                with self.assertRaisesRegex(verify.TargetError, r"^invalid DSN: (invalid|connection)") as error:
+                    verify.PsqlTarget("postgresql://" + suffix)._session()
+                self.assertNotIn("credential-fixture", str(error.exception))
+                self.assertNotIn("bad%", str(error.exception))
+                popen.assert_not_called()
+
+    def test_query_only_unknown_options_preserve_libpq_uri_structure(self):
+        from urllib.parse import unquote
+        for scheme in ("postgresql", "postgres"):
+            for path in ("", "/", "/ordinary-db"):
+                with self.subTest(scheme=scheme, path=path):
+                    dsn = (scheme + "://" + path + "?service=ordinary-fixture"
+                           "&target_session_attrs=read-write&application_name=reader+fixture"
+                           "&sslmode=&password=discarded-fixture&password=query%2Bfixture")
+                    env, argv = verify.PsqlTarget._dsn_env(dsn)
+                    self.assertEqual(env, {"PGPASSWORD": "query+fixture"})
+                    self.assertEqual(argv, scheme + "://" + path +
+                        "?service=ordinary-fixture&target_session_attrs=read-write"
+                        "&application_name=reader%2Bfixture&sslmode=")
+                    self.assertNotIn("password=", argv)
+                    for secret in ("discarded-fixture", "query+fixture"):
+                        self.assertNotIn(secret, unquote(argv))
+
+    def test_query_parameters_override_authority_and_path(self):
+        env, argv = verify.PsqlTarget._dsn_env(
+            "postgresql://authority-user@authority-host:5432/authority-db"
+            "?host=%2Ftmp%2Flocal-pg&hostaddr=127.0.0.2&port=55321"
+            "&user=query-user&dbname=query-db&sslmode=require"
+            "&application_name=local-reader&connect_timeout=5"
+            "&options=-c%20search_path%3Dpublic")
+        self.assertIsNone(argv)
+        self.assertEqual(env, {
+            "PGHOST": "/tmp/local-pg", "PGHOSTADDR": "127.0.0.2",
+            "PGPORT": "55321", "PGUSER": "query-user",
+            "PGDATABASE": "query-db", "PGSSLMODE": "require",
+            "PGAPPNAME": "local-reader", "PGCONNECT_TIMEOUT": "5",
+            "PGOPTIONS": "-c search_path=public"})
+
+    def test_query_only_unix_socket_url_keeps_connection_identity(self):
+        env, argv = verify.PsqlTarget._dsn_env(
+            "postgresql:///postgres?host=%2Ftmp%2Flocal-pg&port=55321&user=builder")
+        self.assertIsNone(argv)
+        self.assertEqual(env, {"PGHOST": "/tmp/local-pg", "PGPORT": "55321",
+                               "PGUSER": "builder", "PGDATABASE": "postgres"})
+
+    def test_query_values_keep_blanks_last_duplicate_and_literal_plus(self):
+        env, argv = verify.PsqlTarget._dsn_env(
+            "postgresql://authority-user@authority-host:5432/authority-db"
+            "?host=first&host=&port=&user=&dbname=&application_name=reader+fixture"
+            "&password=first-fixture&password=last+fixture")
+        self.assertIsNone(argv)
+        self.assertEqual(env, {"PGHOST": "", "PGPORT": "", "PGUSER": "",
+                               "PGDATABASE": "", "PGAPPNAME": "reader+fixture",
+                               "PGPASSWORD": "last+fixture"})
+
+    def test_query_password_overrides_authority_even_when_empty(self):
+        for query, expected in (("query%2Bfixture", "query+fixture"), ("", "")):
+            with self.subTest(query=query):
+                env, argv = verify.PsqlTarget._dsn_env(
+                    "postgresql://reader:authority-fixture@localhost/postgres"
+                    "?password=" + query)
+                self.assertIsNone(argv)
+                self.assertEqual(env["PGPASSWORD"], expected)
+
+    def test_unknown_libpq_option_uses_password_free_fallback(self):
+        from urllib.parse import unquote
+        dsn = ("postgresql://reader:authority-fixture@localhost:5432/postgres"
+               "?host=%2Ftmp%2Flocal-pg&port=55321&target_session_attrs=read-write"
+               "&application_name=reader+fixture&options=-c%20search_path%3Dpublic"
+               "&password=discarded-fixture&password=query%2Bfixture&sslmode=")
+        env, argv = verify.PsqlTarget._dsn_env(dsn)
+        self.assertEqual(env, {"PGPASSWORD": "query+fixture"})
+        self.assertEqual(argv,
+            "postgresql://reader@localhost:5432/postgres"
+            "?host=%2Ftmp%2Flocal-pg&port=55321&target_session_attrs=read-write"
+            "&application_name=reader%2Bfixture&options=-c%20search_path%3Dpublic&sslmode=")
+        for secret in ("authority-fixture", "discarded-fixture", "query+fixture"):
+            self.assertNotIn(secret, unquote(argv))
+        self.assertNotIn("password=", argv)
+
+    def test_split_dsn_keeps_blank_options_and_query_password_precedence(self):
+        safe, password = verify.PsqlTarget._split_dsn(
+            "postgresql://reader:authority-fixture@[::1]:55432/postgres"
+            "?target_session_attrs=read-write&password=first-fixture&password="
+            "&application_name=reader+fixture&sslmode=")
+        self.assertEqual(password, "")
+        self.assertEqual(safe,
+            "postgresql://reader@[::1]:55432/postgres"
+            "?target_session_attrs=read-write&application_name=reader%2Bfixture&sslmode=")
+        self.assertNotIn("fixture@", safe)
+        self.assertNotIn("password=", safe)
+
+    def test_unknown_option_password_only_reaches_subprocess_environment(self):
+        from unittest.mock import patch
+        for password in ("query+fixture", ""):
+            with self.subTest(password=password):
+                marker = verify.PsqlTarget._MARKER
+                process = TestTargetLifecycle.ProcessFixture(
+                    f"{marker}\n{marker}\n1\n{marker}\n")
+                target = verify.PsqlTarget(
+                    "postgresql://reader:authority-fixture@localhost/postgres"
+                    "?target_session_attrs=read-write&password=" + password)
+                with patch.dict(os.environ, {"PGPASSWORD": "inherited-fixture"}, clear=True), \
+                        patch.object(verify.subprocess, "Popen", return_value=process) as popen:
+                    try:
+                        self.assertEqual(target.count("v2_user"), 1)
+                        args, kwargs = popen.call_args
+                        self.assertIn("target_session_attrs=read-write", " ".join(args[0]))
+                        self.assertNotIn("password=", " ".join(args[0]))
+                        self.assertNotIn("authority-fixture", " ".join(args[0]))
+                        self.assertNotIn("query+fixture", " ".join(args[0]))
+                        self.assertNotIn("inherited-fixture", " ".join(args[0]))
+                        self.assertEqual(kwargs["env"]["PGPASSWORD"], password)
+                    finally:
+                        target.close()
+
+    def test_known_query_identity_reaches_environment_without_dsn_argv(self):
+        from unittest.mock import patch
+        marker = verify.PsqlTarget._MARKER
+        process = TestTargetLifecycle.ProcessFixture(f"{marker}\n{marker}\n1\n{marker}\n")
+        target = verify.PsqlTarget(
+            "postgresql://authority-reader@localhost/postgres"
+            "?host=%2Ftmp%2Flocal-pg&port=55321&user=query-reader&password=query-fixture")
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(verify.subprocess, "Popen", return_value=process) as popen:
+            try:
+                self.assertEqual(target.count("v2_user"), 1)
+                args, kwargs = popen.call_args
+                self.assertEqual(args[0], [target.psql, "-X", "-w", "-v", "ON_ERROR_STOP=1", "-A", "-t",
+                                          "-F", "\t", "-P", "pager=off"])
+                self.assertEqual(kwargs["env"], {
+                    "PGHOST": "/tmp/local-pg", "PGPORT": "55321", "PGUSER": "query-reader",
+                    "PGDATABASE": "postgres", "PGPASSWORD": "query-fixture"})
+            finally:
+                target.close()
+
+    def test_keyword_dsn_mapping_and_password_stripping_are_preserved(self):
+        self.assertEqual(verify.PsqlTarget._dsn_env(
+            "host='/tmp/local pg' port=55321 user=reader dbname=postgres "
+            "password='local\\'fixture' sslmode=require application_name=reader"),
+            ({"PGHOST": "/tmp/local pg", "PGPORT": "55321", "PGUSER": "reader",
+              "PGDATABASE": "postgres", "PGPASSWORD": "local'fixture",
+              "PGSSLMODE": "require", "PGAPPNAME": "reader"}, None))
+        self.assertEqual(verify.PsqlTarget._dsn_env(
+            "host=localhost dbname=postgres target_session_attrs=read-write password=local-fixture"),
+            ({"PGPASSWORD": "local-fixture"},
+             "host=localhost dbname=postgres target_session_attrs=read-write"))
+
+    def test_keyword_fallback_keeps_all_non_password_options(self):
+        dsn = ("password=first-fixture host=localhost password = 'middle-fixture' "
+               "dbname=postgres target_session_attrs=read-write "
+               r"application_name='local  reader' options=one\ two "
+               r"password='final \ backslash\\ quote\' fixture'")
+        expected = ("host=localhost dbname=postgres target_session_attrs=read-write "
+                    r"application_name='local  reader' options=one\ two")
+        password = "final  backslash\\ quote' fixture"
+        self.assertEqual(verify.PsqlTarget._dsn_env(dsn),
+                         ({"PGPASSWORD": password}, expected))
+        self.assertEqual(verify.PsqlTarget._split_dsn(dsn), (expected, password))
+
+    def test_keyword_known_options_decode_unquoted_escapes_and_url_text(self):
+        self.assertEqual(verify.PsqlTarget._dsn_env(
+            r"host=localhost dbname=postgres application_name=local\ reader\\fixture "
+            r"password='ordinary://fixture value'"),
+            ({"PGHOST": "localhost", "PGDATABASE": "postgres",
+              "PGAPPNAME": "local reader\\fixture",
+              "PGPASSWORD": "ordinary://fixture value"}, None))
+        self.assertEqual(verify.PsqlTarget._dsn_env(
+            "host=localhost application_name='' password="),
+            ({"PGHOST": "localhost", "PGAPPNAME": "", "PGPASSWORD": ""}, None))
+
+    def test_keyword_fallback_child_gets_only_the_final_password(self):
+        from unittest.mock import patch
+        for final, expected in (("''", ""), ("last-fixture", "last-fixture")):
+            with self.subTest(explicit_empty=not expected):
+                dsn = ("host=localhost password=previous-fixture dbname=postgres "
+                       "target_session_attrs=read-write password = " + final)
+                marker = verify.PsqlTarget._MARKER
+                process = TestTargetLifecycle.ProcessFixture(f"{marker}\n{marker}\n1\n{marker}\n")
+                target = verify.PsqlTarget(dsn)
+                inherited = {"MIGRATE_VERIFY_DSN": dsn, "PGPASSWORD": "inherited-fixture"}
+                with patch.dict(os.environ, inherited, clear=True), \
+                        patch.object(verify.subprocess, "Popen", return_value=process) as popen:
+                    try:
+                        self.assertEqual(target.count("v2_user"), 1)
+                        args, kwargs = popen.call_args
+                        argv = " ".join(args[0])
+                        self.assertIn("-w", args[0])
+                        self.assertIn("target_session_attrs=read-write", argv)
+                        self.assertNotIn("password", argv)
+                        self.assertNotIn("previous-fixture", argv)
+                        self.assertNotIn("last-fixture", argv)
+                        self.assertEqual(kwargs["env"]["PGPASSWORD"], expected)
+                        self.assertNotIn("MIGRATE_VERIFY_DSN", kwargs["env"])
+                    finally:
+                        target.close()
+
+    def test_keyword_invalid_syntax_is_rejected_with_no_dsn_in_error(self):
+        from unittest.mock import patch
+        for dsn in ("host=localhost password='unterminated-fixture",
+                    "host=localhost trailing-fragment",
+                    "leading-fragment host=localhost",
+                    "host=local\x00host password=nul-fixture"):
+            with self.subTest(dsn=dsn), patch.object(
+                    verify.subprocess, "Popen", side_effect=AssertionError("started psql")) as popen:
+                with self.assertRaises(verify.TargetError) as error:
+                    verify.PsqlTarget(dsn)._session()
+                self.assertIn("invalid DSN", str(error.exception))
+                self.assertNotIn("fixture", str(error.exception))
+                self.assertNotIn("fragment", str(error.exception))
+                popen.assert_not_called()
+
+
+class TestPsqlProtocol(unittest.TestCase):
+    @staticmethod
+    def _encoded_cell(value):
+        # Evaluate the generated scalar SQL with PostgreSQL's documented
+        # 76-column base64 wrapping. Only its ::text cast needs a SQLite shim.
+        with sqlite3.connect(":memory:") as conn:
+            conn.create_function("convert_to", 2,
+                lambda text, encoding: None if text is None else text.encode(encoding))
+            conn.create_function("encode", 2,
+                lambda data, _encoding: None if data is None else
+                base64.encodebytes(data).decode("ascii").rstrip("\n"))
+            conn.create_function("chr", 1, chr)
+            expression = verify._b64encode_text("?").replace("::text", "")
+            return conn.execute("SELECT " + expression, (value,)).fetchone()[0]
+
+    def _roundtrip_cell(self, value, typ):
+        encoded = self._encoded_cell(value)
+        self.assertNotIn("\n", encoded)
+        marker = verify.PsqlTarget._MARKER
+        process = TestTargetLifecycle.ProcessFixture(f"{encoded}\n{marker}\n")
+        target = verify.PsqlTarget("dbname=local-fixture")
+        target._proc = process
+        try:
+            rows = target._raw("SELECT ordinary_cell")
+            self.assertEqual(len(rows), 1)
+            return target._decode_row((("value", "ordinary_cell", typ),), rows[0])["value"]
+        finally:
+            target.close()
+
+    def test_long_utf8_cell_stays_in_one_protocol_record(self):
+        value = "普通说明\n下一行\t保留空白 " * 120
+        self.assertGreater(len(value.encode("utf-8")), 2000)
+        self.assertEqual(self._roundtrip_cell(value, "str"), value)
+
+    def test_long_json_cell_stays_in_one_protocol_record(self):
+        value = {"说明": "普通内容\n换行\t制表 " * 120, "金额": 9007199254740993}
+        text = json.dumps(value, ensure_ascii=False)
+        self.assertGreater(len(text.encode("utf-8")), 2000)
+        self.assertEqual(self._roundtrip_cell(text, "json"), value)
+
+    def test_empty_and_null_cells_remain_distinct(self):
+        for typ in ("str", "json"):
+            with self.subTest(typ=typ):
+                self.assertEqual(self._encoded_cell(""), "")
+                self.assertEqual(self._encoded_cell(None), verify.NULL_SENTINEL)
+                self.assertEqual(verify.PsqlTarget("dbname=local-fixture")._decode_row(
+                    (("empty", "empty", typ), ("null", "null", typ)),
+                    ("", verify.NULL_SENTINEL)), {"empty": "", "null": None})
+
+    def test_literal_null_marker_roundtrips_as_a_string(self):
+        self.assertNotEqual(self._encoded_cell(r"\N"), verify.NULL_SENTINEL)
+        self.assertEqual(self._roundtrip_cell(r"\N", "str"), r"\N")
+
+    def test_settings_stream_errors_redact_plain_and_encoded_values(self):
+        path = TestGeneratedImportRows.PATH
+        encoded = self._encoded_cell(path)
+        name = self._encoded_cell("secure_path")
+        null = verify.NULL_SENTINEL
+        marker = verify.PsqlTarget._MARKER
+        valid_row = f"{name}\t{encoded}\t{null}\t{null}\n"
+        for label, output in (
+                ("partial result then EOF", valid_row + f"psql: {path}\n"),
+                ("invalid encoding", valid_row + f"{name}\t{encoded}!\t{null}\t{null}\n{marker}\n"),
+                ("short row", valid_row + f"{name}\t{encoded}\n{marker}\n")):
+            with self.subTest(case=label):
+                target = verify.PsqlTarget("dbname=local-fixture")
+                target._proc = TestTargetLifecycle.ProcessFixture(output)
+                with self.assertRaisesRegex(verify.TargetError, "^could not read target settings$") as ctx:
+                    try:
+                        target.fetch_chunk("v2_settings", KIND_SPECS["settings"]["fields"],
+                                           "name", None, None)
+                    finally:
+                        target.close()
+                self.assertNotIn(path, str(ctx.exception))
+                self.assertNotIn(encoded, str(ctx.exception))
+                self.assertTrue(ctx.exception.__suppress_context__)
+
+    def test_checks_after_interrupted_settings_stream_still_report_failure(self):
+        path = TestGeneratedImportRows.PATH
+        encoded = self._encoded_cell(path)
+        target = verify.PsqlTarget("dbname=local-fixture")
+        process = TestTargetLifecycle.ProcessFixture(f"psql: {path} {encoded}\n")
+        target._proc = process
+        verifier = verify.Verifier(target)
+        try:
+            verifier.check_kind("settings", [])
+            process.stdin.close()
+            verifier.check_kind("plans", [])
+        finally:
+            target.close()
+        self.assertEqual([c["name"] for c in verifier.failed],
+                         ["settings.counts.target", "plans.counts.target"])
+        report = json.dumps(verify.build_report(verifier, {}))
+        self.assertNotIn(path, report)
+        self.assertNotIn(encoded, report)
+
+    @staticmethod
+    def _empty_table_rows(sql):
+        if sql.startswith("SELECT COUNT(*)"):
+            return [["0"]]
+        # psql's default representation of SQL NULL is a blank line,
+        # which the line protocol skips. Explicit SQL markers stay rows.
+        return [[verify.NULL_SENTINEL]] if (
+            "COALESCE(" in sql and f"'{verify.NULL_SENTINEL}'" in sql) else []
+
+    def test_minimum_timestamp_preserves_an_empty_table_null(self):
+        from unittest.mock import patch
+        target = verify.PsqlTarget("dbname=local-fixture")
+        with patch.object(target, "_run", side_effect=self._empty_table_rows):
+            self.assertIsNone(target.min_ts("v2_stat_user", "record_at"))
+
+    def test_empty_table_retention_reports_no_rows_instead_of_raising(self):
+        from unittest.mock import patch
+        target = verify.PsqlTarget("dbname=local-fixture")
+        verifier = verify.Verifier(target=target)
+        with patch.object(target, "_run", side_effect=self._empty_table_rows):
+            verifier.check_retention({"retention_cutoffs": {"stat_users": 1700000000}})
+        self.assertEqual(verifier.checks, [{
+            "name": "retention.stat_users", "status": "pass", "detail": "no rows retained"}])
+
+    def test_minimum_timestamp_retains_epoch_values_and_missing_rows_are_not_null(self):
+        from unittest.mock import patch
+        target = verify.PsqlTarget("dbname=local-fixture")
+        for epoch in (0, 1700000000, 253402300799):
+            with self.subTest(epoch=epoch), patch.object(target, "_run", return_value=[[str(epoch)]]):
+                self.assertEqual(target.min_ts("v2_stat_user", "record_at"), epoch)
+        with patch.object(target, "_run", return_value=[]), self.assertRaises(IndexError):
+            target.min_ts("v2_stat_user", "record_at")
+
+    def test_psql_startup_ignores_interactive_configuration(self):
+        from unittest.mock import patch
+        marker = verify.PsqlTarget._MARKER
+        process = TestTargetLifecycle.ProcessFixture(f"{marker}\n{marker}\n1\n{marker}\n")
+        target = verify.PsqlTarget("dbname=local-fixture")
+        with patch.object(verify.subprocess, "Popen", return_value=process) as popen:
+            try:
+                self.assertEqual(target.count("ordinary_table"), 1)
+                self.assertIn("-X", popen.call_args.args[0])
+            finally:
+                target.close()
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import { Search } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Markdown } from '@/components/Markdown';
 import { ApiRequestError, apiClient, type Schemas, unwrapEnvelope } from '@/api/client';
+import { useListFilter } from '@/lib/use-list-filter';
 import { SegmentedControl } from '@/components/ui/controls';
 import { Input } from '@/components/ui/input';
 import { formatDate } from '@/lib/format';
@@ -25,7 +26,6 @@ function isSingleArticle(
 
 export function KnowledgePage() {
   const { locale, t } = useI18n();
-  const [selectedCategory, setSelectedCategory] = useState<string>('__ALL__');
   const [keyword, setKeyword] = useState('');
   const [debouncedKeyword, setDebouncedKeyword] = useState('');
   useEffect(() => {
@@ -59,11 +59,15 @@ export function KnowledgePage() {
     },
   });
 
+  const categories = useMemo(() => categoriesQuery.data?.length
+    ? categoriesQuery.data
+    : Object.keys(listQuery.data ?? {}), [categoriesQuery.data, listQuery.data]);
+  const { selected: selectedCategory, control: categoryControl } = useListFilter(categories);
   const flatArticles = useMemo(() => {
     const grouped = listQuery.data ?? {};
     const items: Schemas['KnowledgeDto'][] = [];
     for (const [category, arr] of Object.entries(grouped)) {
-      if (selectedCategory !== '__ALL__' && category !== selectedCategory) continue;
+      if (selectedCategory !== null && category !== selectedCategory) continue;
       if (!Array.isArray(arr)) continue;
       for (const doc of arr) {
         items.push(doc);
@@ -93,25 +97,13 @@ export function KnowledgePage() {
           params: { query: { id: activeId } },
         }),
       );
-      if (!isSingleArticle(data)) {
+      if (!isSingleArticle(data) || data.id !== activeId) {
         throw new ApiRequestError('Article does not exist');
       }
       return data;
     },
     enabled: activeId !== null,
   });
-
-  const categoryOptions = useMemo(() => {
-    const cats =
-      categoriesQuery.data && categoriesQuery.data.length > 0
-        ? categoriesQuery.data
-        : Object.keys(listQuery.data ?? {});
-    if (cats.length === 0) return [];
-    return [
-      { value: '__ALL__', label: t('common.all') },
-      ...cats.map((cat) => ({ value: cat, label: cat })),
-    ];
-  }, [categoriesQuery.data, listQuery.data, t]);
 
   return (
     <div className="space-y-6">
@@ -133,13 +125,7 @@ export function KnowledgePage() {
         </div>
       </div>
 
-      {categoryOptions.length > 0 && (
-        <SegmentedControl
-          options={categoryOptions}
-          value={selectedCategory}
-          onChange={setSelectedCategory}
-        />
-      )}
+      {categoryControl && <SegmentedControl {...categoryControl} />}
 
       {listQuery.isError && !listQuery.data ? (
         <QueryError onRetry={() => void listQuery.refetch()} />

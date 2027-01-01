@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
+import { useCommConfig, useUserInfo } from '@/api/queries';
 import { Link, Outlet, useNavigate, useRouterState } from '@tanstack/react-router';
 import {
   BookOpen,
@@ -11,13 +11,14 @@ import {
   MessageSquare,
   Receipt,
   Server,
+  PanelsTopLeft,
   UserCog,
   Users,
   Wallet,
   X,
 } from 'lucide-react';
-import { Suspense, useEffect, useState } from 'react';
-import { apiClient, unwrapEnvelope } from '@/api/client';
+import { Suspense, useEffect } from 'react';
+import { useMobileDrawer } from '../../../../web-shared/use-mobile-drawer';
 import { Button } from '@/components/ui/button';
 import { formatCents } from '@/lib/format';
 import { cacheBranding, cachedBranding } from '@/lib/branding';
@@ -26,23 +27,20 @@ import { useAuth } from '@/providers/auth';
 import { useI18n } from '@/providers/i18n';
 import { TopControls } from './TopControls';
 
-function BrandLogo({ logo, appName }: { logo?: string | null; appName: string }) {
-  // Site logo from the admin "站点基础" `logo` setting. Empty/absent =
-  // no icon at all, only the site name text.
+function BrandLogo({ logo }: { logo?: string | null }) {
   const trimmed = logo?.trim();
-  if (!trimmed || !(/^https:\/\//i.test(trimmed) || (trimmed.startsWith('/') && !trimmed.startsWith('//')))) {
-    return null;
-  }
+  const valid = trimmed && (/^https:\/\//i.test(trimmed) || (trimmed.startsWith('/') && !trimmed.startsWith('//')));
   return (
-    <img
-      src={trimmed}
-      referrerPolicy="no-referrer"
-      alt={appName}
-      className="h-8.5 w-8.5 shrink-0 rounded-xl object-contain"
-      onError={(e) => {
-        e.currentTarget.style.display = 'none';
-      }}
-    />
+    <span className="relative grid size-8 shrink-0 place-items-center rounded-lg bg-brand-soft text-brand">
+      <PanelsTopLeft className="size-4" aria-hidden="true" />
+      {valid && <img
+        src={trimmed}
+        referrerPolicy="no-referrer"
+        alt=""
+        className="absolute inset-0 size-full rounded-lg bg-surface object-contain"
+        onError={(e) => { e.currentTarget.hidden = true; }}
+      />}
+    </span>
   );
 }
 
@@ -51,47 +49,20 @@ export function AppShell() {
   const { logout } = useAuth();
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const [mobileOpen, setMobileOpen] = useState(false);
+  const { open: mobileOpen, setOpen: setMobileOpen, dialogRef, triggerRef } = useMobileDrawer();
 
-  useEffect(() => {
-    if (!mobileOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMobileOpen(false);
-    };
-    window.addEventListener('keydown', onKey);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [mobileOpen]);
+  const userQuery = useUserInfo(30_000);
 
-  const userQuery = useQuery({
-    queryKey: ['user', 'info'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/info')),
-    staleTime: 30_000,
-  });
-
-  const commConfigQuery = useQuery({
-    queryKey: ['user', 'comm', 'config'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/comm/config')),
-    staleTime: 120_000,
-  });
+  const commConfigQuery = useCommConfig();
 
   const currencySymbol = commConfigQuery.data?.currency_symbol ?? '¥';
-  // Site name from the admin "站点基础" `app_name` setting; blank falls
-  // back to the default brand so the sidebar never renders empty.
-  const cached = cachedBranding();
-  const brandName = commConfigQuery.data?.app_name?.trim()
-    ? commConfigQuery.data.app_name
-    : cached.app_name || (commConfigQuery.isLoading ? '' : 'Xboard');
-  useEffect(()=>{ if(commConfigQuery.data) cacheBranding(commConfigQuery.data.app_name, commConfigQuery.data.logo); },[commConfigQuery.data]);
-  // Site logo from the admin "站点基础" `logo` setting (same user comm
-  // config as the site name). Empty/absent = no icon, name text only.
-  const logoUrl = commConfigQuery.data?.logo?.trim()
-    ? commConfigQuery.data.logo.trim()
-    : cached.logo || null;
+  const config = commConfigQuery.data;
+  const brand = config ?? cachedBranding();
+  const brandName = brand.app_name?.trim() || (commConfigQuery.isLoading ? '' : 'Xboard');
+  const logoUrl = brand.logo?.trim() || null;
+  useEffect(() => {
+    if (config) cacheBranding(config.app_name, config.logo);
+  }, [config]);
 
   const navGroups = [
     [
@@ -127,11 +98,11 @@ export function AppShell() {
   const avatarInitial = userEmail ? userEmail.charAt(0).toUpperCase() : 'U';
 
   const renderNavigation = (onNavigate?: () => void) => (
-    <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-4">
+    <nav aria-label={t('common.openNavigation')} className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-3 py-4">
       {navGroups.map((group, groupIdx) => (
         <div
           key={group[0].to}
-          className={cn('space-y-1', groupIdx > 0 && 'border-t border-border/65 pt-4')}
+          className={cn('space-y-0.5', groupIdx > 0 && 'border-t border-border pt-3')}
         >
           {group.map((item) => {
             const Icon = item.icon;
@@ -141,10 +112,11 @@ export function AppShell() {
                 key={item.to}
                 to={item.to}
                 onClick={onNavigate}
+                aria-current={active ? 'page' : undefined}
                 className={cn(
-                  'group relative flex items-center gap-3 rounded-xl px-3.5 py-2.5 text-sm font-medium transition-[background-color,color] duration-180 ease-[cubic-bezier(0.22,1,0.36,1)]',
+                  'group relative flex min-h-11 items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors lg:min-h-10',
                   active
-                    ? 'bg-subtle text-foreground font-semibold shadow-[inset_0_0_0_0.5px_rgba(0,0,0,0.04)]'
+                    ? 'bg-brand-soft text-foreground font-semibold'
                     : 'text-secondary hover:bg-subtle/80 hover:text-foreground',
                 )}
               >
@@ -154,7 +126,7 @@ export function AppShell() {
                     active ? 'text-brand' : 'text-muted group-hover:text-foreground',
                   )}
                 />
-                <span>{item.label}</span>
+                <span className="min-w-0">{item.label}</span>
               </Link>
             );
           })}
@@ -166,10 +138,10 @@ export function AppShell() {
   return (
     <div className="min-h-dvh flex bg-background text-foreground">
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:sticky lg:top-0 lg:h-dvh lg:flex lg:w-64 lg:shrink-0 lg:flex-col border-e border-border/60 xb-glass">
-        <div className="flex h-16 items-center gap-3 border-b border-border/75 px-5">
-          <BrandLogo logo={logoUrl} appName={brandName} />
-          <span className="font-display text-lg font-bold tracking-tight text-foreground">
+      <aside className="hidden border-e border-border bg-surface lg:sticky lg:top-0 lg:flex lg:h-dvh lg:w-[218px] lg:shrink-0 lg:flex-col">
+        <div className="flex h-14 shrink-0 items-center gap-2.5 border-b border-border px-4">
+          <BrandLogo logo={logoUrl} />
+          <span title={brandName} className="min-w-0 truncate font-display text-base font-bold tracking-tight text-foreground">
             {brandName}
           </span>
         </div>
@@ -208,16 +180,17 @@ export function AppShell() {
       {mobileOpen && (
         <div className="fixed inset-0 z-50 lg:hidden">
           <div
-            className="fixed inset-0 xb-overlay bg-black/40 backdrop-blur-[2px]"
+            aria-hidden="true"
+            className="fixed inset-0 xb-overlay bg-black/45"
             onClick={() => setMobileOpen(false)}
           />
-          <aside role="dialog" aria-modal="true" aria-label={brandName} className="fixed inset-y-0 start-0 z-50 flex w-72 max-w-[85dvw] flex-col border-e border-border/60 xb-glass xb-drawer-pop shadow-2xl">
-            <div className="flex h-15 items-center justify-between border-b border-border px-4">
-              <div className="flex items-center gap-2.5">
-                <BrandLogo logo={logoUrl} appName={brandName} />
-                <span className="font-display text-base font-bold">{brandName}</span>
+          <aside id="user-navigation" ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label={t('common.openNavigation')} className="fixed inset-y-0 start-0 z-50 flex w-72 max-w-[85dvw] flex-col border-e border-border bg-surface xb-drawer-pop shadow-2xl">
+            <div className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-border px-4">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <BrandLogo logo={logoUrl} />
+                <span title={brandName} className="min-w-0 truncate font-display text-base font-bold">{brandName}</span>
               </div>
-              <Button variant="ghost" size="icon" aria-label={t('common.close')} onClick={() => setMobileOpen(false)}>
+              <Button variant="ghost" size="icon" className="size-11 shrink-0" aria-label={t('common.close')} onClick={() => setMobileOpen(false)}>
                 <X className="h-4 w-4" />
               </Button>
             </div>
@@ -237,21 +210,23 @@ export function AppShell() {
       )}
 
       {/* Main Content Area */}
-      <div className="flex flex-1 flex-col min-w-0">
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between border-b border-border/50 xb-glass px-4 sm:px-7">
-          <div className="flex items-center gap-3">
-            <Button
-              variant="ghost"
-              size="icon"
-              className="lg:hidden"
+      <div className="flex flex-1 flex-col min-w-0" inert={mobileOpen || undefined}>
+        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-2 border-b border-border bg-surface px-3 sm:px-7">
+          <div className="flex min-w-0 items-center gap-2 sm:gap-3">
+            <button
+              ref={triggerRef}
+              type="button"
+              className="grid size-11 shrink-0 cursor-pointer place-items-center rounded-lg text-secondary hover:bg-subtle hover:text-foreground lg:hidden"
               onClick={() => setMobileOpen(true)}
               aria-label={t('common.openNavigation')}
+              aria-expanded={mobileOpen}
+              aria-controls={mobileOpen ? 'user-navigation' : undefined}
             >
               <Menu className="h-5 w-5" />
-            </Button>
-            <div className="flex items-center gap-2.5 lg:hidden">
-              <BrandLogo logo={logoUrl} appName={brandName} />
-              <span className="font-display text-base font-bold">{brandName}</span>
+            </button>
+            <div className="flex min-w-0 items-center gap-2 lg:hidden">
+              <BrandLogo logo={logoUrl} />
+              <span title={brandName} className="min-w-0 truncate font-display text-sm font-bold">{brandName}</span>
             </div>
             {activeNav && (
               <span className="hidden lg:inline-block text-sm font-semibold text-foreground">
@@ -260,7 +235,7 @@ export function AppShell() {
             )}
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex shrink-0 items-center gap-2">
             {userQuery.data && (
               <Link
                 to="/invites"
@@ -277,7 +252,7 @@ export function AppShell() {
           </div>
         </header>
 
-        <main className="flex-1 mx-auto w-full max-w-[1600px] px-4 py-6 sm:px-8 sm:py-8">
+        <main className="flex-1 mx-auto w-full max-w-[1480px] px-4 py-5 sm:px-7 sm:py-7">
           <Suspense
             fallback={
               <div className="flex justify-center py-16">

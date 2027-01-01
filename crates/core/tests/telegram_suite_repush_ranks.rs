@@ -26,224 +26,37 @@
 //!   board keys stay unset, the summary key is set); healing the chat
 //!   and re-running delivers the boards without re-sending the summary.
 
-use std::collections::{HashMap, HashSet};
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use chrono::NaiveDate;
-use serde_json::{Value, json};
+#[path = "support/pg.rs"]
+mod pg;
 use sqlx::PgPool;
-use xboard_core::error::{AppError, AppResult};
-use xboard_core::services::telegram::{TelegramBotCommand, TelegramBotInfo, TelegramTransport};
+#[path = "support/telegram.rs"]
+mod telegram;
+use telegram::Mock;
 use xboard_core::services::telegram_suite::engagement::{
     push_personal_summaries_as_of, push_ranks_as_of, run_settled_ranks_for_date,
 };
 use xboard_core::services::telegram_suite::service::{TelegramSuiteService, period_key};
 use xboard_core::services::telegram_suite::store;
-use xboard_core::settings::{SettingService, SettingStore};
+#[path = "support/settings.rs"]
+mod settings;
+use settings::mem_settings;
 
-type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+#[path = "support/engagement.rs"]
+mod engagement;
+use engagement::{RecordingTransport, insert_test_user};
 
-fn pg_pool() -> Option<PgPool> {
-    let url = std::env::var("TEST_DATABASE_URL").ok()?;
-    Some(PgPool::connect_lazy(&url).expect("TEST_DATABASE_URL must be a valid Postgres URL"))
-}
-
-async fn ensure_tables(pool: &PgPool) {
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS v2_plugin_telegram_suite_checkin (
-            id BIGSERIAL PRIMARY KEY,
-            user_id BIGINT NOT NULL,
-            checkin_date CHAR(10) NOT NULL,
-            reward_type VARCHAR(20) NOT NULL DEFAULT 'traffic',
-            reward_amount BIGINT NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL,
-            CONSTRAINT tg_suite_checkin_user_date_unique UNIQUE (user_id, checkin_date)
-        )",
-    )
-    .execute(pool)
-    .await
-    .expect("create checkin table");
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS v2_plugin_telegram_suite_kv (
-            key VARCHAR(128) PRIMARY KEY,
-            value TEXT,
-            updated_at INTEGER NOT NULL
-        )",
-    )
-    .execute(pool)
-    .await
-    .expect("create kv table");
-    sqlx::query(
-        "CREATE TABLE IF NOT EXISTS v2_plugin_telegram_suite_jackpot (
-            id BIGSERIAL PRIMARY KEY,
-            period_type VARCHAR(8) NOT NULL,
-            period_key VARCHAR(16) NOT NULL,
-            user_id BIGINT NOT NULL,
-            reward_type VARCHAR(8) NOT NULL,
-            reward_amount BIGINT NOT NULL,
-            created_at INTEGER NOT NULL,
-            CONSTRAINT tg_suite_jackpot_period_unique UNIQUE (period_type, period_key)
-        )",
-    )
-    .execute(pool)
-    .await
-    .expect("create jackpot table");
-}
-
-struct MemStore {
-    rows: Mutex<HashMap<String, Option<String>>>,
-}
-
-impl SettingStore for MemStore {
-    fn load_from_cache(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = AppResult<Option<HashMap<String, String>>>> + Send + '_>> {
-        Box::pin(async { Ok(None) })
-    }
-    fn save_to_cache(
-        &self,
-        _raw: &HashMap<String, String>,
-    ) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn invalidate_cache(&self) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-        Box::pin(async { Ok(()) })
-    }
-    fn load_all_from_db(
-        &self,
-    ) -> Pin<Box<dyn Future<Output = AppResult<HashMap<String, Option<String>>>> + Send + '_>> {
-        let m = self.rows.lock().unwrap().clone();
-        Box::pin(async move { Ok(m) })
-    }
-    fn upsert_entries(
-        &self,
-        entries: &[(String, Option<String>)],
-    ) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-        let mut m = self.rows.lock().unwrap();
-        for (k, v) in entries {
-            m.insert(k.clone(), v.clone());
-        }
-        Box::pin(async { Ok(()) })
-    }
-    fn delete_entry(&self, name: &str) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-        self.rows.lock().unwrap().remove(name);
-        Box::pin(async { Ok(()) })
-    }
-}
-
-fn mem_settings(pairs: &[(&str, &str)]) -> SettingService {
-    let rows: HashMap<String, Option<String>> = pairs
-        .iter()
-        .map(|(k, v)| (k.to_string(), Some(v.to_string())))
-        .collect();
-    SettingService::with_store(
-        Arc::new(MemStore {
-            rows: Mutex::new(rows),
-        }),
-        Duration::from_secs(60),
-    )
-}
-
-/// Transport that fails `sendMessage` for chats in `fail_chats` and
-/// records every successful send. Flip `fail_chats` to simulate a
-/// Telegram outage healing between runs.
-#[derive(Clone)]
-struct FlakyTransport {
-    sent: Arc<Mutex<Vec<(i64, String)>>>,
-    fail_chats: Arc<Mutex<HashSet<i64>>>,
-}
-
-impl FlakyTransport {
+impl RecordingTransport {
     fn set_failing(&self, chats: &[i64]) {
         *self.fail_chats.lock().unwrap() = chats.iter().copied().collect();
     }
 }
 
-impl TelegramTransport for FlakyTransport {
-    fn get_me<'a>(&'a self, _bot_token: &str) -> BoxFuture<'a, AppResult<TelegramBotInfo>> {
-        Box::pin(async {
-            Ok(TelegramBotInfo {
-                id: 1,
-                username: "test_bot".into(),
-                first_name: None,
-            })
-        })
-    }
-
-    fn set_webhook<'a>(
-        &'a self,
-        _bot_token: &str,
-        _webhook_url: &str,
-    ) -> BoxFuture<'a, AppResult<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn set_my_commands<'a>(
-        &'a self,
-        _bot_token: &str,
-        _commands: &'a [TelegramBotCommand],
-    ) -> BoxFuture<'a, AppResult<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn send_message<'a>(
-        &'a self,
-        _bot_token: &str,
-        _chat_id: i64,
-        _text: &'a str,
-        _parse_mode: Option<&'a str>,
-    ) -> BoxFuture<'a, AppResult<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn bot_api<'a>(
-        &'a self,
-        _bot_token: &str,
-        method: &str,
-        params: Value,
-    ) -> BoxFuture<'a, AppResult<Value>> {
-        if method == "sendMessage" {
-            let chat_id = params.get("chat_id").and_then(|v| v.as_i64()).unwrap_or(0);
-            if self.fail_chats.lock().unwrap().contains(&chat_id) {
-                return Box::pin(async {
-                    Err(AppError::validation("simulated telegram send failure"))
-                });
-            }
-            let text = params
-                .get("text")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            self.sent.lock().unwrap().push((chat_id, text));
-        }
-        Box::pin(async { Ok(json!({"ok": true, "result": {"message_id": 1}})) })
-    }
-
-    fn approve_chat_join_request<'a>(
-        &'a self,
-        _bot_token: &str,
-        _chat_id: i64,
-        _user_id: i64,
-    ) -> BoxFuture<'a, AppResult<()>> {
-        Box::pin(async { Ok(()) })
-    }
-
-    fn decline_chat_join_request<'a>(
-        &'a self,
-        _bot_token: &str,
-        _chat_id: i64,
-        _user_id: i64,
-    ) -> BoxFuture<'a, AppResult<()>> {
-        Box::pin(async { Ok(()) })
-    }
-}
-
 fn suite_service(
     pool: PgPool,
-    transport: FlakyTransport,
+    transport: RecordingTransport,
     group_chats: &str,
 ) -> TelegramSuiteService {
     let settings = mem_settings(&[
@@ -252,34 +65,13 @@ fn suite_service(
         ("telegram_suite_engagement_group_chats", group_chats),
         ("telegram_suite_engagement_summary_enabled", "true"),
     ]);
-    TelegramSuiteService::new(pool, Arc::new(settings), Arc::new(transport), None, None)
-}
-
-fn flaky() -> FlakyTransport {
-    FlakyTransport {
-        sent: Arc::new(Mutex::new(Vec::new())),
-        fail_chats: Arc::new(Mutex::new(HashSet::new())),
-    }
-}
-
-async fn insert_test_user(pool: &PgPool, email: &str, token: &str, uuid: &str, tg_id: i64) -> i64 {
-    sqlx::query("DELETE FROM v2_user WHERE email = $1 OR telegram_id = $2")
-        .bind(email)
-        .bind(tg_id)
-        .execute(pool)
-        .await
-        .expect("delete leftover test user");
-    sqlx::query_scalar(
-        "INSERT INTO v2_user (email, password, token, uuid, transfer_enable, telegram_id) \
-         VALUES ($1, 'h', $2, $3, 0, $4) RETURNING id",
+    TelegramSuiteService::new(
+        pool,
+        Arc::new(settings),
+        Arc::new(Mock(transport)),
+        None,
+        None,
     )
-    .bind(email)
-    .bind(token)
-    .bind(uuid)
-    .bind(tg_id)
-    .fetch_one(pool)
-    .await
-    .expect("insert test user")
 }
 
 async fn delete_kv(pool: &PgPool, keys: &[String]) {
@@ -320,14 +112,13 @@ fn wednesday() -> NaiveDate {
 /// the period.
 #[tokio::test]
 async fn rank_board_send_failure_leaves_key_unset_and_retries() {
-    let Some(pool) = pg_pool() else {
+    let Some(pool) = pg::test_pool("test_tg_repush_ranks_1").await else {
         return;
     };
-    ensure_tables(&pool).await;
     let day_key = "rank:push:day:2026-12-08".to_string();
     delete_kv(&pool, std::slice::from_ref(&day_key)).await;
 
-    let transport = flaky();
+    let transport = RecordingTransport::default();
     transport.set_failing(&[CHAT_A, CHAT_B]);
     let svc = suite_service(pool.clone(), transport.clone(), "-100111,-100222");
 
@@ -393,15 +184,14 @@ async fn rank_board_send_failure_leaves_key_unset_and_retries() {
 /// parallel against the same database.
 #[tokio::test]
 async fn rank_board_partial_failure_does_not_set_key() {
-    let Some(pool) = pg_pool() else {
+    let Some(pool) = pg::test_pool("test_tg_repush_ranks_2").await else {
         return;
     };
-    ensure_tables(&pool).await;
     let thursday = NaiveDate::from_ymd_opt(2026, 12, 10).expect("2026-12-10 is a Thursday");
     let day_key = "rank:push:day:2026-12-09".to_string();
     delete_kv(&pool, std::slice::from_ref(&day_key)).await;
 
-    let transport = flaky();
+    let transport = RecordingTransport::default();
     transport.set_failing(&[CHAT_B]);
     let svc = suite_service(pool.clone(), transport.clone(), "-100111,-100222");
 
@@ -449,10 +239,9 @@ async fn rank_board_partial_failure_does_not_set_key() {
 /// unset; the retry sends exactly one 上周 summary and sets the key.
 #[tokio::test]
 async fn personal_summary_send_failure_leaves_key_unset_and_retries() {
-    let Some(pool) = pg_pool() else {
+    let Some(pool) = pg::test_pool("test_tg_repush_ranks_3").await else {
         return;
     };
-    ensure_tables(&pool).await;
 
     let monday = NaiveDate::from_ymd_opt(2026, 12, 7).expect("2026-12-07 is a Monday");
     let anchor = NaiveDate::from_ymd_opt(2026, 12, 6).expect("settled Sunday");
@@ -489,7 +278,7 @@ async fn personal_summary_send_failure_leaves_key_unset_and_retries() {
         assert!(seeded, "check-in for {d} must insert");
     }
 
-    let transport = flaky();
+    let transport = RecordingTransport::default();
     transport.set_failing(&[tg_id]);
     let svc = suite_service(pool.clone(), transport.clone(), "-100111");
 
@@ -536,10 +325,9 @@ async fn personal_summary_send_failure_leaves_key_unset_and_retries() {
 /// nothing (draw idempotent, keys already set).
 #[tokio::test]
 async fn repush_replays_a_missed_monday_run() {
-    let Some(pool) = pg_pool() else {
+    let Some(pool) = pg::test_pool("test_tg_repush_ranks_4").await else {
         return;
     };
-    ensure_tables(&pool).await;
 
     let monday = NaiveDate::from_ymd_opt(2026, 12, 14).expect("2026-12-14 is a Monday");
     let anchor = NaiveDate::from_ymd_opt(2026, 12, 13).expect("settled Sunday");
@@ -576,7 +364,7 @@ async fn repush_replays_a_missed_monday_run() {
         assert!(seeded, "check-in for {d} must insert");
     }
 
-    let transport = flaky();
+    let transport = RecordingTransport::default();
     let svc = suite_service(pool.clone(), transport.clone(), "-100333");
 
     let outcome = run_settled_ranks_for_date(&svc, monday)
@@ -634,10 +422,9 @@ async fn repush_replays_a_missed_monday_run() {
 /// re-sending the summary.
 #[tokio::test]
 async fn settled_run_board_failure_still_sends_summaries() {
-    let Some(pool) = pg_pool() else {
+    let Some(pool) = pg::test_pool("test_tg_repush_ranks_5").await else {
         return;
     };
-    ensure_tables(&pool).await;
 
     let monday = NaiveDate::from_ymd_opt(2026, 12, 21).expect("2026-12-21 is a Monday");
     let anchor = NaiveDate::from_ymd_opt(2026, 12, 20).expect("settled Sunday");
@@ -676,7 +463,7 @@ async fn settled_run_board_failure_still_sends_summaries() {
         assert!(seeded, "check-in for {d} must insert");
     }
 
-    let transport = flaky();
+    let transport = RecordingTransport::default();
     transport.set_failing(&[-100_444]);
     let svc = suite_service(pool.clone(), transport.clone(), "-100444");
 

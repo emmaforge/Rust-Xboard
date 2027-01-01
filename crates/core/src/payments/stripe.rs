@@ -830,6 +830,23 @@ mod tests {
             other => panic!("expected reconciliation, got {other:?}"),
         }
 
+        for kind in ["refund.created", "refund.updated"] {
+            let event = json!({
+                "id": "evt_part", "type": kind,
+                "data": { "object": {
+                    "id": "re_1", "payment_intent": "pi_123", "status": "succeeded",
+                    "amount": 200, "currency": "cny"
+                }}
+            });
+            let outcome = gateway
+                .verify_notify(&signed_notify(event), &config)
+                .await
+                .unwrap();
+            assert!(matches!(outcome,
+                NotifyOutcome::Reconciliation {reason, trade_no: None, callback_no, amount_cents: 200, ..}
+                if reason == "gateway_refund" && callback_no == "pi_123:refund:re_1"
+            ));
+        }
         let refund = json!({
             "id": "evt_2",
             "type": "charge.refunded",

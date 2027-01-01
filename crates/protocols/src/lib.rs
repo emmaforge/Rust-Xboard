@@ -12,8 +12,10 @@ pub mod surfboard;
 pub mod surge;
 pub mod templates;
 
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
@@ -256,10 +258,11 @@ pub const VALID_SERVER_TYPES: &[&str] = &[
 
 /// Normalizes server protocol aliases (`v2ray -> vmess`, `hysteria2 -> hysteria`).
 pub fn normalize_server_type(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
         "v2ray" => "vmess".to_string(),
         "hysteria2" => "hysteria".to_string(),
-        other => other.to_string(),
+        _ => normalized,
     }
 }
 
@@ -581,41 +584,28 @@ fn prepare_nodes_for_client(
     raw_nodes: Vec<NodeConfig>,
     client: &ClientInfo,
 ) -> Vec<NodeConfig> {
-    let normalized_nodes: Vec<NodeConfig> = raw_nodes
-        .into_iter()
-        .map(|mut n| {
-            n.node_type = normalize_server_type(&n.node_type);
-            n
-        })
-        .collect();
-
-    let total_before = normalized_nodes.len();
+    let total_before = raw_nodes.len();
     let allowed_types = parse_requested_types(user.types_filter.as_deref());
-    let filter_keywords = parse_filter_keywords(user.keywords_filter.as_deref());
-
-    let mut filtered: Vec<NodeConfig> = normalized_nodes
-        .into_iter()
-        .filter(|node| {
-            if !allowed_types.iter().any(|t| t == &node.node_type) {
+    let keywords = parse_filter_keywords(user.keywords_filter.as_deref());
+    let mut filtered = raw_nodes;
+    filtered.retain_mut(|node| {
+        if !allowed_types.contains(&node.node_type.as_str()) {
+            node.node_type = normalize_server_type(&node.node_type);
+            if !allowed_types.contains(&node.node_type.as_str()) {
                 return false;
             }
-            if let Some(ref keywords) = filter_keywords {
-                let name_lower = node.name.to_lowercase();
-                let matched = keywords.iter().any(|kw| {
-                    let kw_lower = kw.to_lowercase();
-                    name_lower.contains(&kw_lower) || node.tags.iter().any(|tag| tag == kw)
-                });
-                if !matched {
-                    return false;
-                }
+        }
+        if !keywords.is_empty() {
+            let name = node.name.to_lowercase();
+            if !keywords
+                .iter()
+                .any(|(kw, lower)| name.contains(lower) || node.tags.iter().any(|tag| tag == kw))
+            {
+                return false;
             }
-            true
-        })
-        .collect();
-
-    // R8: compatibility exclusions count as rejected too, and the
-    // virtual info nodes clone an already-compatible template.
-    filtered.retain(|node| is_node_compatible_with_client(node, client));
+        }
+        is_node_compatible_with_client(node, client)
+    });
     let reject_count = total_before.saturating_sub(filtered.len());
     prepend_virtual_info_nodes(&mut filtered, user, reject_count, client.protocol);
 
@@ -628,7 +618,7 @@ fn prepare_nodes_for_client(
     // L36 + R8: same-name nodes break name-keyed clients; also avoid
     // reserved names (proxy groups / built-ins / app name) and loop
     // the suffix until unused (a real node may already be "A (2)").
-    let mut seen: std::collections::HashSet<String> = [
+    let reserved = [
         "DIRECT",
         "REJECT",
         "REJECT-DROP",
@@ -640,10 +630,11 @@ fn prepare_nodes_for_client(
         "block",
         "dns-out",
         user.app_name.as_str(),
-    ]
-    .into_iter()
-    .map(ToOwned::to_owned)
-    .collect();
+    ];
+    // Names never leave the map, so a suffix already tried can never become free.
+    // Borrow the final names in place, including generated and reserved ones.
+    let mut next_suffix = HashMap::with_capacity(filtered.len() + reserved.len());
+    next_suffix.extend(reserved.into_iter().map(|name| (name, Cell::new(2usize))));
     // Round-5 U7: line clients sanitize names at render; dedupe on
     // the sanitized form so names differing only by `= # [],;`
     // cannot collide (or become empty) after sanitization.
@@ -661,64 +652,55 @@ fn prepare_nodes_for_client(
         if node.name.trim().is_empty() {
             node.name = "节点".to_string();
         }
-        if seen.contains(&node.name) {
-            let base = node.name.clone();
-            let mut n = 2usize;
+        if let Some(start) = next_suffix.get(node.name.as_str()) {
+            let mut n = start.get();
             loop {
-                let candidate = format!("{base} ({n})");
-                if !seen.contains(&candidate) {
+                let candidate = format!("{} ({n})", node.name);
+                n += 1;
+                if !next_suffix.contains_key(candidate.as_str()) {
+                    start.set(n);
                     node.name = candidate;
                     break;
                 }
-                n += 1;
             }
         }
-        seen.insert(node.name.clone());
+        next_suffix.insert(node.name.as_str(), Cell::new(2));
     }
 
     filtered
 }
 
-fn parse_requested_types(input: Option<&str>) -> Vec<String> {
-    let Some(s) = input.map(str::trim).filter(|s| !s.is_empty()) else {
-        return VALID_SERVER_TYPES
-            .iter()
-            .map(|t| (*t).to_string())
-            .collect();
+fn parse_requested_types(input: Option<&str>) -> Cow<'static, [&'static str]> {
+    let Some(input) = input.filter(|s| !s.is_empty()) else {
+        return Cow::Borrowed(VALID_SERVER_TYPES);
     };
-    if s.eq_ignore_ascii_case("all") {
-        return VALID_SERVER_TYPES
-            .iter()
-            .map(|t| (*t).to_string())
-            .collect();
+    let mut types = Vec::new();
+    for raw in input.split(['|', ',', '｜']) {
+        let normalized = normalize_server_type(raw);
+        if let Some(&ty) = VALID_SERVER_TYPES.iter().find(|&&ty| ty == normalized)
+            && !types.contains(&ty)
+        {
+            types.push(ty);
+        }
     }
-    let parsed: Vec<String> = s
-        .split(['|', ',', '｜'])
-        .map(normalize_server_type)
-        .filter(|t| VALID_SERVER_TYPES.contains(&t.as_str()))
-        .collect();
-    // L36: all-illegal types filter must not yield an empty subscription.
-    if parsed.is_empty() {
-        return VALID_SERVER_TYPES
-            .iter()
-            .map(|t| (*t).to_string())
-            .collect();
+    // Empty, "all" and entirely unknown filters all select every supported type.
+    if types.is_empty() {
+        Cow::Borrowed(VALID_SERVER_TYPES)
+    } else {
+        Cow::Owned(types)
     }
-    parsed
 }
 
-fn parse_filter_keywords(input: Option<&str>) -> Option<Vec<String>> {
-    let s = input?.trim();
-    if s.is_empty() || s.chars().count() > 20 {
-        return None;
+fn parse_filter_keywords(input: Option<&str>) -> Vec<(&str, String)> {
+    let s = input.unwrap_or_default().trim();
+    if s.chars().count() > 20 {
+        return Vec::new();
     }
-    let items: Vec<String> = s
-        .split(['|', ',', '｜'])
+    s.split(['|', ',', '｜'])
         .map(str::trim)
         .filter(|k| !k.is_empty())
-        .map(ToOwned::to_owned)
-        .collect();
-    if items.is_empty() { None } else { Some(items) }
+        .map(|k| (k, k.to_lowercase()))
+        .collect()
 }
 
 /// Clones a base node to inject `过滤掉N条线路`, `剩余流量`, `距离下次重置剩余`, and `套餐到期` virtual nodes.
@@ -728,7 +710,7 @@ fn prepend_virtual_info_nodes(
     reject_count: usize,
     protocol: ClientProtocolFlag,
 ) {
-    if nodes.is_empty() {
+    if nodes.is_empty() || (!user.show_info_to_server && reject_count == 0) {
         return;
     }
 
@@ -1413,19 +1395,57 @@ proxy-groups:
             version: None,
             raw_flag: String::new(),
         };
+        let nodes = [
+            "A", "A (2)", "A", "DIRECT", "MyApp", "A (2)", "A", "A (3)", "", " ",
+        ]
+        .map(|name| r8_node(name, "vless", json!({"tls": 1, "network": "tcp"})));
+        let prepared = prepare_nodes_for_client(&user, nodes.into(), &client);
+        let names: Vec<_> = prepared.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "A",
+                "A (2)",
+                "A (3)",
+                "DIRECT (2)",
+                "MyApp (2)",
+                "A (2) (2)",
+                "A (4)",
+                "A (3) (2)",
+                "节点",
+                "节点 (2)"
+            ]
+        );
+    }
+
+    #[test]
+    fn line_client_dedupes_after_sanitizing_and_filtering() {
+        let user = UserSubscriptionInfo {
+            show_info_to_server: false,
+            types_filter: Some(" V2Ray ｜ vmess, HYSTERIA2".into()),
+            keywords_filter: Some("HK|Tag".into()),
+            ..Default::default()
+        };
+        let mut tagged = r8_node("H[K]", "Hysteria2", json!({"version": 2}));
+        tagged.tags.push("Tag".into());
+        let mut wrong_case = tagged.clone();
+        wrong_case.tags = vec!["tag".into()];
         let nodes = vec![
-            r8_node("A", "vless", json!({"tls": 1, "network": "tcp"})),
-            r8_node("A (2)", "vless", json!({"tls": 1, "network": "tcp"})),
-            r8_node("A", "vless", json!({"tls": 1, "network": "tcp"})),
-            r8_node("DIRECT", "vless", json!({"tls": 1, "network": "tcp"})),
-            r8_node("MyApp", "vless", json!({"tls": 1, "network": "tcp"})),
+            r8_node("HK", " v2ray ", json!({"network":"tcp"})),
+            r8_node("hk", "trojan", json!({})),
+            tagged,
+            wrong_case,
         ];
+        let client = resolve_client_info(ClientProtocolFlag::Surge.into());
         let prepared = prepare_nodes_for_client(&user, nodes, &client);
-        let names: Vec<&str> = prepared.iter().map(|n| n.name.as_str()).collect();
-        let unique: std::collections::HashSet<&str> = names.iter().copied().collect();
-        assert_eq!(names.len(), unique.len(), "{names:?}");
-        assert!(!names.contains(&"DIRECT"), "{names:?}");
-        assert!(!names.contains(&"MyApp"), "{names:?}");
+        let names: Vec<_> = prepared.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["过滤掉2条线路", "HK", "HK (2)"]);
+        assert_eq!(prepared[1].node_type, "vmess");
+        assert_eq!(prepared[2].node_type, "hysteria");
+        assert_eq!(
+            parse_requested_types(Some("unknown,all")).as_ref(),
+            VALID_SERVER_TYPES
+        );
     }
 }
 

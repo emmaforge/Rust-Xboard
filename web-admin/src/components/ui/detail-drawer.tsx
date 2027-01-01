@@ -10,17 +10,19 @@ import { t } from '@/i18n';
 export function DetailDrawer({
   open,
   onClose,
+  onCloseAutoFocus,
   title,
   children,
 }: {
   open: boolean;
   onClose: () => void;
+  onCloseAutoFocus?: (event: Event) => void;
   title: ReactNode;
   children: ReactNode;
 }) {
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DrawerContent>
+      <DrawerContent onCloseAutoFocus={onCloseAutoFocus}>
         <div className="space-y-5 pr-2">
           <DialogTitle className="text-base font-semibold">{title}</DialogTitle>
           <dl className="space-y-3 text-sm">{children}</dl>
@@ -49,7 +51,7 @@ export function DetailField({
 /** Success/failure badge shared by the log tables and their drawers. */
 export function ResultBadge({ success }: { success: boolean }) {
   return success ? (
-    <span className="rounded bg-success/10 px-2 py-0.5 text-xs font-medium text-success">
+    <span className="rounded bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
       {t('subscribeGuard.k058')}
     </span>
   ) : (

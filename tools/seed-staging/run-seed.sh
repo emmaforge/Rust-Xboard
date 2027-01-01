@@ -28,7 +28,9 @@ esac
 ENV_FILE="/opt/xboard-rust/.env"
 # Parse with urllib: percent-encoded passwords, IPv6 hosts and
 # quoted .env values all break naive shell splitting.
-eval "$(python3 - "$ENV_FILE" <<'PYEOF'
+db_sslmode='' db_user='' db_pass='' db_host='' db_port='' db_name=''
+# Keep the parser's exit status so an unreadable file stops before psql.
+db_fields="$(python3 - "$ENV_FILE" <<'PYEOF'
 import re, shlex, sys
 from urllib.parse import urlparse, unquote, parse_qs
 url = ""
@@ -56,6 +58,8 @@ for k, v in vals.items():
     print(f"{k}={shlex.quote(v)}")
 PYEOF
 )"
+eval "$db_fields"
+unset db_fields
 
 # M59: refuse when app_url does not look like staging/test.
 # Fail closed: a failed query or unset app_url must NOT read as

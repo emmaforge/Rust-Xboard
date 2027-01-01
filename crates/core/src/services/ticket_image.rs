@@ -621,15 +621,16 @@ pub async fn delete_ticket_image_files(urls: &[String], uploads_dir: &Path) -> u
         let Some(name) = ticket_image_url_filename(url) else {
             continue;
         };
-        if let Some((stem, _)) = name.rsplit_once('.') {
-            let _ = tokio::fs::remove_file(uploads_dir.join(format!("{stem}.owner"))).await;
-        }
         match tokio::fs::remove_file(uploads_dir.join(&name)).await {
             Ok(()) => removed += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 tracing::warn!(url = %url, error = %e, "failed to delete ticket image file");
+                continue;
             }
+        }
+        if let Some((stem, _)) = name.rsplit_once('.') {
+            let _ = tokio::fs::remove_file(uploads_dir.join(format!("{stem}.owner"))).await;
         }
     }
     removed
@@ -640,44 +641,33 @@ pub async fn delete_ticket_image_files(urls: &[String], uploads_dir: &Path) -> u
 /// days). Only files are deleted — ticket records and messages are untouched.
 /// Returns how many files were removed.
 ///
-/// Chunked (`LIMIT 500` per batch) so a large backlog cannot hold one
-/// huge result set in memory. Callers should use
-/// [`cleanup_old_closed_ticket_images_with_settings`], which reads the
-/// retention from the `ticket_image_retention_days` setting; this function
-/// is the raw primitive (cutoff supplied by the caller).
+/// Stream each expired URL once. A shared image is retained while any
+/// referencing ticket is open or still within its retention period.
 pub async fn cleanup_old_closed_ticket_images(
     db: &sqlx::PgPool,
     uploads_dir: &Path,
     closed_before: chrono::DateTime<chrono::Utc>,
 ) -> AppResult<u64> {
-    let mut deleted: u64 = 0;
-    let mut offset: i64 = 0;
-    loop {
-        let rows: Vec<(serde_json::Value,)> = sqlx::query_as(
-            r#"
-            SELECT m.images
-            FROM v2_ticket_message m
-            JOIN v2_ticket t ON t.id = m.ticket_id
-            WHERE t.status = 1
-              AND t.updated_at < $1
-              AND m.images IS NOT NULL
-              AND m.images <> '[]'::jsonb
-            ORDER BY m.id ASC
-            LIMIT 500 OFFSET $2
-            "#,
-        )
-        .bind(closed_before)
-        .bind(offset)
-        .fetch_all(db)
-        .await?;
-        if rows.is_empty() {
-            break;
-        }
-        offset += rows.len() as i64;
-        for (images,) in rows {
-            let urls: Vec<String> = serde_json::from_value(images).unwrap_or_default();
-            deleted += delete_ticket_image_files(&urls, uploads_dir).await;
-        }
+    use futures_util::TryStreamExt;
+
+    let mut expired = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT image.url
+        FROM v2_ticket_message m
+        JOIN v2_ticket t ON t.id = m.ticket_id
+        CROSS JOIN LATERAL jsonb_array_elements_text(
+            CASE WHEN jsonb_typeof(m.images) = 'array' THEN m.images ELSE '[]'::jsonb END
+        ) AS image(url)
+        WHERE m.images <> '[]'::jsonb AND image.url IS NOT NULL
+        GROUP BY image.url
+        HAVING bool_and(t.status = 1 AND t.updated_at < $1)
+        "#,
+    )
+    .bind(closed_before)
+    .fetch(db);
+    let mut deleted = 0;
+    while let Some(url) = expired.try_next().await? {
+        deleted += delete_ticket_image_files(std::slice::from_ref(&url), uploads_dir).await;
     }
     Ok(deleted)
 }

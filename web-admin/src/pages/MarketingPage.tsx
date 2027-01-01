@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Download, Edit3, Plus, Trash2 } from 'lucide-react';
-import { type FormEvent, useMemo, useRef, useState } from 'react';
+import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ApiRequestError,
   adminPathParams,
@@ -10,7 +10,7 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
+import { LoadError } from '@/components/LoadError';
 import { Switch, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import { DateTimeRangePicker } from '@/components/ui/datetime-range-picker';
@@ -38,10 +38,48 @@ import { downloadTextFile } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
 import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
+import { useWriteLock } from '@/lib/use-write-lock';
+
+const TABLE_PAGE_SIZE = 15;
+const TEMPLATE_PAGE_SIZE = 50;
+
+function useLastPage(
+  page: number,
+  setPage: (page: number) => void,
+  query: { data?: { total: number }; isSuccess: boolean; isFetching: boolean },
+  pageSize: number,
+) {
+  const lastPage = Math.max(1, Math.ceil((query.data?.total ?? 0) / pageSize));
+  const settled = query.isSuccess && !query.isFetching;
+  useEffect(() => {
+    if (settled && page > lastPage) setPage(lastPage);
+  }, [lastPage, page, setPage, settled]);
+  return lastPage;
+}
+
+function MarketingListError({ query, page, setPage }: {
+  query: { data?: unknown; isFetching: boolean; refetch: () => Promise<unknown> };
+  page: number;
+  setPage: (page: number) => void;
+}) {
+  return (
+    <div className="space-y-2">
+      <LoadError query={query} />
+      {!query.data && page > 1 && (
+        <Button type="button" variant="outline" onClick={() => setPage(page - 1)}>
+          {t('common.prevPage')}
+        </Button>
+      )}
+    </div>
+  );
+}
 
 export function MarketingPage() {
   const toast = useToast();
   const queryClient = useQueryClient();
+  const fieldId = useId();
+  const couponWrite = useWriteLock();
+  const giftWrite = useWriteLock();
 
   // Coupon state
   const [couponPage, setCouponPage] = useState(1);
@@ -118,7 +156,7 @@ export function MarketingPage() {
     status: true,
     sort: '0',
     icon: '',
-    themeColor: '#2459c9',
+    themeColor: '#1890ff',
     backgroundImage: '',
     balanceYuan: '10',
     planId: '',
@@ -173,6 +211,7 @@ export function MarketingPage() {
   const [genCsv, setGenCsv] = useState(false);
 
   const [codesPage, setCodesPage] = useState(1);
+  const [templatePage, setTemplatePage] = useState(1);
 
   const couponsQuery = useQuery({
     queryKey: ['admin', 'coupons', couponPage],
@@ -180,7 +219,7 @@ export function MarketingPage() {
       unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/coupon/fetch', {
           params: { path: adminPathParams() },
-          body: { current: couponPage, page_size: 15 },
+          body: { current: couponPage, page_size: TABLE_PAGE_SIZE },
         }),
       ),
   });
@@ -196,24 +235,38 @@ export function MarketingPage() {
   });
 
   const templatesQuery = useQuery({
-    queryKey: ['admin', 'gift-templates'],
+    queryKey: ['admin', 'gift-templates', templatePage],
     queryFn: async () =>
       unwrapEnvelope(
         await apiClient.GET('/api/v2/{secure_path}/gift-card/templates', {
-          params: { path: adminPathParams(), query: { page: 1, per_page: 50 } },
+          params: { path: adminPathParams(), query: { page: templatePage, per_page: TEMPLATE_PAGE_SIZE } },
         }),
       ),
   });
+
+  const generationTemplates = templatesQuery.data?.data;
+  const selectedGenerationTemplate = generationTemplates?.find((template) => String(template.id) === genTplId);
+  const canGenerateForTemplate = selectedGenerationTemplate !== undefined && !templatesQuery.isError;
+  const templatesSettled = templatesQuery.isSuccess && !templatesQuery.isFetching;
+  useEffect(() => {
+    if (templatesSettled && genTplId !== '' && !selectedGenerationTemplate) {
+      setGenTplId('');
+    }
+  }, [genTplId, selectedGenerationTemplate, templatesSettled]);
 
   const codesQuery = useQuery({
     queryKey: ['admin', 'gift-codes', codesPage],
     queryFn: async () =>
       unwrapEnvelope(
         await apiClient.GET('/api/v2/{secure_path}/gift-card/codes', {
-          params: { path: adminPathParams(), query: { page: codesPage, per_page: 15 } },
+          params: { path: adminPathParams(), query: { page: codesPage, per_page: TABLE_PAGE_SIZE } },
         }),
       ),
   });
+
+  useLastPage(couponPage, setCouponPage, couponsQuery, TABLE_PAGE_SIZE);
+  const templateLastPage = useLastPage(templatePage, setTemplatePage, templatesQuery, TEMPLATE_PAGE_SIZE);
+  useLastPage(codesPage, setCodesPage, codesQuery, TABLE_PAGE_SIZE);
 
   const plansQuery = useQuery({
     queryKey: ['admin', 'plans'],
@@ -236,15 +289,15 @@ export function MarketingPage() {
   });
 
   const openCouponModal = (item: Schemas['AdminCouponDto'] | null) => {
-    if (couponMutex.pendingRef.current) return;
+    if (couponMutex.pendingRef.current || couponWrite.writing.current) return;
     setEditingCoupon(item);
     const nowSec = Math.floor(Date.now() / 1000);
-    // The DTO types started_at/ended_at as number|string; the picker works
-    // in unix seconds, so coerce defensively (invalid -> fall back below).
+    // The API returns ISO dates. Older numeric seconds are also accepted.
     const toSec = (v: number | string | null | undefined): number | null => {
       if (v === null || v === undefined) return null;
-      const n = typeof v === 'number' ? v : Number(v);
-      return Number.isFinite(n) && n > 0 ? n : null;
+      const numeric = Number(v);
+      const n = typeof v === 'string' && Number.isNaN(numeric) ? Date.parse(v) / 1000 : numeric;
+      return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
     };
     setCName(item?.name ?? '');
     setCCode(item?.code ?? '');
@@ -283,7 +336,7 @@ export function MarketingPage() {
 
   const handleSaveCoupon = async (e: FormEvent) => {
     e.preventDefault();
-    if (couponSavingRef.current || couponMutex.pendingRef.current) return;
+    if (couponSavingRef.current || couponMutex.pendingRef.current || couponWrite.writing.current) return;
     const numericType = Number.parseInt(cType, 10);
     // Round-9 C9-P1-3: strict money/percent/limit parsing --
     // invalid input must error, never silently become 0/null.
@@ -314,7 +367,7 @@ export function MarketingPage() {
         !valueUntouched &&
         (numericType === 1 ? val <= 0 : val < 1 || val > 100))
     ) {
-      toast.error(t('marketing.k146'));
+      toast.error(t(numericType === 1 ? 'marketing.k157' : 'marketing.k158'));
       return;
     }
     const parseLimit = (raw: string): number | null | undefined => {
@@ -332,7 +385,7 @@ export function MarketingPage() {
         ? editingCoupon.limit_use_with_user
         : parseLimit(cLimitPerUser);
     if (limitUse === undefined || limitPerUser === undefined) {
-      toast.error(t('marketing.k146'));
+      toast.error(t('marketing.k159'));
       return;
     }
     const startSec = cStartSec ?? Math.floor(Date.now() / 1000);
@@ -343,7 +396,7 @@ export function MarketingPage() {
     }
     const parsedCount = editingCoupon ? 1 : parseStrictNonNegativeInt(cGenerateCount);
     if (parsedCount === null || parsedCount === undefined || parsedCount < 1 || parsedCount > 500) {
-      toast.error(t('marketing.k146'));
+      toast.error(t('marketing.k160'));
       return;
     }
     const count = parsedCount;
@@ -362,6 +415,7 @@ export function MarketingPage() {
     };
 
     couponSavingRef.current = true;
+    couponWrite.writing.current = true;
     setCouponSaving(true);
     try {
       if (count > 1) {
@@ -385,6 +439,7 @@ export function MarketingPage() {
       toast.error(err instanceof ApiRequestError ? err.message : t('nodeGroups.k003'));
     } finally {
       couponSavingRef.current = false;
+      couponWrite.writing.current = false;
       setCouponSaving(false);
     }
   };
@@ -438,7 +493,7 @@ export function MarketingPage() {
       : [];
 
   const openTplModal = (tpl: Schemas['GiftCardTemplateDto'] | null) => {
-    if (giftMutex.pendingRef.current) return;
+    if (giftMutex.pendingRef.current || giftWrite.writing.current) return;
     tplSessionRef.current += 1;
     setEditingTpl(tpl);
     if (!tpl) {
@@ -572,6 +627,8 @@ export function MarketingPage() {
         editingTpl !== null &&
         tplInit !== null &&
         JSON.stringify(tplForm[field]) === JSON.stringify(tplInit[field]);
+      const untouchedReward = (field: keyof TplForm): boolean =>
+        editingTpl !== null && cardType === editingTpl.type && untouchedTpl(field);
       // Round-25: same-type template keeps every stored
       // reward key (cross-type known keys, type4
       // reset_traffic:false) unless its field was edited.
@@ -582,29 +639,29 @@ export function MarketingPage() {
               'balance', 'plan_id', 'expire_days', 'transfer_enable', 'reset_traffic',
             ]);
       if (cardType === 1) {
-        if (!untouchedTpl('balanceYuan')) {
+        if (!untouchedReward('balanceYuan')) {
           const bal = parseYuanToCents(tplForm.balanceYuan);
-          if (bal === null || bal < 0) throw new ApiRequestError(t('marketing.k146'));
+          if (bal === null || bal < 0) throw new ApiRequestError(t('marketing.k161'));
           rewards.balance = bal;
         }
       } else if (cardType === 2) {
-        if (!untouchedTpl('planId')) {
+        if (!untouchedReward('planId')) {
           const planId = parseStrictNonNegativeInt(tplForm.planId);
-          if (!planId) throw new ApiRequestError(t('marketing.k146'));
+          if (!planId) throw new ApiRequestError(t('marketing.k161'));
           rewards.plan_id = planId;
         }
-        if (!untouchedTpl('expireDays')) {
+        if (!untouchedReward('expireDays')) {
           const expireDays = parseStrictNonNegativeInt(tplForm.expireDays);
-          if (!expireDays) throw new ApiRequestError(t('marketing.k146'));
+          if (!expireDays) throw new ApiRequestError(t('marketing.k161'));
           rewards.expire_days = expireDays;
         }
-      } else if (cardType === 3 && untouchedTpl('trafficGb')) {
+      } else if (cardType === 3 && untouchedReward('trafficGb')) {
         // stored transfer_enable verbatim
       } else if (cardType === 3) {
         const trafficRaw = tplForm.trafficGb.trim();
         const traffic = Number(trafficRaw);
         if (!/^\d+(?:\.\d+)?$/.test(trafficRaw) || !Number.isFinite(traffic) || traffic <= 0) {
-          throw new ApiRequestError(t('marketing.k146'));
+          throw new ApiRequestError(t('marketing.k161'));
         }
         rewards.transfer_enable = traffic;
       } else if (cardType === 4) {
@@ -616,7 +673,7 @@ export function MarketingPage() {
         // stored rewards verbatim, not reset-traffic.
         Object.assign(rewards, readObj(editingTpl.rewards));
       } else {
-        throw new ApiRequestError(t('marketing.k146'));
+        throw new ApiRequestError(t('marketing.k161'));
       }
 
       const conditions: Record<string, unknown> = unknownFrom(editingTpl?.conditions, [
@@ -706,15 +763,15 @@ export function MarketingPage() {
       // backend (or silently truncating).
       const optInt = (v: string): number | null => {
         const n = parseStrictNonNegativeInt(v);
-        if (n === null) throw new ApiRequestError(t('marketing.k146'));
+        if (n === null) throw new ApiRequestError(t('marketing.k161'));
         return n ?? null;
       };
       const optNum = (v: string): number | null => {
         const raw = v.trim();
         if (raw === '') return null;
-        if (!/^\d+(?:\.\d+)?$/.test(raw)) throw new ApiRequestError(t('marketing.k146'));
+        if (!/^\d+(?:\.\d+)?$/.test(raw)) throw new ApiRequestError(t('marketing.k161'));
         const n = Number(raw);
-        if (!Number.isFinite(n)) throw new ApiRequestError(t('marketing.k146'));
+        if (!Number.isFinite(n)) throw new ApiRequestError(t('marketing.k161'));
         return n;
       };
       const carryNum = (
@@ -737,7 +794,7 @@ export function MarketingPage() {
         tplForm.minBalanceYuan.trim() &&
         (minBal === null || minBal < 0)
       ) {
-        throw new ApiRequestError(t('marketing.k146'));
+        throw new ApiRequestError(t('marketing.k161'));
       }
       if (untouchedTpl('minBalanceYuan')) {
         if ('min_balance' in storedCond) conditions.min_balance = storedCond.min_balance;
@@ -748,7 +805,7 @@ export function MarketingPage() {
         tplForm.maxBalanceYuan.trim() &&
         (maxBal === null || maxBal < 0)
       ) {
-        throw new ApiRequestError(t('marketing.k146'));
+        throw new ApiRequestError(t('marketing.k161'));
       }
       if (untouchedTpl('maxBalanceYuan')) {
         if ('max_balance' in storedCond) conditions.max_balance = storedCond.max_balance;
@@ -771,7 +828,7 @@ export function MarketingPage() {
       } else if (tplForm.newUserOnly) {
         boolOut('new_user_only', true, 'newUserOnly');
         const newUserDays = parseStrictNonNegativeInt(tplForm.newUserMaxDays);
-        if (!newUserDays) throw new ApiRequestError(t('marketing.k146'));
+        if (!newUserDays) throw new ApiRequestError(t('marketing.k161'));
         conditions.new_user_max_days = newUserDays;
       }
       boolOut('paid_user_only', tplForm.paidOnly, 'paidOnly');
@@ -784,7 +841,7 @@ export function MarketingPage() {
       // frontend instead of a generic backend rejection.
       const optLimit = (v: string): number | null => {
         const n = optInt(v);
-        if (n === 0) throw new ApiRequestError(t('marketing.k146'));
+        if (n === 0) throw new ApiRequestError(t('marketing.k161'));
         return n;
       };
       const storedLimits = readObj(editingTpl?.limits);
@@ -855,16 +912,16 @@ export function MarketingPage() {
         specialConfig.random_rewards = poolRows.map((row) => {
           if (row.raw !== undefined) return row.raw;
           const weight = parseStrictNonNegativeInt(row.weight);
-          if (!weight) throw new ApiRequestError(t('marketing.k146'));
+          if (!weight) throw new ApiRequestError(t('marketing.k161'));
           if (row.kind === 'balance') {
             const bal = parseYuanToCents(row.value);
-            if (bal === null || bal < 0) throw new ApiRequestError(t('marketing.k146'));
+            if (bal === null || bal < 0) throw new ApiRequestError(t('marketing.k161'));
             return { ...(row.unknown ?? {}), weight, balance: bal };
           }
           const transferRaw = row.value.trim();
           const transfer = Number(transferRaw);
           if (!/^\d+(?:\.\d+)?$/.test(transferRaw) || !Number.isFinite(transfer) || transfer <= 0) {
-            throw new ApiRequestError(t('marketing.k146'));
+            throw new ApiRequestError(t('marketing.k161'));
           }
           return { ...(row.unknown ?? {}), weight, transfer_enable: transfer };
         });
@@ -941,8 +998,10 @@ export function MarketingPage() {
           }
           const raw = tplForm.sort.trim();
           if (!raw) return 0;
-          if (!/^-?\d+$/.test(raw)) throw new ApiRequestError(t('marketing.k146'));
-          return Number.parseInt(raw, 10);
+          if (!/^-?\d+$/.test(raw)) throw new ApiRequestError(t('marketing.k161'));
+          const sort = Number(raw);
+          if (!Number.isSafeInteger(sort)) throw new ApiRequestError(t('marketing.k161'));
+          return sort;
         })(),
       };
       if (editingTpl) {
@@ -982,35 +1041,36 @@ export function MarketingPage() {
       ),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['admin', 'gift-templates'] });
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'gift-stats'] });
       toast.success(t('marketing.k005'));
     },
   });
 
   const handleGenerateGiftCodes = async (e: FormEvent) => {
     e.preventDefault();
-    if (giftGenSavingRef.current || giftMutex.pendingRef.current) return;
-    giftGenSavingRef.current = true;
-    setGiftGenSaving(true);
+    if (giftGenSavingRef.current || giftMutex.pendingRef.current || giftWrite.writing.current) return;
+    if (templatesQuery.isError || !selectedGenerationTemplate) return;
     // Round-11 C11-P2-2: cleared count/max_usage must error,
     // not silently mint a default batch of gift codes.
     const count = parseStrictNonNegativeInt(genCount);
     const maxUsage = parseStrictNonNegativeInt(genMaxUsage);
     if (
-      count === null || count === undefined || count < 1 ||
+      count === null || count === undefined || count < 1 || count > 1000 ||
       maxUsage === null || maxUsage === undefined || maxUsage < 1
     ) {
       toast.error(t('marketing.k154'));
-      giftGenSavingRef.current = false;
-      setGiftGenSaving(false);
       return;
     }
     const payload = {
-      template_id: Number.parseInt(genTplId, 10),
+      template_id: selectedGenerationTemplate.id,
       count,
       prefix: genPrefix.trim() || null,
       max_usage: maxUsage,
       download_csv: genCsv,
     };
+    giftGenSavingRef.current = true;
+    giftWrite.writing.current = true;
+    setGiftGenSaving(true);
     try {
       if (genCsv) {
         const csv = await fetchAdminAttachment('gift-card/generate-codes', {
@@ -1035,6 +1095,7 @@ export function MarketingPage() {
       toast.error(err instanceof ApiRequestError ? err.message : t('marketing.k007'));
     } finally {
       giftGenSavingRef.current = false;
+      giftWrite.writing.current = false;
       setGiftGenSaving(false);
     }
   };
@@ -1049,6 +1110,8 @@ export function MarketingPage() {
       ),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['admin', 'gift-codes'] });
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'gift-templates'] });
+      void queryClient.invalidateQueries({ queryKey: ['admin', 'gift-stats'] });
       toast.success(t('marketing.k008'));
     },
   });
@@ -1087,7 +1150,7 @@ export function MarketingPage() {
         accessorKey: 'code',
         header: t('marketing.k009'),
         cell: ({ row }) => (
-          <span className="font-mono text-sm font-[700] text-foreground">
+          <span className="font-mono text-xs font-semibold text-foreground">
             {row.original.code}
           </span>
         ),
@@ -1100,7 +1163,7 @@ export function MarketingPage() {
         id: 'discount',
         header: t('marketing.k011'),
         cell: ({ row }) => (
-          <span className="inline-flex min-h-8 items-center rounded-full bg-brand-soft px-3 text-sm font-[700] text-brand tabular-nums">
+          <span className="rounded bg-brand-soft px-2 py-0.5 text-xs font-semibold text-brand tabular-nums">
             {row.original.type === 1
               ? t('marketing.k070', { v0: formatCents(row.original.value) })
               : t('marketing.k065', { v0: row.original.value })}
@@ -1111,7 +1174,7 @@ export function MarketingPage() {
         id: 'validity',
         header: t('marketing.k012'),
         cell: ({ row }) => (
-          <span className="text-sm font-medium text-secondary tabular-nums">
+          <span className="text-xs text-secondary tabular-nums">
             {formatDate(row.original.started_at)} ~ {formatDate(row.original.ended_at)}
           </span>
         ),
@@ -1121,9 +1184,9 @@ export function MarketingPage() {
         header: t('common.enable'),
         cell: ({ row }) => (
           <Switch
-            checked={row.original.show}
+            aria-label={t('common.enable') + ' ' + row.original.name} checked={row.original.show}
             disabled={couponPending}
-            onCheckedChange={() => { if (!couponPending) toggleCouponMutation.mutate(row.original.id); }}
+            onCheckedChange={() => { if (!couponPending) void couponWrite.runWrite(() => toggleCouponMutation.mutateAsync(row.original.id)); }}
           />
         ),
       },
@@ -1136,19 +1199,17 @@ export function MarketingPage() {
               type="button"
               variant="ghost"
               size="icon"
-              className="h-11 w-11"
               onClick={() => openCouponModal(row.original)}
             >
-              <Edit3 className="h-4.5 w-4.5" />
+              <Edit3 className="h-3.5 w-3.5" />
             </Button>
             <Button aria-label={t('common.delete')} title={t('common.delete')}
               type="button"
               variant="ghost"
               size="icon"
-              className="h-11 w-11"
-              onClick={() => { if (!couponPending && window.confirm(t('common.confirmDelete'))) dropCouponMutation.mutate(row.original.id); }}
+              onClick={() => { if (!couponPending && window.confirm(t('common.confirmDelete'))) void couponWrite.runWrite(() => dropCouponMutation.mutateAsync(row.original.id)); }}
             >
-              <Trash2 className="h-4.5 w-4.5 text-danger" />
+              <Trash2 className="h-3.5 w-3.5 text-danger" />
             </Button>
           </div>
         ),
@@ -1162,7 +1223,7 @@ export function MarketingPage() {
       {
         accessorKey: 'code',
         header: t('marketing.k013'),
-        cell: ({ row }) => <span className="font-mono text-sm font-[700] text-foreground">{row.original.code}</span>,
+        cell: ({ row }) => <span className="font-mono text-xs font-semibold">{row.original.code}</span>,
       },
       {
         accessorKey: 'template_name',
@@ -1172,7 +1233,7 @@ export function MarketingPage() {
         accessorKey: 'status_name',
         header: t('marketing.k015'),
         cell: ({ row }) => (
-          <span className="text-sm font-medium text-secondary tabular-nums">
+          <span className="text-xs text-secondary tabular-nums">
             {row.original.status_name} ({row.original.usage_count}/{row.original.max_usage})
           </span>
         ),
@@ -1185,20 +1246,20 @@ export function MarketingPage() {
             <button
               type="button"
               onClick={() => void handleExportBatchTxt(row.original.batch_id ?? '')}
-              className="inline-flex min-h-11 items-center gap-1.5 font-mono text-sm font-semibold text-brand hover:underline cursor-pointer"
+              className="inline-flex items-center gap-1 font-mono text-xs text-brand hover:underline cursor-pointer"
             >
               <Download className="h-3 w-3" />
               <span>{row.original.batch_id}</span>
             </button>
           ) : (
-            <span className="text-sm font-medium text-secondary">—</span>
+            <span className="text-xs text-muted">—</span>
           ),
       },
       {
         accessorKey: 'created_at',
         header: t('marketing.k017'),
         cell: ({ row }) => (
-          <span className="text-sm font-medium text-secondary tabular-nums">{formatDateTime(row.original.created_at)}</span>
+          <span className="text-xs text-secondary tabular-nums">{formatDateTime(row.original.created_at)}</span>
         ),
       },
       {
@@ -1209,9 +1270,9 @@ export function MarketingPage() {
             type="button"
             variant="ghost"
             size="icon"
-            onClick={() => { if (!giftPending && window.confirm(t('common.confirmDelete'))) deleteCodeMutation.mutate(row.original.id); }}
+            onClick={() => { if (!giftPending && window.confirm(t('common.confirmDelete'))) void giftWrite.runWrite(() => deleteCodeMutation.mutateAsync(row.original.id)); }}
           >
-            <Trash2 className="h-4.5 w-4.5 text-danger" />
+            <Trash2 className="h-3.5 w-3.5 text-danger" />
           </Button>
         ),
       },
@@ -1220,94 +1281,91 @@ export function MarketingPage() {
   );
 
   return (
-    <div className="space-y-6">
-      
-      <PageHero
-        title={t('marketing.k018')}
-        description={t('marketing.k069')}
-        statValue={couponsQuery.data?.total ?? 0}
-        statLabel={t('marketing.k019')}
-      />
-
-      {/* Campaign board: every live counter on one divided strip */}
-      <section className="grid grid-cols-2 divide-border overflow-hidden rounded-[1.75rem] border border-border bg-surface max-lg:gap-px lg:grid-cols-5 lg:divide-x">
-        {[
-          { label: t('marketing.k019'), value: couponsQuery.data?.total ?? 0 },
-          { label: t('marketing.k022'), value: giftStatsQuery.data?.total_stats.templates_count ?? 0 },
-          { label: t('marketing.k023'), value: giftStatsQuery.data?.total_stats.active_templates_count ?? 0 },
-          { label: t('marketing.k024'), value: giftStatsQuery.data?.total_stats.codes_count ?? 0 },
-          { label: t('marketing.k025'), value: giftStatsQuery.data?.total_stats.usages_count ?? 0 },
-        ].map((cell) => (
-          <div key={cell.label} className="px-6 py-6">
-            <p className="font-display text-[2rem] leading-none font-[750] tracking-[-0.02em] text-foreground tabular-nums">
-              {cell.value}
-            </p>
-            <p className="mt-2 text-sm font-semibold text-secondary">{cell.label}</p>
-          </div>
-        ))}
-      </section>
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-xl font-semibold text-foreground">{t('marketing.k018')}</h1>
+        <p className="text-xs text-secondary">
+          {t('marketing.k069')}
+        </p>
+      </div>
 
       <Tabs defaultValue="coupons" className="space-y-5">
-        <TabsList className="rounded-[1.25rem] p-1.5">
-          <TabsTrigger value="coupons" className="min-h-11 rounded-xl px-6 text-[15px] font-semibold">
-            {t('marketing.k019')}
-          </TabsTrigger>
-          <TabsTrigger value="giftcards" className="min-h-11 rounded-xl px-6 text-[15px] font-semibold">
-            {t('marketing.k020')}
-          </TabsTrigger>
+        <TabsList>
+          <TabsTrigger value="coupons">{t('marketing.k019')}</TabsTrigger>
+          <TabsTrigger value="giftcards">{t('marketing.k020')}</TabsTrigger>
         </TabsList>
 
         {/* Coupons Tab */}
         <TabsContent value="coupons" className="space-y-4">
-          <div className="flex flex-wrap items-end justify-between gap-4">
-            <div>
-              <p className="font-display text-sm font-[750] tracking-[0.18em] text-brand">01</p>
-              <h2 className="mt-1 text-[1.625rem] leading-tight font-[750] tracking-[-0.02em] text-foreground">
-                {t('marketing.k019')}
-              </h2>
-            </div>
-            <Button type="button" className="h-11" disabled={couponPending} onClick={() => openCouponModal(null)}>
+          <div className="flex justify-end">
+            <Button type="button" disabled={couponPending} onClick={() => openCouponModal(null)}>
               <Plus className="h-4 w-4" />
               <span>{t('marketing.k021')}</span>
             </Button>
           </div>
 
-          <DataTable
+          {couponsQuery.isError && <MarketingListError query={couponsQuery} page={couponPage} setPage={setCouponPage} />}
+          {(couponsQuery.data || !couponsQuery.isError) && <DataTable
             columns={couponColumns}
             data={couponsQuery.data?.data ?? []}
             isLoading={couponsQuery.isLoading}
             pagination={{
               page: couponPage,
-              pageSize: 15,
+              pageSize: TABLE_PAGE_SIZE,
               total: couponsQuery.data?.total ?? 0,
               onPageChange: setCouponPage,
             }}
-          />
+          />}
         </TabsContent>
 
         {/* Gift Cards Tab */}
         <TabsContent value="giftcards" className="space-y-5">
-          {/* Templates: campaign card wall */}
-          <section className="space-y-5">
-            <div className="flex flex-wrap items-end justify-between gap-4">
-              <div>
-                <p className="font-display text-sm font-[750] tracking-[0.18em] text-brand">02</p>
-                <h2 className="mt-1 text-[1.625rem] leading-tight font-[750] tracking-[-0.02em] text-foreground">
-                  {t('marketing.k026')}
-                </h2>
-              </div>
-              <div className="flex flex-wrap items-center gap-2.5">
-                <Button type="button" variant="outline" className="h-11" disabled={giftPending} onClick={() => openTplModal(null)}>
-                  <Plus className="h-4 w-4" />
+          {giftStatsQuery.isError && <LoadError query={giftStatsQuery} />}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="rounded-xl border border-border bg-surface p-4">
+              <span className="text-xs text-secondary">{t('marketing.k022')}</span>
+              <p className="mt-1 text-xl font-semibold tabular-nums">
+                {giftStatsQuery.data?.total_stats.templates_count ?? '—'}
+              </p>
+            </div>
+            <div className="rounded-xl border border-border bg-surface p-4">
+              <span className="text-xs text-secondary">{t('marketing.k023')}</span>
+              <p className="mt-1 text-xl font-semibold tabular-nums">
+                {giftStatsQuery.data?.total_stats.active_templates_count ?? '—'}
+              </p>
+            </div>
+            <div className="rounded-xl border border-border bg-surface p-4">
+              <span className="text-xs text-secondary">{t('marketing.k024')}</span>
+              <p className="mt-1 text-xl font-semibold tabular-nums">
+                {giftStatsQuery.data?.total_stats.codes_count ?? '—'}
+              </p>
+            </div>
+            <div className="rounded-xl border border-border bg-surface p-4">
+              <span className="text-xs text-secondary">{t('marketing.k025')}</span>
+              <p className="mt-1 text-xl font-semibold text-brand tabular-nums">
+                {giftStatsQuery.data?.total_stats.usages_count ?? '—'}
+              </p>
+            </div>
+          </div>
+
+          {/* Templates Strip */}
+          <div className="rounded-xl border border-border bg-surface p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold text-foreground">{t('marketing.k026')}</h2>
+              <div className="flex items-center gap-2">
+                <Button type="button" variant="outline" size="sm" disabled={giftPending} onClick={() => openTplModal(null)}>
+                  <Plus className="h-3.5 w-3.5" />
                   <span>{t('marketing.k027')}</span>
                 </Button>
                 <Button
                   type="button"
-                  className="h-11"
-                  disabled={giftPending || (templatesQuery.data?.data ?? []).length === 0}
+                  size="sm"
+                  disabled={giftPending || templatesQuery.isFetching || templatesQuery.isError || !generationTemplates?.length}
                   onClick={() => {
-                    const firstId = templatesQuery.data?.data[0]?.id;
-                    if (firstId) setGenTplId(String(firstId));
+                    if (giftWrite.writing.current || templatesQuery.isError) return;
+                    const first = generationTemplates?.[0];
+                    if (!first) return;
+                    setGenTplId(String(first.id));
                     setGenCodeOpen(true);
                   }}
                 >
@@ -1316,7 +1374,9 @@ export function MarketingPage() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 gap-5 md:grid-cols-2 xl:grid-cols-3">
+            {templatesQuery.isError && <MarketingListError query={templatesQuery} page={templatePage} setPage={setTemplatePage} />}
+            {templatesQuery.isLoading && <p role="status">{t('common.loading')}</p>}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
               {(templatesQuery.data?.data ?? []).map((tpl) => {
                 const rewards = readObj(tpl.rewards);
                 const conditions = readObj(tpl.conditions);
@@ -1349,43 +1409,39 @@ export function MarketingPage() {
                 if (readNum(limits.max_total_uses) !== null) limitParts.push(t('marketing.k101', { v0: readNum(limits.max_total_uses) ?? 0 }));
                 const poolCount = Array.isArray(special.random_rewards) ? special.random_rewards.length : 0;
                 return (
-                  <article
+                  <div
                     key={tpl.id}
-                    className={`overflow-hidden rounded-[1.75rem] border bg-surface ${
-                      tpl.status ? 'border-brand/50' : 'border-border'
-                    }`}
+                    className="rounded-lg border border-border bg-subtle/25 p-3.5 text-sm"
+                    style={tpl.theme_color ? { borderTop: `3px solid ${tpl.theme_color}` } : undefined}
                   >
-                    <div className={`h-1.5 ${tpl.status ? 'bg-brand' : 'bg-subtle'}`} aria-hidden="true" />
-                    <div className="p-6">
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-2 text-xl font-[750] tracking-[-0.02em] text-foreground">
+                        <div className="flex items-center gap-1.5 font-medium text-foreground">
                           {tpl.icon && <span>{tpl.icon}</span>}
                           <span className="truncate">{tpl.name}</span>
                           {!tpl.status && (
-                            <span className="shrink-0 rounded-full border border-border bg-subtle/60 px-2.5 py-1 text-[13px] font-semibold text-secondary">
+                            <span className="shrink-0 rounded bg-surface px-1.5 py-0.5 text-[10px] text-secondary border border-border">
                               {t('marketing.k102')}
                             </span>
                           )}
                         </div>
-                        <div className="mt-1.5 text-sm font-semibold text-secondary tabular-nums">
+                        <div className="mt-0.5 text-xs text-secondary tabular-nums">
                           {t('marketing.k067', { v0: tpl.type_name, v1: tpl.used_count, v2: tpl.codes_count })}
                         </div>
-                        <div className="mt-4 border-y border-border py-3.5 text-base text-foreground tabular-nums">
-                          <span className="font-semibold text-secondary">{t('marketing.k103')} · </span>
-                          <strong className="text-xl font-[750]">{rewardText}</strong>
+                        <div className="mt-1 text-xs text-foreground tabular-nums">
+                          {t('marketing.k103')}: {rewardText}
                           {poolCount > 0 && ` · ${t('marketing.k104', { v0: poolCount })}`}
                         </div>
                         {condLabels.length > 0 && (
-                          <div className="mt-3 text-sm font-medium text-secondary">
+                          <div className="mt-1 text-xs text-secondary">
                             {t('marketing.k105')}: {condLabels.join('、')}
                           </div>
                         )}
                         {limitParts.length > 0 && (
-                          <div className="mt-2 text-sm font-medium text-secondary">{limitParts.join(' · ')}</div>
+                          <div className="mt-1 text-xs text-secondary">{limitParts.join(' · ')}</div>
                         )}
                         {tpl.description && (
-                          <div className="mt-2 truncate text-sm font-medium text-secondary">{tpl.description}</div>
+                          <div className="mt-1 truncate text-xs text-secondary">{tpl.description}</div>
                         )}
                       </div>
                       <div className="flex shrink-0 items-center">
@@ -1393,47 +1449,50 @@ export function MarketingPage() {
                           type="button"
                           variant="ghost"
                           size="icon"
-                          className="h-11 w-11"
                           onClick={() => openTplModal(tpl)}
                         >
-                          <Edit3 className="h-4.5 w-4.5" />
+                          <Edit3 className="h-3.5 w-3.5" />
                         </Button>
                         <Button aria-label={t('common.delete')} title={t('common.delete')}
                           type="button"
                           variant="ghost"
                           size="icon"
-                          className="h-11 w-11"
-                          onClick={() => { if (!giftPending && window.confirm(t('common.confirmDelete'))) deleteTplMutation.mutate(tpl.id); }}
+                          onClick={() => { if (!giftPending && window.confirm(t('common.confirmDelete'))) void giftWrite.runWrite(() => deleteTplMutation.mutateAsync(tpl.id)); }}
                         >
-                          <Trash2 className="h-4.5 w-4.5 text-danger" />
+                          <Trash2 className="h-3.5 w-3.5 text-danger" />
                         </Button>
                       </div>
                     </div>
-                    </div>
-                  </article>
+                  </div>
                 );
               })}
             </div>
-          </section>
-
-          {/* Codes ledger */}
-          <div>
-            <p className="font-display text-sm font-[750] tracking-[0.18em] text-brand">03</p>
-            <h2 className="mt-1 mb-4 text-[1.625rem] leading-tight font-[750] tracking-[-0.02em] text-foreground">
-              {t('marketing.k020')}
-            </h2>
+            {templatesQuery.data && (
+              <div data-template-pagination className="flex flex-wrap items-center justify-between gap-3 text-xs text-secondary">
+                <span>{t('dataTable.k002')} {templatesQuery.data.total} {t('dataTable.k003', { v0: templatePage, v1: templateLastPage })}</span>
+                <div className="flex gap-2">
+                  <Button type="button" variant="outline" disabled={templatePage <= 1 || templatesQuery.isFetching || giftPending}
+                    onClick={() => setTemplatePage(page => Math.max(1, page - 1))}>{t('common.prevPage')}</Button>
+                  <Button type="button" variant="outline" disabled={templatePage >= templateLastPage || templatesQuery.isFetching || giftPending}
+                    onClick={() => setTemplatePage(page => Math.min(templateLastPage, page + 1))}>{t('common.nextPage')}</Button>
+                </div>
+              </div>
+            )}
           </div>
-          <DataTable
+
+          {/* Codes Table */}
+          {codesQuery.isError && <MarketingListError query={codesQuery} page={codesPage} setPage={setCodesPage} />}
+          {(codesQuery.data || !codesQuery.isError) && <DataTable
             columns={codeColumns}
             data={codesQuery.data?.data ?? []}
             isLoading={codesQuery.isLoading}
             pagination={{
               page: codesPage,
-              pageSize: 15,
+              pageSize: TABLE_PAGE_SIZE,
               total: codesQuery.data?.total ?? 0,
               onPageChange: setCodesPage,
             }}
-          />
+          />}
         </TabsContent>
       </Tabs>
 
@@ -1449,14 +1508,14 @@ export function MarketingPage() {
             {/* C16-P2-3 (`round16_dialog_input_disable`): inputs are disabled while the save is in flight, so success cannot close over newer edits. */}
             <fieldset disabled={couponPending} className="space-y-4 min-w-0">
             <div className="space-y-1.5">
-              <Label>{t('marketing.k010')}</Label>
-              <Input required value={cName} onChange={(e) => setCName(e.target.value)} />
+              <Label htmlFor={fieldId + '-cName'}>{t('marketing.k010')}</Label>
+              <Input id={fieldId + '-cName'} required value={cName} onChange={(e) => setCName(e.target.value)} />
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>{t('marketing.k031')}</Label>
-                <Input
+                <Label htmlFor={fieldId + '-cCode'}>{t('marketing.k031')}</Label>
+                <Input id={fieldId + '-cCode'}
                   className="font-mono"
                   value={cCode}
                   onChange={(e) => setCCode(e.target.value)}
@@ -1464,8 +1523,8 @@ export function MarketingPage() {
               </div>
               {!editingCoupon && (
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k032')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-cGenerateCount'}>{t('marketing.k032')}</Label>
+                  <Input id={fieldId + '-cGenerateCount'}
                     type="number"
                     min={1}
                     max={500}
@@ -1478,8 +1537,8 @@ export function MarketingPage() {
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>{t('marketing.k033')}</Label>
-                <Select
+                <Label htmlFor={fieldId + '-cType'}>{t('marketing.k033')}</Label>
+                <Select id={fieldId + '-cType'}
                   value={cType}
                   onChange={(e) => setCType(e.target.value)}
                 >
@@ -1491,8 +1550,8 @@ export function MarketingPage() {
                 </Select>
               </div>
               <div className="space-y-1.5">
-                <Label>{cType === '1' ? t('marketing.k036') : t('marketing.k037')}</Label>
-                <Input
+                <Label htmlFor={fieldId + '-cValueInput'}>{cType === '1' ? t('marketing.k036') : t('marketing.k037')}</Label>
+                <Input id={fieldId + '-cValueInput'}
                   required
                   value={cValueInput}
                   onChange={(e) => setCValueInput(e.target.value)}
@@ -1513,16 +1572,16 @@ export function MarketingPage() {
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>{t('marketing.k040')}</Label>
-                <Input
+                <Label htmlFor={fieldId + '-cLimitUse'}>{t('marketing.k040')}</Label>
+                <Input id={fieldId + '-cLimitUse'}
                   type="number"
                   value={cLimitUse}
                   onChange={(e) => setCLimitUse(e.target.value)}
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('marketing.k041')}</Label>
-                <Input
+                <Label htmlFor={fieldId + '-cLimitPerUser'}>{t('marketing.k041')}</Label>
+                <Input id={fieldId + '-cLimitPerUser'}
                   type="number"
                   value={cLimitPerUser}
                   onChange={(e) => setCLimitPerUser(e.target.value)}
@@ -1566,19 +1625,19 @@ export function MarketingPage() {
               )}
             {/* Basic */}
             <section className="space-y-3">
-              <h3 className="text-[17px] font-bold text-foreground">{t('marketing.k107')}</h3>
+              <h3 className="text-sm font-semibold text-foreground">{t('marketing.k107')}</h3>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k045')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-name'}>{t('marketing.k045')}</Label>
+                  <Input id={fieldId + '-tplForm-name'}
                     placeholder={t('marketing.k046')}
                     value={tplForm.name}
                     onChange={(e) => setTpl('name', e.target.value)}
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k108')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-sort'}>{t('marketing.k108')}</Label>
+                  <Input id={fieldId + '-tplForm-sort'}
                     type="number"
                     min={0}
                     value={tplForm.sort}
@@ -1587,8 +1646,8 @@ export function MarketingPage() {
                 </div>
               </div>
               <div className="space-y-1.5">
-                <Label>{t('marketing.k109')}</Label>
-                <Input
+                <Label htmlFor={fieldId + '-tplForm-description'}>{t('marketing.k109')}</Label>
+                <Input id={fieldId + '-tplForm-description'}
                   placeholder={t('marketing.k110')}
                   value={tplForm.description}
                   onChange={(e) => setTpl('description', e.target.value)}
@@ -1596,8 +1655,8 @@ export function MarketingPage() {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k047')}</Label>
-                  <Select value={tplForm.type} onChange={(e) => setTpl('type', e.target.value)}>
+                  <Label htmlFor={fieldId + '-tplForm-type'}>{t('marketing.k047')}</Label>
+                  <Select id={fieldId + '-tplForm-type'} value={tplForm.type} onChange={(e) => setTpl('type', e.target.value)}>
                     {/* Round-27 C27-P2-1: unknown stored type
                         shows as itself, not the first option. */}
                     {!['1', '2', '3', '4'].includes(tplForm.type) && (
@@ -1612,10 +1671,10 @@ export function MarketingPage() {
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k111')}</Label>
-                  <div className="flex min-h-11 items-center gap-2.5">
+                  <Label htmlFor={fieldId + '-status'}>{t('marketing.k111')}</Label>
+                  <div className="flex h-9 items-center gap-2">
                     <Switch
-                      checked={tplForm.status}
+                      id={fieldId + '-status'} checked={tplForm.status}
                       onCheckedChange={(v) => setTpl('status', v)}
                     />
                     <span className="text-xs text-secondary">
@@ -1626,31 +1685,31 @@ export function MarketingPage() {
               </div>
               <div className="grid grid-cols-3 gap-3">
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k113')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-icon'}>{t('marketing.k113')}</Label>
+                  <Input id={fieldId + '-tplForm-icon'}
                     placeholder={t('marketing.k114')}
                     value={tplForm.icon}
                     onChange={(e) => setTpl('icon', e.target.value)}
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k115')}</Label>
+                  <Label htmlFor={fieldId + '-themeColor'}>{t('marketing.k115')}</Label>
                   <div className="flex items-center gap-2">
                     <input
-                      type="color"
-                      value={/^#[0-9a-fA-F]{6}$/.test(tplForm.themeColor) ? tplForm.themeColor : '#2459c9'}
+                      type="color" aria-label={t('marketing.k115')}
+                      value={/^#[0-9a-fA-F]{6}$/.test(tplForm.themeColor) ? tplForm.themeColor : '#1890ff'}
                       onChange={(e) => setTpl('themeColor', e.target.value)}
-                      className="h-11 w-11 shrink-0 cursor-pointer rounded-xl border border-border bg-surface"
+                      className="h-9 w-9 shrink-0 cursor-pointer rounded border border-border bg-surface"
                     />
                     <Input
-                      value={tplForm.themeColor}
+                      id={fieldId + '-themeColor'} value={tplForm.themeColor}
                       onChange={(e) => setTpl('themeColor', e.target.value)}
                     />
                   </div>
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k116')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-backgroundImage'}>{t('marketing.k116')}</Label>
+                  <Input id={fieldId + '-tplForm-backgroundImage'}
                     placeholder="https://…"
                     value={tplForm.backgroundImage}
                     onChange={(e) => setTpl('backgroundImage', e.target.value)}
@@ -1661,11 +1720,11 @@ export function MarketingPage() {
 
             {/* Rewards */}
             <section className="space-y-3 border-t border-border pt-4">
-              <h3 className="text-[17px] font-bold text-foreground">{t('marketing.k117')}</h3>
+              <h3 className="text-sm font-semibold text-foreground">{t('marketing.k117')}</h3>
               {tplForm.type === '1' && (
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k052')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-balanceYuan'}>{t('marketing.k052')}</Label>
+                  <Input id={fieldId + '-tplForm-balanceYuan'}
                     value={tplForm.balanceYuan}
                     onChange={(e) => setTpl('balanceYuan', e.target.value)}
                   />
@@ -1674,8 +1733,8 @@ export function MarketingPage() {
               {tplForm.type === '2' && (
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
-                    <Label>{t('marketing.k053')}</Label>
-                    <Select value={tplForm.planId} onChange={(e) => setTpl('planId', e.target.value)}>
+                    <Label htmlFor={fieldId + '-tplForm-planId'}>{t('marketing.k053')}</Label>
+                    <Select id={fieldId + '-tplForm-planId'} value={tplForm.planId} onChange={(e) => setTpl('planId', e.target.value)}>
                       <option value="">{t('marketing.k054')}</option>
                       {tplForm.planId !== '' &&
                         !(plansQuery.data ?? []).some(
@@ -1695,8 +1754,8 @@ export function MarketingPage() {
                     </Select>
                   </div>
                   <div className="space-y-1.5">
-                    <Label>{t('marketing.k055')}</Label>
-                    <Input
+                    <Label htmlFor={fieldId + '-tplForm-expireDays'}>{t('marketing.k055')}</Label>
+                    <Input id={fieldId + '-tplForm-expireDays'}
                       type="number"
                       value={tplForm.expireDays}
                       onChange={(e) => setTpl('expireDays', e.target.value)}
@@ -1707,8 +1766,8 @@ export function MarketingPage() {
               {tplForm.type === '3' && (
                 <div className="space-y-3">
                   <div className="space-y-1.5">
-                    <Label>{t('marketing.k056')}</Label>
-                    <Input
+                    <Label htmlFor={fieldId + '-tplForm-trafficGb'}>{t('marketing.k056')}</Label>
+                    <Input id={fieldId + '-tplForm-trafficGb'}
                       type="number"
                       value={tplForm.trafficGb}
                       onChange={(e) => setTpl('trafficGb', e.target.value)}
@@ -1721,6 +1780,7 @@ export function MarketingPage() {
                     {tplForm.pool.map((row, idx) => (
                       <div key={idx} className="flex items-center gap-2">
                         <Select
+                          aria-label={t('marketing.k047') + ' ' + (idx + 1)}
                           disabled={row.raw !== undefined}
                           value={row.kind}
                           onChange={(e) =>
@@ -1741,6 +1801,7 @@ export function MarketingPage() {
                           disabled={row.raw !== undefined}
                           type="number"
                           placeholder={t('marketing.k123')}
+                          aria-label={t('marketing.k123') + ' ' + (idx + 1)}
                           value={row.value}
                           onChange={(e) =>
                             setTpl(
@@ -1753,6 +1814,7 @@ export function MarketingPage() {
                           disabled={row.raw !== undefined}
                           type="number"
                           placeholder={t('marketing.k124')}
+                          aria-label={t('marketing.k124') + ' ' + (idx + 1)}
                           value={row.weight}
                           onChange={(e) =>
                             setTpl(
@@ -1792,13 +1854,13 @@ export function MarketingPage() {
 
             {/* Conditions */}
             <section className="space-y-3 border-t border-border pt-4">
-              <h3 className="text-[17px] font-bold text-foreground">{t('marketing.k127')}</h3>
+              <h3 className="text-sm font-semibold text-foreground">{t('marketing.k127')}</h3>
               <p className="text-xs text-secondary">{t('marketing.k128')}</p>
               <div className="space-y-1.5">
                 <Label>{t('marketing.k075')}</Label>
                 <div className="flex flex-wrap gap-2">
                   {(groupsQuery.data ?? []).map((g) => (
-                    <label key={g.id} className="flex min-h-11 cursor-pointer items-center gap-2 rounded-xl border border-border px-3.5 py-2 text-[15px] font-medium">
+                    <label key={g.id} className="flex cursor-pointer items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs">
                       <input
                         type="checkbox"
                         checked={tplForm.groupIds.includes(g.id)}
@@ -1823,7 +1885,7 @@ export function MarketingPage() {
                 <Label>{t('marketing.k076')}</Label>
                 <div className="flex flex-wrap gap-2">
                   {(plansQuery.data ?? []).map((p) => (
-                    <label key={p.id} className="flex min-h-11 cursor-pointer items-center gap-2 rounded-xl border border-border px-3.5 py-2 text-[15px] font-medium">
+                    <label key={p.id} className="flex cursor-pointer items-center gap-1.5 rounded-md border border-border px-2.5 py-1.5 text-xs">
                       <input
                         type="checkbox"
                         checked={tplForm.planIds.includes(p.id)}
@@ -1865,24 +1927,24 @@ export function MarketingPage() {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k080')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-regAfter'}>{t('marketing.k080')}</Label>
+                  <Input id={fieldId + '-tplForm-regAfter'}
                     type="date"
                     value={tplForm.regAfter}
                     onChange={(e) => setTpl('regAfter', e.target.value)}
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k081')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-regBefore'}>{t('marketing.k081')}</Label>
+                  <Input id={fieldId + '-tplForm-regBefore'}
                     type="date"
                     value={tplForm.regBefore}
                     onChange={(e) => setTpl('regBefore', e.target.value)}
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k083')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-minAgeDays'}>{t('marketing.k083')}</Label>
+                  <Input id={fieldId + '-tplForm-minAgeDays'}
                     type="number"
                     min={0}
                     placeholder={t('marketing.k084')}
@@ -1891,8 +1953,8 @@ export function MarketingPage() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k085')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-maxAgeDays'}>{t('marketing.k085')}</Label>
+                  <Input id={fieldId + '-tplForm-maxAgeDays'}
                     type="number"
                     min={0}
                     placeholder={t('marketing.k084')}
@@ -1901,24 +1963,24 @@ export function MarketingPage() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k086')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-minBalanceYuan'}>{t('marketing.k086')}</Label>
+                  <Input id={fieldId + '-tplForm-minBalanceYuan'}
                     placeholder={t('marketing.k087')}
                     value={tplForm.minBalanceYuan}
                     onChange={(e) => setTpl('minBalanceYuan', e.target.value)}
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k088')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-maxBalanceYuan'}>{t('marketing.k088')}</Label>
+                  <Input id={fieldId + '-tplForm-maxBalanceYuan'}
                     placeholder={t('marketing.k087')}
                     value={tplForm.maxBalanceYuan}
                     onChange={(e) => setTpl('maxBalanceYuan', e.target.value)}
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k089')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-minUsedGb'}>{t('marketing.k089')}</Label>
+                  <Input id={fieldId + '-tplForm-minUsedGb'}
                     type="number"
                     min={0}
                     step="any"
@@ -1928,8 +1990,8 @@ export function MarketingPage() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k091')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-maxUsedGb'}>{t('marketing.k091')}</Label>
+                  <Input id={fieldId + '-tplForm-maxUsedGb'}
                     type="number"
                     min={0}
                     step="any"
@@ -1939,8 +2001,8 @@ export function MarketingPage() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k092')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-minRatioPct'}>{t('marketing.k092')}</Label>
+                  <Input id={fieldId + '-tplForm-minRatioPct'}
                     type="number"
                     min={0}
                     placeholder={t('marketing.k090')}
@@ -1949,8 +2011,8 @@ export function MarketingPage() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k130')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-minInvitees'}>{t('marketing.k130')}</Label>
+                  <Input id={fieldId + '-tplForm-minInvitees'}
                     type="number"
                     min={1}
                     placeholder={t('marketing.k131')}
@@ -1969,8 +2031,8 @@ export function MarketingPage() {
                 </label>
                 {tplForm.newUserOnly && (
                   <div className="w-40 space-y-1.5">
-                    <Label>{t('marketing.k094')}</Label>
-                    <Input
+                    <Label htmlFor={fieldId + '-tplForm-newUserMaxDays'}>{t('marketing.k094')}</Label>
+                    <Input id={fieldId + '-tplForm-newUserMaxDays'}
                       type="number"
                       min={1}
                       value={tplForm.newUserMaxDays}
@@ -1994,11 +2056,11 @@ export function MarketingPage() {
 
             {/* Limits */}
             <section className="space-y-3 border-t border-border pt-4">
-              <h3 className="text-[17px] font-bold text-foreground">{t('marketing.k132')}</h3>
+              <h3 className="text-sm font-semibold text-foreground">{t('marketing.k132')}</h3>
               <div className="grid grid-cols-3 gap-3">
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k133')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-maxUsePerUser'}>{t('marketing.k133')}</Label>
+                  <Input id={fieldId + '-tplForm-maxUsePerUser'}
                     type="number"
                     min={0}
                     placeholder={t('marketing.k134')}
@@ -2007,8 +2069,8 @@ export function MarketingPage() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k135')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-cooldownHours'}>{t('marketing.k135')}</Label>
+                  <Input id={fieldId + '-tplForm-cooldownHours'}
                     type="number"
                     min={0}
                     placeholder={t('marketing.k134')}
@@ -2017,8 +2079,8 @@ export function MarketingPage() {
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <Label>{t('marketing.k136')}</Label>
-                  <Input
+                  <Label htmlFor={fieldId + '-tplForm-maxTotalUses'}>{t('marketing.k136')}</Label>
+                  <Input id={fieldId + '-tplForm-maxTotalUses'}
                     type="number"
                     min={0}
                     placeholder={t('marketing.k134')}
@@ -2031,7 +2093,7 @@ export function MarketingPage() {
 
             {/* Festival */}
             <section className="space-y-3 border-t border-border pt-4">
-              <h3 className="text-[17px] font-bold text-foreground">{t('marketing.k137')}</h3>
+              <h3 className="text-sm font-semibold text-foreground">{t('marketing.k137')}</h3>
               <label className="flex items-center gap-2 text-sm">
                 <Switch
                   checked={tplForm.festivalOn}
@@ -2042,24 +2104,24 @@ export function MarketingPage() {
               {tplForm.festivalOn && (
                 <div className="grid grid-cols-3 gap-3">
                   <div className="space-y-1.5">
-                    <Label>{t('marketing.k139')}</Label>
-                    <Input
+                    <Label htmlFor={fieldId + '-tplForm-festivalStart'}>{t('marketing.k139')}</Label>
+                    <Input id={fieldId + '-tplForm-festivalStart'}
                       type="date"
                       value={tplForm.festivalStart}
                       onChange={(e) => setTpl('festivalStart', e.target.value)}
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label>{t('marketing.k140')}</Label>
-                    <Input
+                    <Label htmlFor={fieldId + '-tplForm-festivalEnd'}>{t('marketing.k140')}</Label>
+                    <Input id={fieldId + '-tplForm-festivalEnd'}
                       type="date"
                       value={tplForm.festivalEnd}
                       onChange={(e) => setTpl('festivalEnd', e.target.value)}
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label>{t('marketing.k141')}</Label>
-                    <Input
+                    <Label htmlFor={fieldId + '-tplForm-festivalBonus'}>{t('marketing.k141')}</Label>
+                    <Input id={fieldId + '-tplForm-festivalBonus'}
                       type="number"
                       min={0}
                       step="any"
@@ -2078,7 +2140,7 @@ export function MarketingPage() {
               <Button
                 type="button"
                 disabled={!tplForm.name.trim() || giftPending}
-                onClick={() => { if (!giftPending) saveTplMutation.mutate(tplSessionRef.current); }}
+                onClick={() => { if (!giftPending) void giftWrite.runWrite(() => saveTplMutation.mutateAsync(tplSessionRef.current)); }}
               >
                 {t('marketing.k066')}
               </Button>
@@ -2099,20 +2161,23 @@ export function MarketingPage() {
             {/* C16-P2-3 (`round16_dialog_input_disable`): inputs are disabled while the save is in flight, so success cannot close over newer edits. */}
             <fieldset disabled={giftPending} className="space-y-4 min-w-0">
             <div className="space-y-1.5">
-              <Label>{t('marketing.k059')}</Label>
-              <Select value={genTplId} onChange={(e) => setGenTplId(e.target.value)}>
-                {(templatesQuery.data?.data ?? []).map((t) => (
+              <Label htmlFor={fieldId + '-genTplId'}>{t('marketing.k059')}</Label>
+              <Select id={fieldId + '-genTplId'} required
+                value={selectedGenerationTemplate ? genTplId : ''} onChange={(e) => setGenTplId(e.target.value)}>
+                <option value="" disabled>{t('marketing.k059')}</option>
+                {generationTemplates?.map((t) => (
                   <option key={t.id} value={String(t.id)}>
                     {t.name}
                   </option>
                 ))}
               </Select>
+              {templatesQuery.isError && <LoadError query={templatesQuery} compact />}
             </div>
 
             <div className="grid grid-cols-3 gap-2">
               <div className="space-y-1.5">
-                <Label>{t('marketing.k060')}</Label>
-                <Input
+                <Label htmlFor={fieldId + '-genCount'}>{t('marketing.k060')}</Label>
+                <Input id={fieldId + '-genCount'}
                   type="number"
                   min={1}
                   max={1000}
@@ -2121,12 +2186,12 @@ export function MarketingPage() {
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('marketing.k061')}</Label>
-                <Input value={genPrefix} onChange={(e) => setGenPrefix(e.target.value)} />
+                <Label htmlFor={fieldId + '-genPrefix'}>{t('marketing.k061')}</Label>
+                <Input id={fieldId + '-genPrefix'} value={genPrefix} onChange={(e) => setGenPrefix(e.target.value)} />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('marketing.k062')}</Label>
-                <Input
+                <Label htmlFor={fieldId + '-genMaxUsage'}>{t('marketing.k062')}</Label>
+                <Input id={fieldId + '-genMaxUsage'}
                   type="number"
                   min={1}
                   value={genMaxUsage}
@@ -2135,7 +2200,7 @@ export function MarketingPage() {
               </div>
             </div>
 
-            <label className="flex min-h-11 items-center gap-2.5 text-[15px] font-medium cursor-pointer">
+            <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch checked={genCsv} onCheckedChange={setGenCsv} />
               <span>{t('marketing.k063')}</span>
             </label>
@@ -2144,7 +2209,7 @@ export function MarketingPage() {
               <Button type="button" variant="outline" disabled={giftPending} onClick={() => { if (!giftPending) setGenCodeOpen(false); }}>
                 {t('users.k091')}
               </Button>
-              <Button type="submit" disabled={giftPending}>{t('marketing.k064')}</Button>
+              <Button type="submit" disabled={giftPending || !canGenerateForTemplate}>{t('marketing.k064')}</Button>
             </div>
             </fieldset>
           </form>

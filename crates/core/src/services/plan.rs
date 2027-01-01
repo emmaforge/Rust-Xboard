@@ -32,7 +32,7 @@ pub enum UserPlanFetchResponse {
 pub fn plan_has_capacity(plan: &Plan, active_user_count: i64) -> bool {
     match plan.capacity_limit {
         None => true,
-        Some(limit) => i64::from(limit) - active_user_count > 0,
+        Some(limit) => i64::from(limit) > active_user_count,
     }
 }
 
@@ -61,37 +61,15 @@ pub fn validate_plan_purchase(
     active_user_count: i64,
     now: DateTime<Utc>,
 ) -> AppResult<(PlanPeriod, i64)> {
-    let period = PlanPeriod::parse_flexible(raw_period).ok_or_else(|| {
+    let unavailable = || {
         AppError::business(
             400,
             400,
             "This payment period cannot be purchased, please choose another period",
         )
-    })?;
-
-    // Price lookup: the stored price map uses legacy V2Board keys
-    // (`month_price`, …) — see `Plan::price_for_period` — so fall back
-    // to the legacy key when the canonical key (`monthly`, …) is absent.
-    let price = plan
-        .prices
-        .0
-        .get(period.as_key())
-        .or_else(|| plan.prices.0.get(period.as_legacy_key()))
-        .copied()
-        .ok_or_else(|| {
-            AppError::business(
-                400,
-                400,
-                "This payment period cannot be purchased, please choose another period",
-            )
-        })?;
-    if price < 0 {
-        return Err(AppError::business(
-            400,
-            400,
-            "This payment period cannot be purchased, please choose another period",
-        ));
-    }
+    };
+    let period = PlanPeriod::parse_flexible(raw_period).ok_or_else(unavailable)?;
+    let price = plan.price_for_period(period).ok_or_else(unavailable)?;
 
     if period == PlanPeriod::ResetTraffic {
         // A reset pack is bought precisely when traffic is exhausted, so
@@ -154,6 +132,43 @@ pub trait PlanStore: Send + Sync {
     fn list_visible_sellable_plans(&self) -> BoxFuture<'_, AppResult<Vec<PlanWithActiveCount>>>;
 }
 
+/// Count current holders and distinct reservations not already covered by a membership.
+/// Writes supply their policy timestamp. Read-only lookups use the database clock.
+pub(super) async fn occupied_seats<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    plan_id: i64,
+    now: Option<DateTime<Utc>>,
+) -> AppResult<i64> {
+    sqlx::query_scalar(
+        r#"
+            SELECT (
+                (
+                    SELECT COUNT(*)::bigint
+                    FROM v2_user u
+                    WHERE u.plan_id = $1
+                      AND (u.expired_at IS NULL OR u.expired_at >= COALESCE($2, NOW()))
+                ) + (
+                    SELECT COUNT(DISTINCT o.user_id)::bigint
+                    FROM v2_order o
+                    WHERE o.plan_id = $1
+                      AND o.status IN (0, 1)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM v2_user u2
+                          WHERE u2.id = o.user_id
+                            AND u2.plan_id = $1
+                            AND (u2.expired_at IS NULL OR u2.expired_at >= COALESCE($2, NOW()))
+                      )
+                )
+            )::bigint
+            "#,
+    )
+    .bind(plan_id)
+    .bind(now)
+    .fetch_one(db)
+    .await
+    .map_err(Into::into)
+}
+
 /// Production PostgreSQL `PlanStore`.
 pub struct PgPlanStore {
     db: PgPool,
@@ -188,32 +203,7 @@ impl PlanStore for PgPlanStore {
             else {
                 return Ok(None);
             };
-            let active_users: i64 = sqlx::query_scalar(
-                r#"
-                SELECT (
-                    (
-                        SELECT COUNT(*)::bigint
-                        FROM v2_user
-                        WHERE plan_id = $1
-                          AND (expired_at IS NULL OR expired_at >= NOW())
-                    ) + (
-                        SELECT COUNT(DISTINCT o.user_id)::bigint
-                        FROM v2_order o
-                        WHERE o.plan_id = $1
-                          AND o.status IN (0, 1)
-                          AND NOT EXISTS (
-                              SELECT 1 FROM v2_user u
-                              WHERE u.id = o.user_id
-                                AND u.plan_id = $1
-                                AND (u.expired_at IS NULL OR u.expired_at >= NOW())
-                          )
-                    )
-                )::bigint
-                "#,
-            )
-            .bind(plan.id)
-            .fetch_one(&self.db)
-            .await?;
+            let active_users = occupied_seats(&self.db, plan.id, None).await?;
 
             Ok(Some(PlanWithActiveCount { plan, active_users }))
         })
@@ -479,6 +469,40 @@ mod tests {
             ("month_price".to_string(), 2990_i64),
         ]));
         assert_eq!(both_plan.price_for_period(PlanPeriod::Monthly), Some(1999));
+    }
+
+    #[test]
+    fn public_prices_and_checkout_agree_on_zero_missing_and_negative_periods() {
+        let mut plan = sample_plan(true, true, true);
+        let user = sample_user(None, None);
+        let now = Utc::now();
+        for (canonical, legacy, expected) in [
+            (Some(0), Some(999), Some(0)),
+            (None, Some(0), Some(0)),
+            (Some(499), Some(0), Some(499)),
+            (Some(-1), Some(0), None),
+            (None, Some(-1), None),
+            (None, None, None),
+        ] {
+            plan.prices.0.clear();
+            for (name, value) in [("monthly", canonical), ("month_price", legacy)] {
+                if let Some(price) = value {
+                    plan.prices.0.insert(name.to_owned(), price);
+                }
+            }
+            assert_eq!(format_public_plan(&plan, 1).month_price, expected);
+            for period in ["monthly", "month_price"] {
+                let result = validate_plan_purchase(&plan, &user, period, 0, now);
+                assert_eq!(result.ok(), expected.map(|p| (PlanPeriod::Monthly, p)));
+            }
+        }
+        plan.prices.0.insert("reset_price".into(), 0);
+        assert!(validate_plan_purchase(&plan, &user, "reset_price", 0, now).is_err());
+        let subscriber = sample_user(Some(plan.id), None);
+        assert_eq!(
+            validate_plan_purchase(&plan, &subscriber, "reset_traffic", 0, now).unwrap(),
+            (PlanPeriod::ResetTraffic, 0)
+        );
     }
 
     #[test]

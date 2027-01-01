@@ -490,12 +490,21 @@ pub async fn theme_get_themes(
     Ok(ApiEnvelope::success(data))
 }
 
+/// Theme ZIP upload using the canonical `file` multipart field.
+#[derive(utoipa::ToSchema)]
+pub struct ThemeUploadRequest {
+    /// One ZIP archive, at most 10 MiB. A named file part is also accepted for compatibility.
+    #[schema(value_type = String, format = Binary)]
+    pub file: Vec<u8>,
+}
+
 #[utoipa::path(
     post,
     path = "/api/v2/{secure_path}/theme/upload",
     tag = "AdminConfig",
     security(("bearer_auth" = [])),
     params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
+    request_body(content = ThemeUploadRequest, content_type = "multipart/form-data"),
     responses(
         (status = 200, description = "Theme installed (multipart/form-data, field `file`, zip ≤ 10 MiB)", body = ApiEnvelope<ThemeInfoDto>),
         (status = 400, description = "Invalid theme package (bad name, ZipSlip entry, zip bomb, bad version)")

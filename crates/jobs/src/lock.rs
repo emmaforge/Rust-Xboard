@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use sqlx::PgPool;
 use tracing::warn;
 use uuid::Uuid;
-use xboard_core::error::AppResult;
+use xboard_core::error::{AppError, AppResult};
 use xboard_core::redis_pool::RedisPool;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -30,17 +30,18 @@ pub trait DistributedLock: Send + Sync {
     }
 }
 
-/// Spawns the lease-renewal heartbeat for a held lock (M17): renews at
-/// ttl/3 so a long task never overlaps its successor. Abort the handle
-/// when work finishes.
+/// Dropping the set aborts the heartbeat even if the owner is cancelled
+/// while awaiting work. A bare JoinHandle would detach the task instead.
 fn spawn_renewal(
-    lock: Arc<dyn DistributedLock>,
-    key: String,
-    token: String,
+    lock: &Arc<dyn DistributedLock>,
+    key: &str,
+    token: &str,
     ttl_secs: u64,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let interval = Duration::from_secs((ttl_secs / 3).clamp(1, 60));
+) -> tokio::task::JoinSet<()> {
+    let mut heartbeat = tokio::task::JoinSet::new();
+    let (lock, key, token) = (lock.clone(), key.to_owned(), token.to_owned());
+    heartbeat.spawn(async move {
+        let interval = Duration::from_secs(ttl_secs.clamp(1, 180)) / 3;
         loop {
             tokio::time::sleep(interval).await;
             match lock.renew(&key, &token, ttl_secs).await {
@@ -54,7 +55,8 @@ fn spawn_renewal(
                 }
             }
         }
-    })
+    });
+    heartbeat
 }
 
 /// PostgreSQL-backed distributed lock (`v2_distributed_lock`) guaranteeing `onOneServer()` +
@@ -220,24 +222,28 @@ impl InMemoryDistributedLock {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn expires_at(now: Instant, ttl_secs: u64) -> AppResult<Instant> {
+        now.checked_add(Duration::from_secs(ttl_secs.max(1)))
+            .ok_or_else(|| AppError::validation("lock TTL exceeds clock range"))
+    }
 }
 
 impl DistributedLock for InMemoryDistributedLock {
     fn acquire(&self, key: &str, ttl_secs: u64) -> BoxFuture<'_, AppResult<Option<String>>> {
         let key_owned = key.to_string();
-        let ttl = Duration::from_secs(ttl_secs.max(1));
         Box::pin(async move {
-            let now = Instant::now();
             let mut map = self
                 .entries
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
             map.retain(|_, (_, exp)| *exp > now);
             if map.contains_key(&key_owned) {
                 return Ok(None);
             }
             let token = Uuid::new_v4().to_string();
-            map.insert(key_owned, (token.clone(), now + ttl));
+            map.insert(key_owned, (token.clone(), Self::expires_at(now, ttl_secs)?));
             Ok(Some(token))
         })
     }
@@ -263,16 +269,15 @@ impl DistributedLock for InMemoryDistributedLock {
     fn renew(&self, key: &str, token: &str, ttl_secs: u64) -> BoxFuture<'_, AppResult<bool>> {
         let key_owned = key.to_string();
         let token_owned = token.to_string();
-        let ttl = Duration::from_secs(ttl_secs.max(1));
         Box::pin(async move {
-            let now = Instant::now();
             let mut map = self
                 .entries
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
             match map.get_mut(&key_owned) {
                 Some((stored, exp)) if *stored == token_owned && *exp > now => {
-                    *exp = now + ttl;
+                    *exp = Self::expires_at(now, ttl_secs)?;
                     Ok(true)
                 }
                 _ => Ok(false),
@@ -296,9 +301,9 @@ where
     let Some(token) = lock.acquire(key, ttl_secs).await? else {
         return Ok(None);
     };
-    let renewal = spawn_renewal(Arc::clone(lock), key.to_string(), token.clone(), ttl_secs);
+    let renewal = spawn_renewal(lock, key, &token, ttl_secs);
     let outcome = work().await;
-    renewal.abort();
+    drop(renewal);
     if let Err(err) = lock.release(key, &token).await {
         warn!(lock_key = %key, error = %err, detail = %err.log_detail(), "Failed to release distributed lock");
     }
@@ -324,17 +329,9 @@ where
     let Some(token) = lock.acquire(slot_key, ttl_secs).await? else {
         return Ok(None);
     };
-    // M17: renew during execution so a long daily job cannot overlap
-    // the next slot's run; the slot lease itself is still retained
-    // after success (no renewal after completion).
-    let renewal = spawn_renewal(
-        Arc::clone(lock),
-        slot_key.to_string(),
-        token.clone(),
-        ttl_secs,
-    );
+    let renewal = spawn_renewal(lock, slot_key, &token, ttl_secs);
     let outcome = work().await;
-    renewal.abort();
+    drop(renewal);
     match outcome {
         Ok(val) => Ok(Some(val)),
         Err(err) => {
@@ -343,5 +340,105 @@ where
             }
             Err(err)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelling_work_stops_both_lease_heartbeats() {
+        let lock: Arc<dyn DistributedLock> = Arc::new(InMemoryDistributedLock::new());
+        for key in ["regular", "slot"] {
+            let owner = lock.clone();
+            let (started, running) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(async move {
+                let work = || async move {
+                    started.send(()).unwrap();
+                    std::future::pending::<AppResult<()>>().await
+                };
+                if key == "regular" {
+                    run_with_lock(&owner, key, 90, work).await
+                } else {
+                    run_once_per_slot(&owner, key, 90, work).await
+                }
+            });
+            running.await.unwrap();
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(
+            Arc::strong_count(&lock),
+            1,
+            "heartbeat detached after cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn shortest_lease_renews_during_work_then_releases() {
+        let lock: Arc<dyn DistributedLock> = Arc::new(InMemoryDistributedLock::new());
+        let result = run_with_lock(&lock, "job", 1, || async {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            assert!(lock.acquire("job", 1).await?.is_none());
+            Ok(42)
+        })
+        .await;
+        assert_eq!(result.unwrap(), Some(42));
+        assert!(lock.acquire("job", 1).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn pg_cancelled_slot_becomes_available_after_last_renewal() {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else {
+            eprintln!("skipped PG lease test without TEST_DATABASE_URL");
+            return;
+        };
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TEMP TABLE v2_distributed_lock (
+                lock_key TEXT PRIMARY KEY, owner_token TEXT NOT NULL, expires_at TIMESTAMPTZ NOT NULL
+            )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let lock: Arc<dyn DistributedLock> = Arc::new(PgDistributedLock::new(pool.clone()));
+        let key = Uuid::new_v4().to_string();
+        let (started, running) = tokio::sync::oneshot::channel();
+        let mut owner = Box::pin(run_once_per_slot(&lock, &key, 1, || async move {
+            started.send(()).unwrap();
+            std::future::pending::<AppResult<()>>().await
+        }));
+        tokio::select! {
+            result = &mut owner => panic!("unexpected early completion: {result:?}"),
+            ready = running => ready.unwrap(),
+        }
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(lock.acquire(&key, 1).await.unwrap().is_none());
+        drop(owner);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while lock.acquire(&key, 1).await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("cancelled slot was still renewed");
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn unrepresentable_memory_lease_does_not_damage_existing_lock() {
+        let lock = InMemoryDistributedLock::new();
+        let token = lock.acquire("held", 30).await.unwrap().unwrap();
+        assert!(lock.acquire("other", u64::MAX).await.is_err());
+        assert!(lock.renew("held", &token, u64::MAX).await.is_err());
+        assert!(lock.renew("held", &token, 30).await.unwrap());
+        assert!(lock.acquire("other", 30).await.unwrap().is_some());
     }
 }

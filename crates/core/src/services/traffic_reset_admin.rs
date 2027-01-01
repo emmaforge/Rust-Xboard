@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, QueryBuilder};
@@ -19,14 +19,11 @@ use crate::settings::SettingService;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-// Plan reset_traffic_method constants (matching App\Models\Plan)
-pub const RESET_METHOD_FIRST_DAY_MONTH: i16 = 0;
-pub const RESET_METHOD_MONTHLY: i16 = 1;
-pub const RESET_METHOD_NEVER: i16 = 2;
-pub const RESET_METHOD_FIRST_DAY_YEAR: i16 = 3;
-pub const RESET_METHOD_YEARLY: i16 = 4;
-/// Extended daily traffic reset strategy (resets at next CST 00:00:00).
-pub const RESET_METHOD_DAILY: i16 = 5;
+pub use super::traffic_reset::{
+    RESET_METHOD_DAILY, RESET_METHOD_FIRST_DAY_MONTH, RESET_METHOD_FIRST_DAY_YEAR,
+    RESET_METHOD_MONTHLY, RESET_METHOD_NEVER, RESET_METHOD_YEARLY, SOURCE_AUTO, SOURCE_CRON,
+    SOURCE_GIFT_CARD, SOURCE_MANUAL, SOURCE_ORDER, days_in_month,
+};
 
 pub const RESET_TYPE_FIRST_DAY_MONTH: &str = "first_day_month";
 pub const RESET_TYPE_MONTHLY: &str = "monthly";
@@ -36,13 +33,8 @@ pub const RESET_TYPE_DAILY: &str = "daily";
 pub const RESET_TYPE_MANUAL: &str = "manual";
 pub const RESET_TYPE_PURCHASE: &str = "purchase";
 
-pub const SOURCE_AUTO: &str = "auto";
-pub const SOURCE_MANUAL: &str = "manual";
 pub const SOURCE_API: &str = "api";
-pub const SOURCE_CRON: &str = "cron";
 pub const SOURCE_USER_ACCESS: &str = "user_access";
-pub const SOURCE_ORDER: &str = "order";
-pub const SOURCE_GIFT_CARD: &str = "gift_card";
 
 /// Number of due users processed per atomic `FOR UPDATE` batch transaction during scheduled resets.
 pub const TRAFFIC_RESET_TX_CHUNK_SIZE: usize = 100;
@@ -100,17 +92,6 @@ pub fn trigger_source_display_name(source: &str) -> &'static str {
     }
 }
 
-pub fn days_in_month(year: i32, month: u32) -> u32 {
-    let (next_year, next_month) = if month == 12 {
-        (year + 1, 1)
-    } else {
-        (year, month + 1)
-    };
-    let next_first = NaiveDate::from_ymd_opt(next_year, next_month, 1).unwrap_or(NaiveDate::MIN);
-    let this_first = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(NaiveDate::MIN);
-    u32::try_from((next_first - this_first).num_days()).unwrap_or(28)
-}
-
 /// Pure calendar calculation matching `TrafficResetService::calculateNextResetTime` (+ daily option).
 /// Calendar math is in Shanghai time (the original: `Carbon::now(config('app.timezone'))`
 /// and the anchor taken from `expired_at` in Shanghai); the returned instant is
@@ -121,82 +102,8 @@ pub fn calculate_next_reset_at(
     user_expired_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let method = plan_reset_method.unwrap_or(system_reset_method);
-    if method == RESET_METHOD_NEVER {
-        return None;
-    }
-    let expired_at = user_expired_at?;
-    // Shanghai wall-clock views of both instants (original ground truth).
-    let now_cst = now.with_timezone(&CST);
-    let exp_cst = expired_at.with_timezone(&CST);
-
-    match method {
-        RESET_METHOD_FIRST_DAY_MONTH => {
-            let (next_y, next_m) = if now_cst.month() == 12 {
-                (now_cst.year() + 1, 1)
-            } else {
-                (now_cst.year(), now_cst.month() + 1)
-            };
-            CST.with_ymd_and_hms(next_y, next_m, 1, 0, 0, 0)
-                .single()
-                .map(|d| d.with_timezone(&Utc))
-        }
-        RESET_METHOD_MONTHLY => {
-            let anchor_day = exp_cst.day();
-            let (h, m, s) = (exp_cst.hour(), exp_cst.minute(), exp_cst.second());
-
-            let cur_max_day = days_in_month(now_cst.year(), now_cst.month());
-            let cur_day = anchor_day.min(cur_max_day);
-            if let Some(cur_target) = CST
-                .with_ymd_and_hms(now_cst.year(), now_cst.month(), cur_day, h, m, s)
-                .single()
-                .map(|d| d.with_timezone(&Utc))
-                && cur_target > now
-            {
-                return Some(cur_target);
-            }
-
-            let (next_y, next_m) = if now_cst.month() == 12 {
-                (now_cst.year() + 1, 1)
-            } else {
-                (now_cst.year(), now_cst.month() + 1)
-            };
-            let next_max_day = days_in_month(next_y, next_m);
-            let target_day = anchor_day.min(next_max_day);
-            CST.with_ymd_and_hms(next_y, next_m, target_day, h, m, s)
-                .single()
-                .map(|d| d.with_timezone(&Utc))
-        }
-        RESET_METHOD_FIRST_DAY_YEAR => CST
-            .with_ymd_and_hms(now_cst.year() + 1, 1, 1, 0, 0, 0)
-            .single()
-            .map(|d| d.with_timezone(&Utc)),
-        RESET_METHOD_YEARLY => {
-            let anchor_month = exp_cst.month();
-            let anchor_day = exp_cst.day();
-            let (h, m, s) = (exp_cst.hour(), exp_cst.minute(), exp_cst.second());
-
-            let cur_max_day = days_in_month(now_cst.year(), anchor_month);
-            let cur_day = anchor_day.min(cur_max_day);
-            if let Some(cur_target) = CST
-                .with_ymd_and_hms(now_cst.year(), anchor_month, cur_day, h, m, s)
-                .single()
-                .map(|d| d.with_timezone(&Utc))
-                && cur_target > now
-            {
-                return Some(cur_target);
-            }
-
-            let next_y = now_cst.year() + 1;
-            let next_max_day = days_in_month(next_y, anchor_month);
-            let target_day = anchor_day.min(next_max_day);
-            CST.with_ymd_and_hms(next_y, anchor_month, target_day, h, m, s)
-                .single()
-                .map(|d| d.with_timezone(&Utc))
-        }
-        RESET_METHOD_DAILY => Some(start_of_day_cst(now) + Duration::days(1)),
-        _ => None,
-    }
+    let method = super::traffic_reset::resolve_reset_method(plan_reset_method, system_reset_method);
+    super::traffic_reset::next_reset_at(method, user_expired_at?, now, true)
 }
 
 pub fn reset_type_from_method(
@@ -355,6 +262,41 @@ pub struct ResetUserRequest {
     pub require_due: bool,
 }
 
+impl ResetUserRequest {
+    fn into_log(
+        self,
+        user: &User,
+        plan: Option<&Plan>,
+    ) -> (Option<DateTime<Utc>>, NewTrafficResetLog) {
+        let next_reset_at = plan.and_then(|p| {
+            calculate_next_reset_at(
+                p.reset_traffic_method,
+                self.system_reset_method,
+                user.expired_at,
+                self.now,
+            )
+        });
+        let reset_type = plan
+            .map(|p| reset_type_from_method(p.reset_traffic_method, self.system_reset_method))
+            .unwrap_or(RESET_TYPE_MANUAL);
+        let old_total = user.u.saturating_add(user.d);
+        let log = NewTrafficResetLog {
+            user_id: user.id,
+            reset_type: reset_type.to_string(),
+            reset_time: self.now,
+            old_upload: user.u,
+            old_download: user.d,
+            old_total,
+            new_upload: 0,
+            new_download: 0,
+            new_total: 0,
+            trigger_source: self.trigger_source,
+            metadata: self.metadata,
+        };
+        (next_reset_at, log)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TrafficResetLogRowWithEmail {
     pub log: TrafficResetLog,
@@ -414,34 +356,9 @@ pub trait TrafficResetStore: Send + Sync {
             if req.require_due && !user.next_reset_at.is_some_and(|nr| nr <= req.now) {
                 return Ok(None);
             }
-            let next_reset_at = plan.as_ref().and_then(|p| {
-                calculate_next_reset_at(
-                    p.reset_traffic_method,
-                    req.system_reset_method,
-                    user.expired_at,
-                    req.now,
-                )
-            });
-            let reset_type = plan
-                .as_ref()
-                .map(|p| reset_type_from_method(p.reset_traffic_method, req.system_reset_method))
-                .unwrap_or(RESET_TYPE_MANUAL);
-            let old_total = user.u.saturating_add(user.d);
-            let log = NewTrafficResetLog {
-                user_id: user.id,
-                reset_type: reset_type.to_string(),
-                reset_time: req.now,
-                old_upload: user.u,
-                old_download: user.d,
-                old_total,
-                new_upload: 0,
-                new_download: 0,
-                new_total: 0,
-                trigger_source: req.trigger_source,
-                metadata: req.metadata,
-            };
+            let (next_reset_at, log) = req.into_log(&user, plan.as_ref());
             let updated = self
-                .apply_reset_tx(user.id, req.now, next_reset_at, log)
+                .apply_reset_tx(user.id, log.reset_time, next_reset_at, log)
                 .await?;
             Ok(Some(updated))
         })
@@ -526,6 +443,61 @@ pub struct PgRedisTrafficResetStore {
 }
 
 impl PgRedisTrafficResetStore {
+    async fn write_reset(
+        mut tx: sqlx::Transaction<'_, Postgres>,
+        user_id: i64,
+        now: DateTime<Utc>,
+        next_reset_at: Option<DateTime<Utc>>,
+        log: NewTrafficResetLog,
+    ) -> AppResult<User> {
+        let updated: User = sqlx::query_as(
+            r#"
+            UPDATE v2_user
+            SET u = 0,
+                d = 0,
+                last_reset_at = $1,
+                reset_count = LEAST(reset_count::bigint + 1, 2147483647)::integer,
+                next_reset_at = $2,
+                updated_at = NOW()
+            WHERE id = $3
+            RETURNING *
+            "#,
+        )
+        .bind(now)
+        .bind(next_reset_at)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            r#"
+            INSERT INTO v2_traffic_reset_logs (
+                user_id, reset_type, reset_time,
+                old_upload, old_download, old_total,
+                new_upload, new_download, new_total,
+                trigger_source, metadata, created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW())
+            "#,
+        )
+        .bind(log.user_id)
+        .bind(&log.reset_type)
+        .bind(log.reset_time)
+        .bind(log.old_upload)
+        .bind(log.old_download)
+        .bind(log.old_total)
+        .bind(log.new_upload)
+        .bind(log.new_download)
+        .bind(log.new_total)
+        .bind(&log.trigger_source)
+        .bind(log.metadata.map(sqlx::types::Json))
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(updated)
+    }
+
     pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
         Self { db, redis }
     }
@@ -651,65 +623,9 @@ impl TrafficResetStore for PgRedisTrafficResetStore {
                 return Ok(None);
             }
 
-            let next_reset_at = plan.as_ref().and_then(|p| {
-                calculate_next_reset_at(
-                    p.reset_traffic_method,
-                    req.system_reset_method,
-                    locked_user.expired_at,
-                    req.now,
-                )
-            });
-            let reset_type = plan
-                .as_ref()
-                .map(|p| reset_type_from_method(p.reset_traffic_method, req.system_reset_method))
-                .unwrap_or(RESET_TYPE_MANUAL);
-
-            let old_upload = locked_user.u;
-            let old_download = locked_user.d;
-            let old_total = old_upload.saturating_add(old_download);
-
-            let updated: User = sqlx::query_as(
-                r#"
-                UPDATE v2_user
-                SET u = 0,
-                    d = 0,
-                    last_reset_at = $1,
-                    reset_count = reset_count + 1,
-                    next_reset_at = $2,
-                    updated_at = NOW()
-                WHERE id = $3
-                RETURNING *
-                "#,
-            )
-            .bind(req.now)
-            .bind(next_reset_at)
-            .bind(locked_user.id)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                r#"
-                INSERT INTO v2_traffic_reset_logs (
-                    user_id, reset_type, reset_time,
-                    old_upload, old_download, old_total,
-                    new_upload, new_download, new_total,
-                    trigger_source, metadata, created_at, updated_at
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, 0, 0, 0, $7, $8, NOW(), NOW())
-                "#,
-            )
-            .bind(locked_user.id)
-            .bind(reset_type)
-            .bind(req.now)
-            .bind(old_upload)
-            .bind(old_download)
-            .bind(old_total)
-            .bind(&req.trigger_source)
-            .bind(req.metadata.map(sqlx::types::Json))
-            .execute(&mut *tx)
-            .await?;
-
-            tx.commit().await?;
+            let (next_reset_at, log) = req.into_log(&locked_user, plan.as_ref());
+            let updated =
+                Self::write_reset(tx, locked_user.id, log.reset_time, next_reset_at, log).await?;
             Ok(Some(updated))
         })
     }
@@ -803,7 +719,7 @@ impl TrafficResetStore for PgRedisTrafficResetStore {
                 SET u = 0,
                     d = 0,
                     last_reset_at = $1,
-                    reset_count = u.reset_count + 1,
+                    reset_count = LEAST(u.reset_count::bigint + 1, 2147483647)::integer,
                     next_reset_at = batch.next_reset_at,
                     updated_at = NOW()
                 FROM UNNEST($2::bigint[], $3::timestamptz[]) AS batch(uid, next_reset_at)
@@ -863,53 +779,7 @@ impl TrafficResetStore for PgRedisTrafficResetStore {
         log: NewTrafficResetLog,
     ) -> BoxFuture<'_, AppResult<User>> {
         Box::pin(async move {
-            let mut tx = self.db.begin().await?;
-            let updated: User = sqlx::query_as(
-                r#"
-                UPDATE v2_user
-                SET u = 0,
-                    d = 0,
-                    last_reset_at = $1,
-                    reset_count = reset_count + 1,
-                    next_reset_at = $2,
-                    updated_at = NOW()
-                WHERE id = $3
-                RETURNING *
-                "#,
-            )
-            .bind(now)
-            .bind(next_reset_at)
-            .bind(user_id)
-            .fetch_one(&mut *tx)
-            .await?;
-
-            sqlx::query(
-                r#"
-                INSERT INTO v2_traffic_reset_logs (
-                    user_id, reset_type, reset_time,
-                    old_upload, old_download, old_total,
-                    new_upload, new_download, new_total,
-                    trigger_source, metadata, created_at, updated_at
-                )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW())
-                "#,
-            )
-            .bind(log.user_id)
-            .bind(&log.reset_type)
-            .bind(log.reset_time)
-            .bind(log.old_upload)
-            .bind(log.old_download)
-            .bind(log.old_total)
-            .bind(log.new_upload)
-            .bind(log.new_download)
-            .bind(log.new_total)
-            .bind(&log.trigger_source)
-            .bind(log.metadata.map(sqlx::types::Json))
-            .execute(&mut *tx)
-            .await?;
-
-            tx.commit().await?;
-            Ok(updated)
+            Self::write_reset(self.db.begin().await?, user_id, now, next_reset_at, log).await
         })
     }
 
@@ -1002,11 +872,12 @@ impl TrafficResetStore for PgRedisTrafficResetStore {
                     if let Some(ref ed) = f.end_date {
                         if let Ok(d) = NaiveDate::parse_from_str(ed.trim(), "%Y-%m-%d") {
                             if let Some(ts) = d
-                                .and_hms_opt(23, 59, 59)
+                                .succ_opt()
+                                .and_then(|next| next.and_hms_opt(0, 0, 0))
                                 .and_then(|dt| dt.and_local_timezone(CST).single())
                                 .map(|d| d.with_timezone(&Utc))
                             {
-                                $qb.push(" AND l.reset_time <= ");
+                                $qb.push(" AND l.reset_time < ");
                                 $qb.push_bind(ts);
                             }
                         }
@@ -1389,7 +1260,6 @@ impl TrafficResetService {
         let per_page = filter.per_page.unwrap_or(20).clamp(1, 200);
         let current_page = filter.page.unwrap_or(1).clamp(1, 100_000);
         let (rows, total) = self.store.query_logs(filter).await?;
-        let last_page = (total.max(0).saturating_add(per_page - 1) / per_page).max(1);
 
         let data = rows
             .into_iter()
@@ -1423,7 +1293,7 @@ impl TrafficResetService {
             data,
             pagination: TrafficResetPaginationDto {
                 current_page,
-                last_page,
+                last_page: crate::services::last_page(total, per_page),
                 per_page,
                 total,
             },
@@ -1499,6 +1369,7 @@ impl TrafficResetService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
 
     #[test]
     fn monthly_yearly_daily_and_never_reset_calculations_are_exact() {

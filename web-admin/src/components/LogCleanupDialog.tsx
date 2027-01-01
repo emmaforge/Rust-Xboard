@@ -12,8 +12,6 @@ import { useToast } from '../providers/toast';
 
 export type LogCleanupRange = '7d' | '30d' | '90d' | 'all';
 
-const RANGES: LogCleanupRange[] = ['7d', '30d', '90d', 'all'];
-
 const RANGE_LABEL_KEY: Record<LogCleanupRange, string> = {
   '7d': 'logCleanup.k003',
   '30d': 'logCleanup.k004',
@@ -28,7 +26,7 @@ export interface LogCleanupDialogProps {
   logName: string;
   /** Calls the backend cleanup endpoint; dryRun=true only counts rows.
    * `before` is an RFC 3339 UTC timestamp (custom date); when set it
-   * overrides `range` on the backend. Only the mail-log page sets it. */
+   * overrides `range` on the backend. Mail and Telegram support it. */
   cleanup: (
     range: LogCleanupRange,
     dryRun: boolean,
@@ -36,88 +34,56 @@ export interface LogCleanupDialogProps {
   ) => Promise<{ matched: number; deleted: number }>;
   /** Called after a successful delete so the page can refresh its list. */
   onDeleted: () => void;
-  /** Show the custom-date input (mail-log page only). */
+  /** Show the custom-date input. */
   allowCustomBefore?: boolean;
 }
 
-/**
- * Shared "清理日志" confirm dialog for the log pages. The caller picks
- * a range (keep last 7/30/90 days, or delete all); the dialog first previews
- * how many rows the range would delete and only deletes after confirmation.
- * Deleted rows cannot be recovered. When `allowCustomBefore` is set, the
- * caller may also pick an exact date — it overrides the range preset.
- */
-export function LogCleanupDialog({
-  open,
-  onClose,
-  logName,
-  cleanup,
-  onDeleted,
-  allowCustomBefore = false,
-}: LogCleanupDialogProps) {
+export function LogCleanupDialog(props: LogCleanupDialogProps) {
+  // Mount fresh for each opening so that even the first preview uses 30 days.
+  return props.open ? <CleanupForm {...props} /> : null;
+}
+
+function CleanupForm({ onClose, logName, cleanup, onDeleted, allowCustomBefore }: LogCleanupDialogProps) {
   const [range, setRange] = useState<LogCleanupRange>('30d');
   const [customBefore, setCustomBefore] = useState('');
-  const [matched, setMatched] = useState<number | null>(null);
-  const [previewing, setPreviewing] = useState(false);
-  const [previewFailed, setPreviewFailed] = useState(false);
+  const [preview, setPreview] = useState<{ key: string; count: number | null }>();
   const [deleting, setDeleting] = useState(false);
   const toast = useToast();
 
-  // Round-8 C8-P2-5: the custom cutoff is entered as Beijing
-  // wall-clock time (panel display timezone), converted to UTC
-  // here regardless of the browser's zone.
-  const customBeforeIso = (() => {
-    if (!allowCustomBefore || customBefore.trim() === '') return undefined;
-    const m = customBefore.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
-    if (!m) return undefined;
-    const utc = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) - 8 * 3600_000;
-    return new Date(utc).toISOString();
-  })();
-
-  // Reset range/custom on every open (a stale 'all' from last time
-  // must not greet the admin).
-  useEffect(() => {
-    if (open) {
-      setRange('30d');
-      setCustomBefore('');
-    }
-  }, [open ]);
-
-  // The parent usually passes an inline `cleanup` closure; keep it in a ref
-  // so the preview effect only re-runs on open/range/date changes.
+  // The panel uses Beijing wall time, independent of the browser's zone.
+  const cutoff = allowCustomBefore && customBefore ? Date.parse(customBefore + '+08:00') : undefined;
+  const invalid = cutoff !== undefined && !Number.isFinite(cutoff);
+  const customBeforeIso = invalid || cutoff === undefined ? undefined : new Date(cutoff).toISOString();
+  const key = range + ':' + (customBeforeIso ?? '');
+  const matched = invalid ? null : preview?.key === key ? preview.count : undefined;
+  const canDelete = !deleting && matched != null && matched > 0;
   const cleanupRef = useRef(cleanup);
   cleanupRef.current = cleanup;
 
   useEffect(() => {
-    if (!open) return;
     let cancelled = false;
-    setMatched(null);
-    setPreviewFailed(false);
-    setPreviewing(true);
-    cleanupRef
-      .current(range, true, customBeforeIso)
-      .then((res) => {
-        if (cancelled) return;
-        setMatched(res.matched);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setPreviewFailed(true);
-      })
-      .finally(() => {
-        if (!cancelled) setPreviewing(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, range, customBeforeIso]);
+    setPreview(undefined);
+    if (invalid) return;
+    async function load() {
+      let count = null;
+      try {
+        const { matched } = await cleanupRef.current(range, true, customBeforeIso);
+        if (Number.isSafeInteger(matched) && matched >= 0) count = matched;
+      } catch {
+        // A failed count leaves confirmation disabled.
+      }
+      if (!cancelled) setPreview({ key, count });
+    }
+    void load();
+    return () => { cancelled = true; };
+  }, [range, customBeforeIso, key, invalid]);
 
   async function handleDelete() {
-    if (matched === null || matched === 0 || deleting) return;
+    if (!canDelete) return;
     setDeleting(true);
     try {
       const res = await cleanupRef.current(range, false, customBeforeIso);
+      if (!Number.isSafeInteger(res.deleted) || res.deleted < 0) throw new Error('Invalid delete count');
       toast.success(t('logCleanup.k014', { count: res.deleted }));
       onDeleted();
       onClose();
@@ -129,7 +95,7 @@ export function LogCleanupDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={(next) => !next && !deleting && onClose()}>
+    <Dialog open onOpenChange={(next) => !next && !deleting && onClose()}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t('logCleanup.k017', { logName })}</DialogTitle>
@@ -140,7 +106,7 @@ export function LogCleanupDialog({
           <div>
             <div className="mb-2 text-sm font-medium text-foreground">{t('logCleanup.k002')}</div>
             <div className="flex flex-wrap gap-2">
-              {RANGES.map((r) => (
+              {(Object.keys(RANGE_LABEL_KEY) as LogCleanupRange[]).map((r) => (
                 <Button
                   key={r}
                   type="button"
@@ -172,15 +138,10 @@ export function LogCleanupDialog({
           )}
 
           <div className="rounded-xl border border-border bg-subtle/60 px-3 py-2.5 text-sm text-secondary">
-            {previewing
-              ? t('logCleanup.k010')
-              : previewFailed
-                ? t('logCleanup.k015')
-                : matched === null
-                  ? t('logCleanup.k010')
-                  : matched === 0
-                    ? t('logCleanup.k008')
-                    : t('logCleanup.k007', { count: matched })}
+            {matched === undefined ? t('logCleanup.k010')
+              : matched === null ? t('logCleanup.k015')
+              : matched === 0 ? t('logCleanup.k008')
+              : t('logCleanup.k007', { count: matched })}
           </div>
         </div>
 
@@ -192,7 +153,7 @@ export function LogCleanupDialog({
             type="button"
             variant="danger"
             onClick={handleDelete}
-            disabled={deleting || previewing || matched === null || matched === 0}
+            disabled={!canDelete}
           >
             {deleting ? t('logCleanup.k013') : t('logCleanup.k012')}
           </Button>

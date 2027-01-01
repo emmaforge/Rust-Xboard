@@ -1,42 +1,44 @@
 @import "tailwindcss";
+@source "../../web-shared/CaptchaWidget.tsx";
+@source "../../web-shared/TicketUploader.tsx";
 
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --bg-canvas: #eef3f9;
+  --bg-canvas: #f5f7fa;
   --bg-surface: #ffffff;
-  --bg-subtle: #dde7f2;
-  --fg-primary: #0a1120;
-  --fg-secondary: rgba(10,17,32,0.86);
-  --fg-muted: rgba(10,17,32,0.70);
-  --border-hairline: rgba(10,17,32,0.18);
-  --brand: #0066ff;
-  --brand-hover: #004fc4;
-  --brand-soft: rgba(0,102,255,0.15);
+  --bg-subtle: #edf1f7;
+  --fg-primary: #172338;
+  --fg-secondary: #46566d;
+  --fg-muted: #5c6c82;
+  --border-hairline: #dce3ed;
+  --brand: #2654c9;
+  --brand-hover: #1d44a7;
+  --brand-soft: #2654c916;
   --brand-fg: #ffffff;
-  --danger: #dc2626;
-  --success: #16a34a;
-  --warning: #ea580c;
-  --shadow-card: 0 0 0 0.5px rgba(0,0,0,0.02), 0 1px 2px rgba(0,0,0,0.04), 0 8px 24px -12px rgba(0,0,0,0.10), 0 24px 48px -24px rgba(0,0,0,0.08);
+  --danger: #b51e28;
+  --success: #16663d;
+  --warning: #95510e;
+  --shadow-card: 0 1px 2px #1723380a;
   --shadow-elevated: 0 0 0 0.5px rgba(0,0,0,0.03), 0 4px 12px rgba(0,0,0,0.06), 0 16px 40px -12px rgba(0,0,0,0.16), 0 40px 80px -32px rgba(0,0,0,0.18);
 }
 
 .dark {
-  --bg-canvas: #000000;
-  --bg-surface: #1c1c1e;
-  --bg-subtle: #2c2c2e;
-  --fg-primary: #ffffff;
-  --fg-secondary: rgba(235,235,245,0.82);
-  --fg-muted: rgba(235,235,245,0.64);
-  --border-hairline: rgba(84,84,88,0.38);
-  --brand: #0b6bcb;
-  --brand-hover: #0959a8;
-  --brand-soft: rgba(10,132,255,0.18);
-  --brand-fg: #ffffff;
-  --danger: #ff453a;
+  --bg-canvas: #111723;
+  --bg-surface: #192231;
+  --bg-subtle: #232f43;
+  --fg-primary: #f0f5fd;
+  --fg-secondary: #c7d3e7;
+  --fg-muted: #adbcd4;
+  --border-hairline: #344259;
+  --brand: #a2bbff;
+  --brand-hover: #bed0ff;
+  --brand-soft: #a2bbff26;
+  --brand-fg: #142145;
+  --danger: #ff8c89;
   --success: #30d158;
   --warning: #ff9f0a;
-  --shadow-card: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 12px 32px -14px rgba(0, 0, 0, 0.55);
+  --shadow-card: none;
   --shadow-elevated: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 24px 56px -16px rgba(0, 0, 0, 0.72);
 }
 
@@ -139,6 +141,52 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+/* Catalog and checkout */
+.xb-catalog-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(15rem,100%),1fr));gap:1rem}
+.xb-plan-card{display:flex;min-width:0;flex-direction:column;overflow:hidden;border:1px solid var(--border-hairline);
+  border-radius:1rem;background:var(--bg-surface);box-shadow:var(--shadow-card)}
+.xb-plan-card-head{padding:1.1rem 1.15rem .95rem}
+.xb-commerce-amount{font-family:var(--font-display);font-size:clamp(1.75rem,3vw,2.75rem);font-weight:740;
+  line-height:1.12;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.xb-plan-specs{margin:0 1.15rem}
+.xb-plan-specs>div,.xb-receipt-line{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:.1rem .65rem}
+.xb-plan-specs>div{padding:.65rem 0;border-block-start:1px solid var(--border-hairline);font-size:.875rem}
+.xb-plan-specs dt{display:flex;align-items:center;gap:.5rem;color:var(--fg-secondary)}
+.xb-plan-specs dt svg{width:1rem;height:1rem;flex:none;color:var(--fg-muted)}
+.xb-plan-specs dd{font-weight:650;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.xb-plan-description{margin:.85rem 1.15rem 0;overflow-wrap:anywhere}
+.xb-plan-card-action{margin-block-start:auto;padding:1.15rem}
+.xb-commerce-button{min-height:2.75rem;height:auto;padding-block:.6rem;white-space:normal;line-height:1.3;overflow-wrap:anywhere;box-shadow:none}
+.xb-commerce-button:focus-visible,.xb-commerce-choice:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.xb-plan-quote{gap:0}
+.xb-quote-heading{padding:1rem 3.25rem 1rem 1rem;padding-inline:1rem 3.25rem;border-block-end:1px solid var(--border-hairline)}
+.xb-quote-grid,.xb-order-grid{display:grid;min-width:0}
+.xb-quote-options,.xb-quote-summary,.xb-order-summary,.xb-order-actions{min-width:0;padding:clamp(1rem,2.25vw,1.6rem)}
+.xb-quote-summary,.xb-order-total{background:var(--bg-subtle)}
+.xb-quote-summary{border-block-start:1px solid var(--border-hairline)}
+.xb-commerce-choice{display:flex;align-items:center;justify-content:space-between;gap:.5rem;min-width:0;min-height:2.875rem;
+  padding:.55rem .75rem;border:1px solid var(--border-hairline);border-radius:.65rem;text-align:start;
+  font-size:.875rem;font-variant-numeric:tabular-nums;cursor:pointer}
+.xb-commerce-choice[aria-pressed="true"]{border-color:var(--brand);background:var(--brand-soft);color:var(--fg-primary);font-weight:650}
+.xb-commerce-choice:disabled{cursor:not-allowed;opacity:.65}
+.xb-choice-indicator{display:grid;place-items:center;line-height:1;flex:none;width:1.1rem;height:1.1rem;
+  border-radius:50%;border:1px solid var(--fg-muted)}
+[aria-pressed="true"] .xb-choice-indicator{background:var(--brand);border-color:var(--brand);color:var(--brand-fg)}
+.xb-receipt-line>*{min-width:0;overflow-wrap:anywhere}
+.xb-order-grid{gap:1rem;align-items:start}
+.xb-order-summary,.xb-order-actions{border-radius:1rem}
+.xb-order-total{padding:1rem;border:1px solid var(--border-hairline);border-radius:.75rem}
+.xb-order-status{display:inline-flex;align-items:center;gap:.4rem;border-radius:999px;padding:.3rem .7rem;
+  background:var(--bg-subtle);color:var(--fg-secondary);font-size:.8125rem;font-weight:650}
+.xb-order-status::before{content:"";width:.5rem;height:.5rem;flex:none;border-radius:50%;background:currentColor}
+.xb-order-status[data-state="0"],.xb-order-status[data-state="1"]{color:var(--warning)}
+.xb-order-status[data-state="3"]{color:var(--success)}
+@media(min-width:640px){
+  .xb-quote-grid{grid-template-columns:minmax(0,1.2fr) minmax(0,1fr)}
+  .xb-quote-summary{border-block-start:0;border-inline-start:1px solid var(--border-hairline);align-content:start}
+}
+@media(min-width:880px){.xb-order-grid{grid-template-columns:minmax(0,1.05fr) minmax(0,1fr)}}
 
 /* Markdown documentation & announcement typography */
 .xb-markdown {
@@ -324,3 +372,9 @@ table :focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
   input, select, textarea, [contenteditable="true"], button[role="combobox"] { font-size: 16px !important; }
 }
 html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+
+
+:where(header, aside, main) :focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--brand) 70%, var(--fg-primary));
+  outline-offset: 2px;
+}

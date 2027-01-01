@@ -9,7 +9,7 @@ use axum::extract::{Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, USER_AGENT};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, head};
 use serde_json::json;
 use tokio::sync::Semaphore;
 use utoipa_axum::router::OpenApiRouter;
@@ -155,9 +155,10 @@ async fn risk_gate(
     token: &str,
     real_ip: Option<String>,
     user_agent: Option<String>,
+    metadata_only: bool,
 ) -> Result<Option<RiskAllowInfo>, Box<Response>> {
     match client_svc
-        .precheck_subscribe_risk(token, real_ip, user_agent)
+        .precheck_subscribe_request(token, real_ip, user_agent, metadata_only)
         .await
     {
         Ok(RiskPrecheckOutcome::Skipped) => Ok(None),
@@ -323,12 +324,8 @@ async fn record_guard_failure_best_effort(
 /// M38: every error path after the risk gate finalises the allow
 /// event as failed (it used to dangle unfinalised on prepare/render
 /// errors, skewing risk statistics).
-async fn finalize_risk_failed(
-    client_svc: Option<&ClientService>,
-    risk: &Option<RiskAllowInfo>,
-    status: i64,
-) {
-    if let (Some(svc), Some((event_id, _))) = (client_svc, risk) {
+async fn finalize_risk_failed(svc: &ClientService, risk: &Option<RiskAllowInfo>, status: i64) {
+    if let Some((event_id, _)) = risk {
         svc.finalize_subscribe_risk(*event_id, false, status).await;
     }
 }
@@ -360,27 +357,25 @@ pub async fn execute_subscribe(
     // Subscription Risk Control runs first (shared gate, H03);
     // SubscriptionGuard recording happens after a successful
     // render (M37, see below) instead of before any work.
-    let client_svc = state.client_service().ok();
-    let mut risk: Option<RiskAllowInfo> = None;
-    // R6 E-M6: HEAD never runs the risk gate. It delivers no body,
-    // arms no burn and writes no guard row; running risk only
-    // polluted event statistics (allow -> failed/200) and could
-    // deny/burn on a metadata probe. Availability is still checked
-    // by prepare_subscription_head.
-    if !is_head && let Some(client_svc) = &client_svc {
-        match risk_gate(
-            state,
-            client_svc,
-            effective_token.unwrap_or(""),
-            real_ip.clone(),
-            user_agent.clone(),
-        )
-        .await
-        {
-            Ok(allow) => risk = allow,
-            Err(res) => return Ok(*res),
-        }
-    }
+    let svc = match state.client_service() {
+        Ok(svc) => svc,
+        Err(err) => return Ok(no_store_err(err.into())),
+    };
+
+    // Metadata probes observe expiry and denial rules without starting a countdown.
+    let risk = match risk_gate(
+        state,
+        svc,
+        effective_token.unwrap_or(""),
+        real_ip.clone(),
+        user_agent.clone(),
+        is_head,
+    )
+    .await
+    {
+        Ok(allow) => allow,
+        Err(res) => return Ok(*res),
+    };
 
     let (host_hdr, origin) = resolve_request_origin(headers, peer_ip, &state.trusted_proxies);
 
@@ -391,125 +386,24 @@ pub async fn execute_subscribe(
         .or_else(|| headers.get(USER_AGENT).and_then(|v| v.to_str().ok()))
         .unwrap_or("");
 
-    let svc = match state.client_service() {
-        Ok(svc) => svc,
-        Err(err) => return Ok(no_store_err(err.into())),
-    };
-
-    // Fast path for `HEAD` requests: skip loading plan, custom templates, node list, and body rendering.
-    if is_head {
-        let head_ctx = match svc
-            .prepare_subscription_head(effective_token, host_hdr, origin.as_deref())
+    let prepared = if is_head {
+        svc.prepare_subscription_head(effective_token, host_hdr, origin.as_deref())
             .await
-        {
-            Ok(ctx) => ctx,
-            Err(err) => {
-                finalize_risk_failed(client_svc, &risk, 500).await;
-                record_guard_failure_best_effort(
-                    client_svc,
-                    effective_token,
-                    real_ip.clone(),
-                    user_agent.clone(),
-                )
-                .await;
-                return Ok(no_store_err(err.into()));
-            }
-        };
-        let Some(ctx) = head_ctx else {
-            record_guard_failure_best_effort(
-                client_svc,
-                effective_token,
-                real_ip.clone(),
-                user_agent.clone(),
-            )
-            .await;
-            if let (Some(client_svc), Some((event_id, _))) = (&client_svc, risk) {
-                client_svc
-                    .finalize_subscribe_risk(event_id, false, 403)
-                    .await;
-            }
-            let mut res = (StatusCode::FORBIDDEN, String::new()).into_response();
-            res.headers_mut().insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("text/plain; charset=utf-8"),
-            );
-            return Ok(no_store(res));
-        };
-        let user_info = UserSubscriptionInfo {
-            uuid: ctx.uuid,
-            token: ctx.token,
-            upload_bytes: ctx.upload_bytes,
-            download_bytes: ctx.download_bytes,
-            total_bytes: ctx.total_bytes,
-            expired_at: ctx.expired_at,
-            reset_day: None,
-            app_name: ctx.app_name,
-            app_url: ctx.app_url,
-            subscribe_url: Some(ctx.subscribe_url),
-            subscribe_domain: ctx.subscribe_domain,
-            show_info_to_server: false,
-            show_protocol_to_server: false,
-            types_filter: None,
-            keywords_filter: None,
-            custom_templates: TemplateOverrides::default(),
-        };
-        let (content_type, resp_headers) = render_subscription_headers(&user_info, ua_or_flag);
-        let mut res = (StatusCode::OK, String::new()).into_response();
-        if let Ok(ct_val) = HeaderValue::from_str(&content_type) {
-            res.headers_mut().insert(CONTENT_TYPE, ct_val);
-        }
-        for (k, v) in resp_headers {
-            if let (Ok(h_name), Ok(h_val)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(&v),
-            ) {
-                res.headers_mut().insert(h_name, h_val);
-            }
-        }
-        // M38: HEAD never arms burn and never counts as a
-        // successful pull (no body was delivered); no guard record.
-        if let Some(client_svc) = &client_svc {
-            finalize_and_arm_risk(client_svc, risk, false, 200, false).await;
-        }
-        return Ok(no_store(res));
-    }
-
-    let prepared = match svc
-        .prepare_subscription(effective_token, host_hdr, origin.as_deref())
-        .await
-    {
-        Ok(ctx) => ctx,
-        Err(err) => {
-            finalize_risk_failed(client_svc, &risk, 500).await;
-            record_guard_failure_best_effort(
-                client_svc,
-                effective_token,
-                real_ip.clone(),
-                user_agent.clone(),
-            )
-            .await;
-            return Ok(no_store_err(err.into()));
-        }
+    } else {
+        svc.prepare_subscription(effective_token, host_hdr, origin.as_deref())
+            .await
     };
-    let Some(ctx) = prepared else {
-        record_guard_failure_best_effort(
-            client_svc,
-            effective_token,
-            real_ip.clone(),
-            user_agent.clone(),
-        )
-        .await;
-        if let (Some(client_svc), Some((event_id, _))) = (&client_svc, risk) {
-            client_svc
-                .finalize_subscribe_risk(event_id, false, 403)
-                .await;
+    let ctx = match prepared {
+        Ok(Some(ctx)) => ctx,
+        other => {
+            let response = match other {
+                Err(err) => no_store_err(err.into()),
+                Ok(_) => no_store((StatusCode::FORBIDDEN, String::new()).into_response()),
+            };
+            finalize_risk_failed(svc, &risk, i64::from(response.status().as_u16())).await;
+            record_guard_failure_best_effort(Some(svc), effective_token, real_ip, user_agent).await;
+            return Ok(response);
         }
-        let mut res = (StatusCode::FORBIDDEN, String::new()).into_response();
-        res.headers_mut().insert(
-            CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
-        return Ok(no_store(res));
     };
 
     let custom_templates = TemplateOverrides {
@@ -543,10 +437,17 @@ pub async fn execute_subscribe(
         subscribe_domain: ctx.subscribe_domain,
         show_info_to_server: ctx.show_info_to_server,
         show_protocol_to_server: ctx.show_protocol_to_server,
-        types_filter: query.types.clone(),
-        keywords_filter: query.filter.clone(),
+        types_filter: if is_head { None } else { query.types.clone() },
+        keywords_filter: if is_head { None } else { query.filter.clone() },
         custom_templates,
     };
+
+    if is_head {
+        // Older custom stores may have created a provisional allow event.
+        finalize_risk_failed(svc, &risk, 200).await;
+        let (content_type, headers) = render_subscription_headers(&user_info, ua_or_flag);
+        return Ok(subscription_response(&content_type, headers, String::new()));
+    }
 
     let nodes: Vec<NodeConfig> = ctx.nodes.into_iter().map(to_protocol_node).collect();
     let render_result: Result<
@@ -584,36 +485,28 @@ pub async fn execute_subscribe(
     let (content_type, resp_headers, body) = match render_result {
         Ok(rendered) => rendered,
         Err(err) => {
-            finalize_risk_failed(client_svc, &risk, 500).await;
-            record_guard_failure_best_effort(
-                client_svc,
-                effective_token,
-                real_ip.clone(),
-                user_agent.clone(),
-            )
-            .await;
+            finalize_risk_failed(svc, &risk, 500).await;
+            record_guard_failure_best_effort(Some(svc), effective_token, real_ip, user_agent).await;
             return Ok(no_store_err(err));
         }
     };
 
-    // M37: record the guard fetch now that rendering succeeded;
-    // a Block discards the body.
-    if let Some(client_svc) = &client_svc
-        && let Err(res) = record_guard_after_render(
-            state,
-            client_svc,
-            effective_token,
-            real_ip.clone(),
-            user_agent.clone(),
-            &risk,
-        )
-        .await
+    if let Err(res) =
+        record_guard_after_render(state, svc, effective_token, real_ip, user_agent, &risk).await
     {
         return Ok(*res);
     }
-    let body_non_empty = !body.is_empty();
+    finalize_and_arm_risk(svc, risk, !body.is_empty()).await;
+    Ok(subscription_response(&content_type, resp_headers, body))
+}
+
+fn subscription_response(
+    content_type: &str,
+    resp_headers: std::collections::BTreeMap<String, String>,
+    body: String,
+) -> Response {
     let mut res = (StatusCode::OK, body).into_response();
-    if let Ok(ct_val) = HeaderValue::from_str(&content_type) {
+    if let Ok(ct_val) = HeaderValue::from_str(content_type) {
         res.headers_mut().insert(CONTENT_TYPE, ct_val);
     }
     for (k, v) in resp_headers {
@@ -624,11 +517,7 @@ pub async fn execute_subscribe(
             res.headers_mut().insert(h_name, h_val);
         }
     }
-    if let Some(client_svc) = &client_svc {
-        // M38: burn arms only on a non-empty successful body.
-        finalize_and_arm_risk(client_svc, risk, true, 200, body_non_empty).await;
-    }
-    Ok(no_store(res))
+    no_store(res)
 }
 
 /// Finalises a risk allow event with the response status and, on a
@@ -638,20 +527,15 @@ pub async fn execute_subscribe(
 async fn finalize_and_arm_risk(
     client_svc: &ClientService,
     risk: Option<RiskAllowInfo>,
-    successful: bool,
-    status: i64,
     arm_burn: bool,
 ) {
     let Some((event_id, burn)) = risk else {
         return;
     };
     client_svc
-        .finalize_subscribe_risk(event_id, successful, status)
+        .finalize_subscribe_risk(event_id, true, 200)
         .await;
-    if successful
-        && arm_burn
-        && let Some((user_id, token_hash, delay)) = burn
-    {
+    if arm_burn && let Some((user_id, token_hash, delay)) = burn {
         client_svc
             .arm_subscribe_risk(user_id, &token_hash, delay)
             .await;
@@ -850,144 +734,97 @@ pub async fn client_subscribe_v2(
     )
 )]
 pub async fn client_app_get_config_v1(
-    State(state): State<AppState>,
-    ClientIp(real_ip): ClientIp,
+    state: State<AppState>,
+    ip: ClientIp,
     headers: HeaderMap,
-    Query(query): Query<ClientTokenQuery>,
+    query: Query<ClientTokenQuery>,
 ) -> Result<Response, ApiError> {
-    // H03: same risk/guard chain as subscribe — this endpoint
-    // returns the full node list and used to bypass both.
-    let client_svc = match state.client_service() {
-        Ok(svc) => svc,
-        Err(err) => return Ok(no_store_err(err.into())),
-    };
-    let user_agent = headers
-        .get(USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let risk = match risk_gate(
-        &state,
-        client_svc,
-        query.token.as_deref().unwrap_or(""),
-        real_ip.clone(),
-        user_agent.clone(),
-    )
-    .await
-    {
-        Ok(allow) => allow,
-        Err(res) => return Ok(*res),
-    };
-    let prepared = client_svc
-        .prepare_v1_app_config(query.token.as_deref())
-        .await;
-    let (user_uuid, raw_nodes, custom_tpl) = match prepared {
-        Ok(v) => v,
-        Err(err) => {
-            finalize_risk_failed(Some(client_svc), &risk, 403).await;
-            record_guard_failure_best_effort(
-                Some(client_svc),
-                query.token.as_deref(),
-                real_ip.clone(),
-                user_agent.clone(),
-            )
-            .await;
-            return Ok(no_store_err(err.into()));
-        }
-    };
-    let nodes: Vec<NodeConfig> = raw_nodes.into_iter().map(to_protocol_node).collect();
-    let yaml = match render_app_clash_config(&user_uuid, &nodes, custom_tpl.as_deref()) {
-        Ok(yaml) => yaml,
-        Err(err) => {
-            finalize_risk_failed(Some(client_svc), &risk, 500).await;
-            record_guard_failure_best_effort(
-                Some(client_svc),
-                query.token.as_deref(),
-                real_ip.clone(),
-                user_agent.clone(),
-            )
-            .await;
-            return Ok(no_store_err(
-                AppError::Internal(anyhow::anyhow!("App Clash YAML render error: {err}")).into(),
-            ));
-        }
-    };
-    if let Err(res) = record_guard_after_render(
-        &state,
-        client_svc,
-        query.token.as_deref(),
-        real_ip,
-        user_agent,
-        &risk,
-    )
-    .await
-    {
-        return Ok(*res);
-    }
-    let body_non_empty = !yaml.is_empty();
-    finalize_and_arm_risk(client_svc, risk, true, 200, body_non_empty).await;
-    let mut res = (StatusCode::OK, yaml).into_response();
-    res.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("text/yaml; charset=utf-8"),
-    );
-    Ok(no_store(res))
+    app_config::<true>(state, ip, headers, query, Method::GET).await
 }
 
 pub async fn client_app_get_config_v2(
+    state: State<AppState>,
+    ip: ClientIp,
+    headers: HeaderMap,
+    query: Query<ClientTokenQuery>,
+) -> Result<Response, ApiError> {
+    app_config::<false>(state, ip, headers, query, Method::GET).await
+}
+
+// Keep the public GET handlers and render the same headers for explicit HEAD
+// routes. Axum strips the body after the handler, too late to undo accounting.
+async fn app_config<const LEGACY_YAML: bool>(
     State(state): State<AppState>,
     ClientIp(real_ip): ClientIp,
     headers: HeaderMap,
     Query(query): Query<ClientTokenQuery>,
+    method: Method,
 ) -> Result<Response, ApiError> {
-    // H03: minimised fields (core) + same risk/guard chain + no-store.
     let client_svc = match state.client_service() {
         Ok(svc) => svc,
         Err(err) => return Ok(no_store_err(err.into())),
     };
+    let token = query.token.as_deref();
     let user_agent = headers
         .get(USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let metadata_only = method == Method::HEAD;
     let risk = match risk_gate(
         &state,
         client_svc,
-        query.token.as_deref().unwrap_or(""),
+        token.unwrap_or(""),
         real_ip.clone(),
         user_agent.clone(),
+        metadata_only,
     )
     .await
     {
         Ok(allow) => allow,
         Err(res) => return Ok(*res),
     };
-    let cfg = match client_svc.get_v2_app_config(query.token.as_deref()).await {
-        Ok(cfg) => cfg,
+    let rendered: Result<_, AppError> = async {
+        if LEGACY_YAML {
+            let (uuid, raw_nodes, template) = client_svc.prepare_v1_app_config(token).await?;
+            let nodes: Vec<_> = raw_nodes.into_iter().map(to_protocol_node).collect();
+            let yaml =
+                render_app_clash_config(&uuid, &nodes, template.as_deref()).map_err(|err| {
+                    AppError::Internal(anyhow::anyhow!("App Clash YAML render error: {err}"))
+                })?;
+            let non_empty = !yaml.is_empty();
+            let mut res = yaml.into_response();
+            res.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/yaml; charset=utf-8"),
+            );
+            Ok((res, non_empty))
+        } else {
+            let cfg = client_svc.get_v2_app_config(token).await?;
+            Ok((Json(json!({ "data": cfg })).into_response(), true))
+        }
+    }
+    .await;
+    let (response, non_empty) = match rendered {
+        Ok(value) => value,
         Err(err) => {
-            finalize_risk_failed(Some(client_svc), &risk, 403).await;
-            record_guard_failure_best_effort(
-                Some(client_svc),
-                query.token.as_deref(),
-                real_ip.clone(),
-                user_agent.clone(),
-            )
-            .await;
-            return Ok(no_store_err(err.into()));
+            let response = no_store_err(err.into());
+            finalize_risk_failed(client_svc, &risk, i64::from(response.status().as_u16())).await;
+            record_guard_failure_best_effort(Some(client_svc), token, real_ip, user_agent).await;
+            return Ok(response);
         }
     };
-    if let Err(res) = record_guard_after_render(
-        &state,
-        client_svc,
-        query.token.as_deref(),
-        real_ip,
-        user_agent,
-        &risk,
-    )
-    .await
-    {
-        return Ok(*res);
+    if metadata_only {
+        // A legacy custom store may have created a provisional event.
+        finalize_risk_failed(client_svc, &risk, 200).await;
+    } else {
+        if let Err(res) =
+            record_guard_after_render(&state, client_svc, token, real_ip, user_agent, &risk).await
+        {
+            return Ok(*res);
+        }
+        finalize_and_arm_risk(client_svc, risk, non_empty).await;
     }
-    finalize_and_arm_risk(client_svc, risk, true, 200, true).await;
-    Ok(no_store(Json(json!({ "data": cfg })).into_response()))
+    Ok(no_store(response))
 }
 
 #[utoipa::path(
@@ -1024,29 +861,18 @@ pub async fn client_app_get_version_v1(
 }
 
 pub async fn client_app_get_version_v2(
-    State(state): State<AppState>,
-    Query(query): Query<ClientTokenQuery>,
+    state: State<AppState>,
+    query: Query<ClientTokenQuery>,
     headers: HeaderMap,
 ) -> Response {
-    // R6 E-M7: no-store like every other token-gated client payload.
-    let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-    let result = async {
-        state
-            .client_service()?
-            .get_app_version(query.token.as_deref(), ua)
-            .await
-    }
-    .await;
-    match result {
-        Ok(data) => no_store(ApiEnvelope::success(data).into_response()),
-        Err(err) => no_store_err(err.into()),
-    }
+    client_app_get_version_v1(state, query, headers).await
 }
 
 pub fn client_v1_openapi_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(client_subscribe_v1))
         .routes(routes!(client_app_get_config_v1))
+        .route("/api/v1/client/app/getConfig", head(app_config::<true>))
         .routes(routes!(client_app_get_version_v1))
 }
 
@@ -1055,7 +881,7 @@ pub fn client_v2_router() -> Router<AppState> {
         .route("/api/v2/client/subscribe", get(client_subscribe_v2))
         .route(
             "/api/v2/client/app/getConfig",
-            get(client_app_get_config_v2),
+            get(client_app_get_config_v2).head(app_config::<false>),
         )
         .route(
             "/api/v2/client/app/getVersion",

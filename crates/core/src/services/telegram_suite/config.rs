@@ -835,69 +835,7 @@ pub fn validate_restore(payload: &Value) -> Result<serde_json::Map<String, Value
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
-
-    use crate::settings::{SettingService, SettingStore};
-
-    /// In-memory settings store for config tests.
-    struct MemStore {
-        rows: Mutex<HashMap<String, Option<String>>>,
-    }
-
-    impl SettingStore for MemStore {
-        fn load_from_cache(
-            &self,
-        ) -> Pin<Box<dyn Future<Output = AppResult<Option<HashMap<String, String>>>> + Send + '_>>
-        {
-            Box::pin(async { Ok(None) })
-        }
-        fn save_to_cache(
-            &self,
-            _raw: &HashMap<String, String>,
-        ) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn invalidate_cache(&self) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-            Box::pin(async { Ok(()) })
-        }
-        fn load_all_from_db(
-            &self,
-        ) -> Pin<Box<dyn Future<Output = AppResult<HashMap<String, Option<String>>>> + Send + '_>>
-        {
-            let m = self.rows.lock().unwrap().clone();
-            Box::pin(async move { Ok(m) })
-        }
-        fn upsert_entries(
-            &self,
-            entries: &[(String, Option<String>)],
-        ) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-            let mut m = self.rows.lock().unwrap();
-            for (k, v) in entries {
-                m.insert(k.clone(), v.clone());
-            }
-            Box::pin(async { Ok(()) })
-        }
-        fn delete_entry(
-            &self,
-            name: &str,
-        ) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + '_>> {
-            self.rows.lock().unwrap().remove(name);
-            Box::pin(async { Ok(()) })
-        }
-    }
-
-    fn mem_settings() -> SettingService {
-        SettingService::with_store(
-            Arc::new(MemStore {
-                rows: Mutex::new(HashMap::new()),
-            }),
-            Duration::from_secs(60),
-        )
-    }
+    use crate::test_settings::mem_settings;
 
     #[test]
     fn defaults_match_original_config_json() {
@@ -1071,7 +1009,7 @@ mod tests {
     /// `/admin backup` Bot command use).
     #[tokio::test]
     async fn save_load_and_restore_roundtrip() {
-        let settings = mem_settings();
+        let settings = mem_settings(&[]);
         // First load runs the (no-op) GB -> MB migration and records the
         // marker, exactly like the first load after deploy; later saves
         // are then already MB and must not be migrated.
@@ -1113,7 +1051,7 @@ mod tests {
     /// untouched, and a second load does not migrate again.
     #[tokio::test]
     async fn reward_units_migrate_gb_to_mb_once() {
-        let settings = mem_settings();
+        let settings = mem_settings(&[]);
         // Values as the old (GB) code stored them.
         settings
             .set("telegram_suite_checkin_reward_type", json!("traffic"))
@@ -1171,7 +1109,7 @@ mod tests {
     /// serves the new MB defaults.
     #[tokio::test]
     async fn reward_units_fresh_store_serves_mb_defaults() {
-        let settings = mem_settings();
+        let settings = mem_settings(&[]);
         let cfg = load_config(&settings).await;
         assert!((cfg.checkin_reward_min - 100.0).abs() < f64::EPSILON);
         assert!((cfg.checkin_reward_max - 1024.0).abs() < f64::EPSILON);

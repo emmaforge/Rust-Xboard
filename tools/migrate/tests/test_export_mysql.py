@@ -170,27 +170,23 @@ class TestParser(unittest.TestCase):
             "CREATE TABLE `t` (`id` int, `name` varchar(10));\n"
             "INSERT INTO `t` VALUES (1,'x'),(2,'y');\n"
         )
-        path = Path(tempfile.mktemp(suffix=".sql"))
-        path.write_text(dump)
-        try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dump.sql"
+            path.write_text(dump, encoding="utf-8")
             parser = em.DumpParser(path, em.Report())
             rows = [r for ev in parser.iter_events({"t"})
                     if ev[0] == "rows" for r in [ev[2]]]
             self.assertEqual(rows, [{"id": 1, "name": "x"},
                                     {"id": 2, "name": "y"}])
-        finally:
-            path.unlink()
 
     def test_dump_without_create_table_is_rejected(self):
         dump = "INSERT INTO `v2_plan` VALUES (1,1,100,'x');\n"
-        path = Path(tempfile.mktemp(suffix=".sql"))
-        path.write_text(dump)
-        try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dump.sql"
+            path.write_text(dump, encoding="utf-8")
             parser = em.DumpParser(path, em.Report())
             with self.assertRaises(em.DumpError):
                 list(parser.iter_events({"v2_plan"}))
-        finally:
-            path.unlink()
 
     def test_multiline_and_comment_lines(self):
         dump = (
@@ -202,16 +198,43 @@ class TestParser(unittest.TestCase):
             "(1,'one'),\n"
             "(2,'two');\n"
         )
-        path = Path(tempfile.mktemp(suffix=".sql"))
-        path.write_text(dump)
-        try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dump.sql"
+            path.write_text(dump, encoding="utf-8")
             parser = em.DumpParser(path, em.Report())
             rows = [ev[2] for ev in parser.iter_events({"t"})
                     if ev[0] == "rows"]
             self.assertEqual(len(rows), 2)
             self.assertEqual(rows[1], {"id": 2, "v": "two"})
-        finally:
-            path.unlink()
+
+    def test_multiline_guide_retains_drop_table_text(self):
+        # SQL-looking words in an ordinary article belong to the string,
+        # while actual outer DROP statements remain ignored.
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=repr(newline)):
+                article = newline.join([
+                    "First line",
+                    "DROP TABLE examples are a topic in this guide",
+                    "Last line",
+                ])
+                dump = newline.join([
+                    "DROP TABLE IF EXISTS `t`;",
+                    "CREATE TABLE `t` (`id` int, `v` text);",
+                    f"INSERT INTO `t` VALUES (1,'{article}');",
+                    "DROP TABLE IF EXISTS `old_notes`;",
+                    "INSERT INTO `t` VALUES (2,'Following record');",
+                    "",
+                ])
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "guide.sql"
+                    path.write_bytes(dump.encode("utf-8"))
+                    parser = em.DumpParser(path, em.Report())
+                    rows = [ev[2] for ev in parser.iter_events({"t"})
+                            if ev[0] == "rows"]
+                    self.assertEqual(rows, [
+                        {"id": 1, "v": article},
+                        {"id": 2, "v": "Following record"},
+                    ])
 
 
 # ---------------------------------------------------------------------------
@@ -365,6 +388,95 @@ class TestOrdersPaymentsCoupons(ExportCase):
         self.assertIsNone(coupons[6]["started_at"])  # 0 -> null (NOW() fb)
         self.assertEqual(
             [q["source_id"] for q in quar if q["kind"] == "coupons"], [4])
+
+    def test_quarantined_orders_do_not_declare_orphan_plans(self):
+        dump = self.build_dump("v1_kinds.sql", "payments_coupons.sql", "orders.sql")
+        sql = dump.read_text(encoding="utf-8")
+        sql = sql.replace("(104,NULL,10,1,NULL,NULL,1,'weird_period'",
+                          "(104,NULL,10,998,NULL,NULL,1,'weird_period'")
+        sql = sql.replace("(102,NULL,10,1,NULL,1,1,'monthly','T102','CB1',1000",
+                          "(102,NULL,10,997,NULL,1,1,'monthly','T102','CB1',-1000")
+        manifest, _, recs, quarantine = self.run_raw_ok(sql)
+        orders = {o["id"]: o for o in recs["orders"]}
+        self.assertEqual(set(orders), {100, 101, 106, 107})
+        self.assertEqual(orders[100]["total_amount"], 1000)
+        self.assertEqual(orders[101]["plan_id"], 999)
+        reasons = {q["source_id"]: q["reason"] for q in quarantine
+                   if q["kind"] == "orders"}
+        self.assertEqual(reasons[104], "unknown_period")
+        self.assertEqual(reasons[102], "negative_total_amount")
+        self.assertEqual(manifest["orphans"]["orders_missing_plan"],
+                         [{"order_id": 101, "missing_plan_id": 999}])
+        self.assertEqual(manifest["extra_counts"]["orders_orphan_plan"], 1)
+
+    def test_resume_recomputes_orphan_plans_from_the_final_bundle(self):
+        fixtures = ("v1_kinds.sql", "payments_coupons.sql", "orders.sql")
+        dump = self.build_dump(*fixtures)
+        proc, out = self.run_export(dump)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        manifest, _, records, quarantine = self.load_bundle(out)
+        old = [{"order_id": 101, "missing_plan_id": 999}]
+        self.assertEqual(manifest["orphans"]["orders_missing_plan"], old)
+        self.assertIn(104, {q["source_id"] for q in quarantine})
+        original_chunks = {f["path"]: (out / f["path"]).read_bytes()
+                           for f in manifest["files"] if f["kind"] == "orders"}
+        original_orders = {row["id"]: row for row in records["orders"]}
+        # An older exporter could also list a quarantined order in the manifest.
+        manifest["orphans"]["orders_missing_plan"].append(
+            {"order_id": 104, "missing_plan_id": 998})
+        manifest["extra_counts"]["orders_orphan_plan"] = 2
+        (out / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        def resume(expected, added=()):
+            proc, _ = self.run_export(dump, extra_args=["--resume", str(out)])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("self-check: OK", proc.stdout)
+            for name, data in original_chunks.items():
+                self.assertEqual((out / name).read_bytes(), data)
+            current, bundle, records, _ = self.load_bundle(out)
+            orders = {row["id"]: row for row in records["orders"]}
+            self.assertEqual(set(orders), set(original_orders) | set(added))
+            self.assertEqual({oid: orders[oid] for oid in original_orders}, original_orders)
+            report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+            for doc in (current, report):
+                self.assertEqual(doc["orphans"]["orders_missing_plan"], expected)
+                self.assertEqual(doc["extra_counts"].get("orders_orphan_plan"),
+                                 len(expected) if expected else None)
+            self.assertEqual([r["count"] for r in report["review"]
+                              if r["code"] == "orphan_orders"],
+                             [len(expected)] if expected else [])
+            return bundle, orders
+
+        order_sql = (FIXTURES / "orders.sql").read_text(encoding="utf-8").splitlines()
+        order_insert = next(line for line in order_sql if line.startswith("INSERT INTO"))
+        orphan_row = next(line for line in order_sql if line.startswith("(101,"))
+        new_row = orphan_row.replace("(101,", "(108,", 1).replace(",999,", ",998,", 1)
+        new_row = new_row.replace("'T101'", "'T108'").removesuffix(",") + ";"
+        add_order = order_insert + "\n" + new_row
+
+        plan_sql = (FIXTURES / "v1_kinds.sql").read_text(encoding="utf-8").splitlines()
+        plan_insert = next(line for line in plan_sql if line.startswith("INSERT INTO `v2_plan`"))
+        plan_row = next(line for line in plan_sql if line.startswith("(1,1,100,'Basic'"))
+        plan_row = plan_row.removesuffix(",") + ";"
+        add_old_plan = plan_insert + "\n" + plan_row.replace("(1,", "(999,", 1)
+        add_new_plan = plan_insert + "\n" + plan_row.replace("(1,", "(998,", 1)
+        new = [{"order_id": 108, "missing_plan_id": 998}]
+
+        with self.subTest(phase="same dump"):
+            resume(old)
+        with self.subTest(phase="append an order"):
+            self.build_dump(*fixtures, extra_sql=add_order)
+            _, orders = resume(old + new, added=(108,))
+            self.assertEqual(orders[108]["plan_id"], 998)
+            self.assertEqual(orders[108]["total_amount"], 500)
+        with self.subTest(phase="restore the original plan"):
+            self.build_dump(*fixtures, extra_sql="\n".join((add_order, add_old_plan)))
+            bundle, _ = resume(new, added=(108,))
+            self.assertIn(999, {row["id"] for row in bundle["plans"]})
+        with self.subTest(phase="restore both plans"):
+            self.build_dump(*fixtures, extra_sql="\n".join((add_order, add_old_plan, add_new_plan)))
+            bundle, _ = resume([], added=(108,))
+            self.assertTrue({998, 999} <= {row["id"] for row in bundle["plans"]})
 
     def test_legacy_refund_amount_column(self):
         _m, _b, recs, _q = self.run_ok("v1_kinds.sql",
@@ -1997,6 +2109,54 @@ INSERT INTO `v2_user` (`id`, `email`, `password`, `is_admin`, `created_at`, `upd
         self.assertEqual(ao["other_admin_emails"],
                          ["second-admin@example.com"])
 
+    def test_without_admin_override_matches_declared_null_type(self):
+        manifest, _bundle, recs, _quar = self.run_raw_ok(
+            self.ADMIN_OVERRIDE_DUMP)
+        self.assertIsNone(manifest["admin_override"])
+        self.assertEqual({user["id"]: user["email"] for user in recs["users"]},
+                         {5: "old-admin@example.com",
+                          9: "second-admin@example.com",
+                          10: "user@example.com"})
+        schema = json.loads((HERE.parent / "manifest.schema.json").read_text(
+            encoding="utf-8"))["properties"]["admin_override"]
+        declared = schema["type"]
+        if isinstance(declared, str):
+            declared = [declared]
+        self.assertIn("null", declared)
+
+    def test_admin_email_only_override_matches_declared_value_types(self):
+        manifest, _bundle, recs, _quar = self.run_raw_ok(
+            self.ADMIN_OVERRIDE_DUMP,
+            extra_args=["--override-admin-email", "admin@example.com"])
+        users = {user["id"]: user for user in recs["users"]}
+        self.assertEqual(users[5]["email"], "admin@example.com")
+        self.assertEqual(users[5]["password"], "5d41402abc4b2a76b9719d911017c592")
+        self.assertEqual(users[9]["email"], "second-admin@example.com")
+        self.assertEqual(users[10]["email"], "user@example.com")
+        override = manifest["admin_override"]
+        self.assertIs(override["password_changed"], False)
+        self.assertIsNone(override["password_cost"])
+        manifest_schema = json.loads(
+            (HERE.parent / "manifest.schema.json").read_text(encoding="utf-8"))
+        with self.subTest(field="bundle_json_sha256"):
+            digest_schema = manifest_schema["properties"]["bundle_json_sha256"]
+            self.assertIn("bundle_json_sha256", manifest_schema["required"])
+            self.assertEqual(digest_schema["type"], "string")
+            self.assertRegex(manifest["bundle_json_sha256"],
+                             digest_schema["pattern"])
+        schema = manifest_schema["properties"]["admin_override"]
+        self.assertTrue(set(schema["required"]).issubset(override))
+        # Compare these emitted value types using the standard library.
+        # This assertion does not implement complete JSON Schema validation.
+        value_types = {str: "string", int: "integer", bool: "boolean",
+                       list: "array", type(None): "null"}
+        for name, value in override.items():
+            with self.subTest(field=name):
+                declared = schema["properties"][name]["type"]
+                if isinstance(declared, str):
+                    declared = [declared]
+                self.assertIn(value_types[type(value)], declared)
+
     def test_admin_override_email_collision(self):
         """The override aborts (exit 2) when the new admin email is
         already used by a different user — importing a duplicate email
@@ -2018,8 +2178,8 @@ class TestRound2R4(ExportCase):
     def test_quarantined_parent_cascades_to_children(self):
         # User 14 is quarantined (duplicate email). Their ticket and
         # its message must quarantine too, not export and abort the
-        # import on FK (D-H4) -- even though tickets precede users in
-        # dump order here via extra_sql placement.
+        # import on FK (D-H4), with either parents or children first in
+        # the dump.
         extra = """
 CREATE TABLE `v2_ticket` (
   `id` int NOT NULL, `user_id` int NOT NULL, `subject` varchar(255) NOT NULL,
@@ -2036,15 +2196,19 @@ CREATE TABLE `v2_ticket_message` (
 INSERT INTO `v2_ticket_message` (`id`, `user_id`, `ticket_id`, `message`, `created_at`, `updated_at`) VALUES
 (90,10,90,'reply on dup ticket',1700000000,1700000000);
 """
-        _manifest, _bundle, recs, quar = self.run_ok(
-            "v1_kinds.sql", extra_sql=extra)
-        self.assertNotIn(90, {t["id"] for t in recs.get("tickets", [])})
-        self.assertNotIn(
-            90, {m["id"] for m in recs.get("ticket_messages", [])})
-        reasons = {(q["kind"], q["source_id"]): q["reason"] for q in quar}
-        self.assertEqual(reasons[("tickets", 90)], "dangling_user_id")
-        self.assertEqual(
-            reasons[("ticket_messages", 90)], "dangling_ticket_id")
+        base = (FIXTURES / "v1_kinds.sql").read_text(encoding="utf-8")
+        for order, sql in (("parents_first", base + "\n" + extra),
+                           ("children_first", extra + "\n" + base)):
+            with self.subTest(order=order):
+                _manifest, _bundle, recs, quar = self.run_raw_ok(
+                    sql, out_name=f"cascade-{order}")
+                self.assertNotIn(90, {t["id"] for t in recs.get("tickets", [])})
+                self.assertNotIn(
+                    90, {m["id"] for m in recs.get("ticket_messages", [])})
+                reasons = {(q["kind"], q["source_id"]): q["reason"] for q in quar}
+                self.assertEqual(reasons[("tickets", 90)], "dangling_user_id")
+                self.assertEqual(
+                    reasons[("ticket_messages", 90)], "dangling_ticket_id")
 
     def test_parser_mysql_forms(self):
         # Doubled-quote escape, introducers, schema-qualified INSERT,

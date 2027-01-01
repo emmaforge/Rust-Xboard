@@ -158,21 +158,25 @@ pub async fn kv_get_expiring(pool: &PgPool, key: &str) -> AppResult<Option<Value
     let Some(raw) = kv_get(pool, key).await? else {
         return Ok(None);
     };
-    // E7-P2-7: dirty values fail closed (unparsable / non-object /
-    // missing expires_at = expired), never treated as live state.
-    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
-        let _ = kv_del(pool, key).await;
-        return Ok(None);
-    };
-    let expired = value
-        .get("expires_at")
-        .and_then(Value::as_i64)
-        .is_none_or(|exp| exp <= now_unix());
-    if expired {
-        let _ = kv_del(pool, key).await;
-        return Ok(None);
+    if let Ok(value) = serde_json::from_str::<Value>(&raw)
+        && value
+            .get("expires_at")
+            .and_then(Value::as_i64)
+            .is_some_and(|exp| exp > now_unix())
+    {
+        return Ok(Some(value));
     }
-    Ok(Some(value))
+    // A concurrent refresh between SELECT and DELETE must survive.
+    if let Err(error) =
+        sqlx::query("DELETE FROM v2_plugin_telegram_suite_kv WHERE key = $1 AND value = $2")
+            .bind(key)
+            .bind(raw)
+            .execute(pool)
+            .await
+    {
+        tracing::warn!(%error, "could not remove expired Telegram value");
+    }
+    Ok(None)
 }
 
 pub async fn kv_set_expiring(
@@ -182,7 +186,10 @@ pub async fn kv_set_expiring(
     ttl_secs: i64,
 ) -> AppResult<()> {
     if let Some(map) = value.as_object_mut() {
-        map.insert("expires_at".to_string(), Value::from(now_unix() + ttl_secs));
+        map.insert(
+            "expires_at".to_string(),
+            Value::from(now_unix().saturating_add(ttl_secs)),
+        );
     }
     kv_set(pool, key, &value.to_string()).await
 }
@@ -203,7 +210,7 @@ pub async fn audit_insert(
          VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(actor_telegram_id)
-    .bind(&action[..action.len().min(64)])
+    .bind(&action[..action.floor_char_boundary(64)])
     .bind(target_user_id)
     .bind(meta.to_string())
     .bind(now_unix())
@@ -270,6 +277,14 @@ pub struct DeliveryRow {
     pub updated_at: i64,
 }
 
+fn delivery_key(key: &str) -> std::borrow::Cow<'_, str> {
+    if key.len() <= 191 {
+        key.into()
+    } else {
+        format!("sha256:{}", sha256_hex(key)).into()
+    }
+}
+
 /// Enqueue a notification (original `queueDelivery`): the dedupe key is
 /// unique, so a repeat enqueue is a no-op — except a row that failed
 /// before its first attempt (`attempts = 0`) is re-queued, exactly like
@@ -283,11 +298,7 @@ pub async fn delivery_enqueue(
     dedupe_key: &str,
     payload: &Value,
 ) -> AppResult<Option<i64>> {
-    let key = if dedupe_key.len() <= 191 {
-        dedupe_key.to_string()
-    } else {
-        format!("sha256:{}", sha256_hex(dedupe_key))
-    };
+    let key = delivery_key(dedupe_key);
     let now = now_unix();
     // R7/E-H5: row + payload in ONE transaction. The old two-step
     // (enqueue, then kv_set payload) let a drain consume an empty
@@ -301,10 +312,10 @@ pub async fn delivery_enqueue(
          ON CONFLICT (dedupe_key) DO NOTHING
          RETURNING id",
     )
-    .bind(&key)
+    .bind(key.as_ref())
     .bind(channel)
     .bind(recipient)
-    .bind(&kind[..kind.len().min(64)])
+    .bind(&kind[..kind.floor_char_boundary(64)])
     .bind(now)
     .fetch_optional(&mut *tx)
     .await?;
@@ -319,7 +330,7 @@ pub async fn delivery_enqueue(
                    AND channel = $3 AND recipient = $4
                  RETURNING id",
             )
-            .bind(&key)
+            .bind(key.as_ref())
             .bind(now)
             .bind(channel)
             .bind(recipient)
@@ -350,11 +361,7 @@ pub async fn delivery_record_skipped(
     dedupe_key: &str,
     reason: &str,
 ) -> AppResult<()> {
-    let key = if dedupe_key.len() <= 191 {
-        dedupe_key.to_string()
-    } else {
-        format!("sha256:{}", sha256_hex(dedupe_key))
-    };
+    let key = delivery_key(dedupe_key);
     let now = now_unix();
     sqlx::query(
         "INSERT INTO v2_plugin_telegram_suite_delivery
@@ -362,10 +369,10 @@ pub async fn delivery_record_skipped(
          VALUES ($1, $2, $3, $4, 'skipped', $5, 0, $6, $6)
          ON CONFLICT (dedupe_key) DO NOTHING",
     )
-    .bind(key)
+    .bind(key.as_ref())
     .bind(channel)
     .bind(recipient)
-    .bind(&kind[..kind.len().min(64)])
+    .bind(&kind[..kind.floor_char_boundary(64)])
     .bind(reason)
     .bind(now)
     .execute(pool)
@@ -383,11 +390,16 @@ pub async fn delivery_claim_batch(pool: &PgPool, limit: i64) -> AppResult<Vec<De
     // rows are failed instead of looping forever.
     let stale_before = now_unix() - 300;
     sqlx::query(
-        "UPDATE v2_plugin_telegram_suite_delivery
-         SET status = CASE WHEN attempts >= 3 THEN 'failed' ELSE 'queued' END,
-             reason = COALESCE(reason, 'reclaimed stale sending row'),
-             updated_at = $2
-         WHERE status = 'sending' AND updated_at < $1",
+        "WITH reclaimed AS (
+             UPDATE v2_plugin_telegram_suite_delivery
+             SET status = CASE WHEN attempts >= 3 THEN 'failed' ELSE 'queued' END,
+                 reason = COALESCE(reason, 'reclaimed stale sending row'),
+                 updated_at = $2
+             WHERE status = 'sending' AND updated_at < $1
+             RETURNING id, status
+         )
+         DELETE FROM v2_plugin_telegram_suite_kv kv USING reclaimed r
+         WHERE r.status = 'failed' AND kv.key = 'delivery:payload:' || r.id::text",
     )
     .bind(stale_before)
     .bind(now_unix())
@@ -423,6 +435,26 @@ pub async fn delivery_claim_batch(pool: &PgPool, limit: i64) -> AppResult<Vec<De
         row.status = "sending".to_string();
     }
     Ok(rows)
+}
+
+/// A batch can outlive the reclaim interval. Renew each row as its turn
+/// arrives. No row means the claim was lost, a NULL payload means missing data.
+pub(super) async fn claimed_payload(
+    pool: &PgPool,
+    id: i64,
+    attempts: i64,
+) -> AppResult<Option<Option<String>>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE v2_plugin_telegram_suite_delivery SET updated_at = $3
+         WHERE id = $1 AND status = 'sending' AND attempts = $2
+         RETURNING (SELECT value FROM v2_plugin_telegram_suite_kv
+                    WHERE key = 'delivery:payload:' || $1::bigint::text)",
+    )
+    .bind(id)
+    .bind(attempts)
+    .bind(now_unix())
+    .fetch_optional(pool)
+    .await?)
 }
 
 /// E7-P2-4: mark only the claim we own (status='sending' and the
@@ -484,7 +516,7 @@ pub async fn delivery_by_key(pool: &PgPool, key: &str) -> AppResult<Option<Deliv
         "SELECT id, dedupe_key, channel, recipient, kind, status, reason, attempts, created_at, updated_at
          FROM v2_plugin_telegram_suite_delivery WHERE dedupe_key = $1",
     )
-    .bind(key)
+    .bind(delivery_key(key).as_ref())
     .fetch_optional(pool)
     .await?;
     Ok(row)
@@ -550,22 +582,25 @@ pub async fn cleanup_register(
 /// the claiming run crashed or timed out). `FOR UPDATE SKIP LOCKED`
 /// keeps concurrent claimers from blocking on each other's rows.
 pub async fn cleanup_claim_due(pool: &PgPool, now: i64, limit: i64) -> AppResult<Vec<CleanupRow>> {
-    let rows: Vec<CleanupRow> = sqlx::query_as(
+    let mut rows: Vec<CleanupRow> = sqlx::query_as(
         "UPDATE v2_plugin_telegram_suite_chat_cleanup
          SET claimed_at = $1
          WHERE id IN (
              SELECT id FROM v2_plugin_telegram_suite_chat_cleanup
              WHERE delete_at <= $1
-               AND (claimed_at IS NULL OR claimed_at < $1 - 600)
-             ORDER BY delete_at ASC LIMIT $2
+               AND (claimed_at IS NULL OR claimed_at < $3)
+             ORDER BY delete_at, id LIMIT $2
              FOR UPDATE SKIP LOCKED
          )
          RETURNING id, chat_id, message_id, sent_at, delete_at, attempts, created_at",
     )
     .bind(now)
     .bind(limit)
+    .bind(now.saturating_sub(600))
     .fetch_all(pool)
     .await?;
+    // UPDATE RETURNING does not preserve the subquery's order.
+    rows.sort_unstable_by_key(|row| (row.delete_at, row.id));
     Ok(rows)
 }
 
@@ -587,15 +622,17 @@ pub async fn cleanup_delete_row(pool: &PgPool, id: i64) -> AppResult<()> {
 }
 
 /// Records one failed delete attempt; returns the new attempt count.
-/// Also clears the claim (R-L6), so a failed row is immediately
-/// re-claimable by the next run instead of waiting out the 600 s
-/// stale-claim window.
+/// Release retryable rows immediately. Keep the final claim through
+/// deletion so another worker cannot issue a fourth Bot API request.
 pub async fn cleanup_bump_attempts(pool: &PgPool, id: i64) -> AppResult<i32> {
     let attempts: i32 = sqlx::query_scalar(
         "UPDATE v2_plugin_telegram_suite_chat_cleanup
-         SET attempts = attempts + 1, claimed_at = NULL WHERE id = $1 RETURNING attempts",
+         SET attempts = attempts + 1,
+             claimed_at = CASE WHEN attempts + 1 >= $2 THEN claimed_at END
+         WHERE id = $1 RETURNING attempts",
     )
     .bind(id)
+    .bind(super::cleanup::CLEANUP_MAX_ATTEMPTS as i32)
     .fetch_one(pool)
     .await?;
     Ok(attempts)
@@ -664,6 +701,36 @@ pub async fn prefs_set(pool: &PgPool, user_id: i64, expire: bool, traffic: bool)
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// Only change the selected switch in each store. Lock the user first,
+/// then merge into the Telegram row, preserving its digest and other flag.
+pub(super) async fn set_reminder(
+    pool: &PgPool,
+    user_id: i64,
+    expire: Option<bool>,
+    traffic: Option<bool>,
+) -> AppResult<(bool, bool)> {
+    Ok(sqlx::query_as(
+        "WITH changed AS (
+            UPDATE v2_user SET remind_expire = COALESCE($2, remind_expire),
+                remind_traffic = COALESCE($3, remind_traffic), updated_at = NOW()
+            WHERE id = $1 RETURNING id
+         )
+         INSERT INTO v2_plugin_telegram_suite_prefs AS p
+             (user_id, expire_enabled, traffic_enabled, updated_at)
+         SELECT id, COALESCE($2, TRUE), COALESCE($3, TRUE), $4 FROM changed
+         ON CONFLICT (user_id) DO UPDATE SET
+             expire_enabled = COALESCE($2, p.expire_enabled),
+             traffic_enabled = COALESCE($3, p.traffic_enabled), updated_at = EXCLUDED.updated_at
+         RETURNING expire_enabled, traffic_enabled",
+    )
+    .bind(user_id)
+    .bind(expire)
+    .bind(traffic)
+    .bind(now_unix())
+    .fetch_one(pool)
+    .await?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1276,14 +1343,14 @@ pub async fn delete_suite_logs_before(
     // not orphan them. Runs AFTER the row delete so this batch's
     // payloads are collected in the same pass.
     if kind == TelegramSuiteLogKind::Delivery {
-        let _ = sqlx::query(
+        sqlx::query(
             "DELETE FROM v2_plugin_telegram_suite_kv kv \
              WHERE kv.key LIKE 'delivery:payload:%' \
                AND NOT EXISTS (SELECT 1 FROM v2_plugin_telegram_suite_delivery d \
                                WHERE kv.key = 'delivery:payload:' || d.id::text)",
         )
         .execute(pool)
-        .await;
+        .await?;
     }
     Ok(total)
 }
@@ -1415,9 +1482,11 @@ pub fn order_status_label(status: i16) -> &'static str {
 
 pub fn order_type_label(order_type: i16) -> &'static str {
     match order_type {
-        1 => "新购",
-        2 => "续费",
-        3 => "升级",
+        Order::TYPE_NEW_PURCHASE => "新购",
+        Order::TYPE_RENEWAL => "续费",
+        Order::TYPE_UPGRADE => "升级",
+        Order::TYPE_RESET_TRAFFIC => "流量重置",
+        Order::TYPE_TOPUP => "余额充值",
         _ => "未知",
     }
 }
@@ -1549,8 +1618,8 @@ pub async fn list_group_nodes(
         .into_iter()
         .map(|r| {
             let state = match r.last_check_at {
-                Some(check) if now_unix - check <= 300 => match r.last_push_at {
-                    Some(push) if now_unix - push <= 300 => "在线",
+                Some(check) if now_unix.saturating_sub(check) <= 300 => match r.last_push_at {
+                    Some(push) if now_unix.saturating_sub(push) <= 300 => "在线",
                     _ => "在线，暂无推送",
                 },
                 _ => "离线",
@@ -1851,8 +1920,8 @@ pub async fn node_status_counts(
         }
         total += 1;
         match r.last_check_at {
-            Some(check) if now_unix - check <= 300 => match r.last_push_at {
-                Some(push) if now_unix - push <= 300 => online += 1,
+            Some(check) if now_unix.saturating_sub(check) <= 300 => match r.last_push_at {
+                Some(push) if now_unix.saturating_sub(push) <= 300 => online += 1,
                 _ => {
                     no_push += 1;
                     bad_names.push(format!("{}（无推送）", r.name));
@@ -1901,11 +1970,11 @@ pub async fn traffic_spike_users(
 }
 
 pub async fn table_exists(pool: &PgPool, name: &str) -> AppResult<bool> {
-    let row: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
-        .bind(format!("public.{name}"))
+    // Resolve through the same search_path as the unqualified queries below.
+    Ok(sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(name)
         .fetch_one(pool)
-        .await?;
-    Ok(row.is_some())
+        .await?)
 }
 
 /// Failed jobs in the last N seconds, from the persistent job-run log
@@ -1967,7 +2036,7 @@ pub async fn delivery_backlog_old(pool: &PgPool, older_than_secs: i64) -> AppRes
         "SELECT COUNT(*)::bigint FROM v2_plugin_telegram_suite_delivery
          WHERE status IN ('queued', 'sending') AND updated_at < $1",
     )
-    .bind(now_unix() - older_than_secs)
+    .bind(now_unix().saturating_sub(older_than_secs))
     .fetch_one(pool)
     .await?;
     Ok(n)

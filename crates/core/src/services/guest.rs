@@ -181,32 +181,42 @@ impl GuestPlanStore for PgGuestPlanStore {
 
 /// Parses `email_whitelist_suffix` setting (JSON array or comma-delimited string) or falls back to default.
 pub async fn get_email_whitelist_suffixes(settings: &SettingService) -> AppResult<Vec<String>> {
-    match settings.get("email_whitelist_suffix").await? {
+    Ok(whitelist(
+        settings
+            .ensure_loaded()
+            .await?
+            .get("email_whitelist_suffix"),
+    ))
+}
+
+fn whitelist(raw: Option<&Value>) -> Vec<String> {
+    match raw {
         Some(Value::Array(arr)) => {
-            let list: Vec<String> = arr
-                .into_iter()
-                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+            let list: Vec<_> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(str::to_owned)
                 .collect();
-            if list.is_empty() {
-                Ok(DEFAULT_EMAIL_WHITELIST_SUFFIXES
-                    .iter()
-                    .map(|s| (*s).to_string())
-                    .collect())
-            } else {
-                Ok(list)
+            if !list.is_empty() {
+                return list;
             }
         }
-        Some(Value::String(csv)) if !csv.trim().is_empty() => Ok(csv
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()),
-        _ => Ok(DEFAULT_EMAIL_WHITELIST_SUFFIXES
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect()),
+        Some(Value::String(csv)) if !csv.trim().is_empty() => {
+            return csv
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+        }
+        _ => {}
     }
+    DEFAULT_EMAIL_WHITELIST_SUFFIXES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 /// Converts stored `v2_plan.transfer_enable` into bytes cleanly (accepting either raw bytes >= 1 GiB
@@ -261,63 +271,33 @@ impl GuestService {
 
     /// Implements `Guest\CommController@config`.
     pub async fn get_comm_config(&self) -> AppResult<GuestCommConfig> {
-        let is_email_verify = u8::from(self.settings.get_bool("email_verify", false).await?);
-        let is_login_with_mail_link = u8::from(
-            self.settings
-                .get_bool("login_with_mail_link_enable", false)
-                .await?,
-        );
-        let is_invite_force = u8::from(self.settings.get_bool("invite_force", false).await?);
-        let whitelist_enabled = self
-            .settings
-            .get_bool("email_whitelist_enable", false)
-            .await?;
-        let email_whitelist_suffix = if whitelist_enabled {
-            EmailWhitelistField::Enabled(get_email_whitelist_suffixes(&self.settings).await?)
-        } else {
-            EmailWhitelistField::Disabled(0)
-        };
-
-        let user_captcha = self.settings.get_bool("captcha_enable", false).await?;
+        let snap = self.settings.ensure_loaded().await?;
+        let enabled = |key| snap.boolean(key, false);
+        let user_captcha = enabled("captcha_enable");
         let is_captcha = u8::from(user_captcha);
-        // The admin page must render its widget whenever the backend will
-        // require a token for an admin login: the uniform user gate, or
-        // the admin-only layer (effective admin switch). Otherwise an
-        // admin login would fail with a bare captcha error and no widget
-        // to solve.
-        let is_admin_captcha =
-            u8::from(user_captcha || self.settings.admin_captcha_enabled().await?);
-        let captcha_type = self
-            .settings
-            .get_string("captcha_type", "recaptcha")
-            .await?;
-
         Ok(GuestCommConfig {
-            tos_url: self.settings.get_opt_string("tos_url").await?,
-            is_email_verify,
-            is_login_with_mail_link,
-            is_invite_force,
-            email_whitelist_suffix,
+            tos_url: snap.string("tos_url"),
+            is_email_verify: u8::from(enabled("email_verify")),
+            is_login_with_mail_link: u8::from(enabled("login_with_mail_link_enable")),
+            is_invite_force: u8::from(enabled("invite_force")),
+            email_whitelist_suffix: if enabled("email_whitelist_enable") {
+                EmailWhitelistField::Enabled(whitelist(snap.get("email_whitelist_suffix")))
+            } else {
+                EmailWhitelistField::Disabled(0)
+            },
             is_captcha,
-            is_admin_captcha,
-            captcha_type,
-            recaptcha_site_key: self.settings.get_opt_string("recaptcha_site_key").await?,
-            recaptcha_v3_site_key: self
-                .settings
-                .get_opt_string("recaptcha_v3_site_key")
-                .await?,
-            turnstile_site_key: self.settings.get_opt_string("turnstile_site_key").await?,
-            app_description: self.settings.get_opt_string("app_description").await?,
-            app_name: self.settings.get_string("app_name", "XBoard").await?,
-            frontend_background_url: self
-                .settings
-                .get_opt_string("frontend_background_url")
-                .await?,
-            frontend_background_url_mobile: self
-                .settings
-                .get_opt_string("frontend_background_url_mobile")
-                .await?,
-            logo: self.settings.get_opt_string("logo").await?,
+            is_admin_captcha: u8::from(user_captcha || snap.admin_captcha_enabled()),
+            captcha_type: snap
+                .string("captcha_type")
+                .unwrap_or_else(|| "recaptcha".into()),
+            recaptcha_site_key: snap.string("recaptcha_site_key"),
+            recaptcha_v3_site_key: snap.string("recaptcha_v3_site_key"),
+            turnstile_site_key: snap.string("turnstile_site_key"),
+            app_description: snap.string("app_description"),
+            app_name: snap.string("app_name").unwrap_or_else(|| "XBoard".into()),
+            frontend_background_url: snap.string("frontend_background_url"),
+            frontend_background_url_mobile: snap.string("frontend_background_url_mobile"),
+            logo: snap.string("logo"),
             is_recaptcha: is_captcha,
         })
     }
@@ -337,7 +317,7 @@ impl GuestService {
         for PlanWithActiveCount { plan, active_users } in candidates {
             // `PlanService::hasCapacity`: unlimited when `capacity_limit` is `None`; otherwise must have remaining slots
             if let Some(limit) = plan.capacity_limit
-                && i64::from(limit) - active_users <= 0
+                && i64::from(limit) <= active_users
             {
                 continue;
             }
@@ -421,7 +401,7 @@ pub fn format_public_plan_with_active(
         reset_price: plan.price_for_period(PlanPeriod::ResetTraffic),
         capacity_limit,
         capacity_remaining: match (plan.capacity_limit, active_users) {
-            (Some(limit), Some(active)) => Some((i64::from(limit) - active).max(0)),
+            (Some(limit), Some(active)) => Some(i64::from(limit).saturating_sub(active).max(0)),
             _ => None,
         },
         transfer_enable: display_gb,

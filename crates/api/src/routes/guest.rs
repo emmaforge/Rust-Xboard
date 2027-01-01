@@ -10,8 +10,12 @@ use axum::routing::get;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 use xboard_core::payments::NotifyRequest;
+use xboard_core::payments::btcpay::{PAID_OVER, PAID_PARTIAL};
+use xboard_core::payments::coinpayments::{COIN_AMOUNT_MISMATCH, mismatch_detail};
 use xboard_core::services::guest::{GuestCommConfig, PublicPlanDto};
-use xboard_core::services::order::PossibleDuplicateAfterFallbackAlert;
+use xboard_core::services::order::{
+    GatewayReconciliation, PossibleDuplicateAfterFallbackAlert, clawback_recon_reason_eligible,
+};
 use xboard_core::services::payment::PaymentNotifyOutcome;
 use xboard_core::services::telegram::{TelegramWebhookQuery, TelegramWebhookUpdate};
 
@@ -139,6 +143,20 @@ fn fallback_duplicate_alert_text(
     )
 }
 
+// Persist one reason for unknown fiat amounts, keeping the gateway's
+// actual evidence in notes. BTCPay reports status in the invoice lookup.
+fn coin_discrepancy(reason: &str, req: &NotifyRequest) -> ApiResult<Option<String>> {
+    let status = match reason {
+        PAID_OVER => "PaidOver",
+        PAID_PARTIAL => "PaidPartial",
+        COIN_AMOUNT_MISMATCH => return Ok(Some(mismatch_detail(req)?)),
+        _ => return Ok(None),
+    };
+    Ok(Some(format!(
+        "; BTCPay additionalStatus={status}, fiat paid unknown"
+    )))
+}
+
 async fn handle_payment_notify(
     state: AppState,
     method: String,
@@ -180,8 +198,7 @@ async fn handle_payment_notify(
 
     match outcome {
         PaymentNotifyOutcome::Ignored { custom_result } => Ok(custom_result.into_response()),
-        // M03: dispute/refund — record reconciliation + alert admins,
-        // ack the gateway. Never settles/un-opens by itself.
+        // Record only. A discrepancy cannot grant or revoke entitlements.
         PaymentNotifyOutcome::Reconciliation {
             payment_id,
             reason,
@@ -196,15 +213,23 @@ async fn handle_payment_notify(
             } else {
                 method.clone()
             };
+            let detail = coin_discrepancy(&reason, &notify_req)?;
+            let coin_mismatch = detail.is_some();
+            let reason = if coin_mismatch {
+                COIN_AMOUNT_MISMATCH.to_owned()
+            } else {
+                reason
+            };
             let recorded = state
                 .order_service()?
-                .record_gateway_reconciliation(
-                    trade_no.clone(),
+                .record_gateway_event(GatewayReconciliation {
+                    trade_no: trade_no.clone(),
                     payment_id,
-                    callback_no.clone(),
+                    callback_no: callback_no.clone(),
                     amount_cents,
-                    reason.clone(),
-                )
+                    reason: reason.clone(),
+                    detail,
+                })
                 .await?;
             tracing::error!(
                 payment_id,
@@ -213,7 +238,7 @@ async fn handle_payment_notify(
                 callback_no = %callback_no,
                 amount_cents,
                 recorded = ?recorded,
-                "gateway dispute/refund event recorded for reconciliation"
+                "gateway event requires reconciliation"
             );
             let alert_worthy = match &recorded {
                 Some((_, _, inserted)) => *inserted,
@@ -228,18 +253,38 @@ async fn handle_payment_notify(
                     }
                     None => "未能匹配本站订单，请到支付网关核对".to_string(),
                 };
+                let text = if clawback_recon_reason_eligible(&reason) {
+                    format!(
+                        "⚠️支付网关拒付/退款事件待处理\n———————————————\n原因：{reason}\n金额：{amount_yuan}元\n支付接口：{method}\n{recon_text}\n回调单号：`{callback_no}`\n处理：先在支付网关确认钱是否已退/被拒付，再到后台对账页一键收回套餐权益和佣金（登记本身不会向网关退款）。"
+                    )
+                } else {
+                    let amount = if coin_mismatch {
+                        "币数不符，法币实付待核".to_string()
+                    } else {
+                        format!("{amount_yuan}元")
+                    };
+                    format!(
+                        "⚠️收款待核对\n原因：{reason}\n金额：{amount}\n支付接口：{method}\n{recon_text}\n回调单号：`{callback_no}`\n本次通知未开通，请核对网关实收后登记处理结果。"
+                    )
+                };
                 // M15: await the real enqueue on the callback path.
                 if let Err(err) = dispatcher
                     .dispatch(xboard_jobs::queue::AsyncJob::SendTelegramAdmin {
-                        text: format!(
-                            "⚠️支付网关拒付/退款事件待处理\n———————————————\n原因：{reason}\n金额：{amount_yuan}元\n支付接口：{method}\n{recon_text}\n回调单号：`{callback_no}`\n处理：先在支付网关确认钱是否已退/被拒付，再到后台对账页一键收回套餐权益和佣金（登记本身不会向网关退款）。"
-                        ),
+                        text,
                         include_staff: true,
                     })
                     .await
                 {
-                    tracing::warn!(error = %err, "failed to enqueue dispute/refund Telegram alert (non-fatal)");
+                    tracing::warn!(error = %err, "failed to enqueue reconciliation Telegram alert (non-fatal)");
                 }
+            }
+            if coin_mismatch && recorded.is_none() {
+                return Err(xboard_core::error::AppError::business(
+                    503,
+                    503,
+                    "Receipt not recorded",
+                )
+                .into());
             }
             Ok(custom_result.into_response())
         }
@@ -547,7 +592,14 @@ pub async fn guest_payment_notify_get(
         ("method" = String, Path, description = "Payment driver identifier (e.g. EPay, AlipayF2F, StripeCheckout, BTCPay, Coinbase, MGate)"),
         ("uuid" = String, Path, description = "Payment instance UUID")
     ),
-    request_body(content = String, description = "Raw gateway callback payload (form-urlencoded or JSON)"),
+    request_body(
+        description = "Send the gateway's original bytes and required headers. Some channels supply their fields in the query string. Verification uses the raw payload specific to each gateway.",
+        content(
+            (String = "text/plain"),
+            (BTreeMap<String, String> = "application/x-www-form-urlencoded"),
+            (serde_json::Value = "application/json")
+        )
+    ),
     responses(
         (status = 200, description = "Gateway acknowledgment string (e.g. success / IPN OK)", body = String),
         (status = 400, description = "Order not found or gateway mismatch"),
@@ -630,7 +682,7 @@ pub async fn guest_payment_notify_uuid_post(
 }
 
 pub fn guest_openapi_router() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new()
+    let mut router = OpenApiRouter::new()
         .routes(routes!(guest_comm_config))
         .routes(routes!(guest_plan_fetch))
         .routes(routes!(guest_payment_notify_get))
@@ -645,12 +697,36 @@ pub fn guest_openapi_router() -> OpenApiRouter<AppState> {
         .route(
             "/api/v1/guest/login-background.css",
             get(guest_login_background_css),
-        )
+        );
+
+    // Query-only POSTs need no body. Option<T> would also make the
+    // text and form values nullable when a body is present.
+    if let Some(utoipa::openapi::RefOr::T(body)) = router
+        .get_openapi_mut()
+        .paths
+        .paths
+        .get_mut("/api/v1/guest/payment/notify/{method}/{uuid}")
+        .and_then(|path| path.post.as_mut())
+        .and_then(|operation| operation.request_body.as_mut())
+    {
+        body.required = None;
+    }
+    router
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn btcpay_discrepancy_uses_invoice_status_only() {
+        let req = NotifyRequest::default();
+        for (reason, status) in [(PAID_OVER, "PaidOver"), (PAID_PARTIAL, "PaidPartial")] {
+            let text = coin_discrepancy(reason, &req).unwrap().unwrap();
+            assert!(text.contains(status) && text.contains("fiat paid unknown"));
+        }
+        assert_eq!(coin_discrepancy("gateway_refund", &req).unwrap(), None);
+    }
 
     #[test]
     fn fallback_duplicate_alert_text_is_detailed() {

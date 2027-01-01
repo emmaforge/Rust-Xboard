@@ -16,12 +16,12 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, oneshot};
 use xboard_core::error::AppResult;
 use xboard_core::services::update::{
     DEFAULT_UPDATE_SIGNING_PUBLIC_KEY, ReleaseAsset, SHA256SUMS_NAME, SHA256SUMS_SIG_NAME,
-    StagedUpdate, UpdateConfig, UpdateError, UpdateInfo, UpdateService, current_version,
-    decode_public_key, sha256_hex,
+    StagedUpdate, UpdateConfig, UpdateError, UpdateInfo, UpdateService, UpdateState,
+    acquire_update_lock, current_version, decode_public_key, read_update_state, sha256_hex,
 };
 use xboard_core::settings::{SettingService, SettingStore};
 
@@ -86,6 +86,7 @@ struct StubState {
     files: Mutex<HashMap<String, Vec<u8>>>,
     releases_hits: AtomicUsize,
     download_hits: AtomicUsize,
+    pause_asset_once: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl StubState {
@@ -96,6 +97,7 @@ impl StubState {
             files: Mutex::new(HashMap::new()),
             releases_hits: AtomicUsize::new(0),
             download_hits: AtomicUsize::new(0),
+            pause_asset_once: Mutex::new(None),
         }
     }
 }
@@ -153,6 +155,16 @@ async fn serve_stub(listener: TcpListener, state: Arc<StubState>) {
                 body.len()
             );
             let _ = socket.write_all(header.as_bytes()).await;
+            if path.ends_with(".tar.gz") {
+                let pause = state.pause_asset_once.lock().await.take();
+                if let Some(resume) = pause {
+                    socket.write_all(&body[..1]).await.unwrap();
+                    if resume.await.is_ok() {
+                        let _ = socket.write_all(&body[1..]).await;
+                    }
+                    return;
+                }
+            }
             let _ = socket.write_all(&body).await;
         });
     }
@@ -247,30 +259,25 @@ fn throwaway_keypair() -> (SigningKey, String) {
 
 /// Serves a complete, correctly signed release for `tag` and returns the
 /// service pointed at the stub plus the stub state.
-async fn signed_release_setup(
+async fn signed_release_setup(tag: &str, asset_bytes: &[u8]) -> (UpdateService, Arc<StubState>) {
+    let (service, state, _) = signed_release_with_asset(tag, asset_name(tag), asset_bytes).await;
+    (service, state)
+}
+
+async fn signed_release_with_asset(
     tag: &str,
+    asset: String,
     asset_bytes: &[u8],
-) -> (UpdateService, Arc<StubState>, SigningKey) {
+) -> (UpdateService, Arc<StubState>, SocketAddr) {
     let (signing, pubkey_hex) = throwaway_keypair();
-    let asset = asset_name(tag);
     let sums_text = format!("{}  {asset}\n", sha256_hex(asset_bytes));
     let sig = signing.sign(sums_text.as_bytes());
-    let state = StubState::new(String::new());
-    state
-        .files
-        .lock()
-        .await
-        .insert(asset.clone(), asset_bytes.to_vec());
-    state
-        .files
-        .lock()
-        .await
-        .insert(SHA256SUMS_NAME.to_string(), sums_text.into_bytes());
-    state
-        .files
-        .lock()
-        .await
-        .insert(SHA256SUMS_SIG_NAME.to_string(), sig.to_bytes().to_vec());
+    let mut state = StubState::new(String::new());
+    state.files.get_mut().extend([
+        (asset.clone(), asset_bytes.to_vec()),
+        (SHA256SUMS_NAME.to_string(), sums_text.into_bytes()),
+        (SHA256SUMS_SIG_NAME.to_string(), sig.to_bytes().to_vec()),
+    ]);
     let (addr, state) = start_stub(state).await;
     let release = make_release(
         addr,
@@ -284,7 +291,7 @@ async fn signed_release_setup(
     );
     *state.releases_json.lock().await = releases_body(vec![release]);
     let service = service_for(addr, &pubkey_hex, Some(test_settings()));
-    (service, state, signing)
+    (service, state, addr)
 }
 
 // --- check tests ---
@@ -466,7 +473,7 @@ async fn check_api_failure_without_cache_returns_default_info() {
 #[tokio::test]
 async fn download_happy_path_verifies_hash_and_signature() {
     let asset_bytes = b"fake release tarball bytes v0.4.0";
-    let (service, state, _signing) = signed_release_setup("v0.4.0", asset_bytes).await;
+    let (service, state) = signed_release_setup("v0.4.0", asset_bytes).await;
     let info = service.check_for_updates(false).await.unwrap();
     assert!(info.has_update);
 
@@ -498,47 +505,170 @@ async fn download_happy_path_verifies_hash_and_signature() {
     let state_rec: Value = serde_json::from_str(&state_json).unwrap();
     assert_eq!(state_rec["state"], "staged");
     assert_eq!(state_rec["tag"], "v0.4.0");
-    let _ = state;
+    assert_eq!(state.download_hits.load(Ordering::SeqCst), 3);
+    let files = state.files.lock().await;
+    for name in [SHA256SUMS_NAME, SHA256SUMS_SIG_NAME] {
+        let path = staged.staged_dir.join(name);
+        assert!(path.is_file(), "published Staged without {name}");
+        assert_eq!(std::fs::read(&path).unwrap(), files[name]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
     let _ = std::fs::remove_dir_all(service.update_dir());
 }
 
 #[tokio::test]
-async fn download_tampered_asset_fails_hash_and_cleans_up() {
-    let asset_bytes = b"real release bytes";
-    // Setup where the served asset is tampered after the sums were signed.
-    let (signing, pubkey_hex) = throwaway_keypair();
-    let asset = asset_name("v0.4.0");
-    let sums_text = format!("{}  {asset}\n", sha256_hex(asset_bytes));
-    let sig = signing.sign(sums_text.as_bytes());
-    let stub = StubState::new(String::new());
-    stub.files
-        .lock()
-        .await
-        .insert(asset.clone(), b"tampered bytes".to_vec());
-    stub.files
-        .lock()
-        .await
-        .insert(SHA256SUMS_NAME.to_string(), sums_text.into_bytes());
-    stub.files
-        .lock()
-        .await
-        .insert(SHA256SUMS_SIG_NAME.to_string(), sig.to_bytes().to_vec());
-    let (addr, stub) = start_stub(stub).await;
-    let release = make_release(
-        addr,
-        "v0.4.0",
-        false,
-        &[
-            asset,
-            SHA256SUMS_NAME.to_string(),
-            SHA256SUMS_SIG_NAME.to_string(),
-        ],
+async fn download_interrupted_checksum_write_cleans_stage_and_allows_retry() {
+    let (service, _) = signed_release_setup("v0.4.0", b"verified fixture").await;
+    let info = service.check_for_updates(false).await.unwrap();
+    let stage = service.update_dir().join(&info.tag);
+    for name in [SHA256SUMS_NAME, SHA256SUMS_SIG_NAME] {
+        let mut block_publish = |_, _| std::fs::create_dir_all(stage.join(name)).unwrap();
+        let result = service
+            .download_release(&info, Some(&mut block_publish))
+            .await;
+        assert!(
+            matches!(result, Err(UpdateError::Io(_))),
+            "{name}: {result:?}"
+        );
+        assert!(!stage.exists());
+        let record = read_update_state(service.update_dir()).unwrap().unwrap();
+        assert_eq!(record.state, UpdateState::Failed);
+    }
+    service.download_release(&info, None).await.unwrap();
+    assert!(stage.join(SHA256SUMS_SIG_NAME).is_file());
+    std::fs::remove_dir_all(service.update_dir()).unwrap();
+}
+
+#[tokio::test]
+async fn download_interrupted_cancellation_cleans_partial_and_allows_retry() {
+    check_inflight_download(true).await;
+}
+
+#[tokio::test]
+async fn download_interrupted_concurrent_call_keeps_first_owner() {
+    check_inflight_download(false).await;
+}
+
+async fn check_inflight_download(cancel: bool) {
+    let bytes = b"two part fixture";
+    let (service, state) = signed_release_setup("v0.4.0", bytes).await;
+    let info = service.check_for_updates(false).await.unwrap();
+    let dir = service.update_dir();
+    let stage = dir.join(&info.tag);
+    let (resume, pause) = oneshot::channel();
+    *state.pause_asset_once.lock().await = Some(pause);
+    let first_byte = Notify::new();
+    let mut progress = |_, _| first_byte.notify_one();
+    let mut pending = Box::pin(service.download_release(&info, Some(&mut progress)));
+    tokio::select! {
+        result = &mut pending => panic!("expected a partial download, got {result:?}"),
+        _ = first_byte.notified() => {},
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("first byte did not arrive"),
+    }
+    let asset = stage.join(asset_name(&info.tag));
+    assert_eq!(std::fs::read(&asset).unwrap(), &bytes[..1]);
+    assert!(dir.join("update.lock").is_file());
+    let complete = if cancel {
+        drop(pending);
+        drop(resume);
+        assert!(!dir.join("update.lock").exists());
+        assert!(!dir.join("download.lock").exists());
+        assert!(!stage.exists(), "cancellation left a partial release");
+        let failed = read_update_state(dir).unwrap().unwrap();
+        assert_eq!(failed.state, UpdateState::Failed);
+        assert_eq!(failed.tag.as_deref(), Some(info.tag.as_str()));
+        assert_eq!(failed.detail.as_deref(), Some("download cancelled"));
+        service.download_release(&info, None).await.unwrap()
+    } else {
+        let other = UpdateService::new(service.config().clone(), None).unwrap();
+        let second = other.download_release(&info, None).await;
+        assert!(
+            matches!(second, Err(UpdateError::UpdateInProgress { .. })),
+            "concurrent call must not replace an active download, got {second:?}"
+        );
+        assert_eq!(state.download_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(std::fs::read(&asset).unwrap(), &bytes[..1]);
+        resume.send(()).unwrap();
+        pending.await.unwrap()
+    };
+    assert_eq!(std::fs::read(&asset).unwrap(), bytes);
+    assert_eq!(complete.sha256, sha256_hex(bytes));
+    assert_eq!(
+        read_update_state(dir).unwrap().unwrap().state,
+        UpdateState::Staged
     );
-    *stub.releases_json.lock().await = releases_body(vec![release]);
-    let service2 = service_for(addr, &pubkey_hex, Some(test_settings()));
-    let info2 = service2.check_for_updates(false).await.unwrap();
-    let staged_dir = service2.update_dir().join("v0.4.0");
-    let err = service2.download_release(&info2, None).await.unwrap_err();
+    assert!(!dir.join("update.lock").exists());
+    assert!(!dir.join("download.lock").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn download_interrupted_state_publish_failure_must_not_report_staged() {
+    let (service, state) = signed_release_setup("v0.4.0", b"verified local fixture").await;
+    let info = service.check_for_updates(false).await.unwrap();
+    let dir = service.update_dir();
+    let blocker = dir.join("state.json");
+    std::fs::create_dir_all(&blocker).unwrap();
+    let result = service.download_release(&info, None).await;
+    assert!(
+        matches!(result, Err(UpdateError::Io(_))),
+        "expected a write failure, got {result:?}"
+    );
+    assert!(blocker.is_dir());
+    assert!(!dir.join(&info.tag).exists());
+    assert!(!dir.join("update.lock").exists());
+    state
+        .files
+        .lock()
+        .await
+        .insert(asset_name(&info.tag), b"changed".to_vec());
+    let err = service.download_release(&info, None).await.unwrap_err();
+    assert!(matches!(err, UpdateError::HashMismatch { .. }));
+    assert!(!dir.join(&info.tag).exists());
+    assert!(blocker.is_dir());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn download_interrupted_transport_preserves_outer_apply_lock_and_allows_retry() {
+    let (service, state) = signed_release_setup("v0.4.0", b"short read").await;
+    let info = service.check_for_updates(false).await.unwrap();
+    let dir = service.update_dir();
+    let outer = acquire_update_lock(dir).unwrap();
+    let (close, pause) = oneshot::channel();
+    *state.pause_asset_once.lock().await = Some(pause);
+    drop(close);
+    let err = service.download_release(&info, None).await.unwrap_err();
+    assert!(matches!(err, UpdateError::Http(_)));
+    assert_eq!(
+        read_update_state(dir).unwrap().unwrap().state,
+        UpdateState::Failed
+    );
+    assert!(!dir.join(&info.tag).exists());
+    assert!(!dir.join("download.lock").exists());
+    assert!(outer.path().is_file());
+    service.download_release(&info, None).await.unwrap();
+    assert!(outer.path().is_file());
+    drop(outer);
+    assert!(!dir.join("update.lock").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn download_tampered_asset_fails_hash_and_cleans_up() {
+    let (service, state) = signed_release_setup("v0.4.0", b"real release bytes").await;
+    state
+        .files
+        .lock()
+        .await
+        .insert(asset_name("v0.4.0"), b"tampered bytes".to_vec());
+    let info = service.check_for_updates(false).await.unwrap();
+    let staged_dir = service.update_dir().join("v0.4.0");
+    let err = service.download_release(&info, None).await.unwrap_err();
     assert!(
         matches!(err, UpdateError::HashMismatch { .. }),
         "expected HashMismatch, got {err}"
@@ -547,47 +677,20 @@ async fn download_tampered_asset_fails_hash_and_cleans_up() {
         !staged_dir.exists(),
         "staged dir must be deleted after a failed check"
     );
-    let _ = std::fs::remove_dir_all(service2.update_dir());
+    let _ = std::fs::remove_dir_all(service.update_dir());
 }
 
 #[tokio::test]
 async fn download_tampered_sums_fails_signature_and_cleans_up() {
-    let asset_bytes = b"real release bytes";
-    let (signing, pubkey_hex) = throwaway_keypair();
-    let asset = asset_name("v0.4.0");
-    let sums_text = format!("{}  {asset}\n", sha256_hex(asset_bytes));
-    let sig = signing.sign(sums_text.as_bytes());
-    // Tamper the sums file AFTER signing by appending a blank line: the
-    // hash entry still parses byte-identically (so the hash check passes),
-    // but the signed bytes no longer match, so signature verification must
-    // fail.
-    let tampered_sums = format!("{sums_text}\n");
-    let stub = StubState::new(String::new());
-    stub.files
+    let (service, state) = signed_release_setup("v0.4.0", b"real release bytes").await;
+    // A blank line leaves the checksum entry intact but changes the signed bytes.
+    state
+        .files
         .lock()
         .await
-        .insert(asset.clone(), asset_bytes.to_vec());
-    stub.files
-        .lock()
-        .await
-        .insert(SHA256SUMS_NAME.to_string(), tampered_sums.into_bytes());
-    stub.files
-        .lock()
-        .await
-        .insert(SHA256SUMS_SIG_NAME.to_string(), sig.to_bytes().to_vec());
-    let (addr, stub) = start_stub(stub).await;
-    let release = make_release(
-        addr,
-        "v0.4.0",
-        false,
-        &[
-            asset,
-            SHA256SUMS_NAME.to_string(),
-            SHA256SUMS_SIG_NAME.to_string(),
-        ],
-    );
-    *stub.releases_json.lock().await = releases_body(vec![release]);
-    let service = service_for(addr, &pubkey_hex, Some(test_settings()));
+        .get_mut(SHA256SUMS_NAME)
+        .unwrap()
+        .push(b'\n');
     let info = service.check_for_updates(false).await.unwrap();
     let staged_dir = service.update_dir().join("v0.4.0");
     let err = service.download_release(&info, None).await.unwrap_err();
@@ -601,37 +704,9 @@ async fn download_tampered_sums_fails_signature_and_cleans_up() {
 
 #[tokio::test]
 async fn download_wrong_arch_asset_rejected() {
-    let asset_bytes = b"release bytes";
-    let (signing, pubkey_hex) = throwaway_keypair();
     let other_asset = format!("xboard-rust-v0.4.0-linux-{}.tar.gz", other_arch_suffix());
-    let sums_text = format!("{}  {other_asset}\n", sha256_hex(asset_bytes));
-    let sig = signing.sign(sums_text.as_bytes());
-    let stub = StubState::new(String::new());
-    stub.files
-        .lock()
-        .await
-        .insert(other_asset.clone(), asset_bytes.to_vec());
-    stub.files
-        .lock()
-        .await
-        .insert(SHA256SUMS_NAME.to_string(), sums_text.into_bytes());
-    stub.files
-        .lock()
-        .await
-        .insert(SHA256SUMS_SIG_NAME.to_string(), sig.to_bytes().to_vec());
-    let (addr, stub) = start_stub(stub).await;
-    let release = make_release(
-        addr,
-        "v0.4.0",
-        false,
-        &[
-            other_asset.clone(),
-            SHA256SUMS_NAME.to_string(),
-            SHA256SUMS_SIG_NAME.to_string(),
-        ],
-    );
-    *stub.releases_json.lock().await = releases_body(vec![release]);
-    let service = service_for(addr, &pubkey_hex, Some(test_settings()));
+    let (service, stub, addr) =
+        signed_release_with_asset("v0.4.0", other_asset.clone(), b"release bytes").await;
     // The check layer (R-M14) now skips a release with no asset for this
     // host's architecture, so the live check falls back to the "no update"
     // default instead of surfacing the wrong-arch release.
@@ -690,7 +765,7 @@ async fn download_wrong_arch_asset_rejected() {
 #[tokio::test]
 async fn download_missing_pubkey_fails_closed_without_network() {
     let asset_bytes = b"release bytes";
-    let (service, state, _signing) = signed_release_setup("v0.4.0", asset_bytes).await;
+    let (service, state) = signed_release_setup("v0.4.0", asset_bytes).await;
     let info = service.check_for_updates(false).await.unwrap();
     // Same release, but a service with no pubkey configured.
     let unconfigured = UpdateService::new(

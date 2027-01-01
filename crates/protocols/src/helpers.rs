@@ -106,50 +106,56 @@ pub fn wrap_ipv6(host: &str) -> String {
     }
 }
 
+// PHP's form and raw encodings differ only for spaces and tildes.
+fn append_encoded<const FORM: bool>(out: &mut String, input: &str) {
+    const HEX: &[u8] = b"0123456789ABCDEF";
+    for b in input.bytes() {
+        match b {
+            b' ' if FORM => out.push('+'),
+            b'~' if !FORM => out.push('~'),
+            b'-' | b'_' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' => out.push(b.into()),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize].into());
+                out.push(HEX[(b & 15) as usize].into());
+            }
+        }
+    }
+}
+
 /// RFC 3986 percent-encoding matching PHP `rawurlencode()`.
 pub fn raw_urlencode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
+    append_encoded::<false>(&mut out, input);
     out
 }
 
-/// RFC 1738 query-value encoding matching PHP `urlencode()` / default `http_build_query()`.
+/// RFC 1738 query-value encoding matching PHP `urlencode()`.
 pub fn form_urlencode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
-            out.push(char::from(b));
-        } else if b == b' ' {
-            out.push('+');
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+    append_encoded::<true>(&mut out, input);
+    out
+}
+
+fn build_query<const FORM: bool>(pairs: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(pairs.iter().map(|(k, v)| k.len() + v.len() + 2).sum());
+    for (i, (key, value)) in pairs.iter().enumerate() {
+        if i != 0 {
+            out.push('&');
         }
+        append_encoded::<FORM>(&mut out, key);
+        out.push('=');
+        append_encoded::<FORM>(&mut out, value);
     }
     out
 }
 
-/// Builds a query string using RFC 1738 encoding (`http_build_query($params)`).
 pub fn build_query_rfc1738(pairs: &[(&str, String)]) -> String {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", form_urlencode(k), form_urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
+    build_query::<true>(pairs)
 }
 
-/// Builds a query string using RFC 3986 encoding (`http_build_query($params, '', '&', PHP_QUERY_RFC3986)`).
 pub fn build_query_rfc3986(pairs: &[(&str, String)]) -> String {
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", raw_urlencode(k), raw_urlencode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
+    build_query::<false>(pairs)
 }
 
 /// Formats `subscription-userinfo` HTTP header value.
@@ -235,9 +241,45 @@ pub fn format_datetime_ymdhms(timestamp: i64) -> String {
 // JSON Pointer / Protocol Settings Extractors
 // =============================================================================
 
+// The common protocol paths are unescaped object keys. serde_json's
+// general pointer parser also handles arrays and escaped keys, but allocates
+// temporary strings for each key. Keep those semantics on the fallback path.
+fn setting_at<'a>(val: &'a Value, pointer: &str) -> Option<&'a Value> {
+    let Some(path) = pointer.strip_prefix('/') else {
+        return val.pointer(pointer);
+    };
+    let mut current = val;
+    for key in path.split('/') {
+        if key.contains('~') || current.is_array() {
+            return val.pointer(pointer);
+        }
+        current = current.get(key)?;
+    }
+    Some(current)
+}
+
+#[test]
+fn setting_lookup_matches_json_pointer() {
+    let settings = json!({"": 0, "tls": {"a/b": [1, {"~foo": 2}], "": 3}});
+    for path in [
+        "",
+        "/",
+        "tls",
+        "/tls/",
+        "/tls/a~1b",
+        "/tls/a~1b/1/~0foo",
+        "/none",
+        "/tls/a~1b/00",
+    ] {
+        assert_eq!(setting_at(&settings, path), settings.pointer(path));
+    }
+    let array = json!([{"key": 7}]);
+    assert_eq!(setting_at(&array, "/0/key"), array.pointer("/0/key"));
+}
+
 /// Reads a JSON pointer (e.g. `"/tls_settings/server_name"`) and returns a trimmed non-empty `&str`.
 pub fn json_str<'a>(val: &'a Value, pointer: &str) -> Option<&'a str> {
-    val.pointer(pointer)
+    setting_at(val, pointer)
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -245,7 +287,7 @@ pub fn json_str<'a>(val: &'a Value, pointer: &str) -> Option<&'a str> {
 
 /// Reads a JSON pointer as `bool`, accepting booleans, integers (`1`/`0`), or `"true"`/`"1"`.
 pub fn json_bool(val: &Value, pointer: &str) -> bool {
-    match val.pointer(pointer) {
+    match setting_at(val, pointer) {
         Some(Value::Bool(b)) => *b,
         Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
         Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"),
@@ -255,7 +297,7 @@ pub fn json_bool(val: &Value, pointer: &str) -> bool {
 
 /// Reads a JSON pointer as `i64`, accepting integer numbers or numeric strings.
 pub fn json_i64(val: &Value, pointer: &str) -> Option<i64> {
-    match val.pointer(pointer) {
+    match setting_at(val, pointer) {
         Some(Value::Number(n)) => n.as_i64(),
         Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
         Some(Value::Bool(b)) => Some(i64::from(*b)),
@@ -265,7 +307,7 @@ pub fn json_i64(val: &Value, pointer: &str) -> Option<i64> {
 
 /// Picks a string from either a string value or the first element of a string array.
 pub fn first_str<'a>(val: &'a Value, pointer: &str) -> Option<&'a str> {
-    match val.pointer(pointer) {
+    match setting_at(val, pointer) {
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
         // Skip empty/whitespace-only elements (I2-M2): the old
         // `find_map` took the first string element whatever it was,
@@ -282,7 +324,7 @@ pub fn first_str<'a>(val: &'a Value, pointer: &str) -> Option<&'a str> {
 
 /// Collects a string or string-array at `pointer` into `Vec<String>`.
 pub fn string_vec(val: &Value, pointer: &str) -> Option<Vec<String>> {
-    match val.pointer(pointer) {
+    match setting_at(val, pointer) {
         Some(Value::Array(arr)) => {
             let items: Vec<String> = arr
                 .iter()
@@ -433,28 +475,26 @@ pub fn parse_plugin_opts(opts: &str, allow_bare_flags: bool) -> Map<String, Valu
 
 /// Compares dot-separated version strings numerically (`"1.12.0"` > `"1.9.5"`, `"2592"` > `"1993"`).
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
-    let parse_parts = |s: &str| -> Vec<u64> {
-        let cleaned = s.trim().trim_start_matches(['v', 'V']);
-        cleaned
+    fn parts(s: &str) -> impl Iterator<Item = u64> + '_ {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
             .split(['.', '-', '_'])
-            .map(|seg| {
-                let digits: String = seg.chars().take_while(char::is_ascii_digit).collect();
-                digits.parse::<u64>().unwrap_or(0)
+            .map(|segment| {
+                let end = segment.bytes().take_while(u8::is_ascii_digit).count();
+                segment[..end].parse().unwrap_or(0)
             })
-            .collect()
-    };
-    let pa = parse_parts(a);
-    let pb = parse_parts(b);
-    let max_len = pa.len().max(pb.len());
-    for idx in 0..max_len {
-        let va = pa.get(idx).copied().unwrap_or(0);
-        let vb = pb.get(idx).copied().unwrap_or(0);
-        match va.cmp(&vb) {
-            Ordering::Equal => continue,
-            non_eq => return non_eq,
+    }
+    let (mut left, mut right) = (parts(a), parts(b));
+    loop {
+        let pair = (left.next(), right.next());
+        if pair == (None, None) {
+            return Ordering::Equal;
+        }
+        let order = pair.0.unwrap_or_default().cmp(&pair.1.unwrap_or_default());
+        if order != Ordering::Equal {
+            return order;
         }
     }
-    Ordering::Equal
 }
 
 /// Parses a PHP-style delimited regex (`/pattern/i`, `~pattern~u`, `#pattern#`) into a Rust `Regex`,
@@ -506,26 +546,45 @@ fn compile_delimited_regex(trimmed: &str) -> Option<Regex> {
 
 /// Matches a Sing-box `include`/`exclude` pattern (either delimited `/foo/i` or bare `HK|香港`).
 pub fn matches_singbox_pattern(pattern: &str, subject: &str) -> bool {
+    singbox_pattern(pattern).is_some_and(|re| re.is_match(subject))
+}
+
+/// Resolve once per group, outside the per-node filter.
+pub(crate) fn singbox_pattern(pattern: &str) -> Option<Regex> {
     let trimmed = pattern.trim();
     if trimmed.is_empty() {
-        return false;
+        return None;
     }
     if let Some(re) = parse_delimited_regex(trimmed) {
-        return re.is_match(subject);
+        return Some(re);
     }
     if let Some(cached) = SINGBOX_BARE_REGEX_CACHE.get(trimmed) {
-        return cached.as_ref().is_some_and(|re| re.is_match(subject));
+        return cached.clone();
     }
     let compiled = RegexBuilder::new(trimmed)
         .case_insensitive(true)
         .build()
         .ok();
-    let matched = compiled.as_ref().is_some_and(|re| re.is_match(subject));
     if SINGBOX_BARE_REGEX_CACHE.len() >= MAX_COMPILED_REGEX_CACHE {
         SINGBOX_BARE_REGEX_CACHE.clear();
     }
-    SINGBOX_BARE_REGEX_CACHE.insert(trimmed.to_string(), compiled);
-    matched
+    SINGBOX_BARE_REGEX_CACHE.insert(trimmed.to_string(), compiled.clone());
+    compiled
+}
+
+#[test]
+fn version_comparison_accepts_prefix_suffix_and_missing_zeroes() {
+    for (a, b, order) in [
+        (" v1.2 ", "V1.2.0", Ordering::Equal),
+        ("1.12-beta", "1.9", Ordering::Greater),
+        ("2592", "2593", Ordering::Less),
+        ("1.2.3rc4", "1.2.3", Ordering::Equal),
+        ("1.0.1", "1", Ordering::Greater),
+        ("", "0", Ordering::Equal),
+    ] {
+        assert_eq!(compare_versions(a, b), order);
+        assert_eq!(compare_versions(b, a), order.reverse());
+    }
 }
 
 /// Strips control characters and comma/semicolon delimiters from line-oriented proxy names & fields (`M15`).
@@ -1373,6 +1432,40 @@ pub fn replace_placeholders(template: &str, pairs: &[(&str, &str)]) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[test]
+fn php_query_encoding_preserves_order_duplicates_empty_and_unicode() {
+    let pairs = [
+        ("a +", "中🌍~".into()),
+        ("a +", "&=%".into()),
+        ("", String::new()),
+    ];
+    assert_eq!(
+        build_query_rfc1738(&pairs),
+        "a+%2B=%E4%B8%AD%F0%9F%8C%8D%7E&a+%2B=%26%3D%25&="
+    );
+    assert_eq!(
+        build_query_rfc3986(&pairs),
+        "a%20%2B=%E4%B8%AD%F0%9F%8C%8D~&a%20%2B=%26%3D%25&="
+    );
+    assert!(build_query_rfc3986(&[]).is_empty());
+    for byte in 0..=127u8 {
+        let ch = char::from(byte).to_string();
+        let encoded = if byte.is_ascii_alphanumeric() || b"-_.".contains(&byte) {
+            ch.clone()
+        } else {
+            format!("%{byte:02X}")
+        };
+        assert_eq!(
+            form_urlencode(&ch),
+            if byte == b' ' { "+" } else { &encoded }
+        );
+        assert_eq!(
+            raw_urlencode(&ch),
+            if byte == b'~' { "~" } else { &encoded }
+        );
+    }
 }
 
 #[cfg(test)]

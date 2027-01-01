@@ -123,12 +123,13 @@ impl Plan {
     /// V2Board column names in the DB (`month_price`, …) — the seed and
     /// the MySQL migration both write those — so fall back to the legacy
     /// key when the canonical key (`monthly`, …) is absent. Canonical
-    /// wins when both are present.
+    /// wins when both are present. Zero is explicitly free; negative or
+    /// absent prices are unavailable.
     pub fn price_for_period(&self, period: PlanPeriod) -> Option<i64> {
         self.prices
             .get(period.as_key())
             .or_else(|| self.prices.get(period.as_legacy_key()))
             .copied()
-            .filter(|&p| p > 0)
+            .filter(|&p| p >= 0)
     }
 }

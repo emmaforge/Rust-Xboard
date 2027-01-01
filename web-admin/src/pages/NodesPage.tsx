@@ -1,14 +1,12 @@
 import {
   closestCenter,
   DndContext,
-  type DragEndEvent,
   KeyboardSensor,
   PointerSensor,
   useSensor,
   useSensors,
 } from '@dnd-kit/core';
 import {
-  arrayMove,
   SortableContext,
   sortableKeyboardCoordinates,
   useSortable,
@@ -42,8 +40,8 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { NodeFormDrawer } from '@/components/nodes/NodeFormDrawer';
+import { useAdminSort } from '@/lib/use-admin-sort';
 import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
-import { PageHero } from '@/components/layout/PageHero';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/controls';
 import {
@@ -67,10 +65,12 @@ import { PROTOCOL_LABELS, PROTOCOL_ORDER, protocolColor } from '@/lib/protocols'
 import { cn } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
+import { withoutIds } from '@/lib/selection';
 
 interface SortableNodeRowProps {
   node: Schemas['AdminServerDto'];
   machines: Schemas['ServerMachineDto'][];
+  boundMachine: Schemas['ServerMachineDto'] | undefined;
   selected: boolean;
   dragDisabled: boolean;
   actionsDisabled: boolean;
@@ -98,15 +98,16 @@ function readLoadPercent(
   return null;
 }
 
-/** Original panel load status: CPU / memory / swap / disk percentages. */
+const memoryKeys = ['mem', 'memory', 'mem_percent', 'memory_percent'];
+
 function loadStatusText(loadStatus: unknown): string | null {
   if (!loadStatus || typeof loadStatus !== 'object') return null;
   const o = loadStatus as Record<string, unknown>;
   const cpu = readLoadPercent(o, ['cpu', 'cpu_percent', 'cpu_usage']);
-  const mem = readLoadPercent(o, ['mem', 'memory', 'mem_percent', 'memory_percent']);
+  const mem = readMemDisk(o, memoryKeys, true);
   const parts: string[] = [];
   if (cpu !== null) parts.push(`CPU ${Math.round(cpu)}%`);
-  if (mem !== null) parts.push(`${t('nodes.k110')} ${Math.round(mem)}%`);
+  if (mem !== null) parts.push(`${t('nodes.k110')} ${mem}`);
   return parts.length > 0 ? parts.join(' · ') : null;
 }
 
@@ -129,17 +130,17 @@ function availabilityLabel(status: number): string {
 const MachineSelect = memo(function MachineSelect({
   node,
   machines,
+  boundMachine: bound,
   onQuickUpdate,
   disabled,
 }: {
   node: Schemas['AdminServerDto'];
   machines: Schemas['ServerMachineDto'][];
+  boundMachine: Schemas['ServerMachineDto'] | undefined;
   onQuickUpdate: SortableNodeRowProps['onQuickUpdate'];
   disabled: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const bound =
-    node.machine_id != null ? machines.find((m) => m.id === node.machine_id) : undefined;
   return (
     <Select
       disabled={disabled}
@@ -151,7 +152,7 @@ const MachineSelect = memo(function MachineSelect({
           machine_id: raw === '' ? null : Number.parseInt(raw, 10),
         });
       }}
-      className="h-11 w-44 text-sm font-medium"
+      className="w-40 text-xs"
     >
       <option value="">{t('nodes.k034')}</option>
       {expanded ? (
@@ -170,6 +171,7 @@ const MachineSelect = memo(function MachineSelect({
 const SortableNodeRow = memo(function SortableNodeRow({
   node,
   machines,
+  boundMachine,
   selected,
   dragDisabled,
   actionsDisabled,
@@ -193,7 +195,6 @@ const SortableNodeRow = memo(function SortableNodeRow({
     WebkitTouchCallout: 'none' as const,
   };
 
-  const boundMachine = node.machine_id != null ? machines.find((m) => m.id === node.machine_id) : undefined;
   const machineOnline =
     boundMachine?.is_active &&
     boundMachine.last_seen_at != null &&
@@ -220,7 +221,7 @@ const SortableNodeRow = memo(function SortableNodeRow({
             type="button"
             disabled={dragDisabled}
             className={cn(
-              'flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-muted hover:text-foreground cursor-grab active:cursor-grabbing select-none touch-none',
+              'flex h-10 w-10 shrink-0 items-center justify-center rounded-md text-muted hover:text-foreground cursor-grab active:cursor-grabbing select-none touch-none',
               dragDisabled && 'opacity-30 cursor-not-allowed',
             )}
             style={{ touchAction: 'none', WebkitTouchCallout: 'none' }}
@@ -235,12 +236,12 @@ const SortableNodeRow = memo(function SortableNodeRow({
             type="checkbox"
             checked={selected}
             onChange={() => onToggleSelect(node.id)}
-            className="h-5 w-5 shrink-0 rounded border-border accent-brand cursor-pointer"
+            className="h-4 w-4 shrink-0 rounded border-border accent-brand cursor-pointer"
           />
         </div>
       </td>
 
-      <td className="px-3 py-3.5 font-mono text-sm font-semibold text-secondary whitespace-nowrap">#{node.id}</td>
+      <td className="px-3 py-3.5 font-mono text-xs font-semibold text-foreground whitespace-nowrap">#{node.id}</td>
 
       <td className="px-3 py-3.5">
         <Switch
@@ -255,7 +256,7 @@ const SortableNodeRow = memo(function SortableNodeRow({
         <div className="flex items-center gap-2">
           <span
             className={cn(
-              'h-3 w-3 rounded-full shrink-0 ring-4 ring-subtle',
+              'h-1.5 w-1.5 rounded-full shrink-0',
               node.available_status === 2 &&
                 'bg-success/80',
               node.available_status === 1 &&
@@ -264,34 +265,28 @@ const SortableNodeRow = memo(function SortableNodeRow({
                 node.available_status !== 2 &&
                 'bg-danger/80',
             )}
-            title={
-              node.available_status === 2
-                ? t('nodes.k039')
-                : node.available_status === 1
-                  ? t('nodes.k040')
-                  : t('nodes.k041')
-            }
+            title={availabilityLabel(node.available_status)}
           />
-          <span className="text-[15px] font-semibold text-foreground whitespace-nowrap">{node.name}</span>
+          <span className="font-medium text-foreground whitespace-nowrap">{node.name}</span>
           {node.parent_id != null && (
-            <span className="rounded-full bg-subtle px-2.5 py-1 text-xs font-semibold text-secondary whitespace-nowrap">
+            <span className="rounded bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-secondary whitespace-nowrap">
               {t('nodes.k036')}
             </span>
           )}
         </div>
       </td>
 
-      <td className="px-3 py-3.5 font-mono text-sm font-semibold text-foreground whitespace-nowrap">
+      <td className="px-3 py-3.5 font-mono text-xs font-semibold text-foreground whitespace-nowrap">
         {node.host}:{node.port}
       </td>
 
-      <td className="px-3 py-3.5 font-display text-xl font-[750] text-foreground tabular-nums">
+      <td className="px-3 py-3.5 text-xs font-medium text-foreground tabular-nums">
         {node.online_user_count ?? '—'}
       </td>
 
-      <td className="px-3 py-3.5 text-[15px] font-semibold text-foreground tabular-nums">{node.rate}x</td>
+      <td className="px-3 py-3.5 text-xs font-medium text-foreground">{node.rate}x</td>
 
-      <td className="px-3 py-3.5 text-sm font-medium text-secondary whitespace-nowrap">
+      <td className="px-3 py-3.5 text-xs font-medium text-secondary whitespace-nowrap">
         <div className="tabular-nums">
           {t('nodes.k064')}: {formatBytes(node.u + node.d)}
         </div>
@@ -301,7 +296,7 @@ const SortableNodeRow = memo(function SortableNodeRow({
             {Math.min(100, Math.round(((node.u + node.d) / node.transfer_enable) * 100))}%
           </div>
         ) : (
-          <div className="mt-0.5 text-[13px]">{t('nodes.k066')}</div>
+          <div className="mt-0.5 text-[11px]">{t('nodes.k066')}</div>
         )}
       </td>
 
@@ -311,23 +306,23 @@ const SortableNodeRow = memo(function SortableNodeRow({
             {node.groups.map((g) => (
               <span
                 key={g.id}
-                className="rounded-full bg-subtle px-2.5 py-1 text-xs font-semibold text-secondary whitespace-nowrap"
+                className="rounded bg-subtle px-1.5 py-0.5 text-[11px] font-medium text-secondary whitespace-nowrap"
               >
                 {g.name}
               </span>
             ))}
           </div>
         ) : (
-          <span className="text-sm font-medium text-muted">--</span>
+          <span className="text-xs font-medium text-muted">--</span>
         )}
       </td>
 
-      <td className="px-3 py-3.5 text-sm font-medium text-secondary whitespace-nowrap">
+      <td className="px-3 py-3.5 text-xs font-medium text-secondary whitespace-nowrap">
         {loadText ? (
           <button
             type="button"
             onClick={() => onOpenLoadDetails(node)}
-            className="inline-flex min-h-11 cursor-pointer items-center text-left font-semibold text-secondary underline decoration-dotted underline-offset-4 hover:text-foreground"
+            className="cursor-pointer text-left text-secondary underline decoration-dotted underline-offset-2 hover:text-foreground"
           >
             {loadText}
           </button>
@@ -338,22 +333,22 @@ const SortableNodeRow = memo(function SortableNodeRow({
 
       <td className="px-3 py-3.5">
         {node.code ? (
-          <span className="font-mono text-sm font-semibold text-foreground">{node.code}</span>
+          <span className="font-mono text-xs font-medium text-foreground">{node.code}</span>
         ) : (
-          <span className="text-sm font-medium text-muted">—</span>
+          <span className="text-xs font-medium text-muted">—</span>
         )}
       </td>
 
       <td className="px-3 py-3.5">
         <span
-          className="inline-flex min-h-8 items-center rounded-full border-2 px-3 py-1 text-xs font-bold tracking-wide whitespace-nowrap"
+          className="rounded border-2 px-1.5 py-0.5 text-[11px] font-semibold whitespace-nowrap"
           style={{ borderColor: protocolColor(node.type) }}
         >
           {node.type.toUpperCase()}
         </span>
       </td>
 
-      <td className="px-3 py-3.5 text-sm font-medium text-secondary whitespace-nowrap tabular-nums">
+      <td className="px-3 py-3.5 text-xs font-semibold text-foreground whitespace-nowrap">
         {formatDateTime(node.created_at)}
       </td>
 
@@ -363,26 +358,26 @@ const SortableNodeRow = memo(function SortableNodeRow({
           type="button"
           variant="ghost"
           size="icon"
-          className="h-11 w-11"
+          className="h-8 w-8"
           onClick={() => onCopyAddress(node)}
           title={t('nodes.k037')}
         >
-          <Link2 className="h-5 w-5" />
+          <Link2 className="h-3.5 w-3.5" />
         </Button>
       </td>
 
-      <td className="px-3 py-3.5 font-mono text-sm font-semibold text-foreground tabular-nums whitespace-nowrap">
+      <td className="px-3 py-3.5 font-mono text-xs font-semibold text-foreground tabular-nums whitespace-nowrap">
         {node.server_port}
       </td>
 
       <td className="px-3 py-3.5">
-        <MachineSelect node={node} machines={machines} onQuickUpdate={onQuickUpdate} disabled={actionsDisabled} />
+        <MachineSelect boundMachine={boundMachine} node={node} machines={machines} onQuickUpdate={onQuickUpdate} disabled={actionsDisabled} />
         {boundMachine ? (
           <div className="mt-1.5 space-y-1.5">
             <div className="flex items-center gap-1.5">
               <span
                 className={cn(
-                  'h-2.5 w-2.5 rounded-full shrink-0',
+                  'h-1.5 w-1.5 rounded-full shrink-0',
                   !boundMachine.is_active
                     ? 'bg-muted'
                     : machineOnline
@@ -390,7 +385,7 @@ const SortableNodeRow = memo(function SortableNodeRow({
                       : 'bg-danger',
                 )}
               />
-              <span className="text-[13px] font-semibold text-secondary whitespace-nowrap">
+              <span className="text-[11px] font-medium text-secondary whitespace-nowrap">
                 {!boundMachine.is_active
                   ? t('nodes.k079')
                   : machineOnline
@@ -398,7 +393,7 @@ const SortableNodeRow = memo(function SortableNodeRow({
                     : t('nodes.k078')}
               </span>
             </div>
-            <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm font-semibold text-foreground whitespace-nowrap">
+            <label className="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-foreground whitespace-nowrap">
               <Switch
                 disabled={actionsDisabled}
                 checked={node.enabled}
@@ -409,7 +404,7 @@ const SortableNodeRow = memo(function SortableNodeRow({
           </div>
         ) : null}
         {!boundMachine && !node.enabled ? (
-          <div className="mt-1 text-[13px] font-medium text-muted whitespace-nowrap">
+          <div className="mt-1 text-[11px] font-medium text-muted whitespace-nowrap">
             {t('nodes.k080')}
           </div>
         ) : null}
@@ -418,7 +413,7 @@ const SortableNodeRow = memo(function SortableNodeRow({
       <td className="px-3 py-3.5">
         <span
           className={cn(
-            'inline-flex min-h-8 items-center rounded-full px-3 py-1 text-[13px] font-bold whitespace-nowrap',
+            'rounded px-1.5 py-0.5 text-[11px] font-medium whitespace-nowrap',
             availabilityClass(node.available_status),
           )}
         >
@@ -429,26 +424,26 @@ const SortableNodeRow = memo(function SortableNodeRow({
       <td className="w-[68px] min-w-[68px] border-l border-border bg-surface px-3 py-3.5 sm:sticky sm:right-0 sm:z-20">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button type="button" variant="ghost" size="icon" className="h-11 w-11">
-              <MoreHorizontal className="h-5 w-5" />
+            <Button type="button" variant="ghost" size="icon" className="h-8 w-8">
+              <MoreHorizontal className="h-4 w-4" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             <DropdownMenuItem disabled={actionsDisabled} onClick={() => onEdit(node)}>
-              <Edit3 className="h-4 w-4" />
+              <Edit3 className="h-3.5 w-3.5" />
               {t('nodes.k004')}
             </DropdownMenuItem>
             <DropdownMenuItem disabled={actionsDisabled} onClick={() => onCopy(node.id)}>
-              <Copy className="h-4 w-4" />
+              <Copy className="h-3.5 w-3.5" />
               {t('nodes.k005')}
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem disabled={actionsDisabled} onClick={() => onResetTraffic(node.id)}>
-              <RotateCcw className="h-4 w-4" />
+              <RotateCcw className="h-3.5 w-3.5" />
               {t('nodes.k006')}
             </DropdownMenuItem>
             <DropdownMenuItem destructive disabled={actionsDisabled} onClick={() => onDelete(node.id)}>
-              <Trash2 className="h-4 w-4" />
+              <Trash2 className="h-3.5 w-3.5" />
               {t('nodes.k007')}
             </DropdownMenuItem>
           </DropdownMenuContent>
@@ -467,7 +462,7 @@ function readMetricString(obj: Record<string, unknown>, keys: string[]): string 
   return null;
 }
 
-function readMemDisk(obj: Record<string, unknown>, keys: string[]): string | null {
+function readMemDisk(obj: Record<string, unknown>, keys: string[], compact = false): string | null {
   for (const key of keys) {
     const v = obj[key];
     if (typeof v === 'number' && Number.isFinite(v)) return `${Math.round(v)}%`;
@@ -475,8 +470,10 @@ function readMemDisk(obj: Record<string, unknown>, keys: string[]): string | nul
       const o = v as Record<string, unknown>;
       const total = o.total ?? o.total_bytes;
       const used = o.used ?? o.used_bytes;
-      if (typeof total === 'number' && typeof used === 'number' && total > 0) {
-        return `${formatBytes(used)} / ${formatBytes(total)} · ${Math.round((used / total) * 100)}%`;
+      if (typeof total === 'number' && typeof used === 'number' && total > 0 &&
+          Number.isFinite(total) && Number.isFinite(used / total * 100)) {
+        const ratio = `${Math.round((used / total) * 100)}%`;
+        return compact ? ratio : `${formatBytes(used)} / ${formatBytes(total)} · ${ratio}`;
       }
       const pct = readLoadPercent(o, ['percent', 'usage', 'rate']);
       if (pct !== null) return `${Math.round(pct)}%`;
@@ -500,24 +497,24 @@ function SortableTh({
 }) {
   const active = sort?.id === id;
   return (
-    <th className="px-3 py-2.5">
+    <th scope="col" aria-sort={active ? (sort.desc ? 'descending' : 'ascending') : undefined} className="px-3 py-2.5">
       <button
         type="button"
         onClick={() => onSort(id)}
         className={cn(
-          'inline-flex min-h-11 cursor-pointer items-center gap-1.5 text-[13px] font-semibold transition-colors hover:text-foreground',
+          'inline-flex cursor-pointer items-center gap-1 font-medium transition-colors hover:text-foreground',
           active ? 'text-foreground' : 'text-secondary',
         )}
       >
         {label}
         {active ? (
           sort.desc ? (
-            <ArrowDown className="h-4 w-4" />
+            <ArrowDown className="h-3 w-3" />
           ) : (
-            <ArrowUp className="h-4 w-4" />
+            <ArrowUp className="h-3 w-3" />
           )
         ) : (
-          <ChevronsUpDown className="h-4 w-4 opacity-50" />
+          <ChevronsUpDown className="h-3 w-3 opacity-40" />
         )}
       </button>
     </th>
@@ -535,7 +532,7 @@ function LoadDetailsDialog({
   const load = (node.load_status ?? {}) as Record<string, unknown>;
   const metrics = (node.metrics ?? {}) as Record<string, unknown>;
   const cpu = readLoadPercent(load, ['cpu', 'cpu_percent', 'cpu_usage']);
-  const mem = readMemDisk(load, ['mem', 'memory']);
+  const mem = readMemDisk(load, memoryKeys);
   const swap = readMemDisk(load, ['swap']);
   const disk = readMemDisk(load, ['disk']);
   const net = load.net as Record<string, unknown> | undefined;
@@ -573,47 +570,47 @@ function LoadDetailsDialog({
             {t('nodes.k020')}: {node.host}:{node.port}
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-0 text-[15px]">
-          <div className="flex items-baseline justify-between gap-6 border-b border-border py-3.5">
-            <span className="font-medium text-secondary">{t('nodes.k097')}</span>
-            <span className="font-display text-lg font-[750] tabular-nums">{cpu !== null ? `${Math.round(cpu)}%` : '—'}</span>
+        <div className="space-y-2 text-xs">
+          <div className="flex justify-between border-b border-border pb-2">
+            <span className="text-secondary">{t('nodes.k097')}</span>
+            <span className="font-medium tabular-nums">{cpu !== null ? `${Math.round(cpu)}%` : '—'}</span>
           </div>
-          <div className="flex items-baseline justify-between gap-6 border-b border-border py-3.5">
-            <span className="font-medium text-secondary">{t('nodes.k096')}</span>
-            <span className="font-display text-lg font-[750] tabular-nums">{mem ?? '—'}</span>
+          <div className="flex justify-between border-b border-border pb-2">
+            <span className="text-secondary">{t('nodes.k096')}</span>
+            <span className="font-medium tabular-nums">{mem ?? '—'}</span>
           </div>
-          <div className="flex items-baseline justify-between gap-6 border-b border-border py-3.5">
-            <span className="font-medium text-secondary">{t('nodes.k094')}</span>
-            <span className="font-display text-lg font-[750] tabular-nums">{swap ?? '—'}</span>
+          <div className="flex justify-between border-b border-border pb-2">
+            <span className="text-secondary">{t('nodes.k094')}</span>
+            <span className="font-medium tabular-nums">{swap ?? '—'}</span>
           </div>
-          <div className="flex items-baseline justify-between gap-6 border-b border-border py-3.5">
-            <span className="font-medium text-secondary">{t('nodes.k095')}</span>
-            <span className="font-display text-lg font-[750] tabular-nums">{disk ?? '—'}</span>
+          <div className="flex justify-between border-b border-border pb-2">
+            <span className="text-secondary">{t('nodes.k095')}</span>
+            <span className="font-medium tabular-nums">{disk ?? '—'}</span>
           </div>
           {(netIn !== null || netOut !== null) && (
-            <div className="flex items-baseline justify-between gap-6 border-b border-border py-3.5">
-              <span className="font-medium text-secondary">{t('nodes.k084')}</span>
-              <span className="font-display text-lg font-[750] tabular-nums">
+            <div className="flex justify-between border-b border-border pb-2">
+              <span className="text-secondary">{t('nodes.k084')}</span>
+              <span className="font-medium tabular-nums">
                 ↓ {netIn ?? '—'} · ↑ {netOut ?? '—'}
               </span>
             </div>
           )}
           {metricRows.length > 0 && (
             <>
-              <div className="pt-5 pb-1 text-sm font-bold tracking-wide text-foreground">
+              <div className="pt-2 text-[11px] font-semibold uppercase tracking-wide text-secondary">
                 {t('nodes.k098')}
               </div>
               {metricRows.map((r) => (
-                <div key={r.label} className="flex items-baseline justify-between gap-6 border-b border-border py-3.5">
-                  <span className="font-medium text-secondary">{r.label}</span>
-                  <span className="font-display text-lg font-[750] tabular-nums">{r.value}</span>
+                <div key={r.label} className="flex justify-between border-b border-border pb-2">
+                  <span className="text-secondary">{r.label}</span>
+                  <span className="font-medium tabular-nums">{r.value}</span>
                 </div>
               ))}
             </>
           )}
-          <div className="flex items-baseline justify-between gap-6 py-3.5">
-            <span className="font-medium text-secondary">{t('nodes.k093')}</span>
-            <span className="font-semibold tabular-nums">
+          <div className="flex justify-between pt-1">
+            <span className="text-secondary">{t('nodes.k093')}</span>
+            <span className="font-medium">
               {updatedAt ? formatDateTime(updatedAt) : t('nodes.k042')}
             </span>
           </div>
@@ -638,15 +635,11 @@ export function NodesPage() {
   const [sort, setSort] = useState<{ id: string; desc: boolean } | null>(null);
   const cycleSort = (id: string) => {
     setSort((prev) => {
-      if (prev?.id !== id) {
-        // First click: newest/highest first, except name (A→Z).
-        return { id, desc: id !== 'name' };
-      }
-      if (prev.desc) return { id, desc: false };
-      return null;
+      const firstDesc = id !== 'name';
+      if (prev?.id !== id) return { id, desc: firstDesc };
+      return prev.desc === firstDesc ? { id, desc: !firstDesc } : null;
     });
   };
-  const [orderedNodes, setOrderedNodes] = useState<Schemas['AdminServerDto'][]>([]);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingNode, setEditingNode] = useState<Schemas['AdminServerDto'] | null>(null);
@@ -660,8 +653,9 @@ export function NodesPage() {
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
 
+  const nodesKey = ['admin', 'nodes', sort?.id ?? '', sort?.desc ?? false] as const;
   const nodesQuery = useQuery({
-    queryKey: ['admin', 'nodes', sort?.id ?? '', sort?.desc ?? false],
+    queryKey: nodesKey,
     queryFn: async () =>
       unwrapEnvelope(
         await apiClient.GET('/api/v2/{secure_path}/server/manage/getNodes', {
@@ -721,40 +715,19 @@ export function NodesPage() {
   const requireMachineToken =
     (serverConfigQuery.data as { server?: { node_auth_require_machine_token?: unknown } } | null | undefined)
       ?.server?.node_auth_require_machine_token === true;
-  const unboundNodeCount = (nodesQuery.data ?? []).filter((n) => n.machine_id == null).length;
-  const showUnboundWarning = !requireMachineToken && unboundNodeCount > 0;
-
-  useEffect(() => {
-    if (nodesQuery.data) {
-      setOrderedNodes(nodesQuery.data);
-    }
-  }, [nodesQuery.data]);
 
   const invalidateNodes = () => {
     void queryClient.invalidateQueries({ queryKey: ['admin', 'nodes'] });
   };
 
-  const sortMutation = useMutation({
-    mutationFn: async (ids: number[]) =>
-      unwrapEnvelope(
-        await apiClient.POST('/api/v2/{secure_path}/server/manage/sort', {
-          params: { path: adminPathParams() },
-          body: { ids },
-        }),
-      ),
-    onSuccess: (affected) => {
-      invalidateNodes();
-      if (affected === 0) {
-        toast.error(t('nodes.k109'));
-        return;
-      }
-      toast.success(t('nodes.k008', { count: affected }));
-    },
-    onError: (err) => {
-      invalidateNodes();
-      toast.error(err instanceof ApiRequestError ? err.message : t('nodes.k009'));
-    },
+  const sortMutation = useAdminSort(nodesQuery.data, {
+    queryKey: nodesKey,
+    resource: 'server/manage',
+    success: count => t('nodes.k008', { count }),
+    empty: t('nodes.k109'),
+    failure: t('nodes.k009'),
   });
+  const orderedNodes = sortMutation.rows;
 
   const quickUpdateMutation = useMutation({
     mutationFn: async ({
@@ -797,7 +770,7 @@ export function NodesPage() {
       );
     },
     onSuccess: (affected, vars) => {
-      setSelectedIds((prev) => prev.filter((id) => !vars.ids.includes(id)));
+      setSelectedIds((prev) => withoutIds(prev, vars.ids));
       invalidateNodes();
       // The endpoint answers `data: number` — the count of rows actually
       // updated. 0 means the whole selection vanished concurrently (the
@@ -873,7 +846,7 @@ export function NodesPage() {
         }),
       ),
     onSuccess: (affected, ids) => {
-      setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
+      setSelectedIds((prev) => withoutIds(prev, ids));
       invalidateNodes();
       if (affected === 0) {
         toast.error(t('nodes.k107'));
@@ -892,7 +865,7 @@ export function NodesPage() {
         }),
       ),
     onSuccess: (affected, ids) => {
-      setSelectedIds((prev) => prev.filter((id) => !ids.includes(id)));
+      setSelectedIds((prev) => withoutIds(prev, ids));
       invalidateNodes();
       if (affected === 0) {
         toast.error(t('nodes.k108'));
@@ -951,7 +924,7 @@ export function NodesPage() {
     });
     // Exception-first: abnormal view puts down nodes before degraded.
     return healthFilter === 'ABNORMAL'
-      ? [...filtered].sort((a, b) => a.available_status - b.available_status)
+      ? filtered.sort((a, b) => a.available_status - b.available_status)
       : filtered;
   }, [groupFilter, healthFilter, keyword, machineFilter, orderedNodes, protocolFilter]);
 
@@ -963,19 +936,6 @@ export function NodesPage() {
     } catch {
       toast.error(t('settings.k102'));
     }
-  };
-
-  const handleDragEnd = (event: DragEndEvent) => {
-    if (nodeActionPendingRef.current) return;
-    const { active, over } = event;
-    if (!over || active.id === over.id) return;
-    const oldIndex = orderedNodes.findIndex((item) => item.id === active.id);
-    const newIndex = orderedNodes.findIndex((item) => item.id === over.id);
-    if (oldIndex < 0 || newIndex < 0) return;
-
-    const next = arrayMove(orderedNodes, oldIndex, newIndex);
-    setOrderedNodes(next);
-    sortMutation.mutate(next.map((item) => item.id));
   };
 
   const toggleSelect = useCallback((id: number) => {
@@ -1020,6 +980,8 @@ export function NodesPage() {
     [],
   );
   const machines = useMemo(() => machinesQuery.data ?? [], [machinesQuery.data]);
+  const machinesById = useMemo(() => new Map(machines.map((m) => [m.id, m])), [machines]);
+  const selection = useMemo(() => new Set(selectedIds), [selectedIds]);
 
   // Chunked rendering: 94 rows x 18 heavy cells (switches, selects, menus,
   // dnd-kit sortable) is ~10k DOM nodes; rasterizing that layer makes
@@ -1051,132 +1013,56 @@ export function NodesPage() {
     return () => observer.disconnect();
   }, [renderedCount, visibleNodes.length]);
 
-  // Derived display values for the status board (loaded data only).
-  const healthyCount = orderedNodes.filter((n) => n.available_status === 2).length;
-  const degradedCount = orderedNodes.filter((n) => n.available_status === 1).length;
+  // Health-filter counts (loaded data only).
+  const { healthyCount, degradedCount, unboundNodeCount } = useMemo(() => {
+    let unboundNodeCount = 0;
+    let healthyCount = 0;
+    let degradedCount = 0;
+    for (const node of orderedNodes) {
+      if (node.machine_id == null) unboundNodeCount++;
+      if (node.available_status === 2) healthyCount++;
+      else if (node.available_status === 1) degradedCount++;
+    }
+    return { healthyCount, degradedCount, unboundNodeCount };
+  }, [orderedNodes]);
+  const showUnboundWarning = !requireMachineToken && unboundNodeCount > 0;
   const downCount = orderedNodes.length - healthyCount - degradedCount;
-  const onlineUserTotal = orderedNodes.reduce(
-    (sum, n) => sum + (n.online_user_count ?? 0),
-    0,
-  );
-  const protocolTally = PROTOCOL_ORDER.map((proto) => ({
-    proto,
-    count: orderedNodes.filter((n) => n.type === proto).length,
-  })).filter((entry) => entry.count > 0);
-  const boardCells = [
-    { key: 'healthy', label: t('nodes.k039'), value: healthyCount, dot: 'bg-success-bright' },
-    { key: 'degraded', label: t('nodes.k040'), value: degradedCount, dot: 'bg-warning-bright' },
-    { key: 'down', label: t('nodes.k041'), value: downCount, dot: 'bg-danger-bright' },
-  ];
 
   return (
-    <div className="space-y-6">
-      <PageHero
-        title={t('nodes.k016')}
-        description={t('nodes.k029')}
-        statValue={visibleNodes.length}
-        statLabel={t('nodes.k016')}
-        actions={
-        <Button
-          type="button"
-          disabled={nodeActionPending}
-          onClick={() => {
-            if (nodeActionPending) return;
-            setEditingNode(null);
-            setDrawerOpen(true);
-          }}
-        >
-          <Plus className="h-4 w-4" />
-          <span>{t('nodes.k017')}</span>
-        </Button>
-        }
-      />
-
-      {/* Status board: fleet health at a glance, from loaded nodes */}
-      <section className="xb-soft-panel overflow-hidden rounded-[1.25rem]">
-        <div className="grid gap-6 p-5 sm:p-8 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-end">
-          <div className="min-w-0">
-            <div className="mb-5 h-1 w-12 rounded-full bg-brand" aria-hidden="true" />
-            <p className="text-sm font-semibold opacity-70">{t('common.status')}</p>
-            <div className="mt-2 flex flex-wrap items-baseline gap-x-4 gap-y-1">
-              <span className="font-display text-[3rem] leading-none sm:text-[3.5rem] font-[750] tracking-[-0.03em] tabular-nums">
-                {healthyCount}
-                <span className="opacity-45"> / {orderedNodes.length}</span>
-              </span>
-              <span className="text-base font-semibold opacity-80">{t('nodes.k039')}</span>
-            </div>
-            <div
-              className="mt-6 flex h-2.5 overflow-hidden rounded-full bg-white/12"
-              aria-hidden="true"
-            >
-              {orderedNodes.length > 0 && (
-                <>
-                  <span
-                    className="h-full bg-success-bright"
-                    style={{ width: `${(healthyCount / orderedNodes.length) * 100}%` }}
-                  />
-                  <span
-                    className="h-full bg-warning-bright"
-                    style={{ width: `${(degradedCount / orderedNodes.length) * 100}%` }}
-                  />
-                  <span
-                    className="h-full bg-danger-bright"
-                    style={{ width: `${(downCount / orderedNodes.length) * 100}%` }}
-                  />
-                </>
-              )}
-            </div>
-            {protocolTally.length > 0 && (
-              <div className="mt-6 flex flex-wrap gap-2">
-                {protocolTally.map((entry) => (
-                  <span
-                    key={entry.proto}
-                    className="inline-flex min-h-9 items-center gap-2 rounded-full bg-white/6 px-3.5 py-1.5 text-sm font-semibold tabular-nums"
-                  >
-                    <span
-                      className="h-2.5 w-2.5 rounded-full"
-                      style={{ background: protocolColor(entry.proto) }}
-                      aria-hidden="true"
-                    />
-                    {(Object.hasOwn(PROTOCOL_LABELS, entry.proto) ? PROTOCOL_LABELS[entry.proto] : undefined) ?? entry.proto.toUpperCase()} {entry.count}
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-          <dl className="grid grid-cols-2 gap-x-10 gap-y-6 sm:grid-cols-4 lg:grid-cols-2 xl:grid-cols-4">
-            {boardCells.map((cell) => (
-              <div key={cell.key}>
-                <dt className="flex items-center gap-2 text-sm font-semibold opacity-70">
-                  <span className={`h-2.5 w-2.5 rounded-full ${cell.dot}`} aria-hidden="true" />
-                  {cell.label}
-                </dt>
-                <dd className="mt-1.5 font-display text-4xl font-[750] tracking-[-0.02em] tabular-nums">
-                  {cell.value}
-                </dd>
-              </div>
-            ))}
-            <div>
-              <dt className="text-sm font-semibold opacity-70">{t('nodes.k030')}</dt>
-              <dd className="mt-1.5 font-display text-4xl font-[750] tracking-[-0.02em] tabular-nums">
-                {onlineUserTotal}
-              </dd>
-            </div>
-          </dl>
+    <div className="space-y-5">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-xl font-semibold text-foreground">{t('nodes.k016')}</h1>
+          <p className="text-xs text-secondary">
+            {t('nodes.k029')}
+          </p>
         </div>
-      </section>
+
+      <Button
+        type="button"
+        disabled={nodeActionPending}
+        onClick={() => {
+          if (nodeActionPending) return;
+          setEditingNode(null);
+          setDrawerOpen(true);
+        }}
+      >
+        <Plus className="h-4 w-4" />
+        <span>{t('nodes.k017')}</span>
+      </Button>
+      </div>
 
       {showUnboundWarning && (
         <div
           role="alert"
-          className="flex items-start gap-3.5 rounded-[1.75rem] border border-warning/40 bg-warning/10 px-6 py-5 text-[15px] leading-relaxed font-medium text-warning"
+          className="flex items-start gap-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-800 dark:text-amber-200"
         >
-          <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0" />
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <p>{t('nodes.k106', { v0: unboundNodeCount })}</p>
         </div>
       )}
 
-      <div className="xb-seg" role="group" aria-label={t('common.status')}>
+      <div className="inline-flex flex-wrap rounded-lg border border-border bg-subtle/50 p-1" role="group" aria-label={t('common.status')}>
         {([
           ['ALL', t('operator.all'), orderedNodes.length],
           ['ABNORMAL', t('operator.abnormal'), degradedCount + downCount],
@@ -1184,24 +1070,25 @@ export function NodesPage() {
           ['UNBOUND', t('operator.unbound'), unboundNodeCount],
         ] as const).map(([key, label, count]) => (
           <button key={key} type="button" aria-pressed={healthFilter === key}
-            onClick={() => setHealthFilter(key)}>{label}<span className="n">{count}</span></button>
+            className={`rounded-md px-3 py-1.5 text-sm font-medium ${healthFilter === key ? 'bg-surface text-foreground shadow-sm' : 'text-secondary'}`}
+            onClick={() => setHealthFilter(key)}>{label}<span className="ml-1.5 text-xs tabular-nums">{count}</span></button>
         ))}
       </div>
       {/* Filter & Batch Bar */}
-      <div className="flex flex-col gap-4 rounded-[1.75rem] border border-border bg-surface p-5 sm:p-6 xl:flex-row xl:items-center xl:justify-between">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div className="relative w-full sm:w-72">
-            <Search className="pointer-events-none absolute top-1/2 left-3.5 h-5 w-5 -translate-y-1/2 text-muted" />
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-full sm:w-60">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
             <Input
               value={keyword}
               onChange={(e) => setKeyword(e.target.value)}
               placeholder={t('nodes.k018')}
-              className="h-11 pl-11 text-[15px] font-medium"
+              className="pl-9"
             />
           </div>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button type="button" variant="outline" className="h-11 px-4 text-sm">
+              <Button type="button" variant="outline" size="sm" className="h-9 text-xs">
                 {protocolFilter === 'ALL' ? (
                   t('nodes.k099')
                 ) : (
@@ -1233,7 +1120,7 @@ export function NodesPage() {
           <Select
             value={machineFilter}
             onChange={(e) => setMachineFilter(e.target.value)}
-            className="h-11 w-48 text-sm font-medium"
+            className="w-44 text-xs"
             aria-label={t('nodes.k053')}
           >
             <option value="ALL">{t('nodes.k054')}</option>
@@ -1247,7 +1134,7 @@ export function NodesPage() {
           <Select
             value={groupFilter}
             onChange={(e) => setGroupFilter(e.target.value)}
-            className="h-11 w-44 text-sm font-medium"
+            className="w-36 text-xs"
             aria-label={t('nodes.k072')}
           >
             <option value="ALL">{t('nodes.k105')}</option>
@@ -1261,7 +1148,7 @@ export function NodesPage() {
             <Button
               type="button"
               variant="ghost"
-              className="h-11 px-3 text-sm"
+              size="sm"
               onClick={() => {
                 setKeyword('');
                 setProtocolFilter('ALL');
@@ -1270,7 +1157,7 @@ export function NodesPage() {
                 setHealthFilter('ALL');
               }}
             >
-              <X className="h-4 w-4" />
+              <X className="h-3.5 w-3.5" />
               {t('nodes.k101')}
             </Button>
           )}
@@ -1278,10 +1165,10 @@ export function NodesPage() {
             <Button
               type="button"
               variant="ghost"
-              className="h-11 px-3 text-sm"
+              size="sm"
               onClick={() => setSort(null)}
             >
-              <X className="h-4 w-4" />
+              <X className="h-3.5 w-3.5" />
               {t('nodes.k103')}
             </Button>
           )}
@@ -1292,7 +1179,7 @@ export function NodesPage() {
             <Button
               type="button"
               variant="outline"
-              className="h-11 shrink-0 px-5 text-sm xl:border-l xl:border-border"
+              size="sm"
               disabled={selectedIds.length === 0 || batchPending}
             >
               {t('nodes.k043')}
@@ -1344,7 +1231,7 @@ export function NodesPage() {
                 setConfirmBatch('reset');
               }}
             >
-              <RotateCcw className="h-4 w-4" />
+              <RotateCcw className="h-3.5 w-3.5" />
               {t('nodes.k027', { v0: selectedIds.length })}
             </DropdownMenuItem>
             <DropdownMenuItem
@@ -1355,7 +1242,7 @@ export function NodesPage() {
                 setConfirmBatch('delete');
               }}
             >
-              <Trash2 className="h-4 w-4" />
+              <Trash2 className="h-3.5 w-3.5" />
               {t('nodes.k026', { v0: selectedIds.length })}
             </DropdownMenuItem>
           </DropdownMenuContent>
@@ -1363,38 +1250,32 @@ export function NodesPage() {
       </div>
 
       {/* Drag-Sortable Nodes Table */}
-      <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
-        <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-2 px-6 pt-6 pb-4">
-          <h2 className="text-2xl font-[750] tracking-[-0.02em] text-foreground">
-            {t('nodes.k016')}
-          </h2>
-          <p className="text-sm font-semibold text-secondary tabular-nums">
-            {visibleNodes.length} / {orderedNodes.length}
-            {sort !== null && <span className="ml-3 text-brand">{t('nodes.k104')}</span>}
-          </p>
-        </div>
+      {sort !== null && (
+        <p className="text-xs text-secondary">{t('nodes.k104')}</p>
+      )}
+      <div className="rounded-xl border border-border bg-surface">
         <StickyHScroll>
           <DndContext
             sensors={sensors}
             collisionDetection={closestCenter}
-            onDragEnd={handleDragEnd}
+            onDragEnd={event => { if (!nodeActionPendingRef.current) sortMutation.move(event); }}
           >
             <table className="w-full text-left text-sm">
               <thead>
-                <tr className="border-y border-border bg-subtle/45 text-[13px] font-semibold text-secondary whitespace-nowrap">
+                <tr className="border-b border-border bg-subtle/45 text-xs font-medium text-secondary whitespace-nowrap">
                   <th className="px-3 py-2.5 w-24">
                     <input
                       type="checkbox"
                       checked={
                         visibleNodes.length > 0 &&
-                        visibleNodes.every((n) => selectedIds.includes(n.id))
+                        visibleNodes.every((n) => selection.has(n.id))
                       }
                       onChange={(e) =>
                         setSelectedIds(
                           e.target.checked ? visibleNodes.map((n) => n.id) : [],
                         )
                       }
-                      className="ml-6 h-5 w-5 rounded border-border accent-brand cursor-pointer"
+                      className="ml-6 h-4 w-4 rounded border-border accent-brand cursor-pointer"
                     />
                   </th>
                   <SortableTh id="id" label="ID" sort={sort} onSort={cycleSort} />
@@ -1421,13 +1302,13 @@ export function NodesPage() {
               <tbody className="divide-y divide-border tabular-nums">
                 {nodesQuery.isLoading ? (
                   <tr>
-                    <td colSpan={18} className="px-4 py-14 text-center text-base font-medium text-secondary">
+                    <td colSpan={18} className="px-4 py-10 text-center text-secondary">
                       {t('nodes.k025')}
                     </td>
                   </tr>
                 ) : visibleNodes.length === 0 ? (
                   <tr>
-                    <td colSpan={18} className="px-4 py-14 text-center text-base font-medium text-secondary">
+                    <td colSpan={18} className="px-4 py-10 text-center text-secondary">
                       {t('nodes.k024')}
                     </td>
                   </tr>
@@ -1441,7 +1322,8 @@ export function NodesPage() {
                         key={node.id}
                         node={node}
                         machines={machines}
-                        selected={selectedIds.includes(node.id)}
+                        boundMachine={node.machine_id == null ? undefined : machinesById.get(node.machine_id)}
+                        selected={selection.has(node.id)}
                         dragDisabled={isFiltered || sort !== null || nodeActionPending}
                         actionsDisabled={nodeActionPending}
                         onToggleSelect={toggleSelect}
@@ -1460,7 +1342,7 @@ export function NodesPage() {
             </table>
           </DndContext>
         </StickyHScroll>
-      </section>
+      </div>
       {renderedCount < visibleNodes.length && (
         <div ref={sentinelRef} aria-hidden="true" className="h-1" />
       )}

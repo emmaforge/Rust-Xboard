@@ -2565,7 +2565,11 @@ pub trait OpsCliStore: Send + Sync {
     fn list_all_servers(&self) -> BoxFuture<'_, AppResult<Vec<Server>>>;
 
     fn get_cache_i64<'a>(&'a self, key: &'a str) -> BoxFuture<'a, AppResult<Option<i64>>>;
-    fn delete_cache_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, AppResult<()>>;
+    fn delete_cache_i64_if_equal<'a>(
+        &'a self,
+        key: &'a str,
+        expected: i64,
+    ) -> BoxFuture<'a, AppResult<()>>;
 
     fn import_legacy_bundle(
         &self,
@@ -2870,6 +2874,87 @@ fn validate_bundle_uniqueness(bundle: &LegacyMigrationBundle) -> AppResult<()> {
             problems.join("；")
         )))
     }
+}
+
+// Both import modes share the field list and the 37 common parameters.
+// Only the primary key expression and conflict target differ.
+macro_rules! legacy_user_upsert {
+    ($id:literal, $key:literal) => {
+        concat!(
+            r#"
+            INSERT INTO v2_user (
+                email, password, password_algo, password_salt,
+                invite_user_id, parent_id, telegram_id,
+                balance, discount, commission_type, commission_rate,
+                commission_auto_check, commission_balance,
+                t, u, d, transfer_enable,
+                banned, is_admin, is_staff,
+                last_login_at, last_login_ip,
+                uuid, token, group_id, plan_id, speed_limit, device_limit,
+                online_count, last_online_at, remind_expire, remind_traffic,
+                expired_at, next_reset_at, last_reset_at, reset_count, remarks,
+                created_at, updated_at, id
+            )
+            VALUES (
+                $1, $2, $3, $4,
+                NULL, NULL, $5,
+                $6, $7, $8, $9,
+                $10, $11,
+                $12, $13, $14, $15,
+                $16, $17, $18,
+                $19, $20,
+                $21, $22, $23, $24, $25, $26,
+                $27, $28, $29, $30,
+                $31, $32, $33, $34, $35,
+                $36, $37, "#,
+            $id,
+            r#"
+            )
+            ON CONFLICT ("#,
+            $key,
+            r#") DO UPDATE SET
+                email = EXCLUDED.email,
+                invite_user_id = NULL,
+                parent_id = NULL,
+                telegram_id = EXCLUDED.telegram_id,
+                balance = EXCLUDED.balance,
+                discount = EXCLUDED.discount,
+                commission_type = EXCLUDED.commission_type,
+                commission_rate = EXCLUDED.commission_rate,
+                commission_auto_check = EXCLUDED.commission_auto_check,
+                commission_balance = EXCLUDED.commission_balance,
+                balance_debt = 0,
+                commission_debt = 0,
+                traffic_remainder_u = 0,
+                traffic_remainder_d = 0,
+                online_count_version = 0,
+                t = EXCLUDED.t,
+                u = EXCLUDED.u,
+                d = EXCLUDED.d,
+                transfer_enable = EXCLUDED.transfer_enable,
+                banned = EXCLUDED.banned,
+                is_admin = EXCLUDED.is_admin,
+                is_staff = EXCLUDED.is_staff,
+                last_login_at = EXCLUDED.last_login_at,
+                last_login_ip = EXCLUDED.last_login_ip,
+                group_id = EXCLUDED.group_id,
+                plan_id = EXCLUDED.plan_id,
+                speed_limit = EXCLUDED.speed_limit,
+                device_limit = EXCLUDED.device_limit,
+                online_count = EXCLUDED.online_count,
+                last_online_at = EXCLUDED.last_online_at,
+                remind_expire = EXCLUDED.remind_expire,
+                remind_traffic = EXCLUDED.remind_traffic,
+                expired_at = EXCLUDED.expired_at,
+                next_reset_at = EXCLUDED.next_reset_at,
+                last_reset_at = EXCLUDED.last_reset_at,
+                reset_count = EXCLUDED.reset_count,
+                remarks = EXCLUDED.remarks,
+                updated_at = EXCLUDED.updated_at
+            RETURNING id
+        "#
+        )
+    };
 }
 
 impl OpsCliStore for PgRedisOpsCliStore {
@@ -3223,11 +3308,8 @@ impl OpsCliStore for PgRedisOpsCliStore {
 
     fn get_cache_i64<'a>(&'a self, key: &'a str) -> BoxFuture<'a, AppResult<Option<i64>>> {
         Box::pin(async move {
-            if let Some(raw) = self.redis.get_string(key).await
-                && let Ok(v) = raw.trim().parse::<i64>()
-            {
-                return Ok(Some(v));
-            }
+            // Heartbeats commit to PostgreSQL before their Redis mirror. A stale mirror must
+            // neither hide recovery nor resurrect a marker already cleared after an alert.
             if let Some((_, id_str)) = key.rsplit_once("_LAST_CHECK_AT_")
                 && let Ok(server_id) = id_str.parse::<i64>()
             {
@@ -3239,23 +3321,32 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .await?;
                 return Ok(ts.flatten());
             }
-            Ok(None)
+            Ok(self
+                .redis
+                .get_string(key)
+                .await
+                .and_then(|raw| raw.trim().parse().ok()))
         })
     }
 
-    fn delete_cache_key<'a>(&'a self, key: &'a str) -> BoxFuture<'a, AppResult<()>> {
+    fn delete_cache_i64_if_equal<'a>(
+        &'a self,
+        key: &'a str,
+        expected: i64,
+    ) -> BoxFuture<'a, AppResult<()>> {
         Box::pin(async move {
-            self.redis.del(key).await;
             if let Some((_, id_str)) = key.rsplit_once("_LAST_CHECK_AT_")
                 && let Ok(server_id) = id_str.parse::<i64>()
             {
                 sqlx::query(
-                    "UPDATE v2_server_runtime_state SET last_check_at = NULL, updated_at = NOW() WHERE server_id = $1",
+                    "UPDATE v2_server_runtime_state SET last_check_at = NULL, updated_at = NOW() WHERE server_id = $1 AND last_check_at = $2",
                 )
                 .bind(server_id)
+                .bind(expected)
                 .execute(&self.db)
                 .await?;
             }
+            self.redis.del_if_value(key, &expected.to_string()).await;
             Ok(())
         })
     }
@@ -4164,23 +4255,28 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .await?;
                 summary.servers_imported += 1;
             }
-            // Pass 2: link valid non-self parent references once
-            // all servers exist. D-M23: a bundle parent that is
-            // absent/dangling/self CLEARS any stale link from a
-            // previous import instead of leaving it in place.
-            for srv in &bundle.servers {
-                let parent_id = srv.parent_id.filter(|&pid| pid > 0 && pid != srv.id);
+            // Pass 1 already cleared stale links. Restore only valid parents
+            // without replacing the imported updated_at with the current time.
+            let (children, parents): (Vec<_>, Vec<_>) = bundle
+                .servers
+                .iter()
+                .filter_map(|srv| {
+                    srv.parent_id
+                        .filter(|&id| id > 0 && id != srv.id)
+                        .map(|id| (srv.id, id))
+                })
+                .unzip();
+            if !children.is_empty() {
                 sqlx::query(
                     r#"
-                    UPDATE v2_server AS child
-                    SET parent_id = (SELECT parent.id FROM v2_server AS parent
-                                     WHERE parent.id = $2),
-                        updated_at = NOW()
-                    WHERE child.id = $1
+                    UPDATE v2_server child SET parent_id = parent.id
+                    FROM unnest($1::bigint[], $2::bigint[]) links(child_id, parent_id)
+                    JOIN v2_server parent ON parent.id = links.parent_id
+                    WHERE child.id = links.child_id
                     "#,
                 )
-                .bind(srv.id)
-                .bind(parent_id)
+                .bind(children)
+                .bind(parents)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -4265,6 +4361,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                 .filter_map(|u| u.id.filter(|&i| i > 0))
                 .max()
                 .unwrap_or(0);
+            let (mut children, mut inviters, mut parents) = (Vec::new(), Vec::new(), Vec::new());
             for usr in bundle
                 .users
                 .iter()
@@ -4389,183 +4486,12 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     user_seq_resynced = true;
                 }
 
-                if let Some(uid) = legacy_id {
-                    sqlx::query(
-                        r#"
-                        INSERT INTO v2_user (
-                            id, email, password, password_algo, password_salt,
-                            invite_user_id, parent_id, telegram_id,
-                            balance, discount, commission_type, commission_rate,
-                            commission_auto_check, commission_balance,
-                            t, u, d, transfer_enable,
-                            banned, is_admin, is_staff,
-                            last_login_at, last_login_ip,
-                            uuid, token, group_id, plan_id, speed_limit, device_limit,
-                            online_count, last_online_at, remind_expire, remind_traffic,
-                            expired_at, next_reset_at, last_reset_at, reset_count, remarks,
-                            created_at, updated_at
-                        )
-                        VALUES (
-                            $1, $2, $3, $4, $5,
-                            NULL, NULL, $6,
-                            $7, $8, $9, $10,
-                            $11, $12,
-                            $13, $14, $15, $16,
-                            $17, $18, $19,
-                            $20, $21,
-                            $22, $23, $24, $25, $26, $27,
-                            $28, $29, $30, $31,
-                            $32, $33, $34, $35, $36,
-                            $37, $38
-                        )
-                        ON CONFLICT (id) DO UPDATE SET
-                            email = EXCLUDED.email,
-                            telegram_id = EXCLUDED.telegram_id,
-                            balance = EXCLUDED.balance,
-                            discount = EXCLUDED.discount,
-                            commission_type = EXCLUDED.commission_type,
-                            commission_rate = EXCLUDED.commission_rate,
-                            commission_auto_check = EXCLUDED.commission_auto_check,
-                            commission_balance = EXCLUDED.commission_balance,
-                            balance_debt = 0,
-                            commission_debt = 0,
-                            traffic_remainder_u = 0,
-                            traffic_remainder_d = 0,
-                            online_count_version = 0,
-                            t = EXCLUDED.t,
-                            u = EXCLUDED.u,
-                            d = EXCLUDED.d,
-                            transfer_enable = EXCLUDED.transfer_enable,
-                            banned = EXCLUDED.banned,
-                            is_admin = EXCLUDED.is_admin,
-                            is_staff = EXCLUDED.is_staff,
-                            last_login_at = EXCLUDED.last_login_at,
-                            last_login_ip = EXCLUDED.last_login_ip,
-                            group_id = EXCLUDED.group_id,
-                            plan_id = EXCLUDED.plan_id,
-                            speed_limit = EXCLUDED.speed_limit,
-                            device_limit = EXCLUDED.device_limit,
-                            online_count = EXCLUDED.online_count,
-                            last_online_at = EXCLUDED.last_online_at,
-                            remind_expire = EXCLUDED.remind_expire,
-                            remind_traffic = EXCLUDED.remind_traffic,
-                            expired_at = EXCLUDED.expired_at,
-                            next_reset_at = EXCLUDED.next_reset_at,
-                            last_reset_at = EXCLUDED.last_reset_at,
-                            reset_count = EXCLUDED.reset_count,
-                            remarks = EXCLUDED.remarks,
-                            updated_at = EXCLUDED.updated_at
-                        "#,
-                    )
-                    .bind(uid)
-                    .bind(&norm_email)
-                    .bind(&usr.password)
-                    .bind(&usr.password_algo)
-                    .bind(&usr.password_salt)
-                    .bind(telegram_id)
-                    .bind(usr.balance)
-                    .bind(discount)
-                    .bind(usr.commission_type.unwrap_or(0))
-                    .bind(commission_rate)
-                    .bind(usr.commission_auto_check.unwrap_or(true))
-                    .bind(usr.commission_balance)
-                    .bind(ts_opt(usr.t))
-                    .bind(usr.u)
-                    .bind(usr.d)
-                    .bind(usr.transfer_enable)
-                    .bind(usr.banned)
-                    .bind(usr.is_admin)
-                    .bind(usr.is_staff)
-                    .bind(ts_opt(usr.last_login_at))
-                    .bind(last_login_ip)
-                    .bind(uuid)
-                    .bind(&token)
-                    .bind(group_id)
-                    .bind(plan_id)
-                    .bind(user_speed)
-                    .bind(user_device)
-                    .bind(usr.online_count.unwrap_or(0))
-                    .bind(ts_opt(usr.last_online_at))
-                    .bind(usr.remind_expire.unwrap_or(true))
-                    .bind(usr.remind_traffic.unwrap_or(true))
-                    .bind(exp_at)
-                    .bind(ts_opt(usr.next_reset_at))
-                    .bind(ts_opt(usr.last_reset_at))
-                    .bind(usr.reset_count.unwrap_or(0))
-                    .bind(&usr.remarks)
-                    .bind(c_at)
-                    .bind(u_at)
-                    .execute(&mut *tx)
-                    .await?;
-                    summary.users_id_preserved += 1;
+                let statement = if legacy_id.is_some() {
+                    legacy_user_upsert!("$38", "id")
                 } else {
-                    sqlx::query(
-                        r#"
-                        INSERT INTO v2_user (
-                            email, password, password_algo, password_salt,
-                            invite_user_id, parent_id, telegram_id,
-                            balance, discount, commission_type, commission_rate,
-                            commission_auto_check, commission_balance,
-                            t, u, d, transfer_enable,
-                            banned, is_admin, is_staff,
-                            last_login_at, last_login_ip,
-                            uuid, token, group_id, plan_id, speed_limit, device_limit,
-                            online_count, last_online_at, remind_expire, remind_traffic,
-                            expired_at, next_reset_at, last_reset_at, reset_count, remarks,
-                            created_at, updated_at
-                        )
-                        VALUES (
-                            $1, $2, $3, $4,
-                            NULL, NULL, $5,
-                            $6, $7, $8, $9,
-                            $10, $11,
-                            $12, $13, $14, $15,
-                            $16, $17, $18,
-                            $19, $20,
-                            $21, $22, $23, $24, $25, $26,
-                            $27, $28, $29, $30,
-                            $31, $32, $33, $34, $35,
-                            $36, $37
-                        )
-                        ON CONFLICT (email) DO UPDATE SET
-                            email = EXCLUDED.email,
-                            telegram_id = EXCLUDED.telegram_id,
-                            balance = EXCLUDED.balance,
-                            discount = EXCLUDED.discount,
-                            commission_type = EXCLUDED.commission_type,
-                            commission_rate = EXCLUDED.commission_rate,
-                            commission_auto_check = EXCLUDED.commission_auto_check,
-                            commission_balance = EXCLUDED.commission_balance,
-                            balance_debt = 0,
-                            commission_debt = 0,
-                            traffic_remainder_u = 0,
-                            traffic_remainder_d = 0,
-                            online_count_version = 0,
-                            t = EXCLUDED.t,
-                            u = EXCLUDED.u,
-                            d = EXCLUDED.d,
-                            transfer_enable = EXCLUDED.transfer_enable,
-                            banned = EXCLUDED.banned,
-                            is_admin = EXCLUDED.is_admin,
-                            is_staff = EXCLUDED.is_staff,
-                            last_login_at = EXCLUDED.last_login_at,
-                            last_login_ip = EXCLUDED.last_login_ip,
-                            group_id = EXCLUDED.group_id,
-                            plan_id = EXCLUDED.plan_id,
-                            speed_limit = EXCLUDED.speed_limit,
-                            device_limit = EXCLUDED.device_limit,
-                            online_count = EXCLUDED.online_count,
-                            last_online_at = EXCLUDED.last_online_at,
-                            remind_expire = EXCLUDED.remind_expire,
-                            remind_traffic = EXCLUDED.remind_traffic,
-                            expired_at = EXCLUDED.expired_at,
-                            next_reset_at = EXCLUDED.next_reset_at,
-                            last_reset_at = EXCLUDED.last_reset_at,
-                            reset_count = EXCLUDED.reset_count,
-                            remarks = EXCLUDED.remarks,
-                            updated_at = EXCLUDED.updated_at
-                        "#,
-                    )
+                    legacy_user_upsert!("DEFAULT", "email")
+                };
+                let query = sqlx::query_scalar::<_, i64>(statement)
                     .bind(&norm_email)
                     .bind(&usr.password)
                     .bind(&usr.password_algo)
@@ -4602,64 +4528,42 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     .bind(usr.reset_count.unwrap_or(0))
                     .bind(&usr.remarks)
                     .bind(c_at)
-                    .bind(u_at)
-                    .execute(&mut *tx)
-                    .await?;
+                    .bind(u_at);
+                let child_id = if let Some(id) = legacy_id {
+                    summary.users_id_preserved += 1;
+                    query.bind(id)
+                } else {
                     summary.users_without_id += 1;
+                    query
+                }
+                .fetch_one(&mut *tx)
+                .await?;
+                let valid = |id: &i64| *id > 0 && *id != child_id;
+                let inviter = usr.invite_user_id.filter(valid);
+                let parent = usr.parent_id.filter(valid);
+                if inviter.is_some() || parent.is_some() {
+                    children.push(child_id);
+                    inviters.push(inviter);
+                    parents.push(parent);
                 }
                 summary.users_imported += 1;
             }
 
-            // Pass 2: link invite/parent references once all users exist in
-            // `v2_user`. `updated_at` is deliberately NOT touched here — the
-            // link is part of the import, not a modification, so the preserved
-            // timestamp stays exact. (Server pass 2 still bumps `updated_at`;
-            // pre-existing behaviour, left alone.)
-            for usr in &bundle.users {
-                let norm_email = normalize_email(&usr.email);
-                if norm_email.is_empty() {
-                    continue;
-                }
-                let child_id = match usr.id.filter(|&i| i > 0) {
-                    Some(id) => Some(id),
-                    None => {
-                        // No legacy id: resolve the fresh sequence id by email.
-                        sqlx::query_scalar::<_, i64>("SELECT id FROM v2_user WHERE email = $1")
-                            .bind(&norm_email)
-                            .fetch_optional(&mut *tx)
-                            .await?
-                    }
-                };
-                let Some(child_id) = child_id else {
-                    continue;
-                };
-                // D-M23: set-or-clear. A bundle invite/parent that
-                // is absent, dangling, or self clears any stale
-                // link from a previous import.
-                let inviter = usr.invite_user_id.filter(|&i| i > 0 && i != child_id);
+            // Pass 1 clears stale links on reimport. Restore only resolvable
+            // references once all users exist, preserving their timestamps.
+            if !children.is_empty() {
                 sqlx::query(
                     r#"
-                    UPDATE v2_user AS child
-                    SET invite_user_id = (SELECT parent.id FROM v2_user AS parent
-                                          WHERE parent.id = $2)
-                    WHERE child.id = $1
+                    UPDATE v2_user child SET invite_user_id = inviter.id, parent_id = parent.id
+                    FROM unnest($1::bigint[], $2::bigint[], $3::bigint[]) links(child_id, inviter_id, parent_id)
+                    LEFT JOIN v2_user inviter ON inviter.id = links.inviter_id
+                    LEFT JOIN v2_user parent ON parent.id = links.parent_id
+                    WHERE child.id = links.child_id
                     "#,
                 )
-                .bind(child_id)
-                .bind(inviter)
-                .execute(&mut *tx)
-                .await?;
-                let parent = usr.parent_id.filter(|&i| i > 0 && i != child_id);
-                sqlx::query(
-                    r#"
-                    UPDATE v2_user AS child
-                    SET parent_id = (SELECT parent.id FROM v2_user AS parent
-                                     WHERE parent.id = $2)
-                    WHERE child.id = $1
-                    "#,
-                )
-                .bind(child_id)
-                .bind(parent)
+                .bind(children)
+                .bind(inviters)
+                .bind(parents)
                 .execute(&mut *tx)
                 .await?;
             }
@@ -5463,6 +5367,11 @@ impl OpsCliStore for PgRedisOpsCliStore {
             // `20261201000007` (incl. the currency snapshot CASE from
             // `20261206000001`). `NOT EXISTS` keeps re-imports idempotent.
             if !bundle.orders.is_empty() {
+                // Match str::trim in the gateway's config reader. PostgreSQL
+                // trims only spaces by default, and currency is VARCHAR(8).
+                const CONFIG_WHITESPACE: &str = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\
+                    \u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\
+                    \u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
                 let attempts = sqlx::query(
                     r#"
                     INSERT INTO v2_order_payment_attempt (
@@ -5485,11 +5394,11 @@ impl OpsCliStore for PgRedisOpsCliStore {
                                 'StripeCheckout', 'Stripe', 'stripe', 'stripecheckout',
                                 'stripecredit', 'stripealipay', 'stripewepay', 'stripeall',
                                 'BTCPay', 'btcpay', 'Coinbase', 'coinbase'
-                            ) THEN COALESCE(UPPER(NULLIF(p.config ->> 'currency', '')), 'CNY')
+                            ) THEN COALESCE(UPPER(NULLIF(BTRIM(p.config ->> 'currency', $2), '')), 'CNY')
                             WHEN p.payment IN ('CoinPayments', 'coinpayments')
-                                THEN UPPER(NULLIF(p.config ->> 'coinpayments_currency', ''))
+                                THEN UPPER(NULLIF(BTRIM(p.config ->> 'coinpayments_currency', $2), ''))
                             WHEN p.payment IN ('MGate', 'mgate')
-                                THEN UPPER(NULLIF(p.config ->> 'mgate_source_currency', ''))
+                                THEN UPPER(NULLIF(BTRIM(p.config ->> 'mgate_source_currency', $2), ''))
                             ELSE NULL
                         END,
                         COALESCE(o.updated_at, o.created_at),
@@ -5508,6 +5417,7 @@ impl OpsCliStore for PgRedisOpsCliStore {
                     "#,
                 )
                 .bind(&bundle_order_ids)
+                .bind(CONFIG_WHITESPACE)
                 .execute(&mut *tx)
                 .await?;
                 summary.orders_payment_attempts_created = attempts.rows_affected() as usize;
@@ -9597,7 +9507,11 @@ impl OpsCliService {
                     );
                     continue;
                 }
-                if let Err(err) = self.store.delete_cache_key(&check_key).await {
+                if let Err(err) = self
+                    .store
+                    .delete_cache_i64_if_equal(&check_key, last_check)
+                    .await
+                {
                     tracing::warn!(server_id = srv.id, error = %err,
                         "check-server marker delete failed");
                 }

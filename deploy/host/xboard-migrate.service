@@ -36,8 +36,8 @@ EnvironmentFile=/opt/xboard-rust/migration.env
 # install.sh healthy + clear-unknown-marker, DB restore). Loaded last so it wins
 # over .env. Absent file = fail-closed unknown-applied check.
 EnvironmentFile=-/opt/xboard-rust/data/migrate-allow-unknown.env
-Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-ExecStart=/opt/xboard-rust/bin/xboard-cli __run-migrations
+# Apply the fixed tool search path after loading the environment files.
+ExecStart=/usr/bin/env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /opt/xboard-rust/bin/xboard-cli __run-migrations
 UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict

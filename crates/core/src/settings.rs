@@ -68,14 +68,7 @@ pub async fn load_redis_cache_enable_from_db(db: &PgPool) -> AppResult<bool> {
             .bind(REDIS_CACHE_ENABLE_KEY)
             .fetch_optional(db)
             .await?;
-    let enabled = raw
-        .flatten()
-        .map(|s| {
-            let t = s.trim().to_ascii_lowercase();
-            matches!(t.as_str(), "1" | "true" | "yes" | "on")
-        })
-        .unwrap_or(false);
-    Ok(enabled)
+    Ok(parse_setting_bool(raw.flatten()).unwrap_or(false))
 }
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -135,6 +128,70 @@ pub struct PgRedisSettingStore {
 }
 
 impl PgRedisSettingStore {
+    fn write_batch(
+        &self,
+        entries: &[(String, Option<String>)],
+        check_keys: &[String],
+        validator: Option<SettingBatchValidatorRound27>,
+    ) -> BoxFuture<'_, AppResult<()>> {
+        let mut deduped: std::collections::BTreeMap<String, Option<String>> =
+            std::collections::BTreeMap::new();
+        for (name, value) in entries {
+            deduped.insert(name.to_ascii_lowercase(), value.clone());
+        }
+        let mut keys: Vec<String> = check_keys.iter().map(|k| k.to_ascii_lowercase()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        let db = self.db.clone();
+        Box::pin(async move {
+            if deduped.is_empty() && validator.is_none() {
+                return Ok(());
+            }
+            let mut tx = db.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext('xboard_settings_batch_round27'))")
+                .execute(&mut *tx)
+                .await?;
+            if let Some(validator) = validator {
+                // Row-lock the checked keys that exist (sorted by
+                // name via the query order); missing keys are
+                // covered by the advisory lock against every other
+                // settings write path.
+                let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT name, value FROM v2_settings WHERE LOWER(name) = ANY($1) ORDER BY LOWER(name) FOR UPDATE",
+            )
+            .bind(&keys)
+            .fetch_all(&mut *tx)
+            .await?;
+                let current: HashMap<String, Option<String>> = rows
+                    .into_iter()
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                    .collect();
+                if let Err(err) = validator(&current) {
+                    tx.rollback().await?;
+                    return Err(err);
+                }
+            }
+            if !deduped.is_empty() {
+                let (names, values): (Vec<_>, Vec<_>) = deduped.into_iter().unzip();
+                sqlx::query(
+                    r#"
+                    INSERT INTO v2_settings (name, value, created_at, updated_at)
+                    SELECT u.name, u.value, NOW(), NOW()
+                    FROM UNNEST($1::text[], $2::text[]) AS u(name, value)
+                    ON CONFLICT (LOWER(name))
+                    DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                    "#,
+                )
+                .bind(&names)
+                .bind(&values)
+                .execute(&mut *tx)
+                .await?;
+            }
+            tx.commit().await?;
+            Ok(())
+        })
+    }
+
     pub fn new(db: PgPool, redis: RuntimeRedisCache) -> Self {
         Self { db, redis }
     }
@@ -189,47 +246,7 @@ impl SettingStore for PgRedisSettingStore {
     }
 
     fn upsert_entries(&self, entries: &[(String, Option<String>)]) -> BoxFuture<'_, AppResult<()>> {
-        let mut deduped: std::collections::BTreeMap<String, Option<String>> =
-            std::collections::BTreeMap::new();
-        for (name, value) in entries {
-            deduped.insert(name.to_ascii_lowercase(), value.clone());
-        }
-        let db = self.db.clone();
-        Box::pin(async move {
-            if deduped.is_empty() {
-                return Ok(());
-            }
-            let mut names = Vec::with_capacity(deduped.len());
-            let mut values = Vec::with_capacity(deduped.len());
-            for (k, v) in deduped {
-                names.push(k);
-                values.push(v);
-            }
-            // Round-27 (`round27_settings_merge_in_tx`): every
-            // settings write takes the same advisory lock, so a
-            // checked merged validation (commission sum / path
-            // triple / carry-equal) cannot interleave with an
-            // unchecked partial save either.
-            let mut tx = db.begin().await?;
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtext('xboard_settings_batch_round27'))")
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query(
-                r#"
-                INSERT INTO v2_settings (name, value, created_at, updated_at)
-                SELECT u.name, u.value, NOW(), NOW()
-                FROM UNNEST($1::text[], $2::text[]) AS u(name, value)
-                ON CONFLICT (LOWER(name))
-                DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-                "#,
-            )
-            .bind(&names)
-            .bind(&values)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            Ok(())
-        })
+        self.write_batch(entries, &[], None)
     }
 
     fn upsert_entries_checked_round27(
@@ -238,62 +255,7 @@ impl SettingStore for PgRedisSettingStore {
         check_keys: &[String],
         validator: SettingBatchValidatorRound27,
     ) -> BoxFuture<'_, AppResult<()>> {
-        let mut deduped: std::collections::BTreeMap<String, Option<String>> =
-            std::collections::BTreeMap::new();
-        for (name, value) in entries {
-            deduped.insert(name.to_ascii_lowercase(), value.clone());
-        }
-        let mut keys: Vec<String> = check_keys.iter().map(|k| k.to_ascii_lowercase()).collect();
-        keys.sort_unstable();
-        keys.dedup();
-        let db = self.db.clone();
-        Box::pin(async move {
-            let mut tx = db.begin().await?;
-            sqlx::query("SELECT pg_advisory_xact_lock(hashtext('xboard_settings_batch_round27'))")
-                .execute(&mut *tx)
-                .await?;
-            // Row-lock the checked keys that exist (sorted by
-            // name via the query order); missing keys are
-            // covered by the advisory lock against every other
-            // settings write path.
-            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
-                "SELECT name, value FROM v2_settings WHERE LOWER(name) = ANY($1) ORDER BY LOWER(name) FOR UPDATE",
-            )
-            .bind(&keys)
-            .fetch_all(&mut *tx)
-            .await?;
-            let current: HashMap<String, Option<String>> = rows
-                .into_iter()
-                .map(|(k, v)| (k.to_ascii_lowercase(), v))
-                .collect();
-            if let Err(err) = validator(&current) {
-                tx.rollback().await?;
-                return Err(err);
-            }
-            if !deduped.is_empty() {
-                let mut names = Vec::with_capacity(deduped.len());
-                let mut values = Vec::with_capacity(deduped.len());
-                for (k, v) in deduped {
-                    names.push(k);
-                    values.push(v);
-                }
-                sqlx::query(
-                    r#"
-                    INSERT INTO v2_settings (name, value, created_at, updated_at)
-                    SELECT u.name, u.value, NOW(), NOW()
-                    FROM UNNEST($1::text[], $2::text[]) AS u(name, value)
-                    ON CONFLICT (LOWER(name))
-                    DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-                    "#,
-                )
-                .bind(&names)
-                .bind(&values)
-                .execute(&mut *tx)
-                .await?;
-            }
-            tx.commit().await?;
-            Ok(())
-        })
+        self.write_batch(entries, check_keys, Some(validator))
     }
 
     fn delete_entry(&self, name: &str) -> BoxFuture<'_, AppResult<()>> {
@@ -315,12 +277,64 @@ impl SettingStore for PgRedisSettingStore {
 }
 
 #[derive(Debug)]
-struct CachedSettings {
+pub(crate) struct CachedSettings {
     loaded_at: Option<Instant>,
     values: HashMap<String, Value>,
 }
 
+pub(crate) fn setting_integer(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        Value::Bool(b) => Some(i64::from(*b)),
+        _ => None,
+    }
+}
+
 impl CachedSettings {
+    pub(crate) fn integer(&self, key: &str, default: i64) -> i64 {
+        self.get(key).and_then(setting_integer).unwrap_or(default)
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&Value> {
+        let value = if key.bytes().any(|b| b.is_ascii_uppercase()) {
+            self.values.get(&key.to_ascii_lowercase())
+        } else {
+            self.values.get(key)
+        };
+        value.filter(|v| !v.is_null())
+    }
+
+    pub(crate) fn string(&self, key: &str) -> Option<String> {
+        match self.get(key)? {
+            Value::String(s) => Some(s.clone()),
+            Value::Bool(b) => Some(u8::from(*b).to_string()),
+            other => Some(other.to_string()),
+        }
+    }
+
+    pub(crate) fn boolean(&self, key: &str, default: bool) -> bool {
+        match self.get(key) {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Number(n)) => n.as_i64().map_or(default, |i| i != 0),
+            Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" | "" => false,
+                _ => default,
+            },
+            _ => default,
+        }
+    }
+
+    pub(crate) fn admin_captcha_enabled(&self) -> bool {
+        let key = if self.get("admin_captcha_enable").is_some() {
+            "admin_captcha_enable"
+        } else {
+            "captcha_enable"
+        };
+        self.boolean(key, false)
+    }
+
     fn empty() -> Self {
         Self {
             loaded_at: None,
@@ -339,11 +353,10 @@ impl CachedSettings {
 pub struct SettingService {
     store: Arc<dyn SettingStore>,
     l1: Arc<ArcSwap<CachedSettings>>,
-    refresh_lock: Arc<Mutex<()>>,
+    // Serialize cold loads with writes. A failed/cancelled invalidation
+    // leaves this flag set until the next successful database refill.
+    bypass_l2: Arc<Mutex<bool>>,
     local_ttl: Duration,
-    /// M19: bumped by flush(); a loader that started before a flush
-    /// must not write its pre-flush snapshot back into L1/L2.
-    generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl SettingService {
@@ -358,9 +371,8 @@ impl SettingService {
         Self {
             store,
             l1: Arc::new(ArcSwap::from_pointee(CachedSettings::empty())),
-            refresh_lock: Arc::new(Mutex::new(())),
+            bypass_l2: Arc::new(Mutex::new(false)),
             local_ttl,
-            generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 
@@ -399,79 +411,46 @@ impl SettingService {
         }
     }
 
-    async fn ensure_loaded(&self) -> AppResult<Arc<CachedSettings>> {
-        use std::sync::atomic::Ordering;
+    pub(crate) async fn ensure_loaded(&self) -> AppResult<Arc<CachedSettings>> {
         let current = self.l1.load_full();
         if current.is_fresh(self.local_ttl) {
             return Ok(current);
         }
-
-        let _guard = self.refresh_lock.lock().await;
-        // M19: if flush() ran while we were loading, our snapshot may
-        // predate the write that triggered the flush — discard and
-        // reload instead of resurrecting stale switches.
-        for _attempt in 0..3 {
-            let recheck = self.l1.load_full();
-            if recheck.is_fresh(self.local_ttl) {
-                return Ok(recheck);
-            }
-            let gen_at_start = self.generation.load(Ordering::Acquire);
-
-            // L2: Try Redis cache first
-            if let Some(cached_raw) = self.store.load_from_cache().await? {
-                if self.generation.load(Ordering::Acquire) != gen_at_start {
-                    continue;
-                }
-                let values = cached_raw
-                    .into_iter()
-                    .map(|(k, v)| (k.to_ascii_lowercase(), Self::parse_raw_setting(Some(&v))))
-                    .collect();
-                let snapshot = Arc::new(CachedSettings {
-                    loaded_at: Some(Instant::now()),
-                    values,
-                });
-                self.l1.store(Arc::clone(&snapshot));
-                return Ok(snapshot);
-            }
-
-            // L3: Load from PostgreSQL `v2_settings` and backfill L2 + L1
-            let db_rows = self.store.load_all_from_db().await?;
-            if self.generation.load(Ordering::Acquire) != gen_at_start {
-                continue;
-            }
-            let mut redis_map = HashMap::with_capacity(db_rows.len());
-            let mut parsed_map = HashMap::with_capacity(db_rows.len());
-            for (k, opt_val) in db_rows {
-                let lower = k.to_ascii_lowercase();
-                if let Some(ref v) = opt_val {
-                    redis_map.insert(lower.clone(), v.clone());
-                }
-                parsed_map.insert(lower, Self::parse_raw_setting(opt_val.as_deref()));
-            }
-            self.store.save_to_cache(&redis_map).await?;
-            if self.generation.load(Ordering::Acquire) != gen_at_start {
-                // Flush raced our L2 backfill: drop the possibly stale
-                // L2 entry again and reload.
-                let _ = self.store.invalidate_cache().await;
-                continue;
-            }
-            let snapshot = Arc::new(CachedSettings {
-                loaded_at: Some(Instant::now()),
-                values: parsed_map,
-            });
-            self.l1.store(Arc::clone(&snapshot));
-            return Ok(snapshot);
+        let mut bypass = self.bypass_l2.lock().await;
+        let current = self.l1.load_full();
+        if current.is_fresh(self.local_ttl) {
+            return Ok(current);
         }
-        // Repeated flush races: serve whatever L1 holds (possibly
-        // empty) rather than looping forever; next call retries.
-        Ok(self.l1.load_full())
+        let values = if !*bypass && let Some(raw) = self.store.load_from_cache().await? {
+            raw.into_iter()
+                .map(|(k, v)| (k.to_ascii_lowercase(), Self::parse_raw_setting(Some(&v))))
+                .collect()
+        } else {
+            let rows = self.store.load_all_from_db().await?;
+            let mut raw = HashMap::with_capacity(rows.len());
+            let mut values = HashMap::with_capacity(rows.len());
+            for (k, v) in rows {
+                let key = k.to_ascii_lowercase();
+                values.insert(key.clone(), Self::parse_raw_setting(v.as_deref()));
+                if let Some(v) = v {
+                    raw.insert(key, v);
+                }
+            }
+            self.store.save_to_cache(&raw).await?;
+            *bypass = false;
+            values
+        };
+        let snapshot = Arc::new(CachedSettings {
+            loaded_at: Some(Instant::now()),
+            values,
+        });
+        self.l1.store(Arc::clone(&snapshot));
+        Ok(snapshot)
     }
 
     /// Retrieves a setting as `serde_json::Value` (case-insensitive key).
     pub async fn get(&self, key: &str) -> AppResult<Option<Value>> {
-        let snap = self.ensure_loaded().await?;
-        let lower = key.to_ascii_lowercase();
-        Ok(snap.values.get(&lower).cloned().filter(|v| !v.is_null()))
+        Ok(self.ensure_loaded().await?.get(key).cloned())
     }
 
     /// Retrieves a setting as `String`, falling back to `default` when absent or empty.
@@ -483,54 +462,17 @@ impl SettingService {
     }
 
     pub async fn get_opt_string(&self, key: &str) -> AppResult<Option<String>> {
-        let Some(val) = self.get(key).await? else {
-            return Ok(None);
-        };
-        let rendered = match val {
-            Value::String(s) => s,
-            Value::Number(n) => n.to_string(),
-            Value::Bool(b) => {
-                if b {
-                    "1".to_string()
-                } else {
-                    "0".to_string()
-                }
-            }
-            other => other.to_string(),
-        };
-        Ok(Some(rendered))
+        Ok(self.ensure_loaded().await?.string(key))
     }
 
     /// Retrieves an integer setting (`i64`), parsing numeric strings transparently.
     pub async fn get_i64(&self, key: &str, default: i64) -> AppResult<i64> {
-        let Some(val) = self.get(key).await? else {
-            return Ok(default);
-        };
-        let parsed = match val {
-            Value::Number(n) => n.as_i64(),
-            Value::String(s) => s.trim().parse::<i64>().ok(),
-            Value::Bool(b) => Some(i64::from(b)),
-            _ => None,
-        };
-        Ok(parsed.unwrap_or(default))
+        Ok(self.ensure_loaded().await?.integer(key, default))
     }
 
     /// Retrieves a boolean setting (`"1"`, `"true"`, `1`, `true` -> `true`).
     pub async fn get_bool(&self, key: &str, default: bool) -> AppResult<bool> {
-        let Some(val) = self.get(key).await? else {
-            return Ok(default);
-        };
-        let parsed = match val {
-            Value::Bool(b) => Some(b),
-            Value::Number(n) => n.as_i64().map(|i| i != 0),
-            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "1" | "true" | "yes" | "on" => Some(true),
-                "0" | "false" | "no" | "off" | "" => Some(false),
-                _ => None,
-            },
-            _ => None,
-        };
-        Ok(parsed.unwrap_or(default))
+        Ok(self.ensure_loaded().await?.boolean(key, default))
     }
 
     /// Effective admin-login captcha switch.
@@ -542,11 +484,7 @@ impl SettingService {
     /// (audit: default-insecure footgun). Once the switch is explicitly
     /// saved (either way), the stored value wins.
     pub async fn admin_captcha_enabled(&self) -> AppResult<bool> {
-        if self.get("admin_captcha_enable").await?.is_some() {
-            self.get_bool("admin_captcha_enable", false).await
-        } else {
-            self.get_bool("captcha_enable", false).await
-        }
+        Ok(self.ensure_loaded().await?.admin_captcha_enabled())
     }
 
     /// Whether `admin_captcha_enable` was explicitly saved.
@@ -564,14 +502,10 @@ impl SettingService {
     /// Batch lookup equivalent to `admin_settings_batch()`.
     pub async fn get_batch(&self, keys: &[&str]) -> AppResult<HashMap<String, Option<Value>>> {
         let snap = self.ensure_loaded().await?;
-        let mut out = HashMap::with_capacity(keys.len());
-        for &key in keys {
-            let lower = key.to_ascii_lowercase();
-            out.insert(
-                key.to_string(),
-                snap.values.get(&lower).cloned().filter(|v| !v.is_null()),
-            );
-        }
+        let out = keys
+            .iter()
+            .map(|&key| (key.to_string(), snap.get(key).cloned()))
+            .collect();
         Ok(out)
     }
 
@@ -585,8 +519,8 @@ impl SettingService {
     pub async fn set(&self, key: &str, value: Value) -> AppResult<()> {
         let normalized = key.to_ascii_lowercase();
         let encoded = Self::encode_setting_value(&value);
-        self.store.upsert_entries(&[(normalized, encoded)]).await?;
-        self.flush().await
+        self.write_and_flush(self.store.upsert_entries(&[(normalized, encoded)]))
+            .await
     }
 
     /// Atomically updates multiple settings in a single transaction and flushes caches.
@@ -595,8 +529,8 @@ impl SettingService {
             .iter()
             .map(|(k, v)| (k.to_ascii_lowercase(), Self::encode_setting_value(v)))
             .collect();
-        self.store.upsert_entries(&entries).await?;
-        self.flush().await
+        self.write_and_flush(self.store.upsert_entries(&entries))
+            .await
     }
 
     /// Round-27 (`round27_settings_merge_in_tx`): batch save
@@ -613,26 +547,32 @@ impl SettingService {
             .map(|(k, v)| (k.to_ascii_lowercase(), Self::encode_setting_value(v)))
             .collect();
         let keys: Vec<String> = check_keys.iter().map(|k| k.to_string()).collect();
-        self.store
-            .upsert_entries_checked_round27(&entries, &keys, validator)
-            .await?;
-        self.flush().await
+        self.write_and_flush(
+            self.store
+                .upsert_entries_checked_round27(&entries, &keys, validator),
+        )
+        .await
     }
 
     /// Removes a setting from PostgreSQL and flushes L2 + L1 caches.
     pub async fn remove(&self, key: &str) -> AppResult<()> {
-        self.store.delete_entry(key).await?;
-        self.flush().await
+        self.write_and_flush(self.store.delete_entry(key)).await
     }
 
     /// Invalidates both L2 Redis cache and L1 in-memory snapshot.
     pub async fn flush(&self) -> AppResult<()> {
-        // M19: bump generation FIRST so any in-flight loader discards
-        // its pre-flush snapshot instead of writing it back.
-        self.generation
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        self.store.invalidate_cache().await?;
+        self.write_and_flush(async { Ok(()) }).await
+    }
+
+    async fn write_and_flush(&self, write: impl Future<Output = AppResult<()>>) -> AppResult<()> {
+        let mut bypass = self.bypass_l2.lock().await;
+        // Cancellation while awaiting COMMIT leaves the outcome unknown.
+        // Invalidate before polling the write, even if it never returns.
+        *bypass = true;
         self.l1.store(Arc::new(CachedSettings::empty()));
+        write.await?;
+        self.store.invalidate_cache().await?;
+        *bypass = false;
         Ok(())
     }
 }
@@ -651,6 +591,7 @@ mod tests {
         db_rows: Mutex<HashMap<String, Option<String>>>,
         db_loads: AtomicUsize,
         redis_loads: AtomicUsize,
+        fail_invalidation: std::sync::atomic::AtomicBool,
     }
 
     impl SettingStore for MockSettingStore {
@@ -671,6 +612,9 @@ mod tests {
 
         fn invalidate_cache(&self) -> BoxFuture<'_, AppResult<()>> {
             Box::pin(async move {
+                if self.fail_invalidation.load(Ordering::SeqCst) {
+                    return Err(crate::error::AppError::validation("mock cache unavailable"));
+                }
                 *self.redis_cache.lock().await = None;
                 Ok(())
             })
@@ -760,5 +704,86 @@ mod tests {
             "Xboard v2"
         );
         assert_eq!(store.db_loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_invalidation_never_reuses_pre_write_snapshot() {
+        let store = Arc::new(MockSettingStore::default());
+        let service = SettingService::with_store(store.clone(), Duration::from_secs(60));
+        service.set("key", json!("old")).await.unwrap();
+        assert_eq!(service.get_string("key", "").await.unwrap(), "old");
+        store.fail_invalidation.store(true, Ordering::SeqCst);
+        assert!(service.set("key", json!("new")).await.is_err());
+        assert_eq!(service.get_string("KEY", "").await.unwrap(), "new");
+        assert_eq!(store.db_loads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_flush_does_not_restore_stale_cache() {
+        let store = Arc::new(MockSettingStore::default());
+        let service = SettingService::with_store(store.clone(), Duration::from_secs(60));
+        service.set("key", json!("old")).await.unwrap();
+        assert_eq!(service.get_string("key", "").await.unwrap(), "old");
+        let blocked = store.redis_cache.lock().await;
+        tokio::select! {
+            biased;
+            result = service.set("key",json!("new")) => panic!("expected blocked invalidation: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        drop(blocked);
+        assert_eq!(service.get_string("key", "").await.unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn lost_commit_acknowledgement_does_not_leave_old_settings_cached() {
+        let store = Arc::new(MockSettingStore::default());
+        let service = SettingService::with_store(store.clone(), Duration::from_secs(60));
+        service.set("key", json!("old")).await.unwrap();
+        assert_eq!(service.get_string("key", "").await.unwrap(), "old");
+        // The DB can commit before the task receives the result of COMMIT.
+        let write = async {
+            store
+                .upsert_entries(&[("key".into(), Some("new".into()))])
+                .await?;
+            std::future::pending().await
+        };
+        tokio::select! {
+            biased;
+            result = service.write_and_flush(write) => panic!("expected pending commit: {result:?}"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(service.get_string("key", "").await.unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn guest_config_uses_one_snapshot_even_with_zero_ttl() {
+        let store = Arc::new(MockSettingStore::default());
+        let service = SettingService::with_store(store.clone(), Duration::ZERO);
+        service
+            .save_batch(&HashMap::from([
+                ("captcha_enable".into(), json!(true)),
+                ("admin_captcha_enable".into(), json!(false)),
+                ("email_whitelist_enable".into(), json!(true)),
+                (
+                    "email_whitelist_suffix".into(),
+                    json!([" example.com ", ""]),
+                ),
+                ("app_name".into(), json!("Example")),
+            ]))
+            .await
+            .unwrap();
+        let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+        let guest = crate::services::guest::GuestService::from_pg(pool, service);
+        let cfg = guest.get_comm_config().await.unwrap();
+        assert_eq!(
+            (cfg.is_admin_captcha, cfg.is_captcha, cfg.is_recaptcha),
+            (1, 1, 1)
+        );
+        assert_eq!(cfg.app_name, "Example");
+        assert_eq!(
+            cfg.email_whitelist_suffix,
+            crate::services::guest::EmailWhitelistField::Enabled(vec!["example.com".into()])
+        );
+        assert_eq!(store.redis_loads.load(Ordering::SeqCst), 1);
     }
 }

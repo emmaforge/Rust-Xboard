@@ -33,7 +33,7 @@ export function DropdownMenuItem({
   return (
     <DropdownMenuPrimitive.Item
       className={cn(
-        'relative flex cursor-pointer select-none items-center gap-2 min-h-11 rounded-lg px-3 py-2 text-[15px] font-medium outline-none transition-colors hover:bg-subtle focus:bg-subtle',
+        'relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-1.5 text-xs font-medium outline-none transition-colors hover:bg-subtle focus:bg-subtle',
         destructive && 'text-danger hover:text-danger focus:text-danger',
         className,
       )}

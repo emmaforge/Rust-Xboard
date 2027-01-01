@@ -1,53 +1,24 @@
-/**
- * Formats integer cents (`i64` 分) into a display currency string using pure integer math.
- */
-export function formatCents(cents: number | null | undefined, symbol = '¥'): string {
-  if (cents === null || cents === undefined || Number.isNaN(cents)) {
-    return `${symbol}0.00`;
-  }
-  const rounded = Math.trunc(cents);
-  const sign = rounded < 0 ? '-' : '';
-  const abs = Math.abs(rounded);
-  const whole = Math.floor(abs / 100);
-  const frac = String(abs % 100).padStart(2, '0');
-  return `${sign}${symbol}${whole}.${frac}`;
-}
+import type { Schemas } from '@/api/client';
+import { formatByteCount, parseSignedCents } from '../../../web-shared/format.ts';
+export { formatCents } from '../../../web-shared/format.ts';
 
-/**
- * Parses a user-entered currency string (e.g. `"19.9"`, `"100"`) into exact integer cents (`i64` 分).
- */
 export function parseYuanToCents(raw: string): number | null {
-  const trimmed = raw.trim();
-  if (!/^\d+(?:\.\d{1,2})?$/.test(trimmed)) {
-    return null;
-  }
-  const [wholePart = '0', fracPart = ''] = trimmed.split('.');
-  const whole = Number.parseInt(wholePart, 10);
-  const frac = Number.parseInt(fracPart.padEnd(2, '0'), 10);
-  if (!Number.isSafeInteger(whole) || !Number.isSafeInteger(frac)) {
-    return null;
-  }
-  const total = whole * 100 + frac;
-  if (!Number.isSafeInteger(total)) return null;
-  return total > 0 ? total : null;
+  const cents = parseSignedCents(raw);
+  return cents !== null && cents > 0 ? cents : null;
 }
 
-/**
- * Formats integer byte counters (`i64` Bytes) into human-readable B / KB / MB / GB / TB.
- */
+// Match payment.rs compute_handling_amount, including exact half-cent rounding.
+export function estimateFee(cents: number | null, method: Schemas['PaymentMethodItemDto'] | null): number {
+  if (!method || cents === null || !Number.isSafeInteger(cents) || cents <= 0) return 0;
+  const fixed = Math.max(0, Math.min(10_000_000, method.handling_fee_fixed ?? 0));
+  const pct = Number(method.handling_fee_percent);
+  if (!Number.isFinite(pct) || pct <= 0) return fixed;
+  const bps = BigInt(Math.min(10_000, Math.round(pct * 100)));
+  return fixed + Number((BigInt(cents) * bps + 5000n) / 10000n);
+}
+
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes <= 0) {
-    return '0 B';
-  }
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'] as const;
-  let value = bytes;
-  let unitIdx = 0;
-  while (value >= 1024 && unitIdx < units.length - 1) {
-    value /= 1024;
-    unitIdx += 1;
-  }
-  const decimals = unitIdx === 0 ? 0 : value >= 100 ? 1 : 2;
-  return `${value.toFixed(decimals)} ${units[unitIdx]}`;
+  return formatByteCount(bytes, 'TB');
 }
 
 /**
@@ -82,26 +53,7 @@ export function formatDateTime(unixSeconds: number | null | undefined): string {
   return `${yyyy}-${mm}-${dd} ${hh}:${min}`;
 }
 
-export type PlanPeriodKey =
-  | 'month_price'
-  | 'quarter_price'
-  | 'half_year_price'
-  | 'year_price'
-  | 'two_year_price'
-  | 'three_year_price'
-  | 'onetime_price'
-  | 'reset_price';
-
-export const PLAN_PERIOD_KEYS: readonly PlanPeriodKey[] = [
-  'month_price',
-  'quarter_price',
-  'half_year_price',
-  'year_price',
-  'two_year_price',
-  'three_year_price',
-  'onetime_price',
-  'reset_price',
-] as const;
+export { PLAN_PERIOD_KEYS, type PlanPeriodKey } from '../../../web-shared/format.ts';
 
 export type ClientSchemeTarget =
   | 'clash'

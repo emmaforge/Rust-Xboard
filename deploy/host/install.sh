@@ -6,7 +6,8 @@
 # version): builds from source and installs a systemd service.
 #
 # What it does (idempotent — safe to re-run for upgrades):
-#   1. Checks the toolchain (cargo >= 1.85, node >= 22, pnpm, openssl).
+#   1. Checks Cargo >= 1.85, stable Node.js (22.x >= 22.13.0 or >= 23.5.0),
+#      pnpm >= 12.10.0, and openssl.
 #      Network is used ONLY for the crates.io / npm registries (cargo and
 #      pnpm). No package-manager installs, no downloads of the repo, no
 #      pushes anywhere.
@@ -109,12 +110,12 @@ restore_service_on_abort() {
         if rollback_previous_binaries; then
           warn "升级中途失败，已回滚上一版本并重新启动服务（数据库未恢复，见上方回滚说明二选一）。"
         else
-          err "升级中途失败且自动回滚未成功，服务保持停止以免新旧文件混跑；请人工检查 ${INSTALL_DIR} 后再 systemctl start xboard-api。"
+          err "升级中途失败且自动回滚未成功；请检查 systemctl status xboard-api 与 ${INSTALL_DIR}，确认文件版本一致后再启动。"
         fi
       elif rollback_previous_binaries keep-stopped; then
         warn "升级中途失败，已回滚上一版本文件，服务保持停止（升级前即未运行）。"
       else
-        err "升级中途失败且自动回滚未成功，文件可能新旧混杂，服务保持停止；请人工检查 ${INSTALL_DIR} 后再 systemctl start xboard-api。"
+        err "升级中途失败且自动回滚未成功；请检查 systemctl status xboard-api 与 ${INSTALL_DIR}，确认文件版本一致后再启动。"
       fi
     elif [ "$SERVICE_WAS_ACTIVE" -eq 1 ]; then
       reset_failed_units
@@ -212,6 +213,18 @@ rand_password() {
 # version_ge A B: true when A >= B (dotted versions, sort -V).
 version_ge() {
   [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]
+}
+
+node_version_supported() {
+  local version="$1" number='(0|[1-9][0-9]*)'
+  local stable="^${number}\.${number}\.${number}(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
+  [[ "$version" =~ $stable ]] || return 1
+  version="${version%%+*}"
+  # Match the frontend engines, including the locked WASI dependencies.
+  case "$version" in
+    22.*) version_ge "$version" "22.13.0" ;;
+    *)    version_ge "$version" "23.5.0" ;;
+  esac
 }
 
 # Last occurrence wins, matching the root install.sh / dotenvy reading
@@ -323,10 +336,11 @@ check_toolchain() {
   version_ge "$cargo_ver" "1.85" || die "cargo 版本过低: ${cargo_ver} (需要 >= 1.85, workspace edition 2024)。"
   ok "cargo ${cargo_ver}"
 
-  command -v node >/dev/null 2>&1 || die "未找到 node (需要 >= 22 才能构建前端)。请先安装 Node.js 22+。"
-  local node_ver
-  node_ver="$(node --version | sed 's/^v//')"
-  version_ge "$node_ver" "22" || die "node 版本过低: ${node_ver} (需要 >= 22)。"
+  local node_ver node_requirement='需要 Node.js 正式版 22.x（至少 22.13.0）或 23.5.0 及以上'
+  command -v node >/dev/null 2>&1 || die "未找到 node。${node_requirement}。"
+  node_ver="$(node --version)" || die "无法读取 node 版本。${node_requirement}。"
+  node_ver="${node_ver#v}"
+  node_version_supported "$node_ver" || die "不支持的 node 版本: ${node_ver}。${node_requirement}。"
   ok "node ${node_ver}"
 
   if ! command -v pnpm >/dev/null 2>&1; then
@@ -695,6 +709,10 @@ copy_artifacts() {
     mkdir -p "${INSTALL_DIR}/bin/.previous"
     cp -a "${prev}/bin/." "${INSTALL_DIR}/bin/.previous/" \
       || die "填充 bin/.previous 失败，已中止升级（现有安装未动）"
+    if [ ! -f "${prev}/bin/.version" ]; then
+      rm -f "${INSTALL_DIR}/bin/.previous/.version" \
+        || die "无法清理旧备份版本标记，已中止升级（现有安装未动）"
+    fi
     chmod 0750 "${INSTALL_DIR}/bin/.previous"
   fi
 
@@ -766,9 +784,8 @@ generate_or_update_env() {
     ok "已生成 ${env_file} (权限 0600, 属主 xboard)"
   else
     info "检测到已有 ${env_file}, 保留现有密钥..."
-    # Re-pin host-layout keys to this install dir (layout facts, not
-    # operator choices). The unit's Environment= wins for the last three,
-    # but xboard-cli run from a shell reads this file, so keep them equal.
+    # Re-pin host-layout keys to this install dir. ExecStart sets the last
+    # three for the service. Keep the same values here for xboard-cli runs.
     upsert_env_var "XBOARD_INSTALL_ROOT" "$INSTALL_DIR" "$env_file"
     upsert_env_var "XBOARD_BIN_DIR" "${INSTALL_DIR}/bin" "$env_file"
     upsert_env_var "WEB_USER_DIST" "${INSTALL_DIR}/web-user/dist" "$env_file"
@@ -787,23 +804,16 @@ generate_or_update_env() {
       || upsert_env_var "POSTGRES_MIGRATOR_PASSWORD" "$(rand_hex 24)" "$env_file"
     [ -n "$(read_env_var "POSTGRES_APP_PASSWORD" "$env_file")" ] \
       || upsert_env_var "POSTGRES_APP_PASSWORD" "$(rand_hex 24)" "$env_file"
-    # If a URL still carries a placeholder (hand-edited template), rebuild
-    # both URLs from the (now guaranteed present) passwords. Only the URL
-    # values themselves count: env.example's header comment mentions
-    # CHANGE_ME_*, so a whole-file grep fired on every upgrade of a
-    # template-derived .env and silently rewrote operator-customized
-    # URL host/port/db back to 127.0.0.1:5432/xboard (round-5 staging).
-    if case "$(read_env_var "DATABASE_URL" "$env_file")$(read_env_var "MIGRATION_DATABASE_URL" "$env_file")" in
-         *CHANGE_ME*) true ;;
-         *) false ;;
-       esac; then
-      local app_pw mig_pw
-      app_pw="$(read_env_var "POSTGRES_APP_PASSWORD" "$env_file")"
-      mig_pw="$(read_env_var "POSTGRES_MIGRATOR_PASSWORD" "$env_file")"
-      upsert_env_var "DATABASE_URL" "postgresql://xboard_app:${app_pw}@127.0.0.1:5432/xboard" "$env_file"
-      upsert_env_var "MIGRATION_DATABASE_URL" "postgresql://xboard_migrator:${mig_pw}@127.0.0.1:5432/xboard" "$env_file"
-      warn "检测到 .env 中仍有 CHANGE_ME 占位符, 已按当前密码重建 DATABASE_URL / MIGRATION_DATABASE_URL。"
-    fi
+    # Repair only the application URL here. The migrator URL is resolved
+    # separately so a placeholder cannot overwrite another configured URL.
+    case "$(read_env_var "DATABASE_URL" "$env_file")" in
+      *CHANGE_ME*)
+        local app_pw
+        app_pw="$(read_env_var "POSTGRES_APP_PASSWORD" "$env_file")"
+        upsert_env_var "DATABASE_URL" "postgresql://xboard_app:${app_pw}@127.0.0.1:5432/xboard" "$env_file"
+        warn "已按当前密码重建仍含占位符的 DATABASE_URL。"
+        ;;
+    esac
     chown xboard:xboard "$env_file"
     chmod 0600 "$env_file"
   fi
@@ -824,28 +834,26 @@ generate_or_update_env() {
 # to migration.env (0600 xboard) -- read only by xboard-migrate.service
 # and the self-update CLI -- and pin RUN_MIGRATIONS=false in .env.
 split_migration_env() {
-  local env_file="$1" mig_file="${INSTALL_DIR}/migration.env" mig_url=""
+  local env_file="$1" mig_file="${INSTALL_DIR}/migration.env" mig_url current_url
   mig_url="$(read_env_var "MIGRATION_DATABASE_URL" "$env_file")"
-  if [ -z "$mig_url" ] && [ -f "$mig_file" ]; then
-    mig_url="$(read_env_var "MIGRATION_DATABASE_URL" "$mig_file")"
-  fi
-  if [ -z "$mig_url" ]; then
+  [ ! -L "$mig_file" ] || die "拒绝跟随符号链接写入: ${mig_file}"
+  current_url="$(read_env_var "MIGRATION_DATABASE_URL" "$mig_file")"
+  case "$mig_url" in ""|*CHANGE_ME*) mig_url="$current_url" ;; esac
+  case "$mig_url" in ""|*CHANGE_ME*)
     # Fresh template no longer carries the key: rebuild from the
     # recorded migrator password.
-    local mig_pw=""
+    local mig_pw
     mig_pw="$(read_env_var "POSTGRES_MIGRATOR_PASSWORD" "$env_file")"
-    case "$mig_pw" in ""|CHANGE_ME*) mig_pw="" ;; esac
-    if [ -n "$mig_pw" ]; then
-      mig_url="postgresql://xboard_migrator:${mig_pw}@127.0.0.1:5432/xboard"
-    fi
-  fi
+    case "$mig_pw" in
+      ""|CHANGE_ME*) mig_url="" ;;
+      *) mig_url="postgresql://xboard_migrator:${mig_pw}@127.0.0.1:5432/xboard" ;;
+    esac
+    ;;
+  esac
   if [ -n "$mig_url" ]; then
-    local mig_tmp
-    mig_tmp="$(mktemp "${INSTALL_DIR}/.migration.env.tmp.XXXXXXXX")"
-    printf 'MIGRATION_DATABASE_URL=%s\n' "$mig_url" > "$mig_tmp"
-    chmod 0600 "$mig_tmp"
-    chown xboard:xboard "$mig_tmp"
-    mv -f "$mig_tmp" "$mig_file"
+    if [ "$mig_url" != "$current_url" ]; then
+      upsert_env_var "MIGRATION_DATABASE_URL" "$mig_url" "$mig_file"
+    fi
     chmod 0600 "$mig_file"
     chown xboard:xboard "$mig_file"
   else
@@ -1314,12 +1322,14 @@ print_next_steps() {
   printf "${C_GREEN}============================================================${C_RESET}\n"
 }
 
-backup_db_before_upgrade() {
+backup_db_before_upgrade() (
   # Only when an existing install + .env exist (upgrade path). A
   # failed backup aborts the upgrade: no backup, no switch.
   [ -f "${INSTALL_DIR}/.env" ] && [ -x "${INSTALL_DIR}/bin/xboard-api" ] || return 0
   command -v pg_dump >/dev/null 2>&1 || die "未找到 pg_dump，拒绝在无备份情况下升级。请安装 postgresql-client。"
-  local url backup_dir backup_file
+  command -v pg_restore >/dev/null 2>&1 || die "未找到 pg_restore，无法验证备份，拒绝升级。"
+  command -v python3 >/dev/null 2>&1 || die "未找到 python3，无法安全拆分数据库密码，拒绝升级。"
+  local url backup_dir backup_file backup_tmp=""
   # M60: migrator credential lives in migration.env now.
   url="$(read_env_var "MIGRATION_DATABASE_URL" "${INSTALL_DIR}/migration.env")"
   [ -n "$url" ] || url="$(read_env_var "MIGRATION_DATABASE_URL" "${INSTALL_DIR}/.env")"
@@ -1330,47 +1340,95 @@ backup_db_before_upgrade() {
   chmod 0700 "$backup_dir"
   chown xboard:xboard "$backup_dir" 2>/dev/null || true
   backup_file="${backup_dir}/pre-upgrade-$(date -u +%Y%m%dT%H%M%SZ).dump"
-  # Round-9 F9-P2-5: dump to an unpredictable mktemp name, then
-  # rename -- a planted symlink at the predictable timestamp name
-  # must never receive the dump.
-  local backup_tmp
+  if [ -e "$backup_file" ] || [ -L "$backup_file" ]; then
+    die "备份文件名已存在，未覆盖现有备份。请稍后重试：${backup_file}"
+  fi
+  # The subshell owns this trap. The installer's abort trap remains
+  # responsible for restarting the previously healthy service.
+  trap 'if [ -n "$backup_tmp" ]; then rm -f -- "$backup_tmp"; fi' EXIT
   backup_tmp="$(mktemp "${backup_dir}/.pre-upgrade.XXXXXXXX")" || die "无法创建备份临时文件。"
   chmod 0600 "$backup_tmp"
   info "升级前备份数据库到 ${backup_file} ..."
-  # Password stays inside the URL env var handed to pg_dump via
-  # PGDATABASE-style env, never argv: split it out with python3 if
-  # available, else rely on ~/.pgpass / trust (documented residual).
-  if command -v python3 >/dev/null 2>&1; then
-    DB_URL="$url" BACKUP_FILE="$backup_tmp" python3 - <<'PYEOF'
-# Round-6 V6 (F6-07): same parsing as xboard-backup.sh --
-# sslmode honoured, scheme/username/dbname validated with a
-# human error instead of a traceback or silent plaintext.
-import os, subprocess, sys
-from urllib.parse import urlparse, unquote, parse_qs
-u = urlparse(os.environ["DB_URL"])
-if u.scheme not in ("postgres", "postgresql"):
-    print(f"install: unsupported database URL scheme {u.scheme!r}", file=sys.stderr)
-    sys.exit(1)
+  # Parse the URL inside Python and pass only the resulting password
+  # as PGPASSWORD. Never pass the URL or password in argv.
+  DB_URL="$url" BACKUP_FILE="$backup_tmp" python3 - <<'PYEOF' || die "pg_dump 失败，拒绝升级。"
+import os, re, signal, subprocess, sys
+from urllib.parse import unquote
+
+def decode(value):
+    if re.search(r"%(?![0-9a-fA-F]{2})", value):
+        raise ValueError("invalid URL escape")
+    value = unquote(value, errors="strict")
+    if "\x00" in value:
+        raise ValueError("invalid URL value")
+    return value
+
 env = dict(os.environ)
-if u.password:
-    env["PGPASSWORD"] = unquote(u.password)
-qs = parse_qs(u.query)
-if "sslmode" in qs and qs["sslmode"]:
-    env["PGSSLMODE"] = qs["sslmode"][0]
-dbname = unquote(u.path.lstrip("/"))
-if not dbname or not u.username:
-    print("install: database URL missing username or dbname", file=sys.stderr)
+# Keep the complete credential out of the pg_dump environment and argv.
+url = env.pop("DB_URL")
+destination = env.pop("BACKUP_FILE")
+try:
+    scheme, separator, address = url.partition("://")
+    if not separator or scheme.lower() not in ("postgres", "postgresql") or re.search(r"[\x00-\x1f\x7f]", url):
+        raise ValueError("invalid database URL")
+    location, _, query = address.partition("?")
+    authority, _, path = location.partition("/")
+    login, _, hosts = authority.rpartition("@")
+    username, colon, password = login.partition(":")
+    # libpq URLs use percent escapes rather than form encoding. Query
+    # options override authority/path, with the last occurrence taking effect.
+    options = {}
+    for item in filter(None, query.split("&")):
+        key, separator, value = item.partition("=")
+        if not separator:
+            raise ValueError("incomplete database URL option")
+        options[decode(key)] = decode(value)
+    user = options["user"] if "user" in options else decode(username)
+    dbname = options["dbname"] if "dbname" in options else decode(path)
+    if not user or not dbname:
+        raise ValueError("missing database identity")
+    # Split the raw authority before decoding, preserving each host's port slot.
+    names, ports = [], []
+    for endpoint in hosts.split(","):
+        if endpoint.startswith("["):
+            name, bracket, suffix = endpoint[1:].partition("]")
+            if not name or "[" in name or not bracket or (suffix and not suffix.startswith(":")):
+                raise ValueError("invalid bracketed database host")
+            number = suffix[1:]
+        else:
+            name, _, number = endpoint.partition(":")
+            if "[" in name or "]" in name:
+                raise ValueError("invalid bracketed database host")
+        names.append(decode(name) if "host" not in options else "")
+        number = decode(number) if "port" not in options else ""
+        if number and (not re.fullmatch(r"[0-9]+", number) or not 0 <= int(number) <= 65535):
+            raise ValueError("invalid database port")
+        ports.append(number)
+    host = options.get("host", ",".join(names) or "localhost")
+    port = options.get("port", ",".join(ports) or "5432")
+    if len(ports) == 1 and "port" not in options and port.isdigit():
+        # Preserve the existing single-host numeric port normalization.
+        port = str(int(port) or 5432)
+    if colon and "password" not in options:
+        options["password"] = decode(password)
+except ValueError:
+    print("install: invalid database URL or missing username/dbname", file=sys.stderr)
     sys.exit(1)
+for key, name in (("password", "PGPASSWORD"), ("sslmode", "PGSSLMODE")):
+    if key in options:
+        env[name] = options[key]
+# Empty host/port use libpq's defaults instead of inherited environment values.
+env.update(PGHOST=host, PGPORT=port)
+# pg_dump treats -d as a connection string when the database name contains
+# '=' or starts with a URI scheme. Quote it as a single libpq value in that case.
+if "=" in dbname or dbname.startswith(("postgresql://", "postgres://")):
+    dbname = "dbname='" + dbname.replace("\\", "\\\\").replace("'", "\\'") + "'"
 cmd = ["pg_dump", "--format=custom", "--no-password",
-       "--host", u.hostname or "localhost",
-       "--port", str(u.port or 5432),
-       "--username", unquote(u.username),
-       "--dbname", dbname,
-       "--file", os.environ["BACKUP_FILE"]]
+       "--host", host, "--port", port, "--username", user,
+       "--dbname", dbname, "--file", destination]
 # Round-11 F11-P2-4: bounded pre-upgrade dump (default 1h,
 # XBOARD_PREUPGRADE_BACKUP_TIMEOUT_SECS overrides, clamped);
 # kill the whole process group on timeout.
-import signal
 try:
     timeout = int(os.environ.get("XBOARD_PREUPGRADE_BACKUP_TIMEOUT_SECS", "3600"))
 except ValueError:
@@ -1388,12 +1446,12 @@ except subprocess.TimeoutExpired:
     proc.wait()
     sys.exit(124)
 PYEOF
-  else
-    die "未找到 python3，无法安全拆分数据库密码，拒绝升级备份（避免密码进 argv）。"
-  fi
-  mv -f "$backup_tmp" "$backup_file"
-  chmod 0600 "$backup_file"
-  chown xboard:xboard "$backup_file" 2>/dev/null || true
+  [ -s "$backup_tmp" ] || die "pg_dump 生成空文件，拒绝升级。"
+  timeout 300 pg_restore --list -- "$backup_tmp" >/dev/null || die "无法读取备份目录，拒绝升级。"
+  chown xboard:xboard "$backup_tmp" 2>/dev/null || true
+  mv -nT -- "$backup_tmp" "$backup_file" && [ ! -e "$backup_tmp" ] \
+    || die "无法在不覆盖现有备份的情况下保存：${backup_file}"
+  backup_tmp=
   ok "升级前备份完成 (0600): ${backup_file}"
   # Retention: only regular non-symlink dumps count/are removed
   # (round-10 F10-P2-7: filter BEFORE counting -- planted
@@ -1406,7 +1464,7 @@ PYEOF
   done <<EOF_RETENTION
 $(ls -1t "${backup_dir}"/pre-upgrade-*.dump 2>/dev/null)
 EOF_RETENTION
-}
+)
 
 # Round-5 U1 + round-6 V1 (F6-01/F6-05): the migrate oneshot no
 # longer stays active(exited), so every API start re-runs migrations.
@@ -1424,8 +1482,6 @@ EOF_RETENTION
 # dirs (/etc, /run, /usr/local/lib, /usr/lib) when it actually
 # accepts; main-unit/migration.env/.env flags are detected and
 # reported, not edited (round-11 F11-P2-2).
-ROLLBACK_DROPIN_DIR="/etc/systemd/system/xboard-migrate.service.d"
-ROLLBACK_DROPIN="${ROLLBACK_DROPIN_DIR}/rollback-allow-unknown.conf"
 migrate_allow_unknown_file() { printf '%s' "${INSTALL_DIR}/data/migrate-allow-unknown.env"; }
 write_rollback_dropin() {
   local marker
@@ -1447,7 +1503,7 @@ dropin_file_accepts() {
   # Round-11 F11-P2-2 + round-12 F12-P2-4: single-file form of
   # the db.rs detection predicate: [Service] only,
   # continuations, spaces around '=', last assignment wins,
-  # Environment= overrides EnvironmentFile=, resets honoured,
+  # EnvironmentFile= overrides Environment=, resets honoured,
   # EnvironmentFile target followed (specifier/relative paths
   # count as accepting). NOTE the aggregate detection also
   # applies cross-file last-wins/masking, so a drop-in shadowed
@@ -1512,11 +1568,11 @@ for raw in lines:
     key, value = line.split("=", 1)
     key, value = key.strip(), value.strip()
     if key == "Environment":
-        if not value:
+        if value in ('', '""', "''"):
             env = None
             continue
         for assignment in re.findall(r'"([^"]*)"|\'([^\']*)\'|(\S+)', value):
-            assignment = next(g for g in assignment if g)
+            assignment = next((g for g in assignment if g), "")
             if "=" in assignment:
                 k, v = assignment.split("=", 1)
                 if k.strip() == "MIGRATION_ALLOW_UNKNOWN_APPLIED":
@@ -1527,9 +1583,7 @@ for raw in lines:
             env_files = []
             continue
         env_files.append(value[1:].strip() if value.startswith("-") else value)
-if env is not None:
-    sys.exit(0 if env else 1)
-accepted = None
+accepted = env
 for f in env_files:
     v = env_file_flag(f)
     if v is not None:
@@ -1723,7 +1777,10 @@ rollback_previous_binaries() {
   # install -m'd over the running binaries and restarted after),
   # stage each file next to its target, then rename — never
   # truncate/write a live path in place.
-  systemctl stop xboard-api 2>/dev/null || true
+  if ! systemctl stop xboard-api; then
+    warn "无法确认服务已停止，未替换回滚文件；请检查 systemctl status xboard-api。"
+    return 1
+  fi
   # Round-16: /etc units back to the previous pairing first.
   restore_etc_units_round16 || warn "恢复 /etc 单元备份失败，请人工检查 /etc/systemd/system 与 polkit 规则。"
   # Round-8 F8-P2-4: never install through a symlinked previous binary.
@@ -1733,12 +1790,10 @@ rollback_previous_binaries() {
     warn "上一版本二进制是符号链接，拒绝回滚（防跟随预埋链接）。"
     return 1
   fi
-  if [ -x "${prev}/bin/xboard-api" ]; then
-    stage_install_file "${prev}/bin/xboard-api" "${INSTALL_DIR}/bin/xboard-api" 0755 || return 1
-    stage_install_file "${prev}/bin/xboard-cli" "${INSTALL_DIR}/bin/xboard-cli" 0755 || return 1
-    if [ -f "${prev}/bin/.version" ]; then
-      stage_install_file "${prev}/bin/.version" "${INSTALL_DIR}/bin/.version" 0644 || return 1
-    fi
+  local previous_bin="${prev}/bin"
+  if [ -x "${previous_bin}/xboard-api" ]; then
+    stage_install_file "${previous_bin}/xboard-api" "${INSTALL_DIR}/bin/xboard-api" 0755 || return 1
+    stage_install_file "${previous_bin}/xboard-cli" "${INSTALL_DIR}/bin/xboard-cli" 0755 || return 1
     local d staged
     for d in web-user/dist web-admin/dist migrations rules; do
       if [ -d "${prev}/${d}" ]; then
@@ -1764,13 +1819,17 @@ rollback_previous_binaries() {
       fi
     done
   else
-    stage_install_file "${INSTALL_DIR}/bin/.previous/xboard-api" "${INSTALL_DIR}/bin/xboard-api" 0755 || return 1
-    if [ -x "${INSTALL_DIR}/bin/.previous/xboard-cli" ]; then
-      stage_install_file "${INSTALL_DIR}/bin/.previous/xboard-cli" "${INSTALL_DIR}/bin/xboard-cli" 0755 || return 1
+    previous_bin="${INSTALL_DIR}/bin/.previous"
+    stage_install_file "${previous_bin}/xboard-api" "${INSTALL_DIR}/bin/xboard-api" 0755 || return 1
+    if [ -x "${previous_bin}/xboard-cli" ]; then
+      stage_install_file "${previous_bin}/xboard-cli" "${INSTALL_DIR}/bin/xboard-cli" 0755 || return 1
     fi
-    if [ -f "${INSTALL_DIR}/bin/.previous/.version" ]; then
-      stage_install_file "${INSTALL_DIR}/bin/.previous/.version" "${INSTALL_DIR}/bin/.version" 0644 || return 1
-    fi
+  fi
+  if [ -f "${previous_bin}/.version" ]; then
+    stage_install_file "${previous_bin}/.version" "${INSTALL_DIR}/bin/.version" 0644 || return 1
+  else
+    rm -f "${INSTALL_DIR}/bin/.version" || return 1
+    sync "${INSTALL_DIR}/bin" || return 1
   fi
   chown -R xboard:xboard "${INSTALL_DIR}/bin" "${INSTALL_DIR}/web-user" \
     "${INSTALL_DIR}/web-admin" "${INSTALL_DIR}/migrations" "${INSTALL_DIR}/rules" 2>/dev/null || true
@@ -1784,7 +1843,6 @@ rollback_previous_binaries() {
   fi
   reset_failed_units
   if [ "$keep_stopped" = "keep-stopped" ]; then
-    systemctl stop xboard-api 2>/dev/null || true
     return 0
   fi
   systemctl start xboard-api

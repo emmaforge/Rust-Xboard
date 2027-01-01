@@ -24,8 +24,8 @@ values all match:
 |---|---|
 | Install root `/opt/xboard-rust`, binaries `/opt/xboard-rust/bin` | `deploy/host/xboard-api.service`, `deploy/host/env.example`, `deploy/host/install.sh` |
 | systemd unit `xboard-api` | unit file; updater default `UPDATE_SYSTEMD_UNIT=xboard-api` (`crates/api/src/bin/update_apply.rs:253`) |
-| Pidfile `/run/xboard-rust/xboard-api.pid` | unit (`RuntimeDirectory=xboard-rust` + `Environment="XBOARD_PID_FILE=…"`) and `env.example` |
-| `UPDATE_RESTART_STRATEGY=systemd` | unit `Environment=` (wins over `EnvironmentFile`) and `env.example` |
+| Pidfile `/run/xboard-rust/xboard-api.pid` | unit (`RuntimeDirectory=xboard-rust` + the `ExecStart` assignment) and `env.example` |
+| `UPDATE_RESTART_STRATEGY=systemd` | the unit's `ExecStart` assignment and `env.example` |
 | `UPDATE_DIR=/opt/xboard-rust/data/updates` | `env.example`; also the new code default when unset (see §4) |
 | Service user `xboard` | unit `User=xboard`; `install.sh` creates it |
 | Reverse-proxy examples | `deploy/host/Caddyfile`, `deploy/host/nginx.conf` (note: **nginx.conf**, not `nginx-xboard.conf`) |
@@ -54,15 +54,15 @@ Fedora service names — see `deploy/host/NOTES-postgres-redis.md`).
 
 ### 1.2 Toolchain versions — from the repo, not guessed
 
-There is **no `rust-toolchain.toml`** in the repo, so no Rust version is
-pinned. The versions below are the host build requirements checked or
-used by `deploy/host/install.sh` and the host notes:
+`rust-toolchain.toml` pins the Rust version used for repository builds.
+Use rustup and run Cargo from the checkout so it selects that version.
+The table also lists the installer checks and host service versions.
 
 | Tool | Version | Evidence |
 |---|---|---|
-| Rust | latest stable 1.x (floating), ≥ 1.85 | Install via rustup (`stable` channel); `deploy/host/install.sh` checks cargo ≥ 1.85 |
-| Node.js | 22 (≥ 22) | `deploy/host/install.sh` checks node ≥ 22 |
-| pnpm | 12 | `npm install -g pnpm@12`; the host installer can install it when npm is present |
+| Rust | Version in `rust-toolchain.toml` | Install via rustup. `deploy/host/install.sh` checks Cargo ≥ 1.85 for edition 2024. The build uses the repository pin when Cargo runs through rustup. |
+| Node.js | Stable 22.x from 22.13.0, or stable 23.5.0 and later | The installer checks the range required by both frontends, including their locked WASI fallback packages. `.nvmrc` pins 22.14.0. |
+| pnpm | ≥ 12.10.0 | The installer uses `npm install -g pnpm@12.10.0` when pnpm is missing and npm is present. |
 | Build tools | `cmake`, `pkg-config` | Install with the host package manager, e.g. `apt-get install -y --no-install-recommends cmake pkg-config` |
 | PostgreSQL | **18** (17 also works); pgvector **optional** | `deploy/host/NOTES-postgres-redis.md` §1 — 18 is the target, 17 works, pgvector optional (no migration uses the `vector` type) |
 | Redis | 7+ (optional) | Host package/service; `REDIS_URL` is empty by default (`deploy/host/env.example`) |
@@ -89,12 +89,12 @@ Check what you got (copy-pasteable):
 psql --version            # expect psql (PostgreSQL) 18.x
 pg_dump --version         # expect pg_dump (PostgreSQL) 18.x
 redis-server --version    # expect Redis server v=7.x
-cargo --version; rustc --version   # expect a 1.x stable pair
-node --version            # expect v22.x
-pnpm --version            # expect 12.x
+cargo --version; rustc --version   # run from the checkout and compare with rust-toolchain.toml
+node --version            # expect a supported stable version (repository pin: v22.14.0)
+pnpm --version            # expect 12.10.0 or later
 ```
 
-If `pnpm` is not on `PATH` after `npm install -g pnpm@12`, add npm's
+If `pnpm` is not on `PATH` after `npm install -g pnpm@12.10.0`, add npm's
 global bin dir to `PATH` (where it lands depends on the Node install;
 `npm root -g` shows it).
 
@@ -156,62 +156,22 @@ Everything the updater swaps is a plain file under
 
 ## 3. PostgreSQL 18 + pgvector + Redis on the host
 
-### 3.1 Roles — `deploy/postgres/01-init-roles.sh`
+### 3.1 Database and roles
 
-The repo already has the role setup as `deploy/postgres/01-init-roles.sh`.
-It is plain `psql` and runs on the host, once, as the PostgreSQL
-superuser, with the env vars from §4 exported. It creates, idempotently (`WHERE NOT EXISTS`):
+Install PostgreSQL first. After `install.sh` generates the connection
+files (or after you prepare them for a manual install), follow the
+[PostgreSQL setup notes](../deploy/host/NOTES-postgres-redis.md#2-create-the-database-and-the-least-privilege-roles)
+to create the database and verify both role credentials. Do this before
+starting `xboard-api`.
 
 | Role | Purpose | Privileges |
 |---|---|---|
 | `xboard_migrator` (default; `POSTGRES_MIGRATOR_USER`) | Schema owner — **startup migrations only** | Owns database + `public` schema; the migrator pool is opened only for migrations, then closed (`crates/core/src/lib.rs:82-96`) |
 | `xboard_app` (default; `POSTGRES_APP_USER`) | Least-privilege **runtime** role — the `DATABASE_URL` user | `CONNECT`, `USAGE` on `public`, `SELECT/INSERT/UPDATE/DELETE` on all tables, `USAGE/SELECT/UPDATE` on sequences, plus matching default privileges for future tables. No DDL, no superuser |
 
-It also enables the `vector` extension when the image/server ships it
-(`CREATE EXTENSION IF NOT EXISTS vector`, superuser-only — which is why
-it happens here, not in a migration), and revokes `CREATE ON SCHEMA
-public FROM PUBLIC`.
-
-**No current migration requires the `vector` type** (verified: no
-`CREATE EXTENSION` and no `vector` column in `migrations/*.sql` at this
-HEAD — `deploy/host/NOTES-postgres-redis.md` confirms the same by grep) —
-so pgvector is **optional**: the extension is enabled now so a later
-migration can use it without elevated privileges, and the script skips
-the `CREATE EXTENSION` step silently when the server does not ship it
-(`pg_available_extensions` guard). Install `postgresql-18-pgvector`
-only if you want the extension available.
-
-Run it once, as root, **after** `deploy/host/install.sh` (which
-generates `/opt/xboard-rust/.env` with the passwords) and **before**
-`systemctl start xboard-api` — the procedure from
-`deploy/host/NOTES-postgres-redis.md` §2, which reuses the repo script
-(it is host-safe: it only needs `psql` and the env vars):
-
-```bash
-# 1. Passwords come from the .env install.sh generated; the script reads
-#    POSTGRES_MIGRATOR_PASSWORD / POSTGRES_APP_PASSWORD from the
-#    environment (falling back to POSTGRES_PASSWORD).
-set -a; . /opt/xboard-rust/.env; set +a
-export POSTGRES_USER=postgres POSTGRES_DB=xboard
-
-# 2. Create the database, then run the init script from the repo checkout
-#    (or copy deploy/postgres/01-init-roles.sh to the host first).
-#    -E preserves the exported passwords into the postgres user's shell.
-#    The script is idempotent — safe to re-run.
-sudo -u postgres createdb xboard
-sudo -u postgres -E bash deploy/postgres/01-init-roles.sh
-
-# 3. Confirm the roles + extension exist
-sudo -u postgres psql -d xboard -c '\du' -c '\dx'
-```
-
-Verify the two roles can connect with their own credentials before going
-further — a wrong password here surfaces later as a startup failure:
-
-```bash
-PGPASSWORD='<app-password>' psql -h 127.0.0.1 -U xboard_app -d xboard -c 'SELECT 1;'
-PGPASSWORD='<migrator-password>' psql -h 127.0.0.1 -U xboard_migrator -d xboard -c 'SELECT 1;'
-```
+The setup revokes public schema creation, grants the app role access to
+objects created by the migrator, and enables the optional `vector`
+extension when available. A retry leaves existing role passwords intact.
 
 ### 3.2 Redis (optional)
 
@@ -311,10 +271,19 @@ UPDATE_DIR=/opt/xboard-rust/data/updates
 UPDATE_RESTART_STRATEGY=systemd
 UPDATE_SYSTEMD_UNIT=xboard-api
 # UPDATE_REPO=<owner/repo>            # fork repo that publishes releases; unset = "not configured"
-# UPDATE_SIGNING_PUBLIC_KEY=<64-hex>  # optional override; empty/unset = compiled-in operator key
+# UPDATE_SIGNING_PUBLIC_KEY=<64-hex>  # override requires UPDATE_ALLOW_SIGNING_KEY_OVERRIDE=1
 # UPDATE_ALLOW_PRERELEASE=0
 # UPDATE_GITHUB_TOKEN=                # optional, avoids unauthenticated rate limits
 # UPDATE_HEALTH_TIMEOUT_SECS=120
+```
+
+For a manual install, also create `/opt/xboard-rust/migration.env` with
+mode 0600 and owner `xboard:xboard` (§5.2). Add this setting and do not
+reuse the app password. If you use a Unix socket or a different database
+host, adjust both connection files to match.
+
+```dotenv
+MIGRATION_DATABASE_URL=postgresql://xboard_migrator:<migrator-password>@127.0.0.1:5432/xboard
 ```
 
 Why each updater variable is set on host — and which defaults are
@@ -322,20 +291,20 @@ already host-safe (Worker B, uncommitted at the time of writing):
 
 | Variable | Code default if unset | Why it is set anyway |
 |---|---|---|
-| `XBOARD_PID_FILE` | `<XBOARD_INSTALL_ROOT>/run/xboard-api.pid` when an install root is set, else `/app/run/xboard-api.pid` (`crates/api/src/main.rs:59-85`, `update_apply.rs:234-239`) — the API writer and the updater default now agree, never a hardcoded legacy container path on a host install | The unit sets it explicitly via `Environment=` (which wins over `EnvironmentFile`), so the value is pinned, not derived |
+| `XBOARD_PID_FILE` | `<XBOARD_INSTALL_ROOT>/run/xboard-api.pid` when an install root is set, else `/app/run/xboard-api.pid` (`crates/api/src/main.rs:59-85`, `update_apply.rs:234-239`) | `ExecStart` sets the path under the unit's runtime directory after systemd loads `.env` |
 | `UPDATE_DIR` | `<XBOARD_INSTALL_ROOT>/data/updates` when an install root is set, else `/app/data/updates` (`crates/core/src/services/update.rs:443-461`) — the legacy `/app/...` default applies only when no install root is given and is unsupported | Set explicitly in `env.example` so the location is visible, not implicit |
-| `UPDATE_RESTART_STRATEGY` | auto-detect can select legacy container/direct strategies in code (`update_apply.rs:154-176`); neither is the supported systemd path | **This one is load-bearing and must be set.** An unset value can silently pick `direct` — the updater SIGTERMs the pidfile pid and spawns the new binary itself, bypassing systemd entirely; systemd then sees its child die and restarts the old binary, or two APIs fight over port 7001. Auto-detection cannot tell a systemd host from a no-systemd host (proven by the test `restart_strategy_from_env_prefers_explicit_value`). The unit sets it via `Environment=` as well as `env.example` |
+| `UPDATE_RESTART_STRATEGY` | Auto-detection cannot identify a systemd host reliably | The API unit sets `systemd` in `ExecStart`. Keep the same value in `.env` for CLI updates launched from a shell. The `direct` strategy bypasses systemd and can start a second API on the same port |
 | `XBOARD_INSTALL_ROOT` | parent of the running CLI binary's dir (`update_apply.rs:212-221`) | Correct on host when the CLI lives in `/opt/xboard-rust/bin` — set explicitly so the value is pinned, not derived |
-| `UPDATE_SYSTEMD_UNIT` | `xboard-api` (`update_apply.rs:253`) | Correct by default; set explicitly (unit `Environment=` + `env.example`) for the same reason |
+| `UPDATE_SYSTEMD_UNIT` | `xboard-api` (`update_apply.rs:253`) | Set explicitly in `ExecStart` and `env.example` so both entry points select the same unit |
 
 ## 5. Build from source + install
 
 ### 5.1 Build
 
 From the repo checkout (example path `/usr/local/src/xboard-rust`).
-`deploy/host/install.sh` runs this build itself (see §5.2) and checks
-the toolchain first (cargo ≥ 1.85, node ≥ 22, pnpm, openssl) — the
-commands below are the manual equivalent:
+`deploy/host/install.sh` runs this build itself (see §5.2). It checks
+Cargo, Node.js and pnpm (see §1.2) and requires `openssl`. The commands
+below are the manual equivalent:
 
 ```bash
 cd /usr/local/src/xboard-rust
@@ -372,9 +341,9 @@ cd /usr/local/src/xboard-rust
 sudo bash deploy/host/install.sh [--dir /opt/xboard-rust] [--email admin@example.com]
 ```
 
-The script is idempotent — safe to re-run for upgrades. It checks the
-toolchain (cargo ≥ 1.85, node ≥ 22, pnpm, openssl), creates the `xboard`
-user and the `/opt/xboard-rust` layout, builds the backend and both
+The script is idempotent and safe to re-run for upgrades. It checks
+the build tools (see §5.1), creates the `xboard` user and the
+`/opt/xboard-rust` layout, builds the backend and both
 frontends, copies binaries / dists / `migrations/` / `rules/` into place,
 generates `/opt/xboard-rust/.env` from `deploy/host/env.example` on first
 run (secrets generated, never printed), installs + enables the unit and
@@ -387,7 +356,8 @@ only used on a re-run when the service is already running. The generated
 admin password is saved to `/opt/xboard-rust/credentials.txt` (0600,
 root-only).
 
-**Manual fallback (fully copy-pasteable, no script dependency):**
+**Manual fallback for a fresh install only.** Keep any existing `.env`
+and `migration.env` when repairing or upgrading a deployment.
 
 ```bash
 # Service user (same one install.sh creates)
@@ -402,11 +372,16 @@ sudo cp -r /usr/local/src/xboard-rust/web-user/dist /opt/xboard-rust/web-user/di
 sudo cp -r /usr/local/src/xboard-rust/web-admin/dist /opt/xboard-rust/web-admin/dist
 sudo cp -r /usr/local/src/xboard-rust/migrations /opt/xboard-rust/migrations
 sudo cp -r /usr/local/src/xboard-rust/rules /opt/xboard-rust/rules
-sudo cp /usr/local/src/xboard-rust/deploy/host/env.example /opt/xboard-rust/.env   # then edit per §4
 sudo chown -R xboard:xboard /opt/xboard-rust
 sudo chmod 755 /opt/xboard-rust/bin/xboard-api /opt/xboard-rust/bin/xboard-cli
-sudo chmod 600 /opt/xboard-rust/.env
+sudo install -m 0600 -o xboard -g xboard \
+  /usr/local/src/xboard-rust/deploy/host/env.example /opt/xboard-rust/.env
+sudo install -m 0600 -o xboard -g xboard /dev/null /opt/xboard-rust/migration.env
 ```
+
+Edit both files as described in §4 before following the database setup
+in §3.1. Generate separate role passwords and enter each one only in
+the matching connection URL and at its PostgreSQL setup prompt.
 
 The updater swaps `bin/xboard-api`, `bin/xboard-cli`, `web-user/dist`,
 `web-admin/dist`, `migrations/` (`SWAP_ENTRIES`,
@@ -417,89 +392,47 @@ already true).
 
 ### 5.3 First run — `xboard-cli install`
 
-Before the first start, create the admin account and initialise
-`secure_path` + `server_token` (usage text,
-`crates/api/src/bin/xboard-cli.rs:17-22`). On a fresh install,
-`install.sh` prints the exact command at the end of its run — it takes
-`--email` etc. only on a re-run when the service is already running, and
-saves the generated admin password to
-`/opt/xboard-rust/credentials.txt` (0600, root-only). Run the printed
-command from the install root so dotenv picks up `.env`
-(`xboard-cli.rs:315` loads `.env` from the current working directory),
-as the service user:
+Prepare the database roles and both environment files first (§3 and §4).
+`migration.env` supplies the schema owner to `xboard-migrate.service`.
+On a manual install, install the units in §6 before starting the API.
+Keep the API on loopback. Start it and check health before initializing
+the administrator, as the fresh installer instructs. The API unit starts
+the migration unit and waits for it to succeed.
+
+```bash
+sudo systemctl start xboard-api &&
+  curl -fsS --max-time 10 http://127.0.0.1:7001/api/v1/health
+```
+
+If the API is still starting, wait briefly and repeat the health check.
+Proceed only after HTTP 200 with `"database":"ok"`. Run the installer’s
+printed command in an interactive terminal as the service user, from
+the installation root where `.env` is located. Substitute your
+administrator email address.
 
 ```bash
 cd /opt/xboard-rust
-sudo -u xboard ./bin/xboard-cli install --email <admin-email>
+sudo -u xboard ./bin/xboard-cli install --email admin@example.com
 ```
 
 - Omit `--password` / `--server-token` to auto-generate them. **Generated
   secrets print ONLY on an interactive terminal** — never to piped or
   logged stdout (R-L24). Run this command in a real terminal and save
   the output when it appears.
-- `install` also runs the PostgreSQL migrations, so it is safe to run
-  before the first API start (it is the same migration runner the API
-  uses on startup — see §6.1).
+- Save the generated administrator password, hidden admin path and node
+  token securely before configuring the public proxy (§7). An installer
+  rerun against an active, healthy service can also initialize the
+  account and may write `credentials.txt` with mode 0600, owned by root.
+  Remove that file after saving the credentials and confirming login.
 
 ## 6. systemd unit — install, enable, start
 
-**Unit file:** `deploy/host/xboard-api.service` — installed by
-`install.sh` (which rewrites `/opt/xboard-rust` if `--dir` points
-elsewhere). Contents below are the shipped file, verbatim in substance;
-if the file and this guide ever disagree, the file wins:
+Use the repository's [API unit](../deploy/host/xboard-api.service) and
+[migration unit](../deploy/host/xboard-migrate.service). `install.sh`
+installs both and rewrites `/opt/xboard-rust` when `--dir` specifies
+another install root. The API waits for the migration unit to succeed.
 
-```ini
-[Unit]
-Description=xboard-rust panel (Rust API + React SPAs)
-After=network-online.target postgresql.service
-Wants=network-online.target
-# After=redis-server.service
-
-[Service]
-Type=simple
-User=xboard
-Group=xboard
-WorkingDirectory=/opt/xboard-rust
-EnvironmentFile=/opt/xboard-rust/.env
-Environment="UPDATE_RESTART_STRATEGY=systemd"
-Environment="UPDATE_SYSTEMD_UNIT=xboard-api"
-Environment="XBOARD_PID_FILE=/run/xboard-rust/xboard-api.pid"
-ExecStart=/opt/xboard-rust/bin/xboard-api
-Restart=always
-RestartSec=5
-KillSignal=SIGTERM
-TimeoutStopSec=30
-RuntimeDirectory=xboard-rust
-UMask=0027
-LimitNOFILE=65535
-
-# Hardening. ProtectSystem=strict mounts everything read-only except the
-# ReadWritePaths below. The API itself only writes data/ (themes, staged
-# updates, update state) and bin/ (the self-update binary swap) — but the
-# detached updater runs as the API's child in the SAME sandbox, and its
-# atomic swap also replaces web-user/dist, web-admin/dist and migrations/,
-# so those three must be writable too: with only data/ + bin/ writable,
-# every host `update apply` fails at the web-dist swap step (binaries
-# already swapped, then automatic rollback). .env, rules/ and the rest of
-# the install root stay read-only: the updater never writes them (.env is
-# only ever restored on rollback, best-effort, and an apply never
-# modifies it).
-NoNewPrivileges=true
-ProtectSystem=strict
-ReadWritePaths=/opt/xboard-rust/data /opt/xboard-rust/bin /opt/xboard-rust/web-user /opt/xboard-rust/web-admin /opt/xboard-rust/migrations
-PrivateTmp=true
-ProtectHome=true
-PrivateDevices=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-RestrictSUIDSGID=true
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Why each line matters (grounded, not boilerplate):
+Settings to keep when adapting the templates:
 
 - `WorkingDirectory=/opt/xboard-rust` — the relative defaults for the
   dist/theme paths (`./web-user/dist`, `./data/themes`) and dotenv's
@@ -511,11 +444,9 @@ Why each line matters (grounded, not boilerplate):
   the updater then cannot find the process to restart).
 - `Restart=always` — this is the host supervisor. There is **no
   entrypoint supervisor on host**.
-- `Environment="UPDATE_RESTART_STRATEGY=systemd"` (and the other two)
-  — unit `Environment=` wins over `EnvironmentFile`, so these three
-  values cannot be accidentally overridden by an `.env` edit; the same
-  values are also in `env.example` so `xboard-cli` runs from a shell see
-  identical values.
+- `ExecStart` sets the update strategy, update unit, pidfile, tool search
+  path and migration settings after systemd loads `.env`. `env.example`
+  also supplies the update variables for `xboard-cli` when run from a shell.
 - `KillMode=process` — load-bearing for self-update (re-audit H-HOST-1):
   the detached updater is spawned via `setsid` (new session, same
   cgroup); systemd's default `KillMode=control-group` would SIGTERM the
@@ -531,19 +462,21 @@ Why each line matters (grounded, not boilerplate):
   still works. Redis is optional: uncomment the `After=redis-server.service`
   line if Redis runs on this host (Debian/Ubuntu name;
   RHEL/Fedora use `redis.service`).
-- Hardening (`ProtectSystem=strict` + `ReadWritePaths`) — the API only
-  ever writes to `data/` and `bin/`; the detached updater (the API's
-  child, same sandbox) additionally writes `web-user/`, `web-admin/` and
-  `migrations/` during the self-update swap, so those are writable too.
-  Everything else it needs is read-only by design (`.env`, `rules/`).
+- `ProtectSystem=strict` keeps the system read-only. `ReadWritePaths`
+  includes the install root because the detached updater must rename
+  directories within it. This makes the install tree, including `.env`,
+  writable by the trusted service user.
 - No `PIDFile=` directive is required: systemd tracks the main process
   itself (`Type=simple`); the pidfile under `/run` exists for the
   *updater*, not for systemd.
 
-Install + start (install.sh does this; manual equivalent):
+For a manual install at `/opt/xboard-rust`, prepare the database roles
+and both environment files before starting the API. See §6.2 for the
+required polkit rule when using self-update.
 
 ```bash
-sudo cp /usr/local/src/xboard-rust/deploy/host/xboard-api.service /etc/systemd/system/
+cd /usr/local/src/xboard-rust
+sudo install -m 0644 deploy/host/xboard-api.service deploy/host/xboard-migrate.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now xboard-api
 sudo systemctl status xboard-api --no-pager
@@ -561,13 +494,13 @@ After the first start:
 
 ```bash
 # 1. Service is up and the health endpoint answers with the DB reachable
-curl -s http://127.0.0.1:7001/api/v1/health; echo
+curl -fsS --max-time 10 http://127.0.0.1:7001/api/v1/health
 # expect: HTTP 200 with "database":"ok" in the body — the endpoint runs
 # SELECT 1 (crates/api/src/lib.rs:75-98) and answers 503 when the DB is
 # unreachable. (The body is an ApiEnvelope around HealthStatus; check the
 # database field, not the exact envelope shape.)
 
-# 2. Migrations actually applied (11 files at this HEAD)
+# 2. Migrations actually applied
 sudo -u postgres psql -d xboard -c "SELECT version FROM _sqlx_migrations ORDER BY version;"
 
 # 3. No startup errors in the journal
@@ -591,10 +524,10 @@ sudo journalctl -u xboard-api -n 100 --no-pager
 #    `app_url` is unset.
 ```
 
-If `RUN_MIGRATIONS=0` is ever set, migrations do **not** run on startup
-and must be run by hand (`xboard-cli install` or the hidden
-`xboard-cli __run-migrations`, which the updater uses internally — "never
-run by hand except for recovery", `xboard-cli.rs:126-129`).
+`RUN_MIGRATIONS` controls migrations when starting the API binary
+directly. The systemd deployment always runs the migration unit first.
+For a direct deployment with startup migrations disabled, run migrations
+separately before serving the new version.
 
 ### 6.2 `systemctl` permission — the updater must be able to restart its own service
 
@@ -614,17 +547,15 @@ For older polkit (< 0.106) `.rules` files are ignored and the `.pkla`
 form cannot scope by unit/verb, so `install.sh` **refuses** to install
 a broad manage-units grant (M45): upgrade polkit, or self-update
 restart stays denied (fail-closed). The rule grants the `xboard` user
-exactly `start` / `stop` / `restart` on `xboard-api.service` plus
-`start` on `xboard-migrate.service`, and nothing else. What the
+`start`, `stop`, `restart` and `reset-failed` on `xboard-api.service`,
+and `start` and `reset-failed` on `xboard-migrate.service` only. What the
 staging checklist (`docs/self-update.md` §7) still
 has to prove on a real host is that the rule as installed actually lets
 the admin-UI-triggered apply restart the service.
 
-Alternatives, in order of preference: (1) the shipped polkit rule;
-(2) run the service as root (not recommended — the updater then also
-runs as root); (3) a `systemd-run`/sudo wrapper — **not** supported by
-the updater code, which calls bare `systemctl`. Do not invent a wrapper
-and expect the updater to use it.
+Keep the API and updater under the unprivileged `xboard` account and
+use the shipped polkit rule. The updater calls `systemctl` directly and
+does not invoke a sudo wrapper.
 
 ## 7. Reverse proxy — Caddy and nginx
 
@@ -637,121 +568,64 @@ straight pass-through — no path routing. Point the proxy at
 `127.0.0.1:7001` and set `APP_HOST=127.0.0.1` in §4 so the panel is not
 directly reachable.
 
-Worker A's example files are `deploy/host/Caddyfile` and
-`deploy/host/nginx.conf`. The configs below are those files' contents;
-they work standalone.
+Use one of the templates linked below. Replace the example hostname and
+match the upstream port to `APP_PORT`. Keep the full request path intact,
+including the configured admin and subscription paths. The templates
+support node WebSockets on `/ws` and `/api/v2/server/ws` and give uploads
+roughly 17 MB at the proxy. The app still enforces its own size limits.
 
 ### 7.1 Caddy
 
-```caddy
-# deploy/host/Caddyfile
-panel.example.com {
-    reverse_proxy 127.0.0.1:7001 {
-        # R2-M1 / R3-M1: strip any client-supplied `CF-Connecting-IP`.
-        # Caddy passes the header through untouched, and the API only
-        # honours it from `CLOUDFLARE_TRUSTED_PROXIES` — but a forged
-        # value must never even reach the app on a non-Cloudflare
-        # deployment. Keep this strip: in this deployment the API's
-        # peer is Caddy (loopback), never a Cloudflare edge node, so
-        # the header is unreachable anyway — real-IP attribution
-        # behind Cloudflare comes from the XFF walk with the edge
-        # ranges in `TRUSTED_PROXIES` (§4), not from this header.
-        header_up -CF-Connecting-IP
-    }
-
-    # Forward the client IP: the panel only honours X-Forwarded-For /
-    # X-Real-IP from TRUSTED_PROXIES (config.rs:108). Caddy sets
-    # X-Forwarded-For itself; a same-host Caddy is trusted by default
-    # (loopback, R-M1), and TRUSTED_PROXIES=127.0.0.1/32 in §4 states it
-    # explicitly.
-}
-```
+Copy or import the [Caddyfile](../deploy/host/Caddyfile) into your Caddy
+configuration and set your hostname. The template uses automatic HTTPS.
+Arrange DNS and certificate challenge access for that hostname, and make
+the site log directory writable by Caddy and private to operators. Keep
+the site filters that drop the URI, `Authorization`, `Cookie` and
+`Referer`. A separate global access log can bypass those filters.
 
 ```bash
-sudo cp /usr/local/src/xboard-rust/deploy/host/Caddyfile /etc/caddy/Caddyfile   # or `import` it; adapt path to your Caddy install
-sudo systemctl reload caddy
-curl -s https://panel.example.com/api/v1/health; echo
+sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile \
+  && sudo systemctl reload caddy
+curl -fsS https://panel.example.com/api/v1/health
 ```
 
 ### 7.2 nginx
 
-```nginx
-# deploy/host/nginx.conf
-# TLS termination (certbot or your own certs) is outside this file: add
-# `listen 443 ssl;` + ssl_certificate(_key) and redirect port 80 to 443
-# once certificates exist. The panel itself serves plain HTTP.
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    ''      close;
-}
+Install the [nginx template](../deploy/host/nginx.conf) once in nginx’s
+`http` context. On Debian or Ubuntu, put it in `sites-available` and
+enable it from `sites-enabled`. On RHEL, use the standard `conf.d`
+include. Set `ssl_certificate` and `ssl_certificate_key` to your issued
+certificate and key before validation. HTTP on port 80 only redirects
+to HTTPS. The template uses `http2 on;` (nginx 1.25.1 or newer with the
+HTTP/2 module). On an older build with that module, use its supported
+`listen 443 ssl http2;` syntax and remove the separate `http2` directive.
 
-server {
-    listen 80;
-    server_name panel.example.com;
-
-    # Theme uploads are capped at 10 MiB by the app
-    # (MAX_THEME_ARCHIVE_BYTES in crates/core/src/services/theme.rs).
-    # 12m leaves room for multipart overhead; anything larger is rejected
-    # by nginx with 413 before it reaches the app.
-    client_max_body_size 12m;
-
-    location / {
-        proxy_pass http://127.0.0.1:7001;
-        proxy_http_version 1.1;
-
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-
-        # R2-M1 / R3-M1: clear any client-supplied `CF-Connecting-IP`
-        # (nginx forwards request headers through by default). Keep
-        # this line: in this deployment the API's peer is nginx
-        # (loopback), never a Cloudflare edge node, so the header is
-        # unreachable anyway — real-IP attribution behind Cloudflare
-        # comes from the XFF walk with the edge ranges in
-        # `TRUSTED_PROXIES` (§4), not from this header.
-        proxy_set_header CF-Connecting-IP "";
-
-        # WebSocket upgrade (node /ws + /api/v2/server/ws).
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $connection_upgrade;
-
-        # Node WebSockets are long-lived; the default 60s read timeout
-        # would drop idle node connections.
-        proxy_read_timeout 3600s;
-        proxy_send_timeout 60s;
-    }
-}
-```
+Keep `xboard_safe` for HTTPS access logs and keep redirect logs disabled.
+The nginx error log can include request paths on upstream errors. Keep
+that file restricted to root, preserve the permission after rotation,
+and leave the log level at `warn` or higher.
 
 ```bash
-sudo cp /usr/local/src/xboard-rust/deploy/host/nginx.conf /etc/nginx/sites-available/xboard-rust
-sudo ln -s /etc/nginx/sites-available/xboard-rust /etc/nginx/sites-enabled/xboard-rust
 sudo nginx -t && sudo systemctl reload nginx
-curl -s http://127.0.0.1:7001/api/v1/health; echo   # direct check first
-curl -s https://panel.example.com/api/v1/health; echo
+curl -fsS http://127.0.0.1:7001/api/v1/health
+curl -fsS https://panel.example.com/api/v1/health
 ```
 
-Notes:
+### 7.3 Forwarded client IP and operator checks
 
-- `client_max_body_size 12m` leaves room for multipart overhead above
-  the app's 10 MiB theme-upload cap (WS3); anything larger is rejected
-  by nginx with 413 before it reaches the app.
-- If the proxy runs on another host (not loopback), `TRUSTED_PROXIES`
-  in §4 must list the proxy's IP/CIDR, not `127.0.0.1/32`, or the panel
-  ignores the forwarded client IP (rate limiting and audit logs then
-  see the proxy's IP for every request).
-- If Cloudflare sits in front of the proxy (R3-M1), `TRUSTED_PROXIES`
-  must ALSO list Cloudflare's published edge ranges (in addition to
-  loopback/the proxy): the XFF walk only skips the edge hop when it is
-  trusted. `CLOUDFLARE_TRUSTED_PROXIES` does not do this job in this
-  topology — it only applies when the API directly faces Cloudflare
-  with no reverse proxy — and the `CF-Connecting-IP` strip stays in
-  place either way.
-- The admin console path is dynamic (`/{secure_path}/`) — do not add
-  location blocks that assume `/admin`; the proxy must pass all paths
-  through unchanged.
+- With a proxy on another host, bind the API to a private interface and
+  restrict access to the proxy. List its IP or CIDR in `TRUSTED_PROXIES`
+  (§4) so rate limiting and audit logs can use the forwarded client IP.
+- With Cloudflare in front of the proxy, include its published edge ranges
+  in `TRUSTED_PROXIES` along with the immediate proxy. Configure Caddy to
+  trust forwarded headers only from those upstream edge ranges if you
+  use Caddy in this topology. Keep the template’s `CF-Connecting-IP`
+  strip in place. `CLOUDFLARE_TRUSTED_PROXIES` applies to a direct API
+  connection from Cloudflare.
+- After TLS health succeeds, check client-IP attribution, one normal node
+  WebSocket connection and a subscription fetch with an assigned test
+  token. Confirm that the proxy access log omits request paths and
+  credential headers. Keep the verification output private.
 
 ## 8. Upgrade flow
 
@@ -786,11 +660,13 @@ sequence):
    entrypoint to read it; the marker is maintained by the updater itself
    (written after the swap, restored on rollback) and is a harmless extra
    file in the host `bin/` directory, plus a rollback input.
-6. Migrations with the **new** binary (`xboard-cli __run-migrations`).
+6. Stop the API, then run migrations with the new binary
+   (`xboard-cli __run-migrations`).
 7. Restart via `systemctl restart xboard-api` (§6.2 permission applies),
-   then the health gate: 120 s, 3 consecutive HTTP 200s from
-   `http://127.0.0.1:7001/api/v1/health`. On failure: automatic rollback
-   to the snapshot, restart, health-gate again.
+   then the health check requires three consecutive HTTP 200 responses
+   reporting the new version from `http://127.0.0.1:7001/api/v1/health`,
+   with a 120 s default timeout. If it fails, the updater attempts rollback,
+   restarts the previous version and checks its health.
 8. Rollback: `update rollback` restores the snapshot; a second rollback
    with no intervening apply is refused (backups are consumed).
    `--restore-db` additionally runs `pg_restore` — only for migrations
@@ -804,9 +680,9 @@ sequence):
    does not trigger a `Restart=always` relaunch.
 
 Prerequisites before the first self-update (`docs/self-update.md`
-§4/§7): the key ceremony is complete and the production Ed25519 public
-key is committed in source (unset/empty `UPDATE_SIGNING_PUBLIC_KEY`
-uses it; the env var is only an override). Remaining operator steps:
+§4/§7): the production Ed25519 public key is compiled in. Using a
+different key via `.env` also requires `UPDATE_ALLOW_SIGNING_KEY_OVERRIDE=1`.
+Remaining operator steps:
 confirm/set the private key as the GitHub secret `UPDATE_SIGNING_KEY`
 before the first release, and set `UPDATE_REPO` to the fork's repo —
 never upstream `huangming774/rust-xboard`, or the updater overwrites
@@ -844,14 +720,32 @@ and keep the §9 backup until the new version is confirmed healthy.
 
 - **Scheduled backup (H13):** `deploy/host/xboard-backup.sh` +
   `.service`/`.timer` — daily `pg_dump` (custom format) into a 0700
-  directory, dump 0600, `pg_restore --list` verified, sha256 sidecar,
-  keep newest 14, optional operator off-site command
+  directory, 0600 dump and config archive, `pg_restore --list` check,
+  SHA-256 sidecars for both files, and 14 complete sets retained by default.
+  If a checksum file cannot be written, the job reports failure and the
+  new set does not displace a complete backup. Older incomplete sets with
+  missing, empty or non-regular checksum files age out after 24 hours.
+  If no complete set is available, the newest aged pair is kept for
+  manual recovery assessment until a complete set is available. A retained
+  pair with missing checksums has unverified integrity. Verify both checksums
+  before restoring. You can configure an off-site command
   (`BACKUP_OFFSITE_CMD`, e.g. rclone). Install commands are in the
-  script header. Restore is manual and single-transaction
-  (`pg_restore --clean --if-exists --single-transaction --exit-on-error`).
+  script header. The command receives the dump as `$1` and config archive
+  as `$2`. For each checksum call, `$1` is the checksum file and `$2`
+  is still the config archive. Use the restore steps below.
+  Before switching from the old directory lock, pause the timer, stop
+  starting manual backups, and let any old backup and its child processes
+  finish. The new script refuses to start while `.backup.lock` exists, even
+  if its recorded process has exited. Remove a leftover old lock only after
+  verifying those processes have stopped. After switching, resume the timer
+  and use the new script for manual backups. Keep `.backup.flock` in the
+  backup directory so scheduled and manual runs always lock the same file.
 - **Panel backup (before any upgrade or cutover):** `pg_dump` of the
   `xboard` database (custom format) + a copy of `/opt/xboard-rust/.env`
-  + a copy of `/opt/xboard-rust/data/` (update state/backups, themes).
+  and `migration.env`, plus a copy of `/opt/xboard-rust/data/`.
+  On an existing install, `install.sh` also saves a separate 0600
+  `data/backups/pre-upgrade-<timestamp>.dump` and checks its archive
+  directory with `pg_restore --list` before proceeding.
   The self-update's own PG backup lives at
   `<UPDATE_DIR>/backup/<tag>-<timestamp>-<pid>/db-backup.dump` — it is a per-update safety
   net, not a substitute for a scheduled backup.
@@ -909,6 +803,48 @@ and keep the §9 backup until the new version is confirmed healthy.
   the checkout; the database is untouched by a reinstall, so a
   re-installed panel on the same DB comes back with the same data (and
   the same migrations, which are idempotent).
+
+### Restore a scheduled backup
+
+Practice with a disposable database and installation directory first.
+Choose the matching dump and config archive from a trusted backup set.
+In the backup directory, set `dump` and `config` to their filenames
+with the same timestamp. Pause the backup timer and ensure no backup
+is still running before changing the live files.
+
+```bash
+sha256sum --strict -c -- "${dump}.sha256" "${config}.sha256" &&
+  pg_restore --list -- "$dump" >/dev/null &&
+  tar -tvzf "$config"
+```
+
+Confirm both expected files report `OK`. Review all archive members.
+Expect regular files and directories for `.env`, optional
+`migration.env` and `data/migrate-allow-unknown.env`, and the
+`data/themes` and `data/uploads` trees. Stop if a member is a link,
+an absolute path, outside those paths, or has a `..` path component.
+Review exclusions and files absent from the archive before deciding
+what to keep from the current installation.
+
+After these checks, stop the API and confirm it stopped successfully.
+Use the migrator credentials and connection settings for the intended
+database. For the default TCP setup:
+
+```bash
+systemctl stop xboard-api &&
+  pg_restore --clean --if-exists --single-transaction --exit-on-error \
+    --no-password -h 127.0.0.1 -U xboard_migrator -d xboard -- "$dump" &&
+  tar --no-same-owner -xzf "$config" -C /opt/xboard-rust
+```
+
+If the chain fails, do not start the API. Check the failed step and
+recover it before resuming. Restore `xboard:xboard` ownership on the
+extracted files and directories before starting the API. Keep the
+environment files and any migration acceptance marker at mode 0600.
+Confirm the binary, migration state and acceptance marker match the
+restored database, then run `systemctl reset-failed xboard-api xboard-migrate.service`
+and `systemctl start xboard-api`. Verify the service and its health
+endpoint before re-enabling scheduled backups.
 
 ## 10. Troubleshooting
 
@@ -990,7 +926,6 @@ cat /opt/xboard-rust/data/updates/state.json
 - `deploy/host/polkit-49-xboard-api-restart.rules` — polkit rule for the updater's `systemctl` calls.
 - `deploy/host/xboard-migrate.service` — migration oneshot (M60).
 - `deploy/host/xboard-backup.{sh,service,timer}` — scheduled verified backups (H13).
-- `deploy/postgres/01-init-roles.sh` — role + pgvector init (exists; runs on host as documented in §3.1).
 - `docs/self-update.md` — the updater runbook (§2 systemd strategy, §7 host staging checklist).
 - `docs/migration-cutover.md` — cutover / rollback runbook (migration, not self-update).
 - `deploy/host/env.example` — host env template.

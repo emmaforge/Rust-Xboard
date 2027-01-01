@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Eye, Plus, Search, XCircle } from 'lucide-react';
-import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { type FormEvent, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   ApiRequestError,
   adminPathParams,
@@ -9,7 +9,6 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
 import { Switch } from '@/components/ui/controls';
 import { type ColumnDef, DataTable } from '@/components/ui/data-table';
 import {
@@ -26,31 +25,22 @@ import {
   formatCents,
   formatDateTime,
   PLAN_PERIOD_KEYS,
-  parseYuanToCents,
   planPeriodLabel,
 } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useToast } from '@/providers/toast';
-import { t } from '@/i18n';
+import { useT } from '@/i18n';
 
-const ORDER_STATUS_LABELS: Record<number, string> = {
-  0: 'orders.k001',
-  1: 'orders.k002',
-  2: 'orders.k003',
-  3: 'orders.k004',
-  4: 'orders.k005',
-  5: 'orders.k051',
-};
+import { assignOrder, ORDER_STATUS_LABELS, ORDER_TYPE_LABELS, refreshOrders } from '@/api/orders';
+import { LoadError } from '@/components/LoadError';
 
-const ORDER_TYPE_LABELS: Record<number, string> = {
-  1: 'orders.k006',
-  2: 'orders.k007',
-  3: 'orders.k008',
-  4: 'orders.k009',
-  5: 'orders.k048',
-};
+type Order = Schemas['AdminOrderItemDto'];
+const ORDER_PAGE_SIZE = 15;
+const successLabels = { paid: 'orders.k010', cancel: 'orders.k012', update: 'orders.k013' };
+type Action = keyof typeof successLabels;
 
 export function OrdersPage() {
+  const t = useT();
   const toast = useToast();
   const queryClient = useQueryClient();
 
@@ -58,16 +48,22 @@ export function OrdersPage() {
   const [tradeNoSearch, setTradeNoSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [commissionOnly, setCommissionOnly] = useState(false);
-  const [armedAction, setArmedAction] = useState<string | null>(null);
-  // Round-8 C8-P2-2: armed confirm expires (a stale armed row
-  // must not fire on a much later click).
+  const [armedAction, setArmedAction] = useState<{ key: string; until: number } | null>(null);
+  useEffect(() => setArmedAction(null), [page, tradeNoSearch, statusFilter, commissionOnly]);
   useEffect(() => {
     if (!armedAction) return;
     const timer = setTimeout(() => setArmedAction(null), 5000);
     return () => clearTimeout(timer);
   }, [armedAction]);
 
-  const [detailId, setDetailId] = useState<number | null>(null);
+  const [selected, setSelected] = useState<Order | null>(null);
+  const detailTriggerId = useRef<string>(null);
+  const assignTrigger = useRef<HTMLButtonElement>(null);
+  const filterInput = useRef<HTMLInputElement>(null);
+  const assignFieldId = useId();
+  const detailIdPrefix = useId();
+  const actionBusy = useRef(false);
+  const assignBusy = useRef(false);
   const [assignOpen, setAssignOpen] = useState(false);
   const [assignEmail, setAssignEmail] = useState('');
   const [assignPlanId, setAssignPlanId] = useState('');
@@ -96,7 +92,7 @@ export function OrdersPage() {
           params: { path: adminPathParams() },
           body: {
             current: page,
-            page_size: 15,
+            page_size: ORDER_PAGE_SIZE,
             is_commission: commissionOnly ? true : null,
             filter: filters,
             sort: [{ id: 'created_at', desc: true }],
@@ -106,17 +102,21 @@ export function OrdersPage() {
   });
 
   const detailQuery = useQuery({
-    queryKey: ['admin', 'order-detail', detailId],
+    queryKey: ['admin', 'order-detail', selected?.id, selected?.trade_no],
     queryFn: async () => {
-      if (detailId === null) throw new ApiRequestError('No order');
-      return unwrapEnvelope(
+      if (!selected) throw new ApiRequestError('No order');
+      const detail = unwrapEnvelope(
         await apiClient.POST('/api/v2/{secure_path}/order/detail', {
           params: { path: adminPathParams() },
-          body: { id: detailId },
+          body: { id: selected.id },
         }),
       );
+      if (detail.id !== selected.id || detail.trade_no !== selected.trade_no) {
+        throw new ApiRequestError(t('common.loadFailed'));
+      }
+      return detail;
     },
-    enabled: detailId !== null,
+    enabled: !!selected,
   });
 
   const plansQuery = useQuery({
@@ -129,83 +129,49 @@ export function OrdersPage() {
       ),
   });
 
-  const invalidate = () => {
-    void queryClient.invalidateQueries({ queryKey: ['admin', 'orders'] });
+  const finishAction = async (busy: { current: boolean }) => {
+    try {
+      await refreshOrders(queryClient);
+    } finally {
+      busy.current = false;
+    }
   };
 
-  const markPaidMutation = useMutation({
-    mutationFn: async (tradeNo: string) =>
-      unwrapEnvelope(
-        await apiClient.POST('/api/v2/{secure_path}/order/paid', {
-          params: { path: adminPathParams() },
-          body: { trade_no: tradeNo },
-        }),
-      ),
-    // The endpoint answers `data: boolean` — `false` means the order was
-    // not actually settled (e.g. its status changed concurrently). Never
-    // toast "marked paid" on a `false`.
-    onSuccess: (ok) => {
-      invalidate();
-      if (ok) {
-        toast.success(t('orders.k010'));
-      } else {
-        toast.error(t('orders.k011'));
-      }
+  const actionMutation = useMutation({
+    mutationFn: async ({ action, tradeNo }: { action: Action; tradeNo: string }) => {
+      const params = { path: adminPathParams() };
+      const body = { trade_no: tradeNo };
+      const ok = action === 'update'
+        ? unwrapEnvelope(await apiClient.POST('/api/v2/{secure_path}/order/update', {
+            params, body: { ...body, commission_status: 1 },
+          }))
+        : unwrapEnvelope(await apiClient.POST(`/api/v2/{secure_path}/order/${action}`, { params, body }));
+      if (ok !== true) throw new ApiRequestError(t('orders.k011'));
     },
+    onSuccess: (_, { action }) => toast.success(t(successLabels[action])),
     onError: (err) => toast.error(err instanceof ApiRequestError ? err.message : t('orders.k011')),
+    onSettled: () => finishAction(actionBusy),
   });
 
-  const cancelMutation = useMutation({
-    mutationFn: async (tradeNo: string) =>
-      unwrapEnvelope(
-        await apiClient.POST('/api/v2/{secure_path}/order/cancel', {
-          params: { path: adminPathParams() },
-          body: { trade_no: tradeNo },
-        }),
-      ),
-    onSuccess: () => {
-      invalidate();
-      toast.success(t('orders.k012'));
-    },
-  });
-
-  const updateCommissionMutation = useMutation({
-    mutationFn: async ({ tradeNo, status }: { tradeNo: string; status: number }) =>
-      unwrapEnvelope(
-        await apiClient.POST('/api/v2/{secure_path}/order/update', {
-          params: { path: adminPathParams() },
-          body: { trade_no: tradeNo, commission_status: status },
-        }),
-      ),
-    onSuccess: () => {
-      invalidate();
-      toast.success(t('orders.k013'));
-    },
-  });
+  const act = (action: Action, order: Order) => {
+    if (actionBusy.current) return;
+    const key = `${action}-${order.id}-${order.trade_no}`;
+    const now = performance.now();
+    if (action !== 'update' && (armedAction?.key !== key || now >= armedAction.until)) {
+      setArmedAction({ key, until: now + 5000 });
+      return;
+    }
+    actionBusy.current = true;
+    setArmedAction(null);
+    actionMutation.mutate({ action, tradeNo: order.trade_no });
+  };
 
   const assignMutation = useMutation({
-    mutationFn: async (_session: number) => {
-      // Round-8 C8-P1-4: never silently coerce bad/negative input
-      // to a free (0) assignment.
-      const cents = parseYuanToCents(assignTotalYuan);
-      if (cents === null || cents < 0 || !assignPlanId || !assignEmail.trim()) {
-        throw new ApiRequestError(t('orders.k014'));
-      }
-      return unwrapEnvelope(
-        await apiClient.POST('/api/v2/{secure_path}/order/assign', {
-          params: { path: adminPathParams() },
-          body: {
-            email: assignEmail.trim(),
-            plan_id: Number.parseInt(assignPlanId, 10),
-            period: assignPeriod,
-            total_amount: cents,
-          },
-        }),
-      );
-    },
+    mutationFn: (_session: number) =>
+      assignOrder(assignEmail, assignPlanId, assignPeriod, assignTotalYuan, t('orders.k014')),
+    onSettled: () => finishAction(assignBusy),
     onSuccess: (tradeNo, session) => {
       if (assignSessionRef.current === session) setAssignOpen(false);
-      invalidate();
       toast.success(t('orders.k044', { v0: tradeNo }));
     },
     onError: (err) => toast.error(err instanceof ApiRequestError ? err.message : t('orders.k014')),
@@ -213,7 +179,8 @@ export function OrdersPage() {
 
   const handleAssignSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (assignMutation.isPending || !assignEmail.trim() || !assignPlanId) return;
+    if (assignBusy.current || !assignEmail.trim() || !assignPlanId || plansQuery.isError) return;
+    assignBusy.current = true;
     assignMutation.mutate(assignSessionRef.current);
   };
 
@@ -223,7 +190,7 @@ export function OrdersPage() {
         accessorKey: 'trade_no',
         header: t('orders.k015'),
         cell: ({ row }) => (
-          <span className="font-mono text-sm font-semibold text-foreground">
+          <span className="font-mono text-xs font-medium text-foreground">
             {row.original.trade_no}
           </span>
         ),
@@ -233,22 +200,22 @@ export function OrdersPage() {
         header: t('orders.k016'),
         cell: ({ row }) =>
           row.original.user_email ? (
-            <div className="text-sm">
-              <span className="font-semibold text-foreground">{row.original.user_email}</span>
-              <span className="mt-0.5 block font-mono text-[13px] font-medium text-secondary">
+            <div className="text-xs">
+              <span className="font-medium text-foreground">{row.original.user_email}</span>
+              <span className="block font-mono text-[11px] text-secondary">
                 #{row.original.user_id}
               </span>
             </div>
           ) : (
-            <span className="font-mono text-sm font-medium">#{row.original.user_id}</span>
+            <span className="font-mono text-xs">#{row.original.user_id}</span>
           ),
       },
       {
         id: 'plan',
         header: t('orders.k017'),
         cell: ({ row }) => (
-          <div className="text-sm">
-            <span className="font-semibold text-foreground">
+          <div className="text-xs">
+            <span className="font-medium text-foreground">
               {row.original.type === 5
                 ? t('orders.k048')
                 : (row.original.plan?.name ?? `#${row.original.plan_id}`)}
@@ -270,7 +237,7 @@ export function OrdersPage() {
         accessorKey: 'total_amount',
         header: t('orders.k018'),
         cell: ({ row }) => (
-          <span className="text-base font-[750] text-foreground tabular-nums">
+          <span className="font-semibold text-foreground tabular-nums">
             {formatCents(row.original.total_amount)}
           </span>
         ),
@@ -280,29 +247,23 @@ export function OrdersPage() {
         header: t('orders.k019'),
         cell: ({ row }) =>
           row.original.commission_balance > 0 ? (
-            <div className="flex flex-wrap items-center gap-2 text-sm">
+            <div className="flex items-center gap-1.5 text-xs">
               <span className="text-success font-medium">
                 {formatCents(row.original.commission_balance)}
               </span>
               {row.original.status === 3 && row.original.commission_status === 0 && (
                 <button
                   type="button"
-                  disabled={updateCommissionMutation.isPending}
-                  onClick={() => {
-                    if (updateCommissionMutation.isPending) return;
-                    updateCommissionMutation.mutate({
-                      tradeNo: row.original.trade_no,
-                      status: 1,
-                    });
-                  }}
-                  className="inline-flex min-h-11 items-center rounded-full bg-brand-soft px-3 text-[13px] font-semibold text-brand hover:underline cursor-pointer"
+                  disabled={actionMutation.isPending}
+                  onClick={() => act('update', row.original)}
+                  className="rounded bg-brand-soft px-1.5 py-0.5 text-[10px] text-brand hover:underline cursor-pointer"
                 >
                   {t('orders.k047')}
                 </button>
               )}
             </div>
           ) : (
-            <span className="text-sm font-medium text-secondary">—</span>
+            <span className="text-xs text-muted">—</span>
           ),
       },
       {
@@ -311,7 +272,7 @@ export function OrdersPage() {
         cell: ({ row }) => (
           <span
             className={cn(
-              'inline-flex min-h-8 items-center rounded-full px-3 text-[13px] font-semibold',
+              'inline-flex rounded px-2 py-0.5 text-xs font-medium',
               row.original.status === 3
                 ? 'bg-success/15 text-success'
                 : row.original.status === 0
@@ -329,7 +290,7 @@ export function OrdersPage() {
         accessorKey: 'created_at',
         header: t('orders.k020'),
         cell: ({ row }) => (
-          <span className="text-sm font-medium text-secondary tabular-nums">{formatDateTime(row.original.created_at)}</span>
+          <span className="text-xs text-secondary tabular-nums">{formatDateTime(row.original.created_at)}</span>
         ),
       },
       {
@@ -338,14 +299,18 @@ export function OrdersPage() {
         cell: ({ row }) => (
           <div className="inline-flex items-center gap-1">
             <Button
+              id={`${detailIdPrefix}-${row.original.id}`}
               type="button"
               variant="ghost"
               size="icon"
-              className="h-11 w-11"
-              onClick={() => setDetailId(row.original.id)}
+              onClick={(event) => {
+                detailTriggerId.current = event.currentTarget.id;
+                setArmedAction(null);
+                setSelected(row.original);
+              }}
               title={t('orders.k021')}
             >
-              <Eye className="h-4.5 w-4.5" />
+              <Eye className="h-3.5 w-3.5" />
             </Button>
             {row.original.status === 0 && (
               <>
@@ -353,23 +318,21 @@ export function OrdersPage() {
                   type="button"
                   variant="ghost"
                   size="icon"
-                  className="h-11 w-11"
-                  disabled={markPaidMutation.isPending || cancelMutation.isPending}
-                  onClick={() => { const k = `paid-${row.original.trade_no}`; if (armedAction === k) { setArmedAction(null); markPaidMutation.mutate(row.original.trade_no); } else setArmedAction(k); }}
+                      disabled={actionMutation.isPending}
+                  onClick={() => act('paid', row.original)}
                   title={t('orders.k022')}
                 >
-                  <CheckCircle2 className="h-4.5 w-4.5 text-success" />
+                  <CheckCircle2 className="h-3.5 w-3.5 text-success" />
                 </Button>
                 <Button
                   type="button"
                   variant="ghost"
                   size="icon"
-                  className="h-11 w-11"
-                  disabled={markPaidMutation.isPending || cancelMutation.isPending}
-                  onClick={() => { const k = `cancel-${row.original.trade_no}`; if (armedAction === k) { setArmedAction(null); cancelMutation.mutate(row.original.trade_no); } else setArmedAction(k); }}
+                      disabled={actionMutation.isPending}
+                  onClick={() => act('cancel', row.original)}
                   title={t('orders.k023')}
                 >
-                  <XCircle className="h-4.5 w-4.5 text-danger" />
+                  <XCircle className="h-3.5 w-3.5 text-danger" />
                 </Button>
               </>
             )}
@@ -377,12 +340,13 @@ export function OrdersPage() {
         ),
       },
     ],
-    [armedAction, cancelMutation, markPaidMutation, updateCommissionMutation],
+    [armedAction, actionMutation, detailIdPrefix, t],
   );
 
-  const pageOrders = ordersQuery.data?.data ?? [];
+  const orders = ordersQuery.isError ? undefined : ordersQuery.data;
+  const pageOrders = orders?.data ?? [];
   const pageLedger = [
-    { label: t('orders.k024'), value: String(ordersQuery.data?.total ?? 0) },
+    { label: t('orders.k024'), value: String(orders?.total ?? '—') },
     { label: `${t('orders.k001')} (${t('operator.thisPage')})`, value: String(pageOrders.filter((o) => o.status === 0).length) },
     { label: `${t('orders.k004')} (${t('operator.thisPage')})`, value: String(pageOrders.filter((o) => o.status === 3).length) },
     {
@@ -390,165 +354,192 @@ export function OrdersPage() {
       value: formatCents(pageOrders.filter((o) => o.status === 3).reduce((sum, o) => sum + o.total_amount, 0)),
     },
   ];
-  const pageCount = Math.max(1, Math.ceil((ordersQuery.data?.total ?? 0) / 15));
+  const pageCount = Math.max(1, Math.ceil((orders?.total ?? 0) / ORDER_PAGE_SIZE));
+  useEffect(() => {
+    if (!ordersQuery.isSuccess || ordersQuery.isFetching || page <= pageCount) return;
+    setPage((current) => current === page ? pageCount : current);
+  }, [ordersQuery.isSuccess, ordersQuery.isFetching, page, pageCount]);
 
   return (
-    <div className="space-y-6">
-      <PageHero
-        title={t('orders.k024')}
-        description={t('orders.k046')}
-        statValue={ordersQuery.data?.total ?? 0}
-        statLabel={t('orders.k024')}
-        actions={
-          <Button type="button" disabled={assignMutation.isPending} onClick={() => { if (assignMutation.isPending) return; assignSessionRef.current += 1; setAssignOpen(true); }}>
-            <Plus className="h-4 w-4" />
-            <span>{t('orders.k025')}</span>
-          </Button>
-        }
-      />
-
-      {/* Ledger summary (this page only) + filters, one account-book panel */}
-      <section className="overflow-hidden rounded-[1.75rem] border border-border bg-surface">
-        <div className="grid grid-cols-2 divide-border max-lg:gap-px lg:grid-cols-4 lg:divide-x">
-          {pageLedger.map((cell, i) => (
-            <div key={cell.label} className={`px-6 py-6 ${i === 3 ? 'bg-subtle/45' : ''}`}>
-              <p className="font-display text-[2rem] leading-none font-[750] tracking-[-0.02em] text-foreground tabular-nums">
-                {cell.value}
-              </p>
-              <p className="mt-2 text-sm font-semibold text-secondary">{cell.label}</p>
-            </div>
-          ))}
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border px-5 py-4">
-          <p className="text-sm font-semibold text-secondary tabular-nums">
-            {t('dataTable.k002')} {ordersQuery.data?.total ?? 0}{' '}
-            {t('dataTable.k003', { v0: page, v1: pageCount })}
+    <div className="space-y-5">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="text-xl font-semibold text-foreground">{t('orders.k024')}</h1>
+          <p className="text-xs text-secondary">
+            {t('orders.k046')}
           </p>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="relative w-72 max-w-full">
-              <Search className="pointer-events-none absolute top-1/2 left-3.5 h-4.5 w-4.5 -translate-y-1/2 text-secondary" />
-              <Input
-                placeholder={t('orders.k026')}
-                value={tradeNoSearch}
-                onChange={(e) => {
-                  setTradeNoSearch(e.target.value);
-                  setPage(1);
-                }}
-                className="min-h-11 pl-10 font-mono text-sm"
-              />
-            </div>
-            <Select
-              className="min-h-11 w-40"
-              value={statusFilter}
+        </div>
+
+        <Button
+          type="button"
+          aria-disabled={assignMutation.isPending}
+          className="aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+          onClick={(event) => {
+            if (assignBusy.current || assignMutation.isPending) return;
+            assignTrigger.current = event.currentTarget;
+            setArmedAction(null);
+            assignSessionRef.current += 1;
+            setAssignOpen(true);
+          }}
+        >
+          <Plus className="h-4 w-4" />
+          <span>{t('orders.k025')}</span>
+        </Button>
+      </div>
+
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        {pageLedger.map((cell) => (
+          <div key={cell.label} className="rounded-xl border border-border bg-surface p-4">
+            <span className="text-xs text-secondary">{cell.label}</span>
+            <p className="mt-1 text-xl font-semibold tabular-nums">{orders ? cell.value : '—'}</p>
+          </div>
+        ))}
+      </div>
+
+      {/* Filters */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-64">
+            <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted" />
+            <Input
+              ref={filterInput}
+              type="search"
+              aria-label={t('orders.k026')}
+              placeholder={t('orders.k026')}
+              value={tradeNoSearch}
               onChange={(e) => {
-                setStatusFilter(e.target.value);
+                setTradeNoSearch(e.target.value);
                 setPage(1);
               }}
-            >
-              <option value="ALL">{t('orders.k027')}</option>
-              <option value="0">{t('orders.k001')}</option>
-              <option value="1">{t('orders.k002')}</option>
-              <option value="3">{t('orders.k004')}</option>
-              <option value="2">{t('orders.k003')}</option>
-              <option value="5">{t('orders.k051')}</option>
-            </Select>
-            <label className="inline-flex min-h-11 cursor-pointer items-center gap-2.5 rounded-xl border border-border px-3.5 text-sm font-semibold">
-              <Switch
-                checked={commissionOnly}
-                onCheckedChange={(v) => {
-                  setCommissionOnly(v);
-                  setPage(1);
-                }}
-              />
-              <span>{t('orders.k028')}</span>
-            </label>
+              className="pl-9 font-mono text-xs"
+            />
           </div>
-        </div>
-      </section>
 
-      {armedAction && <p role="alert" className="text-sm font-semibold text-warning">{t('operator.confirmAgain')}</p>}
-      <DataTable
-        columns={columns}
-        data={ordersQuery.data?.data ?? []}
-        isLoading={ordersQuery.isLoading}
-        pagination={{
-          page,
-          pageSize: 15,
-          total: ordersQuery.data?.total ?? 0,
-          onPageChange: setPage,
-        }}
-      />
+          <Select
+            className="w-36"
+            aria-label={t('orders.k027')}
+            value={statusFilter}
+            onChange={(e) => {
+              setStatusFilter(e.target.value);
+              setPage(1);
+            }}
+          >
+            <option value="ALL">{t('orders.k027')}</option>
+            <option value="0">{t('orders.k001')}</option>
+            <option value="1">{t('orders.k002')}</option>
+            <option value="3">{t('orders.k004')}</option>
+            <option value="2">{t('orders.k003')}</option>
+            <option value="4">{t('orders.k005')}</option>
+            <option value="5">{t('orders.k051')}</option>
+          </Select>
+        </div>
+
+        <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+          <Switch
+            checked={commissionOnly}
+            onCheckedChange={(v) => {
+              setCommissionOnly(v);
+              setPage(1);
+            }}
+          />
+          <span>{t('orders.k028')}</span>
+        </label>
+      </div>
+
+      {armedAction && <p role="alert" className="text-xs font-medium text-warning">{t('operator.confirmAgain')}</p>}
+      {ordersQuery.isError ? <LoadError query={ordersQuery} /> : (
+        <DataTable
+          columns={columns}
+          data={pageOrders}
+          isLoading={ordersQuery.isLoading}
+          pagination={{ page, pageSize: ORDER_PAGE_SIZE, total: orders?.total ?? 0, onPageChange: setPage }}
+        />
+      )}
 
       {/* Order Detail Drawer */}
       <Dialog
-        open={detailId !== null}
+        open={selected !== null}
         onOpenChange={(open) => {
-          if (!open) setDetailId(null);
+          if (!open) setSelected(null);
         }}
       >
-        <DrawerContent className="max-w-lg">
+        <DrawerContent className="max-w-lg" onCloseAutoFocus={(event) => {
+          const trigger = detailTriggerId.current && document.getElementById(detailTriggerId.current);
+          const target = trigger || filterInput.current;
+          if (target) { event.preventDefault(); target.focus(); }
+        }}>
           <DialogHeader>
             <DialogTitle>{t('orders.k029')}</DialogTitle>
             <DialogDescription className="font-mono">
-              {detailQuery.data?.trade_no ?? ''}
+              {selected?.trade_no ?? ''}
             </DialogDescription>
           </DialogHeader>
 
-          {detailQuery.isLoading || !detailQuery.data ? (
+          {detailQuery.isError ? <LoadError query={detailQuery} /> : !detailQuery.data ? (
             <p className="py-6 text-sm text-secondary">{t('orders.k030')}</p>
           ) : (
             <div className="mt-5 space-y-4 text-sm tabular-nums">
-              <div className="grid grid-cols-2 gap-x-5 gap-y-5 rounded-[1.25rem] border border-border bg-surface p-5">
-                <div className="col-span-2 -m-5 mb-0 rounded-t-[1.25rem] bg-foreground px-5 py-6 text-background">
-                  <span className="text-sm font-semibold opacity-75">{t('orders.k031')}</span>
-                  <p className="mt-1 font-display text-4xl leading-none font-[750] tracking-[-0.02em]">
-                    {formatCents(detailQuery.data.total_amount)}
+              <div className="grid grid-cols-2 gap-3 rounded-xl border border-border bg-subtle/30 p-4">
+                <div>
+                  <span className="text-xs text-secondary">{t('orders.k031')}</span>
+                  <p className="mt-0.5 text-lg font-semibold text-foreground">
+                    {formatCents(detailQuery.data.total_amount + (detailQuery.data.handling_amount ?? 0))}
                   </p>
                 </div>
                 <div>
-                  <span className="text-sm font-semibold text-secondary">{t('orders.k032')}</span>
+                  <span className="text-xs text-secondary">{t('orders.k018')}</span>
+                  <p className="mt-0.5 text-foreground">{formatCents(detailQuery.data.total_amount)}</p>
+                </div>
+                <div>
+                  <span className="text-xs text-secondary">{t('orders.fee')}</span>
+                  <p className="mt-0.5 text-foreground">{formatCents(detailQuery.data.handling_amount)}</p>
+                </div>
+                <div>
+                  <span className="text-xs text-secondary">{t('orders.k032')}</span>
                   <p className="mt-0.5 font-medium text-foreground">
-                    {t(ORDER_STATUS_LABELS[detailQuery.data.status])}
+                    {ORDER_STATUS_LABELS[detailQuery.data.status]
+                      ? t(ORDER_STATUS_LABELS[detailQuery.data.status])
+                      : detailQuery.data.status}
                   </p>
                 </div>
                 <div>
-                  <span className="text-sm font-semibold text-secondary">{t('orders.k033')}</span>
+                  <span className="text-xs text-secondary">{t('orders.k033')}</span>
                   <p className="mt-0.5 text-foreground">
                     {formatCents(detailQuery.data.discount_amount)}
                   </p>
                 </div>
                 <div>
-                  <span className="text-sm font-semibold text-secondary">{t('orders.k034')}</span>
+                  <span className="text-xs text-secondary">{t('orders.k034')}</span>
                   <p className="mt-0.5 text-foreground">
                     {formatCents(detailQuery.data.balance_amount)}
                   </p>
                 </div>
                 <div>
-                  <span className="text-sm font-semibold text-secondary">{t('orders.k035')}</span>
+                  <span className="text-xs text-secondary">{t('orders.k035')}</span>
                   <p className="mt-0.5 text-foreground">
                     {formatCents(detailQuery.data.surplus_amount)}
                   </p>
                 </div>
                 <div>
-                  <span className="text-sm font-semibold text-secondary">{t('orders.k049')}</span>
+                  <span className="text-xs text-secondary">{t('orders.k049')}</span>
                   <p className="mt-0.5 break-all text-foreground">
                     {detailQuery.data.user_email ?? '—'}
-                    <span className="ml-1 font-mono text-[13px] font-medium text-secondary">
+                    <span className="ml-1 font-mono text-[11px] text-secondary">
                       #{detailQuery.data.user_id}
                     </span>
                   </p>
                 </div>
                 {(detailQuery.data.invite_user as { email?: string } | null)?.email ? (
                   <div>
-                    <span className="text-sm font-semibold text-secondary">{t('orders.k050')}</span>
+                    <span className="text-xs text-secondary">{t('orders.k050')}</span>
                     <p className="mt-0.5 break-all text-foreground">
                       {(detailQuery.data.invite_user as { email?: string }).email}
                     </p>
                   </div>
                 ) : null}
                 <div>
-                  <span className="text-sm font-semibold text-secondary">{t('orders.k036')}</span>
-                  <p className="mt-1 font-mono text-sm font-medium break-all text-foreground">
+                  <span className="text-xs text-secondary">{t('orders.k036')}</span>
+                  <p className="mt-0.5 font-mono text-xs break-all text-foreground">
                     {detailQuery.data.callback_no ?? '—'}
                   </p>
                 </div>
@@ -559,8 +550,10 @@ export function OrdersPage() {
       </Dialog>
 
       {/* Manual Assign Order Modal */}
-      <Dialog open={assignOpen} onOpenChange={(o) => { if (!o && assignMutation.isPending) return; if (!o) assignSessionRef.current += 1; setAssignOpen(o); }}>
-        <DialogContent className="max-w-md" disableOverlayDismiss>
+      <Dialog open={assignOpen} onOpenChange={(o) => { if (!o && assignBusy.current) return; if (!o) assignSessionRef.current += 1; setAssignOpen(o); }}>
+        <DialogContent className="max-w-md" disableOverlayDismiss onCloseAutoFocus={(event) => {
+          if (assignTrigger.current?.isConnected) { event.preventDefault(); assignTrigger.current.focus(); }
+        }}>
           <DialogHeader>
             <DialogTitle>{t('orders.k037')}</DialogTitle>
             <DialogDescription>{t('orders.k038')}</DialogDescription>
@@ -570,8 +563,9 @@ export function OrdersPage() {
             {/* C16-P2-3 (`round16_dialog_input_disable`) */}
             <fieldset disabled={assignMutation.isPending} className="space-y-4 min-w-0">
             <div className="space-y-1.5">
-              <Label>{t('orders.k039')}</Label>
+              <Label htmlFor={`${assignFieldId}-email`}>{t('orders.k039')}</Label>
               <Input
+                id={`${assignFieldId}-email`}
                 type="email"
                 required
                 placeholder="user@example.com"
@@ -581,8 +575,10 @@ export function OrdersPage() {
             </div>
 
             <div className="space-y-1.5">
-              <Label>{t('orders.k040')}</Label>
+              <Label htmlFor={`${assignFieldId}-plan`}>{t('orders.k040')}</Label>
+              {plansQuery.isError && <LoadError query={plansQuery} />}
               <Select
+                id={`${assignFieldId}-plan`}
                 required
                 value={assignPlanId}
                 onChange={(e) => setAssignPlanId(e.target.value)}
@@ -598,8 +594,8 @@ export function OrdersPage() {
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>{t('orders.k042')}</Label>
-                <Select value={assignPeriod} onChange={(e) => setAssignPeriod(e.target.value)}>
+                <Label htmlFor={`${assignFieldId}-period`}>{t('orders.k042')}</Label>
+                <Select id={`${assignFieldId}-period`} value={assignPeriod} onChange={(e) => setAssignPeriod(e.target.value)}>
                   {PLAN_PERIOD_KEYS.map((k) => (
                     <option key={k} value={k}>
                       {planPeriodLabel(k)}
@@ -609,8 +605,9 @@ export function OrdersPage() {
               </div>
 
               <div className="space-y-1.5">
-                <Label>{t('orders.k043')}</Label>
+                <Label htmlFor={`${assignFieldId}-amount`}>{t('orders.k043')}</Label>
                 <Input
+                  id={`${assignFieldId}-amount`}
                   inputMode="decimal"
                   value={assignTotalYuan}
                   onChange={(e) => setAssignTotalYuan(e.target.value)}
@@ -619,10 +616,10 @@ export function OrdersPage() {
             </div>
 
             <div className="flex justify-end gap-2">
-              <Button type="button" variant="outline" disabled={assignMutation.isPending} onClick={() => { if (!assignMutation.isPending) { assignSessionRef.current += 1; setAssignOpen(false); } }}>
+              <Button type="button" variant="outline" disabled={assignMutation.isPending} onClick={() => { if (!assignBusy.current) { assignSessionRef.current += 1; setAssignOpen(false); } }}>
                 {t('users.k091')}
               </Button>
-              <Button type="submit" disabled={assignMutation.isPending}>
+              <Button type="submit" disabled={assignMutation.isPending || plansQuery.isError}>
                 {t('orders.k045')}
               </Button>
             </div>

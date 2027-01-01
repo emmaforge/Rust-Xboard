@@ -1,3 +1,6 @@
+#[path = "support/pg.rs"]
+mod pg;
+
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
@@ -5,7 +8,6 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
-use sqlx::postgres::PgPoolOptions;
 use sqlx::types::Json;
 use uuid::Uuid;
 use xboard_core::error::AppResult;
@@ -18,9 +20,9 @@ use xboard_core::services::admin::dto::{
 use xboard_core::services::admin::pg_store::PgRedisAdminStore;
 use xboard_core::services::admin::store::{AdminStore, NormalizedPaymentSave};
 use xboard_core::services::admin_ops::{
-    AdminOpsService, AdminOpsStore, COMMISSION_STATUS_INVALID, COMMISSION_STATUS_ISSUING,
-    COMMISSION_STATUS_PENDING, COMMISSION_STATUS_VALID, PgRedisAdminOpsStore,
-    validate_admin_commission_transition,
+    AdminOpsService, AdminOpsStore, AssignOrderLockedRound18, COMMISSION_STATUS_INVALID,
+    COMMISSION_STATUS_ISSUING, COMMISSION_STATUS_PENDING, COMMISSION_STATUS_VALID,
+    NewAssignedOrder, PgRedisAdminOpsStore, validate_admin_commission_transition,
 };
 use xboard_core::services::gift_card::{GiftCardStore, PgGiftCardStore};
 use xboard_core::services::mail::{CustomMailTemplate, MailService, MailStore, MailTransport};
@@ -33,6 +35,44 @@ use xboard_core::services::traffic_reset_admin::TrafficResetService;
 use xboard_core::settings::{SettingService, SettingStore};
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[tokio::test]
+async fn pg_cli_patrol_preserves_heartbeat_committed_during_alert() {
+    use xboard_core::ops_cli::{OpsCliStore, PgRedisOpsCliStore};
+
+    let Some(pool) = pg::test_pool("test_cli_patrol_heartbeat").await else {
+        return;
+    };
+    let key = "SERVER_VLESS_LAST_CHECK_AT_100";
+    let old = 1_700_000_000_i64;
+    let fresh = old + 2400;
+    sqlx::query("INSERT INTO v2_server_runtime_state (server_id,server_type,last_check_at) VALUES (100,'vless',$1)")
+        .bind(old).execute(&pool).await.unwrap();
+    let store = PgRedisOpsCliStore::new(pool.clone(), RuntimeRedisCache::disabled());
+    assert_eq!(store.get_cache_i64(key).await.unwrap(), Some(old));
+
+    // Another connection commits a recovered node's heartbeat while the alert is in flight.
+    let mut writer = pool.acquire().await.unwrap();
+    sqlx::query("UPDATE v2_server_runtime_state SET last_check_at=$1 WHERE server_id=100")
+        .bind(fresh)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    store.delete_cache_i64_if_equal(key, old).await.unwrap();
+    let persisted: Option<i64> =
+        sqlx::query_scalar("SELECT last_check_at FROM v2_server_runtime_state WHERE server_id=100")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        persisted,
+        Some(fresh),
+        "an alert must not clear the recovered heartbeat"
+    );
+    store.delete_cache_i64_if_equal(key, fresh).await.unwrap();
+    assert_eq!(store.get_cache_i64(key).await.unwrap(), None);
+    store.delete_cache_i64_if_equal(key, fresh).await.unwrap();
+}
 
 fn sample_order(status: i16, commission_status: i16, commission_balance: i64) -> Order {
     let now = Utc::now();
@@ -715,58 +755,12 @@ fn p1_migration_000007_declares_all_required_tables_indexes_and_restrict_fks() {
 // =============================================================================
 
 async fn connect_pg_schema(schema_name: &str) -> Option<sqlx::PgPool> {
-    let url = std::env::var("TEST_DATABASE_URL")
-        .or_else(|_| std::env::var("DATABASE_URL"))
-        .ok()?;
-    let admin = PgPoolOptions::new()
-        .max_connections(2)
-        .connect(&url)
-        .await
-        .expect("connect postgres");
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP SCHEMA IF EXISTS {schema_name} CASCADE; CREATE SCHEMA {schema_name};"
-    )))
-    .execute(&admin)
-    .await
-    .expect("recreate schema");
-    admin.close().await;
-
-    let s = schema_name.to_string();
-    let pool = PgPoolOptions::new()
-        .max_connections(6)
-        .after_connect(move |conn, _meta| {
-            let schema = s.clone();
-            Box::pin(async move {
-                sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                    "SET search_path TO {schema}, public; SET application_name TO '{schema}';"
-                )))
-                .execute(conn)
-                .await?;
-                Ok(())
-            })
-        })
-        .connect(&url)
-        .await
-        .expect("connect isolated pool");
-
-    for sql in [
-        include_str!("../../../migrations/20261201000001_init_schema.sql"),
-        include_str!("../../../migrations/20261201000002_security_and_constraints.sql"),
-        include_str!("../../../migrations/20261201000003_postgres_only_runtime.sql"),
-        include_str!("../../../migrations/20261201000004_hardening_and_indexes.sql"),
-        include_str!("../../../migrations/20261201000005_perf_and_multinode.sql"),
-        include_str!("../../../migrations/20261201000007_p1_financial_and_integrity_fixes.sql"),
-        include_str!("../../../migrations/20261201000008_manual_paid_flag.sql"),
-        include_str!("../../../migrations/20261206000001_payment_attempt_currency.sql"),
-        include_str!("../../../migrations/20261208000011_plan_force_update.sql"),
-        include_str!("../../../migrations/20261228000001_batch3_payment_jobs_traffic.sql"),
-    ] {
-        sqlx::raw_sql(sql)
-            .execute(&pool)
-            .await
-            .expect("apply migration");
+    if std::env::var_os("TEST_DATABASE_URL").is_some() {
+        return pg::test_pool(schema_name).await;
     }
-
+    let url = std::env::var("DATABASE_URL").ok()?;
+    let pool = pg::isolated_schema(&url, schema_name).await;
+    pg::apply_all_migrations(&pool).await;
     Some(pool)
 }
 
@@ -1026,22 +1020,8 @@ async fn pg_p1_all_four_database_integrity_scenarios() {
     .unwrap();
     assert_eq!(recon_count, 1);
 
-    // R2-L1 / R3-L7: a second late callback with an EMPTY callback_no
-    // and a different amount must leave its own row (the synthetic key
-    // carries the amount). NOTE which branch these actually take: the
-    // attempt-amount gate runs BEFORE the cancelled-order branch, and
-    // the only checkout attempt for this order is payable 1000, so a
-    // 1500/2000 callback is an amount mismatch, NOT a late payment —
-    // `AmountMismatchRecorded` with the mismatch key. The DO UPDATE
-    // refresh is still exercised: the 2000 repeat reuses the
-    // `CB-LATE-A` key of the first late row and refreshes it in place
-    // (same row id, amount 1000 -> 2000, reason becomes
-    // `amount_mismatch`) instead of inserting a second row. A
-    // different-amount repeat can never reach the late branch itself:
-    // with one attempt per (order, channel) the payable is constant,
-    // so only the mismatch path (same key, same DO UPDATE shape) can
-    // refresh the row — the old test asserted `LatePaymentRecorded`
-    // here, which fails on real Postgres.
+    // Empty callback IDs get a separate reconciliation. A repeat with the
+    // original ID is a late payment, since only pending orders validate attempts.
     let late_row_id: i64 = sqlx::query_scalar(
         "SELECT id FROM v2_payment_reconciliation WHERE trade_no = 'PG-LATE-1' AND callback_no = 'CB-LATE-A'",
     )
@@ -1084,11 +1064,11 @@ async fn pg_p1_all_four_database_integrity_scenarios() {
         .unwrap();
     assert!(matches!(
         late_repeat_cb,
-        PaidOutcome::AmountMismatchRecorded {
+        PaidOutcome::LatePaymentRecorded {
             paid_amount_cents: 2000,
-            expected_amount_cents: 1000,
+            reconciliation_id,
             ..
-        }
+        } if reconciliation_id == late_row_id
     ));
     let recon_amounts: Vec<i64> = sqlx::query_scalar(
         "SELECT paid_amount FROM v2_payment_reconciliation WHERE trade_no = 'PG-LATE-1' AND status = 'pending_refund' ORDER BY paid_amount",
@@ -1110,7 +1090,7 @@ async fn pg_p1_all_four_database_integrity_scenarios() {
         "repeat callback must refresh the same reconciliation row, not insert a new one"
     );
     assert_eq!(late_row_after.1, 2000);
-    assert_eq!(late_row_after.2, "amount_mismatch");
+    assert_eq!(late_row_after.2, "late_payment_after_cancel");
     let recon_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM v2_payment_reconciliation WHERE trade_no = 'PG-LATE-1' AND status = 'pending_refund'",
     )
@@ -1168,14 +1148,14 @@ async fn pg_p1_all_four_database_integrity_scenarios() {
             dup_repeat_same,
             PaidOutcome::LatePaymentRecorded {
                 reconciliation_id,
+                inserted: false,
                 ..
             } if reconciliation_id == dup_id
         ),
         "same-amount dup repeat must return the same reconciliation id, got {dup_repeat_same:?}"
     );
-    // Different-amount repeat: the mismatch gate fires first (pay_b's
-    // attempt is payable 1050), but the key is the same `CB-DUP-A`, so
-    // the mismatch upsert refreshes the SAME dup row in place.
+    // Completed orders no longer validate pending checkout snapshots.
+    // The same distinct payment updates its pending duplicate row in place.
     let dup_repeat_diff = order_store
         .mark_paid_and_open_tx(
             "PG-SWITCH-1".into(),
@@ -1191,11 +1171,12 @@ async fn pg_p1_all_four_database_integrity_scenarios() {
         .unwrap();
     assert!(matches!(
         dup_repeat_diff,
-        PaidOutcome::AmountMismatchRecorded {
+        PaidOutcome::LatePaymentRecorded {
             paid_amount_cents: 2000,
-            expected_amount_cents: 1050,
-            ..
-        }
+            reconciliation_id,
+            ref reason,
+            inserted: true, ..
+        } if reconciliation_id == dup_id && reason == "duplicate_payment_after_complete"
     ));
     let dup_row_after: (i64, i64, String) = sqlx::query_as(
         "SELECT id, paid_amount, reason FROM v2_payment_reconciliation WHERE trade_no = 'PG-SWITCH-1' AND callback_no = 'CB-DUP-A'",
@@ -1208,7 +1189,7 @@ async fn pg_p1_all_four_database_integrity_scenarios() {
         "different-amount dup repeat must refresh the same row, not insert a new one"
     );
     assert_eq!(dup_row_after.1, 2000);
-    assert_eq!(dup_row_after.2, "amount_mismatch");
+    assert_eq!(dup_row_after.2, "duplicate_payment_after_complete");
     let dup_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM v2_payment_reconciliation WHERE trade_no = 'PG-SWITCH-1' AND status = 'pending_refund'",
     )
@@ -1217,14 +1198,8 @@ async fn pg_p1_all_four_database_integrity_scenarios() {
     .unwrap();
     assert_eq!(dup_count, 1);
 
-    // I2-L6 (carried R3-L7): the dup branch's two remaining shapes.
-    // (a) Empty callback_no takes the synthetic
-    // `dup-{vpid}-{order_id}-{paid_cents}` key — a separate row, not
-    // a refresh of the CB-DUP-A row. (b) A second distinct verified
-    // payment — here the settled channel pay_a with a different
-    // callback_no, so `verified_payment_id` differs from the first
-    // dup row's pay_b — also lands in its own row: the conflict key
-    // is (order_id, payment_id, callback_no).
+    // An empty verified callback is recorded before terminal-order
+    // classification and must not refresh the previous duplicate.
     let dup_empty = order_store
         .mark_paid_and_open_tx(
             "PG-SWITCH-1".into(),
@@ -1238,20 +1213,19 @@ async fn pg_p1_all_four_database_integrity_scenarios() {
         )
         .await
         .unwrap();
-    let dup_empty_id = match dup_empty {
-        PaidOutcome::LatePaymentRecorded {
-            reconciliation_id,
-            paid_amount_cents: 1050,
-            reason,
-            ..
-        } => {
-            assert_eq!(reason, "duplicate_payment_after_complete");
-            reconciliation_id
-        }
-        other => {
-            panic!("expected dup LatePaymentRecorded for empty callback_no, got {other:?}")
-        }
+    let PaidOutcome::AmountMismatchRecorded {
+        order_id,
+        reconciliation_id: dup_empty_id,
+        paid_amount_cents: 1050,
+        expected_amount_cents: 1000,
+        ref reason,
+        inserted: true,
+        ..
+    } = dup_empty
+    else {
+        panic!("expected reconciliation for empty callback_no, got {dup_empty:?}");
     };
+    assert_eq!(reason, "empty_callback_no");
     assert_ne!(
         dup_empty_id, dup_id,
         "empty callback_no must land in its own row, not refresh CB-DUP-A"
@@ -1263,13 +1237,14 @@ async fn pg_p1_all_four_database_integrity_scenarios() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(
-        dup_empty_row.0.starts_with("dup-"),
-        "empty callback_no must use the synthetic dup- key, got {}",
-        dup_empty_row.0
+    assert_eq!(
+        dup_empty_row,
+        (
+            format!("emptycb-{}-{order_id}-1050", pay_b.id),
+            1050,
+            "empty_callback_no".to_owned()
+        )
     );
-    assert_eq!(dup_empty_row.1, 1050);
-    assert_eq!(dup_empty_row.2, "duplicate_payment_after_complete");
 
     let dup_second_channel = order_store
         .mark_paid_and_open_tx(
@@ -1631,6 +1606,508 @@ async fn ar_at_pg_setup(
     .unwrap();
     let order_store = PgOrderStore::new(pool.clone());
     Some((pool, order_store, plan_id, buyer_id, other_id, pay))
+}
+
+#[tokio::test]
+async fn pg_stripe_refund_parts_match_payment_without_merging_receipts() -> anyhow::Result<()> {
+    let Some((pool, orders, plan, buyer, _, payment)) = ar_at_pg_setup("stripe_refund_parts").await
+    else {
+        return Ok(());
+    };
+    sqlx::query("UPDATE v2_payment SET payment='StripeCheckout' WHERE id=$1")
+        .bind(payment.id)
+        .execute(&pool)
+        .await?;
+    sqlx::query(r#"INSERT INTO v2_order (user_id,plan_id,payment_id,"type",period,trade_no,callback_no,total_amount,status)
+        VALUES ($1,$2,$3,1,'monthly','PG-REF','pi_123',1000,3)"#)
+        .bind(buyer).bind(plan).bind(payment.id).execute(&pool).await?;
+    let send = |cb: &str, amount| {
+        orders.record_gateway_reconciliation(
+            None,
+            payment.id,
+            cb.into(),
+            amount,
+            "gateway_refund".into(),
+        )
+    };
+    assert!(send("pi_other:refund:re_1", 200).await?.is_none());
+    assert!(send("pi_123:refund:", 200).await?.is_none());
+    assert!(
+        orders
+            .record_gateway_reconciliation(
+                None,
+                payment.id + 1,
+                "pi_123:refund:re_1".into(),
+                200,
+                "gateway_refund".into()
+            )
+            .await?
+            .is_none()
+    );
+    let mut ids = Vec::new();
+    for (key, amount) in [
+        ("pi_123:refund:re_1", 200),
+        ("pi_123:refund:re_2", 200),
+        ("pi_123", 400),
+    ] {
+        let (id, trade, fresh) = send(key, amount)
+            .await?
+            .expect("refund must match the original payment");
+        assert!(fresh && !ids.contains(&id));
+        assert_eq!(trade, "PG-REF");
+        ids.push(id);
+        assert_eq!(send(key, amount).await?, Some((id, trade, false)));
+    }
+    let admin = PgRedisAdminStore::new(pool.clone(), RuntimeRedisCache::disabled());
+    assert!(
+        admin
+            .update_payment_reconciliation_status(ids[0], "confirmed")
+            .await?
+    );
+    assert_eq!(
+        send("pi_123:refund:re_1", 200).await?,
+        Some((ids[0], "PG-REF".into(), false))
+    );
+    assert_eq!(
+        send("pi_123", 300).await?,
+        Some((ids[2], "PG-REF".into(), false))
+    );
+    let rows: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT callback_no, paid_amount, status FROM v2_payment_reconciliation
+         WHERE trade_no='PG-REF' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        rows,
+        [
+            (
+                "pi_123:refund:re_1:gateway_refund".into(),
+                200,
+                "confirmed".into()
+            ),
+            (
+                "pi_123:refund:re_2:gateway_refund".into(),
+                200,
+                "pending_refund".into()
+            ),
+            ("pi_123:gateway_refund".into(), 400, "pending_refund".into())
+        ]
+    );
+    let state: (i16, String, i64, i64) = sqlx::query_as(
+        "SELECT o.status, o.callback_no, u.balance, (SELECT count(*) FROM v2_order_clawback)
+         FROM v2_order o JOIN v2_user u ON o.user_id=u.id WHERE o.trade_no='PG-REF'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(state, (Order::STATUS_COMPLETED, "pi_123".into(), 0, 0));
+
+    let clawback = |id, receipt: &str, amount| {
+        admin.clawback_order(
+            xboard_core::services::admin::dto::OrderClawbackRequest {
+                reconciliation_id: Some(id),
+                trade_no: Some("PG-REF".into()),
+                gateway_refund_no: receipt.into(),
+                refund_amount: Some(amount),
+                confirm_refund_returned: true,
+            },
+            None,
+        )
+    };
+    // A partial refund must fit its own receipt, even if the order is larger.
+    assert!(clawback(ids[1], "too-much", 201).await.is_err());
+    let pending: (i64, i64) = sqlx::query_as(
+        "SELECT count(*), (SELECT count(*) FROM v2_order_clawback)
+         FROM v2_payment_reconciliation WHERE status='pending_refund'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(pending, (2, 0));
+    let seed_pending = async |callback: &str, reason: &str, amount: i64| {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO v2_payment_reconciliation
+             (order_id,trade_no,user_id,payment_id,callback_no,paid_amount,order_status,reason,status)
+             SELECT order_id,trade_no,user_id,payment_id,$2,$3,order_status,$4,'pending_refund'
+             FROM v2_payment_reconciliation WHERE id=$1 RETURNING id",
+        )
+        .bind(ids[1])
+        .bind(callback)
+        .bind(amount)
+        .bind(reason)
+        .fetch_one(&pool)
+        .await
+    };
+    let is_superseded = async |id: i64| {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT status='superseded' AND gateway_refund_no IS NULL AND refund_amount IS NULL
+             FROM v2_payment_reconciliation WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+    };
+    let initial_failure = seed_pending("open-failed-1", "open_failed", 200).await?;
+    let first = clawback(ids[1], "part-2", 200).await?;
+    assert!(!first.already_done);
+    assert!(is_superseded(initial_failure).await?);
+    assert!(clawback(ids[1], "already-closed", 100).await.is_err());
+
+    // Imported pending disputes may remain on an already clawed order.
+    let dispute = seed_pending("dispute", "gateway_dispute", 150).await?;
+    let late_failure = seed_pending("open-failed-2", "open_failed", 200).await?;
+    let repeat = clawback(dispute, "dispute-return", 150).await?;
+    assert!(repeat.already_done);
+    assert!(is_superseded(late_failure).await?);
+    assert_eq!(repeat.clawback_id, first.clawback_id);
+    let anchor: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT gateway_refund_no,refund_amount FROM v2_order_clawback WHERE trade_no='PG-REF'",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(anchor, [("part-2".into(), 200)]);
+    let receipts: Vec<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT status,gateway_refund_no,refund_amount FROM v2_payment_reconciliation
+         WHERE trade_no='PG-REF' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        receipts,
+        [
+            ("confirmed".into(), None, None),
+            ("refunded".into(), Some("part-2".into()), Some(200)),
+            ("refunded".into(), Some("part-2".into()), None),
+            ("superseded".into(), None, None),
+            ("refunded".into(), Some("dispute-return".into()), Some(150)),
+            ("superseded".into(), None, None),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_direct_topup_clawback_preserves_receipts_and_charges_once() -> anyhow::Result<()> {
+    use xboard_core::services::admin::dto::OrderClawbackRequest;
+    let Some((pool, _, _, buyer, _, payment)) = ar_at_pg_setup("direct_topup_refund").await else {
+        return Ok(());
+    };
+    let admin = pg_admin(&pool);
+    sqlx::query("UPDATE v2_user SET balance=300 WHERE id=$1")
+        .bind(buyer)
+        .execute(&pool)
+        .await?;
+    sqlx::query(r#"INSERT INTO v2_order (user_id,plan_id,payment_id,"type",period,trade_no,total_amount,status,paid_at)
+                   VALUES ($1,0,$2,$3,'topup','DIRECT',1000,3,NOW())"#)
+        .bind(buyer).bind(payment.id).bind(Order::TYPE_TOPUP).execute(&pool).await?;
+    sqlx::query(
+        "INSERT INTO v2_payment_reconciliation
+         (order_id,trade_no,user_id,payment_id,callback_no,paid_amount,order_status,reason,gateway_refund_no,refund_amount)
+         SELECT id,trade_no,user_id,payment_id,r.cb,r.paid,status,r.reason,r.receipt,r.amount
+         FROM v2_order CROSS JOIN (VALUES
+           ('a',250,'gateway_refund','part-a',250),('b',750,'gateway_refund',NULL,NULL),
+           ('c',1000,'open_failed',NULL,NULL),('d',500,'amount_mismatch',NULL,NULL)
+         ) AS r(cb,paid,reason,receipt,amount) WHERE trade_no='DIRECT'",
+    ).execute(&pool).await?;
+    let request = OrderClawbackRequest {
+        reconciliation_id: None,
+        trade_no: Some(" DIRECT ".into()),
+        gateway_refund_no: "direct-return".into(),
+        refund_amount: Some(1000),
+        confirm_refund_returned: true,
+    };
+    let balance = || {
+        sqlx::query_as::<_, (i64, i64)>("SELECT balance,balance_debt FROM v2_user WHERE id=$1")
+            .bind(buyer)
+            .fetch_one(&pool)
+    };
+    let mut invalid = request.clone();
+    invalid.refund_amount = Some(1001);
+    assert!(admin.clawback_order(&invalid, None).await.is_err());
+    assert_eq!(balance().await?, (300, 0));
+
+    // Clawing 1000 with only 300 available needs another 700 cents of debt.
+    sqlx::query("UPDATE v2_user SET balance_debt=$1 WHERE id=$2")
+        .bind(i64::MAX - 699)
+        .bind(buyer)
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        admin
+            .clawback_order(&request, None)
+            .await
+            .unwrap_err()
+            .http_status_code(),
+        409
+    );
+    assert_eq!(balance().await?, (300, i64::MAX - 699));
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM v2_payment_reconciliation WHERE trade_no='DIRECT' AND status='pending_refund'"
+    ).fetch_one(&pool).await?;
+    assert_eq!(pending, 4);
+    sqlx::query("UPDATE v2_user SET balance_debt=0 WHERE id=$1")
+        .bind(buyer)
+        .execute(&pool)
+        .await?;
+    let first = admin.clawback_order(&request, None).await?;
+    assert!(!first.already_done);
+    assert_eq!((first.balance_clawed, first.balance_debt), (300, 700));
+    assert_eq!(balance().await?, (0, 700));
+    let repeat = admin.clawback_order(&request, None).await?;
+    assert!(repeat.already_done);
+    assert_eq!(repeat.clawback_id, first.clawback_id);
+    assert_eq!(balance().await?, (0, 700));
+    let anchor: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT gateway_refund_no,refund_amount FROM v2_order_clawback WHERE trade_no='DIRECT'",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(anchor, [("direct-return".into(), 1000)]);
+    let rows: Vec<(String, Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT status,gateway_refund_no,refund_amount FROM v2_payment_reconciliation
+         WHERE trade_no='DIRECT' ORDER BY callback_no",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        rows,
+        [
+            ("refunded".into(), Some("part-a".into()), Some(250)),
+            ("refunded".into(), Some("direct-return".into()), None),
+            ("superseded".into(), None, None),
+            ("pending_refund".into(), None, None),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_reset_count_saturates_without_losing_logs_or_batch_peers() -> anyhow::Result<()> {
+    use xboard_core::services::traffic_reset_admin::{
+        NewTrafficResetLog, PgRedisTrafficResetStore, ResetUserRequest, TrafficResetStore,
+    };
+    let Some((pool, _, plan, buyer, other, _)) = ar_at_pg_setup("test_reset_count").await else {
+        return Ok(());
+    };
+    let now = Utc::now();
+    sqlx::query(
+        "UPDATE v2_user SET plan_id=$1, u=10, d=20, next_reset_at=NOW()-INTERVAL '1 day',
+         expired_at=NOW()+INTERVAL '1 month', reset_count=CASE WHEN id=$2 THEN 2147483647 ELSE 5 END",
+    )
+    .bind(plan)
+    .bind(buyer)
+    .execute(&pool)
+    .await?;
+    let store = PgRedisTrafficResetStore::new(pool.clone(), RuntimeRedisCache::disabled());
+    let batch = store
+        .perform_locked_reset_batch_tx(&[buyer, other, buyer], now, 5, "cron")
+        .await;
+    let single = store
+        .perform_locked_reset_tx(ResetUserRequest {
+            user_id: buyer,
+            now,
+            system_reset_method: 5,
+            trigger_source: "manual".into(),
+            metadata: Some(json!({"reason":"support"})),
+            require_due: false,
+        })
+        .await;
+    let applied = store
+        .apply_reset_tx(
+            buyer,
+            now,
+            None,
+            NewTrafficResetLog {
+                user_id: buyer,
+                reset_type: "manual".into(),
+                reset_time: now,
+                old_upload: 0,
+                old_download: 0,
+                old_total: 0,
+                new_upload: 0,
+                new_download: 0,
+                new_total: 0,
+                trigger_source: "api".into(),
+                metadata: None,
+            },
+        )
+        .await;
+    assert!(
+        batch.is_ok() && single.is_ok() && applied.is_ok(),
+        "batch {:?}, locked {:?}, direct {:?}",
+        batch.as_ref().err(),
+        single.as_ref().err(),
+        applied.as_ref().err()
+    );
+    let batch = batch?;
+    assert_eq!(batch.len(), 2);
+    for user in batch {
+        assert_eq!((user.u, user.d), (0, 0));
+        assert_eq!(
+            user.reset_count,
+            if user.id == buyer { i32::MAX } else { 6 }
+        );
+        assert!(user.next_reset_at.is_some_and(|next| next > now));
+    }
+    assert_eq!(single?.unwrap().reset_count, i32::MAX);
+    assert_eq!(applied?.reset_count, i32::MAX);
+    let logs: Vec<(String,i64,Option<Value>)> = sqlx::query_as(
+        "SELECT trigger_source, old_total, metadata FROM v2_traffic_reset_logs WHERE user_id=$1 ORDER BY id",
+    ).bind(buyer).fetch_all(&pool).await?;
+    assert_eq!(
+        logs,
+        vec![
+            ("cron".into(), 30, None),
+            ("manual".into(), 0, Some(json!({"reason":"support"}))),
+            ("api".into(), 0, None),
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_reset_log_day_includes_last_fractional_second() -> anyhow::Result<()> {
+    use xboard_core::services::traffic_reset_admin::{
+        PgRedisTrafficResetStore, TrafficResetLogFilter, TrafficResetStore,
+    };
+    let Some((pool, _, _, user, _, _)) = ar_at_pg_setup("reset_log_day").await else {
+        return Ok(());
+    };
+    sqlx::query("INSERT INTO v2_traffic_reset_logs (user_id,reset_type,trigger_source,reset_time)
+        SELECT $1,'daily','cron',t::timestamptz FROM unnest(ARRAY['2024-02-28 23:59:59.999999+08', '2024-02-29 00:00:00+08',
+        '2024-02-29 23:59:59.999999+08','2024-03-01 00:00:00+08']) t")
+        .bind(user).execute(&pool).await?;
+    let store = PgRedisTrafficResetStore::new(pool, RuntimeRedisCache::disabled());
+    let filter = TrafficResetLogFilter {
+        start_date: Some("2024-02-29".into()),
+        end_date: Some("2024-02-29".into()),
+        ..Default::default()
+    };
+    let (rows, total) = store.query_logs(&filter).await?;
+    assert_eq!((rows.len(), total), (2, 2));
+    assert_eq!(rows[0].log.reset_time.timestamp_subsec_micros(), 999999);
+    assert_eq!(
+        rows[1].log.reset_time.to_rfc3339(),
+        "2024-02-28T16:00:00+00:00"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_subscription_event_search_preserves_history_and_page_totals() -> anyhow::Result<()> {
+    use xboard_core::services::admin::dto::SubscribeRiskEventQuery;
+    let Some((pool, _, _, buyer, other, _)) = ar_at_pg_setup("sub_event_search").await else {
+        return Ok(());
+    };
+    let store = PgRedisAdminStore::new(pool.clone(), RuntimeRedisCache::disabled());
+    sqlx::query("INSERT INTO v2_subscription_risk_events (user_id, ip, decision, reason, created_at, response_status)
+        VALUES ($1, NULL, 'allow', 'ok', 100, 200), ($1, '192.0.2.1', 'allow', 'ok', 101, 200),
+               ($1, '192.0.2.2', 'deny', 'ip_limit', 101, 403), ($2, '192.0.2.3', 'allow', 'ok', 100, 200)")
+        .bind(buyer).bind(other).execute(&pool).await?;
+    let mut q = SubscribeRiskEventQuery {
+        keyword: Some(" BUYER@ ".into()),
+        decision: Some("allow".into()),
+        reason: Some("ok".into()),
+        start_ts: Some(100),
+        end_ts: Some(101),
+        current: Some(2),
+        page_size: Some(1),
+        user_id: Some(buyer),
+    };
+    let (rows, total) = store.query_subscribe_risk_events(&q).await?;
+    assert_eq!((rows.len(), total), (1, 2));
+    assert_eq!(
+        (
+            rows[0].ip.as_ref(),
+            rows[0].created_at.timestamp(),
+            rows[0].response_status
+        ),
+        (None, 100, Some(200))
+    );
+    q = SubscribeRiskEventQuery {
+        keyword: Some("%".into()),
+        ..Default::default()
+    };
+    assert_eq!(store.query_subscribe_risk_events(&q).await?.1, 0);
+    sqlx::query("DELETE FROM v2_user WHERE id=$1")
+        .bind(other)
+        .execute(&pool)
+        .await?;
+    q.keyword = Some("192.0.2.3".into());
+    let (rows, total) = store.query_subscribe_risk_events(&q).await?;
+    assert_eq!(
+        (rows.len(), total, rows[0].user_id, rows[0].email.as_ref()),
+        (1, 1, other, None)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_subscription_burn_search_keeps_cancel_and_rotation_separate() -> anyhow::Result<()> {
+    use xboard_core::services::admin::dto::SubscribeRiskBurnQuery;
+    let Some((pool, _, _, buyer, other, _)) = ar_at_pg_setup("sub_burn_search").await else {
+        return Ok(());
+    };
+    let store = PgRedisAdminStore::new(pool.clone(), RuntimeRedisCache::disabled());
+    sqlx::query("INSERT INTO v2_subscription_risk_burns (user_id, token_hash, first_success_at, expires_at, rotated_at)
+        VALUES ($1, 'a', 90, 100, NULL), ($2, 'b', 91, 100, 101)")
+        .bind(buyer).bind(other).execute(&pool).await?;
+    let mut q = SubscribeRiskBurnQuery {
+        keyword: Some(" BUYER@ ".into()),
+        status: Some("pending".into()),
+        ..Default::default()
+    };
+    let (rows, total) = store.query_subscribe_risk_burns(&q).await?;
+    assert_eq!((rows.len(), total, rows[0].user_id), (1, 1, buyer));
+    assert!(store.cancel_subscribe_risk_burn(buyer).await?);
+    assert!(!store.cancel_subscribe_risk_burn(buyer).await?);
+    assert!(!store.cancel_subscribe_risk_burn(other).await?);
+    assert_eq!(store.query_subscribe_risk_burns(&q).await?.1, 0);
+    q.status = Some("cancelled".into());
+    assert_eq!(
+        store.query_subscribe_risk_burns(&q).await?.0[0].status,
+        "cancelled"
+    );
+    q.keyword = None;
+    q.status = Some("rotated".into());
+    assert_eq!(
+        store.query_subscribe_risk_burns(&q).await?.0[0].user_id,
+        other
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_subscription_unknown_ip_matches_ranking() -> anyhow::Result<()> {
+    use xboard_core::services::admin::dto::SubscribeUserStatsQuery;
+    let Some((pool, _, _, buyer, _, _)) = ar_at_pg_setup("sub_unknown_ip").await else {
+        return Ok(());
+    };
+    let store = PgRedisAdminStore::new(pool.clone(), RuntimeRedisCache::disabled());
+    sqlx::query(
+        "INSERT INTO v2_subscribe_log (user_id,ip,success,created_at)
+        VALUES ($1,NULL,true,now()), ($1,NULL,true,now()), ($1,'192.0.2.1',true,now()),
+               ($1,'192.0.2.2',false,now()), ($1,'192.0.2.3',true,now()-interval '25 hours')",
+    )
+    .bind(buyer)
+    .execute(&pool)
+    .await?;
+    let (rows, total) = store
+        .get_subscribe_user_stats(&SubscribeUserStatsQuery {
+            min_ips: Some(1),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!((total, rows[0].unique_ips, rows[0].total_pulls), (1, 1, 3));
+    let info = store.get_subscribe_user_ip_detail(buyer, 24).await?;
+    assert_eq!((info.unique_ips, info.total_pulls), (1, 3));
+    assert_eq!(
+        info.ips
+            .iter()
+            .map(|i| (i.ip.as_str(), i.pull_count))
+            .collect::<Vec<_>>(),
+        [("未知 IP", 2), ("192.0.2.1", 1)]
+    );
+    Ok(())
 }
 
 /// F-AT-1 (PG level): a settlement callback whose stamped user id
@@ -2121,31 +2598,58 @@ async fn pg_m05_settlement_matches_any_unexpired_attempt_exact() {
     .unwrap();
     assert_eq!(payables, vec![1050, 1000]);
 
-    // Over-paid callback (1100): the old `>=` fallback would have settled
-    // this against the 1050 attempt. It must be rejected now.
-    let over_err = order_store
-        .mark_paid_and_open_tx(
-            "PG-L3-1".into(),
-            "CB-L3-OVER".into(),
-            Some(1100),
-            Some(pay_a.id),
-            Some("CNY".to_string()),
-            None,
-            OrderPolicyConfig::default(),
-            now,
+    // Neither an overpayment nor its retry may activate a plan or credit
+    // the buyer. The gateway is acknowledged only after recording the issue.
+    let mut first_id = None;
+    for first in [true, false] {
+        let outcome = order_store
+            .mark_paid_and_open_tx(
+                "PG-L3-1".into(),
+                "CB-L3-OVER".into(),
+                Some(1100),
+                Some(pay_a.id),
+                Some("CNY".to_string()),
+                None,
+                OrderPolicyConfig::default(),
+                now,
+            )
+            .await
+            .expect("overpayment must be recorded for reconciliation");
+        let PaidOutcome::AmountMismatchRecorded {
+            reconciliation_id,
+            paid_amount_cents: 1100,
+            expected_amount_cents: 1050,
+            inserted,
+            ref reason,
+            ..
+        } = outcome
+        else {
+            panic!("unexpected overpayment outcome: {outcome:?}")
+        };
+        assert_eq!(reason, "amount_mismatch");
+        assert_eq!(inserted, first);
+        assert_eq!(
+            *first_id.get_or_insert(reconciliation_id),
+            reconciliation_id
+        );
+        let rows: Vec<(i64, i64, i16)> = sqlx::query_as(
+            "SELECT id, paid_amount, order_status FROM v2_payment_reconciliation
+             WHERE trade_no = 'PG-L3-1' AND callback_no = 'CB-L3-OVER'
+             AND status = 'pending_refund' AND reason = 'amount_mismatch'",
         )
+        .fetch_all(&pool)
         .await
-        .expect_err("over-paid callback must be rejected");
-    assert!(
-        over_err.to_string().contains("amount mismatch"),
-        "unexpected error: {over_err}"
-    );
-    // The order is still pending after the rejected over-paid callback.
-    let status: i16 = sqlx::query_scalar("SELECT status FROM v2_order WHERE trade_no = 'PG-L3-1'")
+        .unwrap();
+        assert_eq!(rows, [(reconciliation_id, 1100, Order::STATUS_PENDING)]);
+        let state: (i16, Option<i64>, i64) = sqlx::query_as(
+            "SELECT o.status, u.plan_id, u.balance FROM v2_order o
+             JOIN v2_user u ON o.user_id = u.id WHERE o.trade_no = 'PG-L3-1'",
+        )
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(status, Order::STATUS_PENDING);
+        assert_eq!(state, (Order::STATUS_PENDING, None, 0));
+    }
 
     // M05: callback for the older (still unexpired) 1000 attempt settles.
     let settled = order_store
@@ -2184,12 +2688,12 @@ async fn pg_m05_settlement_matches_any_unexpired_attempt_exact() {
     );
     let dup_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM v2_payment_reconciliation \
-         WHERE trade_no = 'PG-L3-1' AND status = 'pending_refund'",
+         WHERE trade_no = 'PG-L3-1' AND callback_no = 'CB-L3-OK' AND status = 'pending_refund'",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert!(dup_rows >= 1, "duplicate payment must be pending-refund");
+    assert_eq!(dup_rows, 1, "duplicate payment must be pending-refund");
 }
 
 /// WS4 Phase 0 (PostgreSQL-backed; skipped without TEST_DATABASE_URL):
@@ -2210,14 +2714,6 @@ async fn ws4_pg_plugins_migration_and_store_roundtrip() {
     let Some(pool) = connect_pg_schema("test_ws4_plugins").await else {
         return;
     };
-
-    // Apply the Phase 0 migration on top of the base schema.
-    sqlx::raw_sql(include_str!(
-        "../../../migrations/20261206000002_plugin_phase0.sql"
-    ))
-    .execute(&pool)
-    .await
-    .expect("apply WS4 Phase 0 migration");
 
     // 1. Seeded rows: all 8 builtins installed + enabled + protected.
     let seeded: i64 = sqlx::query_scalar(
@@ -2342,8 +2838,95 @@ async fn ws4_pg_plugins_migration_and_store_roundtrip() {
     );
 }
 
+#[tokio::test]
+async fn pg_commission_preview_matches_settlement_per_order() -> anyhow::Result<()> {
+    let Some(pool) = connect_pg_schema("test_p1_invite_preview").await else {
+        return Ok(());
+    };
+    let inviter: i64 = sqlx::query_scalar(
+        "INSERT INTO v2_user (email,password,token,uuid) VALUES ('inviter@example.org','h','inviter',gen_random_uuid()) RETURNING id",
+    ).fetch_one(&pool).await?;
+    sqlx::query(
+        r#"WITH buyer AS (INSERT INTO v2_user (email,password,token,uuid,invite_user_id)
+             VALUES ('buyer@example.org','h','buyer',gen_random_uuid(),$1) RETURNING id),
+           g AS (INSERT INTO v2_server_group (name) VALUES ('default') RETURNING id),
+           plan AS (INSERT INTO v2_plan (group_id,transfer_enable,name,prices)
+             SELECT id,100,'Pro','{"monthly":1000}'::jsonb FROM g RETURNING id)
+           INSERT INTO v2_order (user_id,invite_user_id,plan_id,"type",period,trade_no,total_amount,status,commission_balance)
+           SELECT buyer.id,$1,plan.id,1,'monthly','PREVIEW-' || s,1000,s,101
+           FROM buyer,plan,generate_series(3,4) s"#,
+    ).bind(inviter).execute(&pool).await?;
+    let redis = RuntimeRedisCache::disabled();
+    let settings = SettingService::new(pool.clone(), redis.clone());
+    let svc = xboard_core::services::user::UserCenterService::from_pg_redis(
+        pool.clone(),
+        redis,
+        settings.clone(),
+    )?;
+    let mut previews = Vec::new();
+    for (key, value) in [
+        ("commission_distribution_enable", json!(false)),
+        ("commission_distribution_enable", json!(true)),
+        ("commission_distribution_l1", json!(0)),
+        ("commission_distribution_l1", json!(50)),
+    ] {
+        settings.set(key, value).await?;
+        previews.push(svc.fetch_invite_info(inviter).await?.stat[2]);
+    }
+    assert_eq!(previews, [202, 0, 0, 100]);
+    use xboard_core::services::user::{PgRedisUserCenterStore, UserCenterStore};
+    sqlx::query(
+        r#"WITH recalled AS (
+            INSERT INTO v2_order (user_id,invite_user_id,plan_id,"type",period,trade_no,total_amount,status,commission_balance)
+            SELECT user_id,invite_user_id,plan_id,"type",period,'RECALLED',total_amount,status,101
+            FROM v2_order WHERE trade_no = 'PREVIEW-3' RETURNING id,trade_no,user_id)
+           INSERT INTO v2_order_clawback (order_id,trade_no,user_id,admin_id,gateway_refund_no,entitlement_action)
+           SELECT id,trade_no,user_id,$1,'GW-RECALLED','restored_snapshot' FROM recalled"#,
+    ).bind(inviter).execute(&pool).await?;
+    let store = PgRedisUserCenterStore::new(pool.clone(), RuntimeRedisCache::disabled());
+    assert_eq!(
+        store.get_invite_stats(inviter).await?.uncheck_commission,
+        303
+    );
+    assert_eq!(svc.fetch_invite_info(inviter).await?.stat[2], 100);
+    sqlx::query("UPDATE v2_order SET commission_status = 1 WHERE invite_user_id = $1")
+        .bind(inviter)
+        .execute(&pool)
+        .await?;
+    let reset = TrafficResetService::from_pg_redis(
+        pool.clone(),
+        RuntimeRedisCache::disabled(),
+        settings.clone(),
+    );
+    let admin = AdminOpsService::new(
+        Arc::new(PgRedisAdminOpsStore::new(pool.clone())),
+        settings,
+        MailService::new(Arc::new(StubMailStore), Arc::new(StubMailTransport)),
+        reset,
+    );
+    let result = admin.settle_commissions(Utc::now()).await?;
+    assert_eq!(
+        (
+            result.errors,
+            result.settled_orders,
+            result.total_payout_cents
+        ),
+        (0, 2, previews[3])
+    );
+    assert_eq!(
+        admin
+            .settle_commissions(Utc::now())
+            .await?
+            .total_payout_cents,
+        0
+    );
+    let stat = svc.fetch_invite_info(inviter).await?.stat;
+    assert_eq!((stat[1], stat[2]), (100, 0));
+    Ok(())
+}
+
 /// Audit pass 2 M-1 / pass 3 P-3: paid orders stuck in PROCESSING are
-/// dead-lettered to `v2_payment_reconciliation` after 6h of failed opens
+/// dead-lettered to `v2_payment_reconciliation` after 30min of failed opens
 /// (once — repeat sweeps do not duplicate the row), younger stuck orders
 /// keep retrying without a row, and a PROCESSING order gets a cancel+refund
 /// exit via `AdminOpsService::cancel`.
@@ -2385,41 +2968,26 @@ async fn pg_processing_deadletter_and_cancel_exit() {
     .await
     .unwrap();
 
-    // Two PROCESSING orders whose plan does not exist, so `open` fails with
-    // "订阅不存在": one 7h old (past the M04 30min dead-letter age), one
+    // Two PROCESSING orders with a legacy invalid billing period. Keep the
+    // plan FK valid so the failure occurs during open. One is 7h old, one
     // 10min old (still inside the retry window).
     for (trade_no, age_minutes) in [("PG-DL-OLD", 420), ("PG-DL-YOUNG", 10)] {
         let paid_at = now - Duration::minutes(age_minutes);
         sqlx::query(
             r#"
             INSERT INTO v2_order (user_id, plan_id, "type", period, trade_no, total_amount, status, payment_id, paid_at, created_at)
-            VALUES ($1, 999999, 1, 'monthly', $2, 1000, 1, $3, $4, $4)
+            VALUES ($1, $5, 1, 'invalid_period', $2, 1000, 1, $3, $4, $4)
             "#,
         )
         .bind(buyer_id)
         .bind(trade_no)
         .bind(pay_a.id)
         .bind(paid_at)
+        .bind(plan_id)
         .execute(&pool)
         .await
         .unwrap();
     }
-    // A cancellable PROCESSING order: real plan, balance paid, coupon used.
-    sqlx::query(
-        r#"
-        INSERT INTO v2_order (user_id, plan_id, coupon_id, "type", period, trade_no, total_amount, balance_amount, status, payment_id, callback_no, paid_at, created_at)
-        VALUES ($1, $2, $3, 1, 'monthly', 'PG-DL-CANCEL', 1000, 500, 1, $4, 'CB-DL-CANCEL', $5, $5)
-        "#,
-    )
-    .bind(buyer_id)
-    .bind(plan_id)
-    .bind(coupon_id)
-    .bind(pay_a.id)
-    .bind(now)
-    .execute(&pool)
-    .await
-    .unwrap();
-
     let ops_store = Arc::new(PgRedisAdminOpsStore::new(pool.clone()));
     let settings_store = Arc::new(SinglePaymentStore::with_plugin(pay_a.clone(), Some(true)));
     let settings = SettingService::with_store(settings_store, std::time::Duration::from_secs(60));
@@ -2431,7 +2999,7 @@ async fn pg_processing_deadletter_and_cancel_exit() {
     );
     let admin_ops = AdminOpsService::new(ops_store.clone(), settings, mail, traffic_reset);
 
-    // No bound payment channel: nothing durable can be recorded.
+    // This sample has no matching order in this schema.
     let mut no_pay_order = sample_order(Order::STATUS_PROCESSING, 0, 0);
     no_pay_order.payment_id = None;
     assert!(
@@ -2473,6 +3041,22 @@ async fn pg_processing_deadletter_and_cancel_exit() {
     .unwrap();
     assert_eq!(dl_count2, 1);
 
+    // A cancellable PROCESSING order: real plan, balance paid, coupon used.
+    sqlx::query(
+        r#"
+        INSERT INTO v2_order (user_id, plan_id, coupon_id, coupon_limit_deducted, "type", period, trade_no, total_amount, balance_amount, status, payment_id, callback_no, paid_at, created_at)
+        VALUES ($1, $2, $3, TRUE, 1, 'monthly', 'PG-DL-CANCEL', 1000, 500, 1, $4, 'CB-DL-CANCEL', $5, $5)
+        "#,
+    )
+    .bind(buyer_id)
+    .bind(plan_id)
+    .bind(coupon_id)
+    .bind(pay_a.id)
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+
     // Cancel exit for the PROCESSING order: refund + coupon + recon row.
     assert!(admin_ops.cancel("PG-DL-CANCEL").await.unwrap());
     let status: i16 =
@@ -2503,6 +3087,79 @@ async fn pg_processing_deadletter_and_cancel_exit() {
     assert_eq!(cancel_recon, 1);
     // A cancelled order can no longer be cancelled.
     assert!(admin_ops.cancel("PG-DL-CANCEL").await.is_err());
+
+    // A sweep can have an older snapshot than the order it finally locks.
+    let stale: Order = sqlx::query_as("SELECT * FROM v2_order WHERE trade_no = 'PG-DL-YOUNG'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE v2_order SET payment_id = NULL, handling_amount = 55, paid_at = NOW() - INTERVAL '1 hour' WHERE id = $1")
+        .bind(stale.id).execute(&pool).await.unwrap();
+    let record = || ops_store.record_processing_open_failure(&stale, "failed to open");
+    let first = record().await.unwrap().unwrap();
+    let locked: (Option<i64>, i64) = sqlx::query_as(
+        "SELECT payment_id, paid_amount FROM v2_payment_reconciliation WHERE id = $1",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(locked, (None, 1055));
+    assert!(record().await.unwrap().is_none());
+    sqlx::query("UPDATE v2_payment_reconciliation SET status = 'confirmed' WHERE id = $1")
+        .bind(first)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let second = record().await.unwrap().unwrap();
+    assert_ne!(first, second);
+    assert!(record().await.unwrap().is_none());
+    assert!(admin_ops.cancel(&stale.trade_no).await.unwrap());
+    assert!(record().await.unwrap().is_none());
+    let entries: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT callback_no, status, paid_amount FROM v2_payment_reconciliation
+         WHERE order_id = $1 AND payment_id IS NULL ORDER BY id",
+    )
+    .bind(stale.id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let id = stale.id;
+    assert_eq!(
+        entries,
+        vec![
+            (format!("open-failed-{id}"), "confirmed".into(), 1055),
+            (format!("open-failed-{id}:r2"), "superseded".into(), 1055),
+            (
+                format!("cancel-processing-{id}"),
+                "pending_refund".into(),
+                1055
+            ),
+        ]
+    );
+
+    // Re-imported PROCESSING orders reuse only a still-pending cancellation.
+    let base = format!("cancel-processing-{id}");
+    for (prior, fee, suffix) in [("pending_refund", 60_i64, ""), ("confirmed", 70, ":r2")] {
+        sqlx::query("UPDATE v2_payment_reconciliation SET status = $1 WHERE order_id = $2 AND callback_no = $3")
+            .bind(prior).bind(id).bind(&base).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE v2_order SET status = 1, handling_amount = $1 WHERE id = $2")
+            .bind(fee)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(admin_ops.cancel(&stale.trade_no).await.unwrap());
+        let pending: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT callback_no, paid_amount FROM v2_payment_reconciliation
+             WHERE order_id = $1 AND status = 'pending_refund'",
+        )
+        .bind(id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, vec![(format!("{base}{suffix}"), 1000 + fee)]);
+    }
 }
 
 /// Audit #9/#10: gift-card `expire_days` must not convert a lifetime user
@@ -2555,25 +3212,6 @@ async fn pg_giftcard_lifetime_and_plan_additive() {
         .await
         .unwrap()
     }
-    async fn make_code(pool: &sqlx::PgPool, code: &str, rewards: &str) {
-        let tpl_id: i64 = sqlx::query_scalar(
-            "INSERT INTO v2_gift_card_template (name, \"type\", rewards, admin_id) VALUES ($1, 1, $2::jsonb, 1) RETURNING id",
-        )
-        .bind(format!("tpl-{code}"))
-        .bind(rewards)
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO v2_gift_card_code (template_id, code, status, max_usage) VALUES ($1, $2, 0, 1)",
-        )
-        .bind(tpl_id)
-        .bind(code)
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-
     // #9a: lifetime user + expire_days card stays lifetime.
     let u_lifetime = make_user(
         &pool,
@@ -2641,7 +3279,7 @@ async fn pg_giftcard_lifetime_and_plan_additive() {
     make_code(
         &pool,
         "GC-PLAN-ADD",
-        &format!(r#"{{"plan_id": {plan_id}, "transfer_enable": 5, "device_limit": 1}}"#),
+        &format!(r#"{{"plan_id": {plan_id}, "expire_days": 30, "transfer_enable": 5, "device_limit": 1}}"#),
     )
     .await;
     gift_store
@@ -2875,9 +3513,20 @@ async fn pg_plan_force_sync_skips_expired_banned_and_topped_up() {
 /// still saves. Skipped without TEST_DATABASE_URL.
 #[tokio::test]
 async fn pg_round26_carry_equal_in_tx() {
-    let Some(pool) = connect_pg_schema("test_round26_carry_equal").await else {
+    // Out-of-range legacy fees could only be stored before the round-8/9 checks.
+    let Some(url) = std::env::var("TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("DATABASE_URL"))
+        .ok()
+    else {
         return;
     };
+    let pool = pg::isolated_schema(&url, "test_round26_carry_equal").await;
+    let mut legacy = sqlx::migrate!("../../migrations");
+    legacy
+        .migrations
+        .to_mut()
+        .retain(|m| m.version < 20261229000003);
+    legacy.run(&pool).await.unwrap();
     let store = PgRedisAdminStore::new(pool.clone(), RuntimeRedisCache::disabled());
     let gb: i64 = 1024 * 1024 * 1024;
     // Plan with dirty stored prices: unknown key + negative cents.
@@ -3160,7 +3809,7 @@ async fn pg_expired_cleanup_logs_per_order_cancel_failure() {
         sqlx::query(
             r#"
             INSERT INTO v2_order (user_id, plan_id, "type", period, trade_no, total_amount, status, balance_amount, created_at)
-            VALUES ($1, $2, 'new', 1, $3, 1000, 0, $4, $5)
+            VALUES ($1, $2, 1, 'monthly', $3, 1000, 0, $4, $5)
             "#,
         )
         .bind(user)
@@ -3257,7 +3906,7 @@ async fn pg_lifetime_upgrade_marks_only_last_onetime_order_discounted() {
     .await
     .unwrap();
     let plan_b: i64 = sqlx::query_scalar(
-        "INSERT INTO v2_plan (group_id, transfer_enable, name, prices) VALUES ($1, 20, 'B', '{\"month_price\":1000}'::jsonb) RETURNING id",
+        "INSERT INTO v2_plan (group_id, transfer_enable, \"show\", sell, name, prices) VALUES ($1, 20, TRUE, TRUE, 'B', '{\"month_price\":1000}'::jsonb) RETURNING id",
     )
     .bind(group_id)
     .fetch_one(&pool)
@@ -3338,6 +3987,21 @@ async fn pg_lifetime_upgrade_marks_only_last_onetime_order_discounted() {
         "only the last onetime order is recorded for discounting"
     );
 
+    assert!(matches!(
+        order_store
+            .prepare_checkout_tx(
+                user_id,
+                order.trade_no.clone(),
+                Some(pay.clone()),
+                Some("CNY".into())
+            )
+            .await
+            .unwrap(),
+        CheckoutPrepareResult::RequiresGateway {
+            payable_total_amount: 500,
+            ..
+        }
+    ));
     let settled = order_store
         .mark_paid_and_open_tx(
             order.trade_no.clone(),
@@ -3528,34 +4192,10 @@ async fn pg_node_status_counts_lists_all_bad_nodes() {
     );
 }
 
-/// Round-19 A19-P2-1 (PostgreSQL-backed; skipped without
-/// TEST_DATABASE_URL): FK KEY SHARE edges in the global lock
-/// order. Three concurrent shapes, each looped with fresh
-/// rows to force interleavings; NO outcome may be a
-/// deadlock (40P01) -- business outcomes only.
-///   1. assign (plan FOR UPDATE -> buyer+inviter) x gift
-///      plan grant (plan KEY SHARE -> users) same buyer+plan.
-///   2. assign x clawback snapshot restore (snapshot plan
-///      KEY SHARE -> users) same buyer, assign plan ==
-///      snapshot plan.
-///   3. mutual-invite assign (buyer U, inviter I<U) x gift
-///      redeem by I (id-ordered user locks I -> U).
-#[tokio::test]
-// Round-22 staging merge (`round22_pg_test_bindings`): uuid
-// columns bind Uuid values (not text, 42804) and every
-// make_user token is unique (23505) -- shipped test must
-// run green as-is under TEST_DATABASE_URL, no temp copy.
-async fn pg_round19_fk_key_share_lock_order_no_deadlock() {
-    use xboard_core::services::admin::dto::OrderClawbackRequest;
-    use xboard_core::services::admin_ops::{AssignOrderLockedRound18, NewAssignedOrder};
-
-    let Some(pool) = connect_pg_schema("test_round19_fk_key_share").await else {
-        return;
-    };
-    let now = Utc::now();
+async fn lock_test_plans(pool: &sqlx::PgPool) -> (i64, i64, i64) {
     let group_id: i64 =
         sqlx::query_scalar("INSERT INTO v2_server_group (name) VALUES ('default') RETURNING id")
-            .fetch_one(&pool)
+            .fetch_one(pool)
             .await
             .unwrap();
     let mut plan_ids = Vec::new();
@@ -3565,61 +4205,49 @@ async fn pg_round19_fk_key_share_lock_order_no_deadlock() {
         )
         .bind(group_id)
         .bind(name)
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .unwrap();
         plan_ids.push(pid);
     }
-    let (plan_a, plan_b) = (plan_ids[0], plan_ids[1]);
+    (group_id, plan_ids[0], plan_ids[1])
+}
 
-    async fn make_user(
-        pool: &sqlx::PgPool,
-        email: String,
-        invite_user_id: Option<i64>,
-        plan_id: Option<i64>,
-        group_id: i64,
-    ) -> i64 {
-        sqlx::query_scalar(
-            "INSERT INTO v2_user (email, password, token, uuid, invite_user_id, plan_id, group_id, expired_at) VALUES ($1, 'h', $2, $3, $4, $5, $6, NOW() + INTERVAL '30 days') RETURNING id",
-        )
-        .bind(email)
-        .bind(Uuid::new_v4().simple().to_string())
-        .bind(Uuid::new_v4())
-        .bind(invite_user_id)
-        .bind(plan_id)
-        .bind(group_id)
-        .fetch_one(pool)
-        .await
-        .unwrap()
+async fn make_user(
+    pool: &sqlx::PgPool,
+    email: String,
+    invite_user_id: Option<i64>,
+    plan_id: Option<i64>,
+    group_id: i64,
+) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO v2_user (email, password, token, uuid, invite_user_id, plan_id, group_id, expired_at) VALUES ($1, 'h', $2, $3, $4, $5, $6, NOW() + INTERVAL '30 days') RETURNING id",
+    )
+    .bind(email)
+    .bind(Uuid::new_v4().simple().to_string())
+    .bind(Uuid::new_v4())
+    .bind(invite_user_id)
+    .bind(plan_id)
+    .bind(group_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+fn assert_no_deadlock<T: std::fmt::Debug>(res: &AppResult<T>, shape: &str) {
+    if let Err(err) = res {
+        let text = format!("{err:?} {}", err.log_detail());
+        assert!(
+            !text.contains("deadlock") && !text.contains("40P01"),
+            "{shape}: deadlock leaked: {text}"
+        );
     }
-    async fn make_plan_code(pool: &sqlx::PgPool, code: &str, plan_id: i64) {
-        let tpl_id: i64 = sqlx::query_scalar(
-            "INSERT INTO v2_gift_card_template (name, \"type\", rewards, admin_id) VALUES ($1, 1, $2::jsonb, 1) RETURNING id",
-        )
-        .bind(format!("tpl-{code}"))
-        .bind(format!(r#"{{"plan_id": {plan_id}, "expire_days": 30}}"#))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO v2_gift_card_code (template_id, code, status, max_usage) VALUES ($1, $2, 0, 1)",
-        )
-        .bind(tpl_id)
-        .bind(code)
-        .execute(pool)
-        .await
-        .unwrap();
-    }
-    fn assert_no_deadlock<T: std::fmt::Debug>(res: &AppResult<T>, shape: &str) {
-        if let Err(err) = res {
-            let text = format!("{err:?} {}", err.log_detail());
-            assert!(
-                !text.contains("deadlock") && !text.contains("40P01"),
-                "{shape}: deadlock leaked: {text}"
-            );
-        }
-    }
-    let assign_req = |user_id: i64, plan_id: i64, trade_no: String| {
+}
+
+fn assignment_factory(
+    now: DateTime<Utc>,
+) -> impl Fn(i64, i64, String) -> (AssignOrderLockedRound18, NewAssignedOrder) {
+    move |user_id, plan_id, trade_no| {
         (
             AssignOrderLockedRound18 {
                 user_id,
@@ -3642,7 +4270,251 @@ async fn pg_round19_fk_key_share_lock_order_no_deadlock() {
                 commission_balance: 0,
             },
         )
+    }
+}
+
+#[tokio::test]
+async fn pg_open_snapshot_matches_locked_user_on_all_paths() -> anyhow::Result<()> {
+    use xboard_core::services::admin_ops::AdminOrderOpenPolicy;
+    let Some(pool) = connect_pg_schema("test_p1_open_snapshots").await else {
+        return Ok(());
     };
+    let (group, old, target) = lock_test_plans(&pool).await;
+    let admin = PgRedisAdminOpsStore::new(pool.clone());
+    let gateway = PgOrderStore::new(pool.clone());
+    let now = Utc::now();
+    let policy = AdminOrderOpenPolicy {
+        system_reset_method: 1,
+        new_order_event_id: 0,
+        renew_order_event_id: 0,
+        change_order_event_id: 0,
+    };
+    for (manual, topup) in [(false, false), (true, false), (false, true), (true, true)] {
+        let trade = format!("snapshot-{manual}-{topup}");
+        let buyer = make_user(
+            &pool,
+            format!("{trade}@example.org"),
+            None,
+            Some(old),
+            group,
+        )
+        .await;
+        sqlx::query("UPDATE v2_user SET expired_at=$2, transfer_enable=5000, u=11, d=22,
+            speed_limit=33, device_limit=4, next_reset_at=$3, balance=555, balance_debt=75 WHERE id=$1")
+            .bind(buyer).bind(now + Duration::days(15)).bind(now + Duration::days(7)).execute(&pool).await?;
+        let id: i64 = sqlx::query_scalar(
+            r#"INSERT INTO v2_order
+            (user_id,plan_id,"type",period,trade_no,total_amount,handling_amount,status)
+            VALUES ($1,$2,$3,$4,$5,1000,55,1) RETURNING id"#,
+        )
+        .bind(buyer)
+        .bind(if topup { 0 } else { target })
+        .bind(if topup {
+            Order::TYPE_TOPUP
+        } else {
+            Order::TYPE_UPGRADE
+        })
+        .bind(if topup { "topup" } else { "monthly" })
+        .bind(&trade)
+        .fetch_one(&pool)
+        .await?;
+        let open = async || -> AppResult<bool> {
+            Ok(if manual {
+                admin.open_order_tx(&trade, now, policy).await?.is_some()
+            } else {
+                gateway
+                    .open_processing_order_tx(id, OrderPolicyConfig::default(), now)
+                    .await?
+                    .is_some()
+            })
+        };
+        if !topup {
+            // Surplus repays 75 of debt; the last cent must fit before
+            // granting the new plan or persisting an opening snapshot.
+            sqlx::query("UPDATE v2_order SET surplus_credit=76 WHERE id=$1")
+                .bind(id)
+                .execute(&pool)
+                .await?;
+            sqlx::query("UPDATE v2_user SET balance=$1 WHERE id=$2")
+                .bind(i64::MAX)
+                .bind(buyer)
+                .execute(&pool)
+                .await?;
+            assert_eq!(open().await.unwrap_err().http_status_code(), 409);
+            let unchanged: (i64, i64, i64, i16, bool) = sqlx::query_as(
+                "SELECT u.plan_id,u.balance,u.balance_debt,o.status,
+                        NOT EXISTS(SELECT 1 FROM v2_order_open_snapshot WHERE order_id=o.id)
+                 FROM v2_user u JOIN v2_order o ON u.id=o.user_id WHERE o.id=$1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                unchanged,
+                (old, i64::MAX, 75, Order::STATUS_PROCESSING, true)
+            );
+            sqlx::query("UPDATE v2_order SET surplus_credit=NULL WHERE id=$1")
+                .bind(id)
+                .execute(&pool)
+                .await?;
+            sqlx::query("UPDATE v2_user SET balance=555 WHERE id=$1")
+                .bind(buyer)
+                .execute(&pool)
+                .await?;
+        }
+        if manual {
+            sqlx::query("INSERT INTO v2_order_open_snapshot (order_id,user_id) VALUES ($1,$2)")
+                .bind(id)
+                .bind(buyer)
+                .execute(&pool)
+                .await?;
+        }
+        for first in [true, false] {
+            assert_eq!(open().await?, first, "{trade}");
+        }
+        let matches: bool = sqlx::query_scalar(
+            "SELECT (user_id,plan_id,group_id,expired_at,
+            transfer_enable,u,d,speed_limit,device_limit,next_reset_at,balance,created_at)
+            IS NOT DISTINCT FROM ($2,$3,$4,$5,5000,11,22,33,4,$6,555,$7)
+            FROM v2_order_open_snapshot WHERE order_id=$1",
+        )
+        .bind(id)
+        .bind(buyer)
+        .bind(old)
+        .bind(group)
+        .bind(now + Duration::days(15))
+        .bind(now + Duration::days(7))
+        .bind(now)
+        .fetch_one(&pool)
+        .await?;
+        assert!(matches, "{trade}");
+        let actual: (i64, i64, i64) =
+            sqlx::query_as("SELECT plan_id,balance,balance_debt FROM v2_user WHERE id=$1")
+                .bind(buyer)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(
+            actual,
+            if topup {
+                (old, 1480, 0)
+            } else {
+                (target, 555, 75)
+            },
+            "{trade}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_plan_capacity_includes_only_distinct_uncovered_reservations() -> anyhow::Result<()> {
+    use xboard_core::services::plan::{PgPlanStore, PlanStore};
+    let Some(pool) = connect_pg_schema("test_p1_capacity").await else {
+        return Ok(());
+    };
+    let (group, plan, _) = lock_test_plans(&pool).await;
+    sqlx::query("UPDATE v2_plan SET capacity_limit=2, show=TRUE, sell=TRUE WHERE id=$1")
+        .bind(plan)
+        .execute(&pool)
+        .await?;
+    let active = make_user(&pool, "active@example.org".into(), None, Some(plan), group).await;
+    let reserved = make_user(&pool, "reserved@example.org".into(), None, None, group).await;
+    let buyer = make_user(&pool, "buyer@example.org".into(), None, None, group).await;
+    let ops = PgRedisAdminOpsStore::new(pool.clone());
+    let catalog = PgPlanStore::new(pool.clone());
+    let checkout = PgOrderStore::new(pool.clone());
+    let now = Utc::now();
+    let assign = assignment_factory(now);
+    let (_, renewal) = assign(active, plan, "renew".into());
+    let (_, pending) = assign(reserved, plan, "reservation".into());
+    ops.insert_assigned_order(&renewal).await?;
+    ops.insert_assigned_order_locked_round17(&pending).await?;
+    let req = OrderSaveRequest {
+        plan_id: plan,
+        period: "monthly".into(),
+        coupon_code: None,
+    };
+    for count in [2, 1] {
+        assert_eq!(ops.count_active_plan_users(plan).await?, count);
+        assert_eq!(
+            catalog
+                .find_plan_with_active_count(plan)
+                .await?
+                .unwrap()
+                .active_users,
+            count
+        );
+        assert_eq!(
+            catalog.list_visible_sellable_plans().await?[0].active_users,
+            count
+        );
+        if count == 2 {
+            let (locked, spec) = assign(buyer, plan, "busy".into());
+            assert!(
+                ops.assign_order_locked_round18(&locked, &spec)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("sold out")
+            );
+            assert!(
+                checkout
+                    .create_order_tx(buyer, req.clone(), OrderPolicyConfig::default(), now)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("sold out")
+            );
+            assert!(ops.cancel_order_tx("reservation").await?);
+        }
+    }
+    let created = checkout
+        .create_order_tx(buyer, req, OrderPolicyConfig::default(), now)
+        .await?;
+    assert_eq!(
+        (created.order_type, created.total_amount),
+        (Order::TYPE_NEW_PURCHASE, 1000)
+    );
+    assert_eq!(ops.count_active_plan_users(plan).await?, 2);
+    Ok(())
+}
+
+/// Round-19 A19-P2-1 (PostgreSQL-backed; skipped without
+/// TEST_DATABASE_URL): FK KEY SHARE edges in the global lock
+/// order. Three concurrent shapes, each looped with fresh
+/// rows to force interleavings; NO outcome may be a
+/// deadlock (40P01) -- business outcomes only.
+///   1. assign (plan FOR UPDATE -> buyer+inviter) x gift
+///      plan grant (plan KEY SHARE -> users) same buyer+plan.
+///   2. assign x clawback snapshot restore (snapshot plan
+///      KEY SHARE -> users) same buyer, assign plan ==
+///      snapshot plan.
+///   3. mutual-invite assign (buyer U, inviter I<U) x gift
+///      redeem by I (id-ordered user locks I -> U).
+#[tokio::test]
+// Round-22 staging merge (`round22_pg_test_bindings`): uuid
+// columns bind Uuid values (not text, 42804) and every
+// make_user token is unique (23505) -- shipped test must
+// run green as-is under TEST_DATABASE_URL, no temp copy.
+async fn pg_round19_fk_key_share_lock_order_no_deadlock() {
+    use xboard_core::services::admin::dto::OrderClawbackRequest;
+
+    let Some(pool) = connect_pg_schema("test_round19_fk_key_share").await else {
+        return;
+    };
+    let now = Utc::now();
+    let (group_id, plan_a, plan_b) = lock_test_plans(&pool).await;
+
+    async fn make_plan_code(pool: &sqlx::PgPool, code: &str, plan_id: i64) {
+        make_code(
+            pool,
+            code,
+            &format!(r#"{{"plan_id": {plan_id}, "expire_days": 30}}"#),
+        )
+        .await;
+    }
+
+    let assign_req = assignment_factory(now);
 
     let ops_store = Arc::new(PgRedisAdminOpsStore::new(pool.clone()));
     let gift_store = PgGiftCardStore::new(pool.clone());
@@ -3769,71 +4641,13 @@ async fn pg_round19_fk_key_share_lock_order_no_deadlock() {
 #[tokio::test]
 async fn pg_round20_fk_key_share_lock_order_no_deadlock() {
     use xboard_core::services::admin::dto::{NormalizedUserUpdate, OrderClawbackRequest};
-    use xboard_core::services::admin_ops::{
-        AdminOrderOpenPolicy, AssignOrderLockedRound18, NewAssignedOrder,
-    };
+    use xboard_core::services::admin_ops::AdminOrderOpenPolicy;
 
     let Some(pool) = connect_pg_schema("test_round20_fk_key_share").await else {
         return;
     };
-    // Remaining migrations not in the shared harness list, in
-    // filename order (20261208000011 / 20261228000001 already
-    // applied by the harness).
-    for sql in [
-        include_str!("../../../migrations/20261201000009_queue_claim_indexes_and_dedup.sql"),
-        include_str!("../../../migrations/20261204000001_cache_pending_invalidation.sql"),
-        include_str!("../../../migrations/20261206000002_plugin_phase0.sql"),
-        include_str!("../../../migrations/20261208000001_session_ip_user_agent.sql"),
-        include_str!("../../../migrations/20261208000002_user_login_log.sql"),
-        include_str!("../../../migrations/20261208000003_subscribe_guard.sql"),
-        include_str!("../../../migrations/20261208000004_job_run_log.sql"),
-        include_str!("../../../migrations/20261208000005_subscribe_risk.sql"),
-        include_str!("../../../migrations/20261208000006_telegram_suite.sql"),
-        include_str!("../../../migrations/20261208000007_topup_plan_fk.sql"),
-        include_str!("../../../migrations/20261208000008_telegram_suite_bigint.sql"),
-        include_str!("../../../migrations/20261208000009_ticket_message_images.sql"),
-        include_str!("../../../migrations/20261208000010_admin_two_factor.sql"),
-        include_str!("../../../migrations/20261209000001_telegram_suite_chat_cleanup.sql"),
-        include_str!("../../../migrations/20261209000002_telegram_suite_chat_cleanup_claim.sql"),
-        include_str!("../../../migrations/20261228000002_batch5_db_admin.sql"),
-        include_str!("../../../migrations/20261228000003_round2_r4_import_export.sql"),
-        include_str!("../../../migrations/20261228000004_round3_audit_secret_scrub.sql"),
-        include_str!("../../../migrations/20261228000005_round3_not_valid_visibility.sql"),
-        include_str!("../../../migrations/20261228000006_round4_audit_scrub_full.sql"),
-        include_str!("../../../migrations/20261228000007_round5_audit_scrub_decryption.sql"),
-        include_str!("../../../migrations/20261229000001_round6_mux_scrub.sql"),
-        include_str!("../../../migrations/20261229000002_round7_scrub.sql"),
-        include_str!("../../../migrations/20261229000003_round8_scrub_checks.sql"),
-        include_str!("../../../migrations/20261229000004_round9_scrub_checks.sql"),
-        include_str!("../../../migrations/20261229000005_round10_scrub_checks.sql"),
-        include_str!("../../../migrations/20261229000006_round11_scrub_checks.sql"),
-        include_str!("../../../migrations/20261229000007_round15_coupon_marker_backfill.sql"),
-    ] {
-        sqlx::raw_sql(sql)
-            .execute(&pool)
-            .await
-            .expect("apply remaining migration");
-    }
-
     let now = Utc::now();
-    let group_id: i64 =
-        sqlx::query_scalar("INSERT INTO v2_server_group (name) VALUES ('default') RETURNING id")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    let mut plan_ids = Vec::new();
-    for name in ["P1", "P2"] {
-        let pid: i64 = sqlx::query_scalar(
-            "INSERT INTO v2_plan (group_id, transfer_enable, name, prices) VALUES ($1, 100, $2, '{\"month_price\":1000}'::jsonb) RETURNING id",
-        )
-        .bind(group_id)
-        .bind(name)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        plan_ids.push(pid);
-    }
-    let (plan_a, plan_b) = (plan_ids[0], plan_ids[1]);
+    let (group_id, plan_a, plan_b) = lock_test_plans(&pool).await;
     let admin_id: i64 = sqlx::query_scalar(
         "INSERT INTO v2_user (email, password, token, uuid, is_admin) VALUES ('r20-admin@example.com', 'h', $1, $2, TRUE) RETURNING id",
     )
@@ -3843,26 +4657,6 @@ async fn pg_round20_fk_key_share_lock_order_no_deadlock() {
     .await
     .unwrap();
 
-    async fn make_user(
-        pool: &sqlx::PgPool,
-        email: String,
-        invite_user_id: Option<i64>,
-        plan_id: Option<i64>,
-        group_id: i64,
-    ) -> i64 {
-        sqlx::query_scalar(
-            "INSERT INTO v2_user (email, password, token, uuid, invite_user_id, plan_id, group_id, expired_at) VALUES ($1, 'h', $2, $3, $4, $5, $6, NOW() + INTERVAL '30 days') RETURNING id",
-        )
-        .bind(email)
-        .bind(Uuid::new_v4().simple().to_string())
-        .bind(Uuid::new_v4())
-        .bind(invite_user_id)
-        .bind(plan_id)
-        .bind(group_id)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-    }
     async fn make_order(
         pool: &sqlx::PgPool,
         user_id: i64,
@@ -3904,24 +4698,23 @@ async fn pg_round20_fk_key_share_lock_order_no_deadlock() {
         .await
         .unwrap();
     }
-    fn assert_no_deadlock<T: std::fmt::Debug>(res: &AppResult<T>, shape: &str) {
-        if let Err(err) = res {
-            let text = format!("{err:?} {}", err.log_detail());
-            assert!(
-                !text.contains("deadlock") && !text.contains("40P01"),
-                "{shape}: deadlock leaked: {text}"
-            );
-        }
-    }
     /// Barrier: wait until at least `n` backends OF THIS TEST
     /// (application_name = test schema, round-21 A21-P2-3
     /// `round21_pg_wait_blocked_scoped`) are lock-blocked --
     /// never count other tests'/the whole database's waits.
     async fn wait_blocked(pool: &sqlx::PgPool, n: i64) {
+        wait_for_locks(pool, n, None).await;
+    }
+
+    async fn wait_for_locks(pool: &sqlx::PgPool, n: i64, event: Option<&str>) {
         for _ in 0..200 {
             let blocked: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)::bigint FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND application_name = current_setting('application_name')",
+                "SELECT COUNT(*) FROM pg_stat_activity
+                 WHERE wait_event_type = 'Lock' AND pid <> pg_backend_pid()
+                 AND application_name = current_setting('application_name')
+                 AND ($1::text IS NULL OR wait_event = $1)",
             )
+            .bind(event)
             .fetch_one(pool)
             .await
             .unwrap();
@@ -3930,7 +4723,7 @@ async fn pg_round20_fk_key_share_lock_order_no_deadlock() {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        panic!("barrier: racers never blocked (wanted {n})");
+        panic!("barrier: racers never blocked (wanted {n}, event {event:?})");
     }
 
     /// Round-23 A23-P2-2 (`round23_pg_advisory_wait_assert`):
@@ -3942,44 +4735,9 @@ async fn pg_round20_fk_key_share_lock_order_no_deadlock() {
     /// nobody queues on advisory and this times out red --
     /// deterministic, unlike hoping the old ring forms.
     async fn wait_advisory_blocked(pool: &sqlx::PgPool, n: i64) {
-        for _ in 0..200 {
-            let blocked: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*)::bigint FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND wait_event = 'advisory' AND pid <> pg_backend_pid() AND application_name = current_setting('application_name')",
-            )
-            .fetch_one(pool)
-            .await
-            .unwrap();
-            if blocked >= n {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        panic!("barrier: racers never advisory-blocked (wanted {n})");
+        wait_for_locks(pool, n, Some("advisory")).await;
     }
-    let assign_req = |user_id: i64, plan_id: i64, trade_no: String| {
-        (
-            AssignOrderLockedRound18 {
-                user_id,
-                plan_id,
-                period: "month_price".to_string(),
-                total_amount: 1000,
-                trade_no: trade_no.clone(),
-                commission_first_time_enable: false,
-                invite_commission_pct: 10,
-                now,
-            },
-            NewAssignedOrder {
-                invite_user_id: None,
-                user_id,
-                plan_id,
-                order_type: 1,
-                period: "month_price".to_string(),
-                trade_no,
-                total_amount: 1000,
-                commission_balance: 0,
-            },
-        )
-    };
+    let assign_req = assignment_factory(now);
     let open_policy = AdminOrderOpenPolicy {
         system_reset_method: 1,
         new_order_event_id: 0,
@@ -5417,4 +6175,1473 @@ async fn pg_round20_fk_key_share_lock_order_no_deadlock() {
             assert_eq!(messages, 1, "exactly the reply message landed");
         }
     }
+}
+
+async fn make_code(pool: &sqlx::PgPool, code: &str, rewards: &str) {
+    let tpl_id: i64 = sqlx::query_scalar(
+        "INSERT INTO v2_gift_card_template (name, \"type\", rewards, admin_id) VALUES ($1, 1, $2::jsonb, 1) RETURNING id",
+    )
+    .bind(format!("tpl-{code}"))
+    .bind(rewards)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO v2_gift_card_code (template_id, code, status, max_usage) VALUES ($1, $2, 0, 1)",
+    )
+    .bind(tpl_id)
+    .bind(code)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pg_giftcard_snapshot_and_debt_before_and_after_redemption() {
+    let Some(pool) = pg::test_pool("test_gift_snapshot_debt").await else {
+        return;
+    };
+    let store = PgGiftCardStore::new(pool.clone());
+    let (group, plan, _) = lock_test_plans(&pool).await;
+    let inviter = make_user(&pool, "inv@gift.test".into(), None, None, group).await;
+    let user = make_user(
+        &pool,
+        "u@gift.test".into(),
+        Some(inviter),
+        Some(plan),
+        group,
+    )
+    .await;
+    make_user(&pool, "guest@gift.test".into(), Some(user), None, group).await;
+    sqlx::query("UPDATE v2_user SET balance_debt = 25 WHERE id IN ($1, $2)")
+        .bind(inviter)
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let code = "GC-DEBT-01";
+    make_code(&pool, code, r#"{"balance":101,"invite_reward_rate":"0.2"}"#).await;
+    let now = Utc::now();
+    let before = store.load_check_snapshot(user, code).await.unwrap();
+    assert!(!before.has_completed_order);
+    assert_eq!(
+        (before.user_usage_count, before.template_usage_count),
+        (0, 0)
+    );
+    assert_eq!(before.last_usage_at, None);
+    assert_eq!(before.invitee_count, 1);
+
+    let receipt = store
+        .redeem_tx(user, code.into(), None, None, 1, now)
+        .await
+        .unwrap();
+    assert_eq!(receipt.invite_rewards, Some(json!({"balance":20})));
+    assert!(
+        store
+            .redeem_tx(user, code.into(), None, None, 1, now)
+            .await
+            .is_err()
+    );
+    let balances: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT balance, balance_debt FROM v2_user WHERE id IN ($1, $2) ORDER BY id",
+    )
+    .bind(inviter)
+    .bind(user)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(balances, [(0, 5), (76, 0)]);
+    sqlx::query(
+        r#"INSERT INTO v2_order (user_id, plan_id, "type", period, trade_no, total_amount, status)
+           VALUES ($1, $2, 1, 'month_price', 'GC-PAID', 100, 3)"#,
+    )
+    .bind(user)
+    .bind(plan)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut timings = Vec::new();
+    let iterations = if std::env::var_os("GIFT_SNAPSHOT_BENCH").is_some() {
+        525
+    } else {
+        1
+    };
+    for i in 0..iterations {
+        let start = std::time::Instant::now();
+        let after = store.load_check_snapshot(user, code).await.unwrap();
+        if i >= 25 {
+            timings.push(start.elapsed().as_nanos());
+        }
+        assert!(after.has_completed_order);
+        assert_eq!((after.user_usage_count, after.template_usage_count), (1, 1));
+        assert_eq!(
+            after.last_usage_at.unwrap().timestamp_micros(),
+            now.timestamp_micros()
+        );
+        assert_eq!(after.invitee_count, 1);
+    }
+    if !timings.is_empty() {
+        timings.sort_unstable();
+        eprintln!("500 snapshots ns p50={} p95={}", timings[249], timings[474]);
+    }
+}
+
+fn pg_admin(db: &sqlx::PgPool) -> xboard_core::services::admin::AdminService {
+    pg_admin_with_nodes(
+        db,
+        xboard_core::services::node_registry::NodeRegistry::new(),
+    )
+}
+
+fn pg_admin_with_nodes(
+    db: &sqlx::PgPool,
+    nodes: xboard_core::services::node_registry::NodeRegistry,
+) -> xboard_core::services::admin::AdminService {
+    use xboard_core::services::{
+        admin::AdminService, statistical::StatisticalService, telegram::TelegramService,
+    };
+    let redis = RuntimeRedisCache::disabled();
+    let settings = SettingService::new(db.clone(), redis.clone());
+    let mail = MailService::from_pg_redis(db.clone(), redis.clone(), settings.clone());
+    let reset = TrafficResetService::from_pg_redis(db.clone(), redis.clone(), settings.clone());
+    let ops = AdminOpsService::from_pg_redis(
+        db.clone(),
+        redis.clone(),
+        settings.clone(),
+        mail.clone(),
+        reset.clone(),
+    );
+    AdminService::from_pg_redis(
+        db.clone(),
+        redis,
+        settings.clone(),
+        mail,
+        ops,
+        TelegramService::from_pg(db.clone(), settings, None).unwrap(),
+        StatisticalService::from_pg(db.clone(), nodes.clone()),
+        reset,
+        nodes,
+    )
+}
+
+struct CutoffFixture {
+    pool: sqlx::PgPool,
+    user: i64,
+    group: i64,
+    uuid: Uuid,
+    nodes: Vec<i64>,
+}
+
+impl CutoffFixture {
+    const TOKEN: &'static str = "0123456789abcdef0123456789abcdef";
+
+    async fn new(schema: &str) -> anyhow::Result<Option<Self>> {
+        let Some(pool) = pg::test_pool(schema).await else {
+            return Ok(None);
+        };
+        let group =
+            sqlx::query_scalar("INSERT INTO v2_server_group (name) VALUES ('cutoff') RETURNING id")
+                .fetch_one(&pool)
+                .await?;
+        let uuid = Uuid::new_v4();
+        let user = sqlx::query_scalar(
+            "INSERT INTO v2_user (email, password, token, uuid, group_id, transfer_enable)
+             VALUES ('cutoff@example.com', 'hash', $1, $2, $3, 1000) RETURNING id",
+        )
+        .bind(Self::TOKEN)
+        .bind(uuid)
+        .bind(group)
+        .fetch_one(&pool)
+        .await?;
+        let mut nodes = Vec::new();
+        for groups in [json!([group]), json!([])] {
+            nodes.push(sqlx::query_scalar(
+                "INSERT INTO v2_server (type, group_ids, name, host, port, server_port, enabled)
+                 VALUES ('vless', $1, 'lookup', 'node.example.com', '443', 443, true) RETURNING id",
+            ).bind(groups).fetch_one(&pool).await?);
+        }
+        Ok(Some(Self {
+            pool,
+            user,
+            group,
+            uuid,
+            nodes,
+        }))
+    }
+
+    fn ban_scope(&self) -> xboard_core::services::admin::dto::AdminUserBulkScopeRequest {
+        xboard_core::services::admin::dto::AdminUserBulkScopeRequest {
+            scope: Some("selected".to_owned()),
+            user_ids: vec![self.user],
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CutoffChange {
+    SelfReset,
+    AdminReset,
+    Limit,
+    Ban,
+    BanMissingUsage,
+}
+
+async fn check_cutoff_recovery(schema: &str, change: CutoffChange) -> anyhow::Result<()> {
+    use xboard_core::services::admin::dto::AdminUserUpdateRequest;
+    use xboard_core::services::node_registry::NodeRegistry;
+    use xboard_core::services::user::UserCenterService;
+
+    let Some(f) = CutoffFixture::new(schema).await? else {
+        return Ok(());
+    };
+    let registry = NodeRegistry::new();
+    let mut receivers = Vec::new();
+    for &node in &f.nodes {
+        let (sender, receiver) = tokio::sync::mpsc::channel(8);
+        registry.register_node(node, node as u64, sender);
+        receivers.push(receiver);
+        assert!(!registry.node_needs_resync(node));
+    }
+    let admin = pg_admin_with_nodes(&f.pool, registry.clone());
+    let epoch = registry.users_cache_epoch();
+    // Simulate a lookup failure after an otherwise valid write. Restore
+    // the isolated schema before checking the response and recovery marks.
+    let (hide, restore) = match change {
+        CutoffChange::BanMissingUsage => (
+            "ALTER TABLE v2_user RENAME COLUMN transfer_enable TO hidden_usage_limit",
+            "ALTER TABLE v2_user RENAME COLUMN hidden_usage_limit TO transfer_enable",
+        ),
+        _ => (
+            "ALTER TABLE v2_server RENAME TO v2_server_temporarily_unavailable",
+            "ALTER TABLE v2_server_temporarily_unavailable RENAME TO v2_server",
+        ),
+    };
+    sqlx::query(hide).execute(&f.pool).await?;
+    let mut link = None;
+    let result = match change {
+        CutoffChange::SelfReset => {
+            let redis = RuntimeRedisCache::disabled();
+            let settings = SettingService::new(f.pool.clone(), redis.clone());
+            UserCenterService::from_pg_redis(f.pool.clone(), redis, settings)?
+                .with_node_push(registry.clone(), f.pool.clone())
+                .reset_security(f.user, Some("https://self-reset.example.com"))
+                .await
+                .map(|url| {
+                    link = Some(url);
+                    true
+                })
+        }
+        CutoffChange::AdminReset => admin.reset_user_secret(f.user).await,
+        CutoffChange::Limit => {
+            admin
+                .update_user(&AdminUserUpdateRequest {
+                    id: f.user,
+                    speed_limit: Some(Some(25)),
+                    ..Default::default()
+                })
+                .await
+        }
+        CutoffChange::Ban | CutoffChange::BanMissingUsage => {
+            admin.ban_users(&f.ban_scope()).await.map(|n| n == 1)
+        }
+    };
+    sqlx::query(restore).execute(&f.pool).await?;
+    assert!(result?);
+    let (uuid, token, group, banned, speed): (Uuid, String, Option<i64>, bool, Option<i32>) =
+        sqlx::query_as(
+            "SELECT uuid, token, group_id, banned, speed_limit FROM v2_user WHERE id=$1",
+        )
+        .bind(f.user)
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(group, Some(f.group));
+    assert_eq!(
+        banned,
+        matches!(change, CutoffChange::Ban | CutoffChange::BanMissingUsage)
+    );
+    assert_eq!(speed, matches!(change, CutoffChange::Limit).then_some(25));
+    if matches!(change, CutoffChange::SelfReset | CutoffChange::AdminReset) {
+        assert_ne!(uuid, f.uuid, "the replaced node UUID must be revoked");
+        assert_ne!(
+            token,
+            CutoffFixture::TOKEN,
+            "the old subscription link must be revoked"
+        );
+    }
+    if matches!(change, CutoffChange::SelfReset) {
+        assert_eq!(
+            link.unwrap(),
+            format!("https://self-reset.example.com/api/v1/client/subscribe?token={token}")
+        );
+    }
+    assert!(registry.users_cache_epoch() > epoch);
+    for node in f.nodes {
+        assert!(
+            registry.node_needs_resync(node),
+            "node {node} lost its recovery task"
+        );
+    }
+    // This proves local resync was scheduled, not remote delivery.
+    drop(receivers);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_user_reset_retains_resync_when_node_lookup_fails() -> anyhow::Result<()> {
+    check_cutoff_recovery("test_user_reset_lookup_failure", CutoffChange::SelfReset).await
+}
+
+#[tokio::test]
+async fn pg_admin_reset_retains_resync_when_node_lookup_fails() -> anyhow::Result<()> {
+    check_cutoff_recovery("test_admin_reset_lookup_failure", CutoffChange::AdminReset).await
+}
+
+#[tokio::test]
+async fn pg_admin_ban_retains_resync_when_node_lookup_fails() -> anyhow::Result<()> {
+    check_cutoff_recovery("test_admin_ban_lookup_failure", CutoffChange::Ban).await
+}
+
+#[tokio::test]
+async fn pg_admin_limit_edit_retains_resync_when_node_lookup_fails() -> anyhow::Result<()> {
+    check_cutoff_recovery("test_admin_limit_lookup_failure", CutoffChange::Limit).await
+}
+
+#[tokio::test]
+async fn pg_admin_ban_retains_resync_when_user_lookup_fails() -> anyhow::Result<()> {
+    check_cutoff_recovery(
+        "test_admin_ban_user_lookup_failure",
+        CutoffChange::BanMissingUsage,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn pg_admin_ban_preserves_cutoff_switch_and_group_scope() -> anyhow::Result<()> {
+    use xboard_core::services::node_registry::NodeRegistry;
+
+    let Some(f) = CutoffFixture::new("test_admin_cutoff_switch").await? else {
+        return Ok(());
+    };
+    for enabled in [false, true] {
+        sqlx::query(
+            "INSERT INTO v2_settings (name, value) VALUES ('fast_cutoff_enable', $1)
+                     ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(enabled.to_string())
+        .execute(&f.pool)
+        .await?;
+        sqlx::query("UPDATE v2_user SET banned = false WHERE id = $1")
+            .bind(f.user)
+            .execute(&f.pool)
+            .await?;
+        let registry = NodeRegistry::new().with_pg_outbox(f.pool.clone());
+        let admin = pg_admin_with_nodes(&f.pool, registry);
+        assert_eq!(admin.ban_users(&f.ban_scope()).await?, 1);
+        let frames: Vec<(i64, String, Value)> =
+            sqlx::query_as("SELECT node_id, event, payload FROM v2_ws_node_outbox ORDER BY id")
+                .fetch_all(&f.pool)
+                .await?;
+        if enabled {
+            let node = f.nodes[0];
+            assert_eq!(
+                frames,
+                [(
+                    node,
+                    "sync.user.delta".to_owned(),
+                    json!({"node_id":node,"action":"remove","users":[{"id":f.user,"uuid":f.uuid}]})
+                )]
+            );
+        } else {
+            assert!(frames.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_admin_batch_reset_preserves_order_and_immediate_group_cutoff() -> anyhow::Result<()> {
+    use xboard_core::services::node_registry::NodeRegistry;
+
+    let Some(pool) = pg::test_pool("test_batch_reset_push_groups").await else {
+        return Ok(());
+    };
+    let group: i64 = sqlx::query_scalar(
+        "INSERT INTO v2_server_group (name) VALUES ('batch-reset') RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO v2_user (email, password, token, uuid, group_id)
+         SELECT 'batch-' || n || '@example.com', 'hash', lpad(n::text,32,'0'), gen_random_uuid(),
+                CASE WHEN n < 3 THEN $1::bigint END
+         FROM generate_series(1,3) n ORDER BY n",
+    )
+    .bind(group)
+    .execute(&pool)
+    .await?;
+    let users: Vec<(i64, Uuid, String)> = sqlx::query_as(
+        "SELECT id, uuid, token FROM v2_user WHERE email LIKE 'batch-%@example.com' ORDER BY email",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(users.len(), 3);
+    let first = users[0].0;
+    let second = users[1].0;
+    let no_group = users[2].0;
+    sqlx::query("INSERT INTO v2_subscribe_abuse (user_id, action_taken) VALUES ($1, 'record')")
+        .bind(first)
+        .execute(&pool)
+        .await?;
+    let mut targets = Vec::new();
+    for (groups, enabled, expected) in [
+        (json!([group, group.to_string(), group]), Some(true), true),
+        (json!([format!(" 0{group} "), null]), None, true),
+        (json!([group]), Some(false), false),
+        (json!([group + 1, "other"]), Some(true), false),
+        (json!([]), Some(true), false),
+    ] {
+        let node: i64 = sqlx::query_scalar(
+            "INSERT INTO v2_server (type, group_ids, name, host, port, server_port, enabled)
+             VALUES ('vless', $1, 'batch', 'node.example.com', '443', 443, $2) RETURNING id",
+        )
+        .bind(groups)
+        .bind(enabled)
+        .fetch_one(&pool)
+        .await?;
+        if expected {
+            targets.push(node);
+        }
+    }
+    let registry = NodeRegistry::new().with_pg_outbox(pool.clone());
+    let admin = pg_admin_with_nodes(&pool, registry.clone());
+    let epoch = registry.users_cache_epoch();
+    let before = registry.resync_seq_snapshot();
+    let res = admin
+        .batch_reset_user_secrets(&[second, i64::MAX, first, second, no_group])
+        .await?;
+    assert_eq!((res.succeeded, res.failed), (3, 1));
+    assert_eq!(
+        res.items
+            .iter()
+            .map(|i| (i.id, i.success))
+            .collect::<Vec<_>>(),
+        [
+            (second, true),
+            (i64::MAX, false),
+            (first, true),
+            (no_group, true)
+        ]
+    );
+    assert!(registry.users_cache_epoch() > epoch);
+    assert_eq!(registry.resync_seq_snapshot() - before, 4);
+    let frames: Vec<(i64, String, Value)> = sqlx::query_as(
+        "SELECT node_id, event, payload FROM v2_ws_node_outbox ORDER BY node_id, id",
+    )
+    .fetch_all(&pool)
+    .await?;
+    let mut expected = Vec::new();
+    for node in targets {
+        assert!(registry.node_needs_resync(node));
+        for (id, uuid, _) in [&users[1], &users[0]] {
+            expected.push((
+                node,
+                "sync.user.delta".to_owned(),
+                json!({"node_id":node,"action":"remove","users":[{"id":id,"uuid":uuid}]}),
+            ));
+        }
+    }
+    assert_eq!(frames, expected);
+    for (id, uuid, token) in users {
+        let rotated: bool =
+            sqlx::query_scalar("SELECT uuid <> $2 AND token <> $3 FROM v2_user WHERE id = $1")
+                .bind(id)
+                .bind(uuid)
+                .bind(token)
+                .fetch_one(&pool)
+                .await?;
+        assert!(rotated);
+    }
+    let retained: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM v2_subscribe_abuse WHERE user_id=$1 AND action_taken='record')",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await?;
+    assert!(retained);
+    // Optional local timing includes both commits and four outbox inserts per batch.
+    if std::env::var_os("NODE_CUTOFF_BENCH").is_some() {
+        let mut size = 5;
+        for count in [10, 100, 1000] {
+            sqlx::query(
+                "INSERT INTO v2_server (type, group_ids, name, host, port, server_port, enabled)
+                 SELECT 'vless', jsonb_build_array($1::bigint), 'other '||n, 'other.example.com',
+                        '443', 443, true FROM generate_series($2::int,$3::int) n",
+            )
+            .bind(group + 1)
+            .bind(size + 1)
+            .bind(count)
+            .execute(&pool)
+            .await?;
+            size = count;
+            sqlx::query("ANALYZE v2_server").execute(&pool).await?;
+            let before = registry.resync_seq_snapshot();
+            let mut elapsed = Vec::new();
+            for n in 0..55 {
+                let start = std::time::Instant::now();
+                let outcome = admin.batch_reset_user_secrets(&[first, second]).await?;
+                let time = start.elapsed().as_nanos();
+                assert_eq!((outcome.succeeded, outcome.failed), (2, 0));
+                if n >= 5 {
+                    elapsed.push(time);
+                }
+            }
+            assert_eq!(registry.resync_seq_snapshot() - before, 55 * 4);
+            elapsed.sort_unstable();
+            eprintln!(
+                "nodes={count} samples=50 ns p50={} p95={}",
+                elapsed[24], elapsed[47]
+            );
+        }
+        let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM v2_ws_node_outbox")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(queued, 4 + 3 * 55 * 4);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_admin_reset_removes_replaced_credentials_from_current_group() {
+    use std::time::Duration;
+    use xboard_core::error::AppError;
+    use xboard_core::services::node_registry::NodeRegistry;
+
+    let Some(pool) = pg::test_pool("test_admin_reset_credentials").await else {
+        return;
+    };
+    let original_group: i64 =
+        sqlx::query_scalar("INSERT INTO v2_server_group (name) VALUES ('original') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let current_group: i64 =
+        sqlx::query_scalar("INSERT INTO v2_server_group (name) VALUES ('current') RETURNING id")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let old_uuid = Uuid::new_v4();
+    let old_token = "0123456789abcdef0123456789abcdef";
+    let user: i64 = sqlx::query_scalar(
+        "INSERT INTO v2_user (email, password, token, uuid, group_id) \
+         VALUES ('admin-reset@example.com', 'hash', $1, $2, $3) RETURNING id",
+    )
+    .bind(old_token)
+    .bind(old_uuid)
+    .bind(original_group)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let mut target_nodes = Vec::new();
+    for (groups, enabled, expected) in [
+        (json!([current_group]), true, true),
+        (json!([current_group.to_string()]), true, true),
+        (json!([current_group]), false, false),
+        (json!([original_group]), true, false),
+    ] {
+        let node: i64 = sqlx::query_scalar(
+            "INSERT INTO v2_server (type, group_ids, name, host, port, server_port, enabled) \
+             VALUES ('vless', $1, 'reset', 'node.example.com', '443', 443, $2) RETURNING id",
+        )
+        .bind(groups)
+        .bind(enabled)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if expected {
+            target_nodes.push(node);
+        }
+    }
+
+    let registry = NodeRegistry::new().with_pg_outbox(pool.clone());
+    let admin = pg_admin_with_nodes(&pool, registry.clone());
+    let epoch = registry.users_cache_epoch();
+    let resync = registry.resync_seq_snapshot();
+    let current_uuid = Uuid::new_v4();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("UPDATE v2_user SET uuid = $1, group_id = $2 WHERE id = $3")
+        .bind(current_uuid)
+        .bind(current_group)
+        .bind(user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let release = async move {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tx.commit().await.unwrap();
+    };
+    let (reset, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(admin.reset_user_secret(user), release)
+    })
+    .await
+    .expect("reset did not complete after the preceding write committed");
+    assert!(reset.unwrap());
+
+    let (uuid, token, group): (Uuid, String, Option<i64>) =
+        sqlx::query_as("SELECT uuid, token, group_id FROM v2_user WHERE id = $1")
+            .bind(user)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_ne!(uuid, old_uuid);
+    assert_ne!(uuid, current_uuid);
+    assert_ne!(token, old_token);
+    assert_eq!(group, Some(current_group));
+    assert!(registry.users_cache_epoch() > epoch);
+    assert_eq!(
+        registry.resync_seq_snapshot() - resync,
+        target_nodes.len() as u64
+    );
+    let frames: Vec<(i64, String, Value)> =
+        sqlx::query_as("SELECT node_id, event, payload FROM v2_ws_node_outbox ORDER BY node_id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let expected: Vec<_> = target_nodes
+        .into_iter()
+        .map(|node| {
+            assert!(registry.node_needs_resync(node));
+            (
+                node,
+                "sync.user.delta".to_owned(),
+                json!({"node_id":node,"action":"remove","users":[{"id":user,"uuid":current_uuid}]}),
+            )
+        })
+        .collect();
+    assert_eq!(frames, expected);
+
+    let epoch = registry.users_cache_epoch();
+    assert!(matches!(
+        admin.reset_user_secret(-1).await,
+        Err(AppError::Business {
+            http_status: 404,
+            code: 400202,
+            ..
+        })
+    ));
+    assert_eq!(registry.users_cache_epoch(), epoch);
+}
+
+#[tokio::test]
+async fn pg_giftcard_partial_pool_edits_preserve_a_reward() {
+    let Some(pool) = pg::test_pool("test_gift_edits").await else {
+        return;
+    };
+    let admin = pg_admin(&pool);
+    let pool_only = json!({"random_rewards":[{"balance":50,"weight":1}]});
+    let id = admin
+        .create_gift_template(
+            &serde_json::from_value(json!({
+                "type":3,"name":"blind","rewards":{},"special_config":pool_only
+            }))
+            .unwrap(),
+            1,
+        )
+        .await
+        .unwrap()
+        .id;
+    let patch =
+        |mut fields: Value| -> xboard_core::services::admin::dto::GiftCardTemplateUpdateRequest {
+            fields["id"] = json!(id);
+            serde_json::from_value(fields).unwrap()
+        };
+    let clear = patch(json!({"special_config":null}));
+    let store = PgRedisAdminStore::new(pool.clone(), RuntimeRedisCache::disabled());
+    let mut failures = vec![];
+    for change in [
+        clear.clone(),
+        patch(json!({"special_config":{"festival_bonus":2},"rewards":{}})),
+    ] {
+        if admin.update_gift_template(&change).await.is_ok() {
+            failures.push("service accepted empty pool");
+        }
+    }
+    if store.update_gift_template(&clear).await.is_ok() {
+        failures.push("store accepted empty pool");
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+    let renamed = admin
+        .update_gift_template(&patch(json!({"name":"renamed","rewards":{}})))
+        .await
+        .unwrap();
+    assert_eq!(renamed.special_config.unwrap().0, pool_only);
+    let combined = patch(json!({"rewards":{"balance":60},"special_config":null}));
+    let edited = admin.update_gift_template(&combined).await.unwrap();
+    assert!(edited.special_config.is_none());
+    assert_eq!(edited.rewards.0["balance"], 60);
+    admin
+        .update_gift_template(&patch(json!({"special_config":pool_only})))
+        .await
+        .unwrap();
+    // Another editor removes the base first. A stale pool removal must fail under the lock.
+    admin
+        .update_gift_template(&patch(json!({"rewards":{}})))
+        .await
+        .unwrap();
+    assert!(store.update_gift_template(&clear).await.is_err());
+    assert_eq!(
+        store
+            .find_gift_template(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .special_config
+            .unwrap()
+            .0,
+        pool_only
+    );
+    sqlx::query("UPDATE v2_gift_card_template SET limits = 'false'::jsonb WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let rename = patch(json!({"name":"legacy","limits":false}));
+    admin.update_gift_template(&rename).await.unwrap();
+    admin
+        .update_gift_template(&patch(json!({"status":false})))
+        .await
+        .unwrap();
+    assert!(
+        admin
+            .update_gift_template(&patch(json!({"status":true})))
+            .await
+            .is_err()
+    );
+    let enabled = admin
+        .update_gift_template(&patch(json!({"status":true,"limits":null})))
+        .await
+        .unwrap();
+    assert!(enabled.status);
+    assert!(enabled.limits.is_none());
+    assert!(
+        store
+            .update_gift_template_carry_round27(&rename, &["limits".into()])
+            .await
+            .is_err()
+    );
+    // Both patches are valid against the initial row. Whichever commits first
+    // must leave the other unable to remove the last source of rewards.
+    let both = patch(json!({"rewards":{"balance":60},"special_config":pool_only}));
+    let drop_base = patch(json!({"rewards":{}}));
+    for _ in 0..4 {
+        admin.update_gift_template(&both).await.unwrap();
+        let (a, b) = tokio::join!(
+            admin.update_gift_template(&drop_base),
+            admin.update_gift_template(&clear)
+        );
+        assert_ne!(a.is_ok(), b.is_ok(), "{a:?}, {b:?}");
+        let row = store.find_gift_template(id).await.unwrap().unwrap();
+        assert_eq!(
+            row.rewards.0,
+            if a.is_ok() {
+                json!({})
+            } else {
+                json!({"balance":60})
+            }
+        );
+        assert_eq!(
+            row.special_config.map(|s| s.0),
+            a.is_ok().then(|| pool_only.clone())
+        );
+    }
+    // Removing the special pool exposes the stored legacy pool.
+    admin.update_gift_template(&both).await.unwrap();
+    let legacy = json!({"random_rewards":[{"balance":77,"weight":1}]});
+    sqlx::query("UPDATE v2_gift_card_template SET rewards = $1 WHERE id = $2")
+        .bind(&legacy)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let fallback = admin.update_gift_template(&clear).await.unwrap();
+    assert_eq!(fallback.rewards.0, legacy);
+    assert!(fallback.special_config.is_none());
+    assert_eq!(
+        xboard_core::services::gift_card::calculate_actual_rewards(&fallback, Utc::now()).0,
+        json!({"balance":77})
+    );
+}
+
+#[tokio::test]
+async fn pg_giftcard_partial_pool_checks_drawn_plan() {
+    let Some(db) = pg::test_pool("test_gift_pool_plan").await else {
+        return;
+    };
+    let admin = pg_admin(&db);
+    let (_, plan_id, other_id) = lock_test_plans(&db).await;
+    let config = |pid: i64| json!({"random_rewards":[{"plan_id":pid,"expire_days":30,"weight":1}]});
+    let create = |pid| {
+        serde_json::from_value(json!({
+            "type":3,"name":"plan prize","rewards":{},"special_config":config(pid)
+        }))
+        .unwrap()
+    };
+    let template = admin
+        .create_gift_template(&create(plan_id), 1)
+        .await
+        .unwrap();
+    let missing = i64::MAX;
+    let absent = admin.create_gift_template(&create(missing), 1).await;
+    let patch = |pid| {
+        serde_json::from_value(json!({"id":template.id,"special_config":config(pid)})).unwrap()
+    };
+    let edit = admin.update_gift_template(&patch(missing)).await;
+    let store = PgRedisAdminStore::new(db.clone(), RuntimeRedisCache::disabled());
+    let stale = store.update_gift_template(&patch(missing)).await;
+    assert!(
+        absent.is_err() && edit.is_err() && stale.is_err(),
+        "missing plan rejected on create={}, edit={}, write={}",
+        absent.is_err(),
+        edit.is_err(),
+        stale.is_err()
+    );
+
+    let updated = admin.update_gift_template(&patch(other_id)).await.unwrap();
+    assert_eq!(updated.special_config.unwrap().0, config(other_id));
+}
+
+#[tokio::test]
+async fn pg_giftcard_partial_pool_maximum_plan_count() {
+    let Some(pool) = pg::test_pool("test_gift_max_pool").await else {
+        return;
+    };
+    let admin = pg_admin(&pool);
+    let plans: Vec<i64> = sqlx::query_scalar(
+        "INSERT INTO v2_plan (transfer_enable,name,prices) SELECT 10, 'Prize ' || n, '{}'::jsonb FROM generate_series(1,100) n RETURNING id"
+    ).fetch_all(&pool).await.unwrap();
+    let prizes: Vec<_> = plans
+        .iter()
+        .map(|pid| json!({"weight":1,"plan_id":pid,"expire_days":30}))
+        .collect();
+    let cfg = |bonus: i32| json!({"festival_bonus":bonus,"random_rewards":prizes});
+    let template = admin
+        .create_gift_template(
+            &serde_json::from_value(json!({
+                "type":3,"name":"100 prizes","rewards":{},"special_config":cfg(1)
+            }))
+            .unwrap(),
+            1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prizes.len(), 100);
+    let mut times = Vec::new();
+    let runs = if std::env::var_os("GIFT_EDIT_BENCH").is_some() {
+        110
+    } else {
+        2
+    };
+    for i in 0..runs {
+        let special = cfg(2 - i % 2);
+        let patch =
+            serde_json::from_value(json!({"id":template.id,"special_config":special})).unwrap();
+        let start = std::time::Instant::now();
+        let saved = admin.update_gift_template(&patch).await.unwrap();
+        if i >= 10 {
+            times.push(start.elapsed().as_nanos());
+        }
+        assert_eq!(saved.special_config.unwrap().0, special);
+    }
+    if !times.is_empty() {
+        times.sort_unstable();
+        eprintln!("100 edits ns p50={} p95={}", times[49], times[94]);
+    }
+}
+
+#[test]
+fn node_edit_timestamp_extremes_preserve_status() {
+    use xboard_core::services::admin::node_available_status as status;
+    let now = 1_700_000_000;
+    assert_eq!(status(Some(now - 299), Some(now - 299), now), 2);
+    assert_eq!(status(Some(i64::MIN), Some(now), now), 0);
+    assert_eq!(status(Some(now), Some(i64::MIN), now), 1);
+    assert_eq!(status(Some(i64::MAX), Some(i64::MAX), i64::MIN), 2);
+}
+
+#[tokio::test]
+async fn pg_node_edit_single_and_batch_preserve_fields() {
+    use xboard_core::services::admin::dto::ServerSaveRequest;
+    let Some(pool) = pg::test_pool("test_node_edit").await else {
+        return;
+    };
+    let admin = pg_admin(&pool);
+    let mut req: ServerSaveRequest = serde_json::from_value(json!({
+        "name":"initial","type":"vmess","port":"443","server_port":443,
+        "host":"node.example.com","rate":"1.2345","tags":["original"],
+        "show":false,"enabled":false,"transfer_enable":123
+    }))
+    .unwrap();
+    assert!(admin.save_server(&req).await.unwrap());
+    let id: i64 = sqlx::query_scalar("SELECT id FROM v2_server WHERE name='initial'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    req.id = Some(id);
+    req.show = None;
+    req.enabled = None;
+    req.tags = vec!["after".into()];
+    let bench = std::env::var_os("NODE_EDIT_BENCH").is_some();
+    let mut size = 1;
+    for count in if bench {
+        &[10, 100, 1000][..]
+    } else {
+        &[10][..]
+    } {
+        sqlx::query(r#"INSERT INTO v2_server ("type", name, host, port, server_port, show, enabled)
+            SELECT 'vmess','other '||n,'other.example.com','443',443,true,true FROM generate_series($1::int,$2::int) n"#)
+            .bind(size+1).bind(*count).execute(&pool).await.unwrap();
+        size = *count;
+        let mut elapsed = Vec::new();
+        for n in 0..if bench { 55 } else { 2 } {
+            req.name = format!("edit {n}");
+            let start = std::time::Instant::now();
+            assert!(admin.save_server(&req).await.unwrap());
+            if n >= 5 {
+                elapsed.push(start.elapsed().as_nanos());
+            }
+        }
+        if bench {
+            elapsed.sort_unstable();
+            eprintln!(
+                "nodes={count} edits=50 ns p50={} p95={}",
+                elapsed[24], elapsed[47]
+            );
+        }
+        let row: (String, bool, bool, i64, i64, Value) = sqlx::query_as(
+            "SELECT name,show,enabled,rate_bps,transfer_enable,tags FROM v2_server WHERE id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row,
+            (req.name.clone(), false, false, 12345, 123, json!(["after"]))
+        );
+    }
+    let missing = i64::MAX;
+    let quick = |id| serde_json::from_value(json!({"id":id,"show":true,"enabled":true})).unwrap();
+    assert!(admin.quick_update_server(&quick(missing)).await.is_err());
+    assert!(admin.quick_update_server(&quick(id)).await.unwrap());
+    let batch =
+        serde_json::from_value(json!({"ids":[id,id,missing],"show":false,"machine_id":null}))
+            .unwrap();
+    assert_eq!(admin.batch_update_servers(&batch).await.unwrap(), 1);
+    let shown: (bool, bool) = sqlx::query_as("SELECT show,enabled FROM v2_server WHERE id=$1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(shown, (false, true));
+    assert!(admin.copy_server(id).await.unwrap());
+    let copy: (i64, bool, bool) =
+        sqlx::query_as("SELECT id,show,enabled FROM v2_server WHERE id<>$1 AND name=$2")
+            .bind(id)
+            .bind(&req.name)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(!copy.1 && !copy.2);
+    assert!(admin.drop_server(copy.0).await.unwrap());
+    assert_eq!(
+        admin
+            .batch_delete_servers(&[id, id, missing])
+            .await
+            .unwrap(),
+        1
+    );
+    let remaining: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM v2_server WHERE show AND enabled")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining, i64::from(size - 1));
+}
+
+#[tokio::test]
+async fn pg_audit_keyword_includes_action_and_preserves_filters() -> anyhow::Result<()> {
+    use xboard_core::services::admin::dto::AuditLogQuery;
+    let Some(pool) = pg::test_pool("test_audit_keyword").await else {
+        return Ok(());
+    };
+    sqlx::query(
+        "INSERT INTO v2_admin_audit_log (admin_id,action,method,uri,request_data)
+         SELECT 7,'plan_save','POST','/edit/'||n,NULL::jsonb FROM generate_series(1,11) n
+         UNION ALL VALUES
+           (8,'plan_save','POST','/other',NULL),
+           (7,'planXsave','POST','/extra',NULL),
+           (7,'view','GET','/plan_save',NULL),
+           (7,'edit','POST','/edit','{\"label\":\"plan_save\"}'::jsonb)",
+    )
+    .execute(&pool)
+    .await?;
+    let admin = pg_admin(&pool);
+    let mut query = AuditLogQuery {
+        keyword: Some("  LAN_SAV  ".into()),
+        admin_id: Some(7),
+        page_size: Some(10),
+        ..Default::default()
+    };
+    let first = admin.get_audit_log(&query).await?;
+    assert_eq!(first.total, 13);
+    assert_eq!(first.data.len(), 10);
+    query.current = Some(2);
+    let second = admin.get_audit_log(&query).await?;
+    assert_eq!(second.total, 13);
+    assert_eq!(second.data.len(), 3);
+    assert!(second.data[0].id < first.data[9].id);
+    let rows = first.data.iter().chain(&second.data);
+    assert!(
+        rows.clone()
+            .all(|row| row.admin_id == 7 && row.action != "planXsave")
+    );
+    assert!(rows.clone().any(|row| row.action == "view"));
+    assert!(rows.clone().any(|row| row.action == "edit"));
+    query.action = Some("plan_save".into());
+    let exact = admin.get_audit_log(&query).await?;
+    assert_eq!(exact.total, 11);
+    assert_eq!(exact.data.len(), 1);
+    assert_eq!(exact.data[0].action, "plan_save");
+    query.keyword = Some("missing".into());
+    assert_eq!(admin.get_audit_log(&query).await?.total, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_clawback_limit_rolls_back_buyer_and_commission_together() -> anyhow::Result<()> {
+    use xboard_core::services::admin::dto::OrderClawbackRequest;
+    let Some((pool, _, plan, buyer, inviter, payment)) =
+        ar_at_pg_setup("test_clawback_limit").await
+    else {
+        return Ok(());
+    };
+    let admin = pg_admin(&pool);
+    sqlx::query(r#"INSERT INTO v2_order (user_id,plan_id,payment_id,"type",period,trade_no,total_amount,balance_amount,status,paid_at)
+                 VALUES ($1,$2,$3,1,'monthly','LIMIT-COMMISSION',1000,200,3,NOW())"#)
+        .bind(buyer).bind(plan).bind(payment.id).execute(&pool).await?;
+    sqlx::query(
+        "INSERT INTO v2_commission_log (invite_user_id,user_id,trade_no,order_amount,get_amount)
+                 VALUES ($1,$2,'LIMIT-COMMISSION',1000,100)",
+    )
+    .bind(inviter)
+    .bind(buyer)
+    .execute(&pool)
+    .await?;
+    let request = OrderClawbackRequest {
+        reconciliation_id: None,
+        trade_no: Some("LIMIT-COMMISSION".into()),
+        gateway_refund_no: "limit-commission-refund".into(),
+        refund_amount: Some(1000),
+        confirm_refund_returned: true,
+    };
+    let state = async || {
+        sqlx::query_as::<_, (i64, i64, i16, i64)>(
+            "SELECT b.balance,i.commission_debt,o.status,
+                 (SELECT count(*) FROM v2_order_clawback WHERE order_id=o.id)
+             FROM v2_order o JOIN v2_user b ON b.id=o.user_id JOIN v2_user i ON i.id=$1
+             WHERE o.trade_no='LIMIT-COMMISSION'",
+        )
+        .bind(inviter)
+        .fetch_one(&pool)
+        .await
+    };
+    // Fail first at the buyer's balance, then at the inviter's debt after
+    // the buyer UPDATE. Neither failure may close the order or leave an anchor.
+    for (balance, debt) in [(i64::MAX - 199, 0), (i64::MAX - 200, i64::MAX - 99)] {
+        sqlx::query("UPDATE v2_user SET balance=$1 WHERE id=$2")
+            .bind(balance)
+            .bind(buyer)
+            .execute(&pool)
+            .await?;
+        sqlx::query("UPDATE v2_user SET commission_debt=$1 WHERE id=$2")
+            .bind(debt)
+            .bind(inviter)
+            .execute(&pool)
+            .await?;
+        assert_eq!(
+            admin
+                .clawback_order(&request, None)
+                .await
+                .unwrap_err()
+                .http_status_code(),
+            409
+        );
+        assert_eq!(state().await?, (balance, debt, Order::STATUS_COMPLETED, 0));
+    }
+    sqlx::query("UPDATE v2_user SET commission_debt=commission_debt-1 WHERE id=$1")
+        .bind(inviter)
+        .execute(&pool)
+        .await?;
+    let first = admin.clawback_order(&request, None).await?;
+    assert_eq!((first.balance_restored, first.commission_debt), (200, 100));
+    assert!(admin.clawback_order(&request, None).await?.already_done);
+    assert_eq!(
+        state().await?,
+        (
+            i64::MAX,
+            i64::MAX,
+            xboard_core::services::order::ORDER_STATUS_CLAWED_BACK,
+            1
+        )
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_giftcard_limit_preserves_code_and_both_balances() -> anyhow::Result<()> {
+    let Some(pool) = pg::test_pool("test_giftcard_limit").await else {
+        return Ok(());
+    };
+    let store = PgGiftCardStore::new(pool.clone());
+    let (group, _, _) = lock_test_plans(&pool).await;
+    let inviter = make_user(&pool, "inv@limit.test".into(), None, None, group).await;
+    let user = make_user(&pool, "u@limit.test".into(), Some(inviter), None, group).await;
+    let code = "GC-LIMIT-01";
+    make_code(&pool, code, r#"{"balance":100,"invite_reward_rate":"0.2"}"#).await;
+    let redeem = || store.redeem_tx(user, code.into(), None, None, 1, Utc::now());
+    let balances = || {
+        sqlx::query_scalar::<_, i64>("SELECT balance FROM v2_user WHERE id IN ($1,$2) ORDER BY id")
+            .bind(inviter)
+            .bind(user)
+            .fetch_all(&pool)
+    };
+    for (buyer_room, inviter_room) in [(99, 20), (100, 19), (100, 20)] {
+        let (initial, other) = (i64::MAX - buyer_room, i64::MAX - inviter_room);
+        sqlx::query("UPDATE v2_user SET balance=CASE WHEN id=$1 THEN $2::bigint ELSE $3::bigint END WHERE id IN ($1,$4)")
+            .bind(user).bind(initial).bind(other).bind(inviter).execute(&pool).await?;
+        if buyer_room == 100 && inviter_room == 20 {
+            let reward = redeem().await?;
+            assert_eq!(reward.invite_rewards, Some(json!({"balance":20})));
+            assert_eq!(balances().await?, [i64::MAX, i64::MAX]);
+            assert!(redeem().await.is_err());
+        } else {
+            assert_eq!(redeem().await.unwrap_err().http_status_code(), 409);
+            assert_eq!(balances().await?, [other, initial]);
+            let snapshot = store.load_check_snapshot(user, code).await?;
+            assert_eq!(
+                (snapshot.user_usage_count, snapshot.template_usage_count),
+                (0, 0)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_fee_total_requires_representable_checkout_and_legacy_receipt() -> anyhow::Result<()> {
+    let Some((pool, store, plan, buyer, _, mut payment)) =
+        ar_at_pg_setup("test_fee_total_legacy").await
+    else {
+        return Ok(());
+    };
+    payment.handling_fee_fixed = Some(25);
+    let trade = "LEGACY-FEE-TOTAL";
+    sqlx::query(r#"INSERT INTO v2_order (user_id,plan_id,payment_id,"type",period,trade_no,total_amount,handling_amount,status)
+            VALUES ($1,$2,$3,1,'monthly',$4,$5,25,0)"#)
+        .bind(buyer).bind(plan).bind(payment.id).bind(trade).bind(i64::MAX-24).execute(&pool).await?;
+    // No attempt exists on this pre-migration order. MAX is one cent short.
+    for (pid, callback) in [
+        (Some(payment.id), "legacy-verified"),
+        (None, "legacy-bound"),
+    ] {
+        let outcome = store
+            .mark_paid_and_open_tx(
+                trade.into(),
+                callback.into(),
+                Some(i64::MAX),
+                pid,
+                Some("CNY".into()),
+                Some(buyer),
+                OrderPolicyConfig::default(),
+                Utc::now(),
+            )
+            .await?;
+        assert!(
+            matches!(&outcome,PaidOutcome::AmountMismatchRecorded{ reason,.. } if reason=="amount_mismatch"),
+            "{outcome:?}"
+        );
+    }
+    let checkout = |key| {
+        store.prepare_checkout_idempotent_tx(
+            buyer,
+            trade.into(),
+            Some(payment.clone()),
+            Some("CNY".into()),
+            key,
+        )
+    };
+    for key in [None, Some("fee-idempotent".into())] {
+        assert_eq!(checkout(key).await.unwrap_err().http_status_code(), 409);
+    }
+    let unchanged:(i16,bool,Option<i64>,i64,i64)=sqlx::query_as(
+        "SELECT o.status,o.paid_at IS NULL,u.plan_id,
+            (SELECT count(*) FROM v2_order_payment_attempt WHERE order_id=o.id),
+            (SELECT count(*) FROM v2_payment_reconciliation WHERE order_id=o.id AND reason='amount_mismatch')
+         FROM v2_order o JOIN v2_user u ON u.id=o.user_id WHERE trade_no=$1"
+    ).bind(trade).fetch_one(&pool).await?;
+    assert_eq!(unchanged, (Order::STATUS_PENDING, true, None, 0, 2));
+    sqlx::query("UPDATE v2_order SET total_amount=total_amount-1 WHERE trade_no=$1")
+        .bind(trade)
+        .execute(&pool)
+        .await?;
+    assert!(matches!(
+        checkout(None).await?,
+        CheckoutPrepareResult::RequiresGateway {
+            payable_total_amount: i64::MAX,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_fee_total_prefers_consistent_attempt_and_rejects_partial_payment() -> anyhow::Result<()>
+{
+    let Some((pool, store, plan, buyer, _, mut payment)) =
+        ar_at_pg_setup("test_fee_total_snapshot").await
+    else {
+        return Ok(());
+    };
+    payment.handling_fee_fixed = Some(25);
+    let trade = "FEE-TOTAL-SNAPSHOT";
+    let id: i64 = sqlx::query_scalar(
+        r#"INSERT INTO v2_order (user_id,plan_id,payment_id,"type",period,trade_no,total_amount,handling_amount,status)
+           VALUES ($1,$2,$3,1,'monthly',$4,1000,25,0) RETURNING id"#
+    ).bind(buyer).bind(plan).bind(payment.id).bind(trade).fetch_one(&pool).await?;
+    let attempt = |principal: i64, fee: i64, payable: i64| {
+        sqlx::query(
+        "INSERT INTO v2_order_payment_attempt (order_id,trade_no,payment_id,payment_method,payment_uuid,
+             total_amount,handling_amount,payable_amount,currency,expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'CNY',NOW()+INTERVAL '1 hour')"
+    ).bind(id).bind(trade).bind(payment.id).bind(&payment.payment).bind(&payment.uuid)
+        .bind(principal).bind(fee).bind(payable).execute(&pool)
+    };
+    let settle = |amount, cb: &'static str| {
+        store.mark_paid_and_open_tx(
+            trade.into(),
+            cb.into(),
+            Some(amount),
+            Some(payment.id),
+            Some("CNY".into()),
+            Some(buyer),
+            OrderPolicyConfig::default(),
+            Utc::now(),
+        )
+    };
+    attempt(1000, 25, 1024).await?;
+    attempt(999, 25, 1024).await?;
+    let short = settle(1024, "partial").await?;
+    assert!(
+        matches!(&short,PaidOutcome::AmountMismatchRecorded{reason,expected_amount_cents:1025,..} if reason=="amount_mismatch"),
+        "{short:?}"
+    );
+    let pending: (i16, Option<i64>) = sqlx::query_as(
+        "SELECT o.status,u.plan_id FROM v2_order o JOIN v2_user u ON u.id=o.user_id WHERE o.id=$1",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(pending, (Order::STATUS_PENDING, None));
+    // An inconsistent newest entry must not hide an older exact snapshot.
+    attempt(1000, 25, 1025).await?;
+    attempt(1000, 24, 1025).await?;
+    assert!(matches!(
+        settle(1025, "exact").await?,
+        PaidOutcome::Opened { .. }
+    ));
+    let result:(i16,i64,i64)=sqlx::query_as("SELECT o.status,u.plan_id,o.handling_amount FROM v2_order o JOIN v2_user u ON u.id=o.user_id WHERE o.id=$1")
+        .bind(id).fetch_one(&pool).await?;
+    assert_eq!(result, (Order::STATUS_COMPLETED, plan, 25));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_fee_total_cache_checks_session_and_attempt_breakdown() -> anyhow::Result<()> {
+    let Some((pool, store, plan, buyer, _, mut payment)) =
+        ar_at_pg_setup("test_fee_cache_consistency").await
+    else {
+        return Ok(());
+    };
+    let trade = "FEE-CACHE";
+    payment.handling_fee_fixed = Some(25);
+    sqlx::query(
+        r#"INSERT INTO v2_order (user_id,plan_id,"type",period,trade_no,total_amount,status)
+                   VALUES ($1,$2,1,'monthly',$3,1000,0)"#,
+    )
+    .bind(buyer)
+    .bind(plan)
+    .bind(trade)
+    .execute(&pool)
+    .await?;
+    let checkout = || {
+        store.prepare_checkout_idempotent_tx(
+            buyer,
+            trade.into(),
+            Some(payment.clone()),
+            Some("CNY".into()),
+            Some("key".into()),
+        )
+    };
+    let issued = |prepared| match prepared {
+        CheckoutPrepareResult::RequiresGateway {
+            checkout_attempt_id: Some(id),
+            payable_total_amount: 1025,
+            ..
+        } => id,
+        other => panic!("fresh payment session required: {other:?}"),
+    };
+    let mut id = issued(checkout().await?);
+    let seed = |id: i64, principal: i64, fee: i64, data: serde_json::Value| {
+        sqlx::query("UPDATE v2_order_payment_attempt SET total_amount=$2,handling_amount=$3,pay_result=$4 WHERE id=$1")
+            .bind(id).bind(principal).bind(fee).bind(sqlx::types::Json(data)).execute(&pool)
+    };
+    // A cached response that quotes a different charge cannot be shown to the customer.
+    seed(
+        id,
+        1000,
+        25,
+        json!({"type":1,"data":"old","payable_cents":1024}),
+    )
+    .await?;
+    id = issued(checkout().await?);
+    // Old cached responses lack the display field. Keep their session and restore the exact total.
+    seed(id, 1000, 25, json!({"type":1,"data":"legacy"})).await?;
+    let CheckoutPrepareResult::CachedGateway { pay_result } = checkout().await? else {
+        panic!("legitimate legacy checkout was not reused");
+    };
+    assert_eq!(pay_result.data, json!("legacy"));
+    assert_eq!(pay_result.payable_cents, Some(1025));
+    for (principal, fee) in [(999, 26), (1000, 24)] {
+        seed(
+            id,
+            principal,
+            fee,
+            json!({"type":1,"data":"stale","payable_cents":1025}),
+        )
+        .await?;
+        let next = issued(checkout().await?);
+        assert_ne!(next, id, "an inconsistent row must not be reused");
+        id = next;
+    }
+    let valid: (i64, i64, i64) = sqlx::query_as(
+        "SELECT total_amount,handling_amount,payable_amount FROM v2_order_payment_attempt
+         WHERE trade_no=$1 AND idempotency_key='key' AND pay_result IS NULL AND id=$2",
+    )
+    .bind(trade)
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(valid, (1000, 25, 1025));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pg_fee_total_missing_receipt_only_allows_free_or_processing() -> anyhow::Result<()> {
+    let Some((pool, store, plan, buyer, other, payment)) =
+        ar_at_pg_setup("test_fee_missing_amount").await
+    else {
+        return Ok(());
+    };
+    let trade = "FEE-PENDING";
+    sqlx::query(
+        r#"INSERT INTO v2_order (user_id,plan_id,"type",period,trade_no,total_amount,status)
+                   VALUES ($1,$2,1,'monthly',$3,1000,0),($4,$2,1,'monthly','FREE',0,0)"#,
+    )
+    .bind(buyer)
+    .bind(plan)
+    .bind(trade)
+    .bind(other)
+    .execute(&pool)
+    .await?;
+    let settle = |trade: &'static str, pid, amount| {
+        store.mark_paid_and_open_tx(
+            trade.into(),
+            trade.into(),
+            amount,
+            pid,
+            None,
+            None,
+            OrderPolicyConfig::default(),
+            Utc::now(),
+        )
+    };
+    store
+        .prepare_checkout_tx(
+            buyer,
+            trade.into(),
+            Some(payment.clone()),
+            Some("CNY".into()),
+        )
+        .await?;
+    for (pid, amount) in [
+        (None, None),
+        (Some(payment.id), None),
+        (Some(payment.id), Some(0)),
+    ] {
+        assert_eq!(
+            settle(trade, pid, amount)
+                .await
+                .unwrap_err()
+                .http_status_code(),
+            400
+        );
+    }
+    let pending: (i16,bool,Option<i64>) = sqlx::query_as(
+        "SELECT o.status,o.paid_at IS NULL,u.plan_id FROM v2_order o JOIN v2_user u ON u.id=o.user_id WHERE trade_no=$1"
+    ).bind(trade).fetch_one(&pool).await?;
+    assert_eq!(pending, (Order::STATUS_PENDING, true, None));
+    assert!(matches!(
+        store
+            .prepare_checkout_tx(other, "FREE".into(), None, None)
+            .await?,
+        CheckoutPrepareResult::FreeCompleted
+    ));
+    assert!(matches!(
+        settle("FREE", None, None).await?,
+        PaidOutcome::Opened { .. }
+    ));
+    // The recovery job legitimately has no new payment amount for an already paid order.
+    sqlx::query(
+        "UPDATE v2_order SET status=$1,paid_at=NOW(),callback_no=trade_no WHERE trade_no=$2",
+    )
+    .bind(Order::STATUS_PROCESSING)
+    .bind(trade)
+    .execute(&pool)
+    .await?;
+    assert!(matches!(
+        settle(trade, None, None).await?,
+        PaidOutcome::Opened { .. }
+    ));
+    assert!(matches!(
+        settle(trade, None, None).await?,
+        PaidOutcome::AlreadyProcessed { .. }
+    ));
+    let activated: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM v2_user WHERE id IN ($1,$2) AND plan_id=$3")
+            .bind(buyer)
+            .bind(other)
+            .bind(plan)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(activated, 2);
+    Ok(())
 }

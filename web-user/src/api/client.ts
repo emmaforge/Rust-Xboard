@@ -1,3 +1,4 @@
+import { fetchWithTimeout } from '../../../web-shared/fetch';
 import createClient, { type Middleware } from 'openapi-fetch';
 import type { components, paths } from './schema';
 
@@ -99,23 +100,6 @@ const authMiddleware: Middleware = {
   },
 };
 
-const API_TIMEOUT_MS = 30_000;
-
-function fetchWithTimeout(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), API_TIMEOUT_MS);
-  const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-  const onCallerAbort = () => controller.abort();
-  if (callerSignal) {
-    if (callerSignal.aborted) controller.abort();
-    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-  }
-  return fetch(input, { ...init, signal: controller.signal }).finally(() => {
-    window.clearTimeout(timer);
-    callerSignal?.removeEventListener('abort', onCallerAbort);
-  });
-}
-
 export const apiClient = createClient<paths>({
   baseUrl: import.meta.env.VITE_API_BASE_URL ?? '',
   fetch: fetchWithTimeout,
@@ -131,7 +115,7 @@ interface EnvelopeLike<T> {
 }
 
 const INTERNAL_DETAIL_RE =
-  /stripe|alipay|epay|btcpay|coinbase|coinpayments|mgate|paypal|app_url|bot token|private key|secret|webhook|trusted_proxies|secure_path|server_token|not configured|未配置|请联系管理员|管理员设置|支付宝|微信支付|支付网关|支付二维码|支付平台|网关|\/api\/v[12]\/|https?:\/\//i;
+  /stripe|alipay|epay|btcpay|coinbase|coinpayments|mgate|paypal|gateway|易支付|当面付|app_url|bot token|private key|secret|webhook|trusted_proxies|secure_path|server_token|not configured|未配置|请联系管理员|管理员设置|支付宝|微信支付|支付网关|支付二维码|支付平台|网关|\/api\/v[12]\/|https?:\/\//i;
 
 export function extractErrorMessage(errPayload: unknown, fallback = 'Request failed, please try again later'): string {
   if (typeof errPayload === 'object' && errPayload !== null && 'message' in errPayload) {
@@ -185,4 +169,11 @@ export function unwrapRaw<T>(result: {
     );
   }
   return result.data;
+}
+
+/** Only for endpoints whose boolean payload acknowledges a completed operation. */
+export function unwrapSuccess(result: Parameters<typeof unwrapEnvelope<boolean>>[0]) {
+  if (unwrapEnvelope(result) !== true) {
+    throw new ApiRequestError('Request failed, please try again later');
+  }
 }

@@ -17,13 +17,17 @@ use crate::payments::PaymentPayResult;
 use crate::services::coupon::{compute_coupon_discount, validate_coupon_rules};
 use crate::services::guest::{PublicPlanDto, format_public_plan, plan_transfer_to_bytes};
 use crate::services::payment::{PaymentMethodItemDto, PaymentService, compute_handling_amount};
-use crate::services::plan::validate_plan_purchase;
+use crate::services::plan::{occupied_seats, validate_plan_purchase};
 use crate::services::traffic_reset::{
     SOURCE_ORDER, add_months_clamped, calculate_next_reset_time, reset_user_traffic_in_tx,
 };
 use crate::settings::SettingService;
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+// PostgreSQL btrim must use Rust's trim whitespace set, and the SQL candidate ranking
+// below folds ASCII letters only, matching currency_matches without locale differences.
+const CURRENCY_TRIM_WHITESPACE: &str = "\t\n\u{000B}\u{000C}\r \u{0085}\u{00A0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}";
 
 pub const DEFAULT_ORDER_TIMEOUT_SECS: i64 = 7200; // 2 hours (`OrderHandleJob.php`)
 
@@ -45,14 +49,27 @@ pub const ORDER_STATUS_CLAWED_BACK: i16 = 5;
 /// `balance = balance + GREATEST($amt - balance_debt, 0),
 ///  balance_debt = GREATEST(balance_debt - $amt, 0)`
 /// (Postgres evaluates every RHS against the pre-update row).
-pub fn credit_balance_math(balance: i64, balance_debt: i64, amount: i64) -> (i64, i64) {
+pub fn credit_balance_math(balance: i64, balance_debt: i64, amount: i64) -> AppResult<(i64, i64)> {
     let amount = amount.max(0);
     let debt = balance_debt.max(0);
     let offset = debt.min(amount);
-    (
-        balance.max(0).saturating_add(amount - offset),
-        debt - offset,
-    )
+    Ok((add_cents(balance.max(0), amount - offset)?, debt - offset))
+}
+
+/// Monetary totals must be representable in full or the transaction must fail.
+pub(crate) fn add_cents(value: i64, amount: i64) -> AppResult<i64> {
+    value
+        .checked_add(amount)
+        .ok_or_else(|| AppError::business(409, 409, "金额超出可处理范围，请联系管理员"))
+}
+
+fn checkout_amounts(total: i64, payment: &Payment) -> AppResult<(Option<i64>, i64)> {
+    let fee = compute_handling_amount(
+        total,
+        payment.handling_fee_fixed,
+        payment.handling_fee_percent_bps,
+    );
+    Ok((fee, add_cents(total, fee.unwrap_or(0))?))
 }
 
 /// R2/P1-1: commission money paid INTO balance (commission settlement
@@ -93,6 +110,16 @@ pub fn surplus_value_positive(surplus_amount: Option<i64>, surplus_credit: Optio
 
 pub fn clawback_recon_reason_eligible(reason: &str) -> bool {
     reason.starts_with("gateway_refund") || reason.starts_with("gateway_dispute")
+}
+
+/// Verified event requiring manual review, without granting or revoking access.
+pub struct GatewayReconciliation {
+    pub trade_no: Option<String>,
+    pub payment_id: i64,
+    pub callback_no: String,
+    pub amount_cents: i64,
+    pub reason: String,
+    pub detail: Option<String>,
 }
 
 /// R2/D-M7: validate an operator-entered refund amount against what was
@@ -398,7 +425,7 @@ pub enum PaidOutcome {
         reconciliation_id: i64,
         paid_amount_cents: i64,
         reason: String,
-        /// Alert only when the row was newly inserted (A6-L1).
+        /// Alert on insert or when a pending amount increases.
         inserted: bool,
     },
     /// Verified payment whose amount or currency did not match the checkout
@@ -475,6 +502,8 @@ pub enum CheckoutPrepareResult {
     RequiresGateway {
         order: Box<Order>,
         payable_total_amount: i64,
+        /// Exact PostgreSQL snapshot to receive this gateway response; custom stores may omit it.
+        checkout_attempt_id: Option<i64>,
     },
     /// M05: same idempotency key re-sent; return the originally created
     /// gateway pay result instead of creating a second session.
@@ -849,11 +878,8 @@ async fn insert_mismatch_reconciliation(
         -- admin already refunded/confirmed must not be rewritten
         -- by a gateway retry.
         DO UPDATE SET
-            -- Round-7 A7-P1-2: cumulative refund events
-            -- (charge.refunded amount_refunded) and single-refund
-            -- events share this row; the recorded amount must be
-            -- the largest seen, never overwritten down by a later
-            -- single-partial event.
+            -- Each receipt retains its highest reported amount, even
+            -- when an older cumulative event arrives out of order.
             paid_amount = GREATEST(v2_payment_reconciliation.paid_amount, EXCLUDED.paid_amount),
             order_status = EXCLUDED.order_status,
             reason = EXCLUDED.reason,
@@ -974,15 +1000,31 @@ pub trait OrderStore: Send + Sync {
         self.prepare_checkout_tx(user_id, trade_no, payment, currency)
     }
 
-    /// M05: persist the gateway pay result against the idempotency key
-    /// so a retry returns the same session. Default no-op.
+    /// Persist the gateway response only on its exact checkout snapshot while it still
+    /// owns this idempotency key, so a delayed response cannot fill a replacement session.
+    /// Custom stores without snapshot identities retain the default no-op.
     fn record_checkout_pay_result(
         &self,
         _trade_no: String,
         _idempotency_key: Option<String>,
+        _checkout_attempt_id: Option<i64>,
         _pay_result: PaymentPayResult,
     ) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Existing stores may keep using the original five-argument hook.
+    fn record_gateway_event(
+        &self,
+        event: GatewayReconciliation,
+    ) -> BoxFuture<'_, AppResult<Option<(i64, String, bool)>>> {
+        self.record_gateway_reconciliation(
+            event.trade_no,
+            event.payment_id,
+            event.callback_no,
+            event.amount_cents,
+            event.reason,
+        )
     }
 
     /// M03: record a gateway dispute/refund reconciliation row.
@@ -1146,10 +1188,13 @@ impl PgOrderStore {
             return Ok(Some(None));
         };
         if order_type == Order::TYPE_TOPUP {
-            // Nothing written in this tx yet; roll it back and let the
-            // top-up opener run in its own transaction.
-            tx.rollback().await?;
-            return Ok(Some(self.open_topup_order_inner(order_id, now).await?));
+            return Ok(
+                Self::open_topup_order_inner(tx, order_id, order_user_id, now, || {
+                    AppError::business(400, 400, "The user does not exist")
+                })
+                .await?
+                .map(|opened| opened.map(|(order, _)| order)),
+            );
         }
 
         // Round-20 A20-P2-1 (`round20_snapshot_old_plan_prelock`):
@@ -1367,51 +1412,15 @@ impl PgOrderStore {
         // M03: capture the pre-open entitlement snapshot in the SAME
         // transaction, before any mutation, so a later manual clawback
         // can roll back exactly what this order granted.
-        sqlx::query(
-            r#"
-            INSERT INTO v2_order_open_snapshot (
-                order_id, user_id, plan_id, group_id, expired_at,
-                transfer_enable, u, d, speed_limit, device_limit,
-                next_reset_at, balance, created_at
-            )
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-            ON CONFLICT (order_id) DO UPDATE SET
-                user_id = EXCLUDED.user_id, plan_id = EXCLUDED.plan_id,
-                group_id = EXCLUDED.group_id, expired_at = EXCLUDED.expired_at,
-                transfer_enable = EXCLUDED.transfer_enable, u = EXCLUDED.u,
-                d = EXCLUDED.d, speed_limit = EXCLUDED.speed_limit,
-                device_limit = EXCLUDED.device_limit,
-                next_reset_at = EXCLUDED.next_reset_at,
-                balance = EXCLUDED.balance, created_at = EXCLUDED.created_at
-            "#,
-        )
-        .bind(order.id)
-        .bind(user.id)
-        .bind(user.plan_id)
-        .bind(user.group_id)
-        .bind(user.expired_at)
-        .bind(user.transfer_enable)
-        .bind(user.u)
-        .bind(user.d)
-        .bind(user.speed_limit)
-        .bind(user.device_limit)
-        .bind(user.next_reset_at)
-        .bind(user.balance)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
+        crate::services::admin_ops::insert_open_snapshot_tx(&mut tx, order.id, &user, now).await?;
 
         // R2/P1-1: surplus credit is a balance credit — it repays
         // balance_debt first instead of bypassing it.
-        let mut balance_debt: i64 =
-            sqlx::query_scalar("SELECT balance_debt FROM v2_user WHERE id = $1")
-                .bind(user.id)
-                .fetch_one(&mut *tx)
-                .await?;
         if let Some(credit) = order.surplus_credit
             && credit > 0
         {
-            (user.balance, balance_debt) = credit_balance_math(user.balance, balance_debt, credit);
+            (user.balance, user.balance_debt) =
+                credit_balance_math(user.balance, user.balance_debt, credit)?;
         }
 
         if surplus_value_positive(order.surplus_amount, order.surplus_credit)
@@ -1564,7 +1573,7 @@ impl PgOrderStore {
             "#,
         )
         .bind(user.balance)
-        .bind(balance_debt)
+        .bind(user.balance_debt)
         .bind(user.u)
         .bind(user.d)
         .bind(user.transfer_enable)
@@ -1609,64 +1618,17 @@ impl PgOrderStore {
         Ok(Some(Some(order)))
     }
 
-    /// Settles a top-up order: credits `total_amount` to the user's balance
-    /// and flips the order to COMPLETED — in ONE transaction, so the credit
-    /// and the status flip are atomic (never "money credited but order still
-    /// pending", never the reverse).
-    ///
-    /// Idempotency: only a `PROCESSING` order is settled. Any other status
-    /// (already `COMPLETED` on a replayed callback / job retry, `CANCELLED`,
-    /// missing order) returns `Ok(None)` with no balance change. The guarded
-    /// `UPDATE ... WHERE status = PROCESSING` + `rows_affected == 1` check
-    /// makes even a race between two concurrent openers safe: exactly one
-    /// wins, the other rolls back with an error and never credits twice.
-    ///
-    /// Explicitly does NOT: look up a plan, parse the period, reset
-    /// traffic, or touch `plan_id / group_id / expired_at / transfer_enable /
-    /// speed_limit / device_limit`. A top-up changes nothing but the balance.
-    async fn open_topup_order_inner(
-        &self,
+    /// Settle only the principal, first paying down debt. Both gateway and
+    /// admin callers pass their money-graph transaction and retry on None.
+    /// Lock the user's current plan before the order and user: the snapshot
+    /// needs a foreign-key lock on that plan. No entitlements are changed.
+    pub(super) async fn open_topup_order_inner(
+        mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
         order_id: i64,
+        order_user_id: i64,
         now: DateTime<Utc>,
-    ) -> AppResult<Option<Order>> {
-        // Round-20 A20-P2-1: same bounded retry as the plan path
-        // (snapshot writes the current plan; see once fn).
-        for _ in 0..5 {
-            if let Some(done) = self.open_topup_once_round20(order_id, now).await? {
-                return Ok(done);
-            }
-        }
-        Err(AppError::business(
-            409,
-            409,
-            "订单状态异常，请联系管理员处理",
-        ))
-    }
-
-    async fn open_topup_once_round20(
-        &self,
-        order_id: i64,
-        now: DateTime<Utc>,
-    ) -> AppResult<Option<Option<Order>>> {
-        let mut tx = self.db.begin().await?;
-        // Round-22 A22-P2-1 (`round22_money_graph_lock`):
-        crate::services::money_graph_lock_round22(&mut tx).await?;
-
-        // Round-20 A20-P2-1 (`round20_snapshot_old_plan_prelock`):
-        // a top-up has no target plan, but its open snapshot still
-        // writes the user's CURRENT plan_id, whose FK check takes
-        // KEY SHARE on that plan. Pre-read it and take KEY SHARE
-        // BEFORE the order/user locks (global plan -> order ->
-        // user); verify under the user lock, retry if it moved.
-        let Some(order_user_id): Option<i64> =
-            sqlx::query_scalar("SELECT user_id FROM v2_order WHERE id = $1")
-                .bind(order_id)
-                .fetch_optional(&mut *tx)
-                .await?
-        else {
-            tx.rollback().await?;
-            return Ok(Some(None));
-        };
+        missing_user: fn() -> AppError,
+    ) -> AppResult<Option<Option<(Order, User)>>> {
         let pre_old_plan: Option<i64> =
             sqlx::query_scalar("SELECT plan_id FROM v2_user WHERE id = $1")
                 .bind(order_user_id)
@@ -1709,7 +1671,7 @@ impl PgOrderStore {
         // Defensive: only a top-up order may reach this function (the
         // dispatcher guarantees it). If the type ever disagrees, refuse
         // rather than crediting a plan order through the wrong path.
-        if order.order_type != Order::TYPE_TOPUP {
+        if order.order_type != Order::TYPE_TOPUP || order.user_id != order_user_id {
             tx.rollback().await?;
             return Err(AppError::business(
                 409,
@@ -1722,67 +1684,25 @@ impl PgOrderStore {
             .bind(order.user_id)
             .fetch_optional(&mut *tx)
             .await?
-            .ok_or_else(|| AppError::business(400, 400, "The user does not exist"))?;
+            .ok_or_else(missing_user)?;
         if user.plan_id != pre_old_plan {
             tx.rollback().await?;
             return Ok(None);
         }
 
-        sqlx::query(
-            r#"
-            INSERT INTO v2_order_open_snapshot (
-                order_id, user_id, plan_id, group_id, expired_at,
-                transfer_enable, u, d, speed_limit, device_limit,
-                next_reset_at, balance, created_at
-            )
-            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-            ON CONFLICT (order_id) DO UPDATE SET
-                user_id = EXCLUDED.user_id, plan_id = EXCLUDED.plan_id,
-                group_id = EXCLUDED.group_id, expired_at = EXCLUDED.expired_at,
-                transfer_enable = EXCLUDED.transfer_enable, u = EXCLUDED.u,
-                d = EXCLUDED.d, speed_limit = EXCLUDED.speed_limit,
-                device_limit = EXCLUDED.device_limit,
-                next_reset_at = EXCLUDED.next_reset_at,
-                balance = EXCLUDED.balance, created_at = EXCLUDED.created_at
-            "#,
-        )
-        .bind(order.id)
-        .bind(user.id)
-        .bind(user.plan_id)
-        .bind(user.group_id)
-        .bind(user.expired_at)
-        .bind(user.transfer_enable)
-        .bind(user.u)
-        .bind(user.d)
-        .bind(user.speed_limit)
-        .bind(user.device_limit)
-        .bind(user.next_reset_at)
-        .bind(user.balance)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-
-        // Credit exactly `total_amount` (the top-up amount). The gateway
-        // handling fee is NOT credited: the user paid `total + handling`,
-        // the fee belongs to the gateway.
-        // `saturating_add` clamps at `i64::MAX` instead of wrapping.
-        // M03: a top-up first repays any balance debt left by a
-        // clawback; only the remainder becomes spendable balance.
-        let balance_debt: i64 =
-            sqlx::query_scalar("SELECT balance_debt FROM v2_user WHERE id = $1")
-                .bind(user.id)
-                .fetch_one(&mut *tx)
-                .await?;
-        let offset = balance_debt.max(0).min(order.total_amount.max(0));
-        user.balance = user
-            .balance
-            .saturating_add(order.total_amount.saturating_sub(offset));
+        // A concurrent credit may have consumed the space since checkout.
+        // Keep the paid order retryable without touching debt or its snapshot.
+        let (balance, debt) =
+            credit_balance_math(user.balance, user.balance_debt, order.total_amount)?;
+        crate::services::admin_ops::insert_open_snapshot_tx(&mut tx, order.id, &user, now).await?;
+        user.balance = balance;
+        user.balance_debt = debt;
 
         sqlx::query(
             "UPDATE v2_user SET balance = $1, balance_debt = $2, updated_at = $3 WHERE id = $4",
         )
         .bind(user.balance)
-        .bind(balance_debt.max(0) - offset)
+        .bind(user.balance_debt)
         .bind(now)
         .bind(user.id)
         .execute(&mut *tx)
@@ -1813,8 +1733,9 @@ impl PgOrderStore {
         crate::services::admin_ops::close_open_failed_recon_tx(&mut tx, order.id, "order opened")
             .await?;
         tx.commit().await?;
-        Ok(Some(Some(order)))
+        Ok(Some(Some((order, user))))
     }
+
     /// R2/P1-5: like `prepare_checkout_tx` but also returns the exact
     /// attempt row this checkout resolved to, so the idempotency key is
     /// tagged onto THAT attempt (never a concurrent checkout's attempt).
@@ -1897,6 +1818,22 @@ impl PgOrderStore {
             return Err(AppError::business(400, 400, "订单已过期，请重新下单"));
         }
 
+        // Do not issue a payment page for a credit that cannot be posted.
+        // The calculation under the user lock at open is still authoritative.
+        let credit = if order.order_type == Order::TYPE_TOPUP {
+            order.total_amount
+        } else {
+            order.surplus_credit.unwrap_or(0)
+        };
+        if credit > 0 {
+            let (balance, debt): (i64, i64) =
+                sqlx::query_as("SELECT balance, balance_debt FROM v2_user WHERE id = $1")
+                    .bind(user_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            credit_balance_math(balance, debt, credit)?;
+        }
+
         // Audit pass I, I-L4 (explicit decision, do not "fix" by
         // charging the fee here): a ¥0 order settles free and never
         // reaches `compute_handling_amount`, so a fixed handling fee
@@ -1973,14 +1910,8 @@ impl PgOrderStore {
         let payment = payment
             .ok_or_else(|| AppError::business(400, 400, "Payment method is not available"))?;
 
-        let handling_amount = compute_handling_amount(
-            order.total_amount,
-            payment.handling_fee_fixed,
-            payment.handling_fee_percent_bps,
-        );
-        let payable_total_amount = order
-            .total_amount
-            .saturating_add(handling_amount.unwrap_or(0));
+        let (handling_amount, payable_total_amount) =
+            checkout_amounts(order.total_amount, &payment)?;
 
         // Preserve an immutable snapshot of this checkout attempt's channel & amount so that
         // re-checking out on another channel or disabling the channel later never invalidates
@@ -1997,6 +1928,7 @@ impl PgOrderStore {
                 WHERE order_id = $1 AND payment_id = $2 AND payable_amount = $3
                   AND payment_method = $4 AND payment_uuid = $5
                   AND currency IS NOT DISTINCT FROM $6
+                  AND total_amount = $7 AND COALESCE(handling_amount, 0) = $8
                   AND created_at > NOW() - INTERVAL '15 minutes'
                   AND (expires_at IS NULL OR expires_at > NOW())
                 ORDER BY id DESC LIMIT 1
@@ -2008,6 +1940,8 @@ impl PgOrderStore {
         .bind(&payment.payment)
         .bind(&payment.uuid)
         .bind(currency.as_deref())
+        .bind(order.total_amount)
+        .bind(handling_amount.unwrap_or(0))
         .fetch_optional(&mut *tx)
         .await?;
         let attempt_id: i64 = if let Some(reuse_id) = reusable_id {
@@ -2072,6 +2006,7 @@ impl PgOrderStore {
             CheckoutPrepareResult::RequiresGateway {
                 order: Box::new(order),
                 payable_total_amount,
+                checkout_attempt_id: Some(attempt_id),
             },
             Some(attempt_id),
         ))
@@ -2172,33 +2107,7 @@ async fn create_order_once_round19(
     }
 
     let active_user_count: i64 = if plan.capacity_limit.is_some() {
-        sqlx::query_scalar(
-            r#"
-                SELECT (
-                    (
-                        SELECT COUNT(*)::bigint
-                        FROM v2_user u
-                        WHERE u.plan_id = $1
-                          AND (u.expired_at IS NULL OR u.expired_at >= $2)
-                    ) + (
-                        SELECT COUNT(DISTINCT o.user_id)::bigint
-                        FROM v2_order o
-                        WHERE o.plan_id = $1
-                          AND o.status IN (0, 1)
-                          AND NOT EXISTS (
-                              SELECT 1 FROM v2_user u2
-                              WHERE u2.id = o.user_id
-                                AND u2.plan_id = $1
-                                AND (u2.expired_at IS NULL OR u2.expired_at >= $2)
-                          )
-                    )
-                )::bigint
-                "#,
-        )
-        .bind(plan.id)
-        .bind(now)
-        .fetch_one(&mut *tx)
-        .await?
+        occupied_seats(&mut *tx, plan.id, Some(now)).await?
     } else {
         0
     };
@@ -2546,6 +2455,8 @@ impl OrderStore for PgOrderStore {
                 .await?
                 .ok_or_else(|| AppError::business(400, 400, "The user does not exist"))?;
 
+            credit_balance_math(user.balance, user.balance_debt, amount_cents)?;
+
             // Same mutual exclusion as plan orders: one unpaid/processing
             // order per user. A pending top-up blocks a new plan order and
             // vice versa.
@@ -2638,25 +2549,23 @@ impl OrderStore for PgOrderStore {
                 // usually a dead link the user cannot refresh. A stale
                 // or mismatched cache entry has its key cleared below so
                 // the fresh attempt can take the key over.
-                let order_total: Option<i64> = sqlx::query_scalar(
-                    "SELECT total_amount FROM v2_order \
-                     WHERE trade_no = $1 AND user_id = $2 AND status = 0",
+                let amounts: Option<(i64, i64, i64, i64)> = sqlx::query_as(
+                    r#"SELECT o.total_amount,
+                              CASE WHEN o."type" = $3 THEN o.total_amount ELSE COALESCE(o.surplus_credit, 0) END,
+                              u.balance, u.balance_debt
+                       FROM v2_order o JOIN v2_user u ON u.id = o.user_id
+                       WHERE o.trade_no = $1 AND o.user_id = $2 AND o.status = 0"#,
                 )
                 .bind(&trade_no)
                 .bind(user_id)
+                .bind(Order::TYPE_TOPUP)
                 .fetch_optional(&self.db)
                 .await?;
-                if let Some(total) = order_total
+                if let Some((total, credit, balance, debt)) = amounts
                     && total > 0
                 {
-                    let payable = total.saturating_add(
-                        compute_handling_amount(
-                            total,
-                            pay.handling_fee_fixed,
-                            pay.handling_fee_percent_bps,
-                        )
-                        .unwrap_or(0),
-                    );
+                    credit_balance_math(balance, debt, credit)?;
+                    let (fee, payable) = checkout_amounts(total, pay)?;
                     let cached: Option<sqlx::types::Json<serde_json::Value>> = sqlx::query_scalar(
                         r#"
                             SELECT a.pay_result
@@ -2667,6 +2576,8 @@ impl OrderStore for PgOrderStore {
                               AND a.payment_id = $4 AND a.payable_amount = $5
                               AND a.payment_method = $6 AND a.payment_uuid = $7
                               AND a.currency IS NOT DISTINCT FROM $8
+                              AND a.total_amount = o.total_amount AND o.total_amount = $9
+                              AND COALESCE(a.handling_amount, 0) = $10
                               AND a.created_at > NOW() - INTERVAL '15 minutes'
                               AND (a.expires_at IS NULL OR a.expires_at > NOW())
                             ORDER BY a.id DESC LIMIT 1
@@ -2680,11 +2591,18 @@ impl OrderStore for PgOrderStore {
                     .bind(&pay.payment)
                     .bind(&pay.uuid)
                     .bind(currency.as_deref())
+                    .bind(total)
+                    .bind(fee.unwrap_or(0))
                     .fetch_optional(&self.db)
                     .await?;
                     if let Some(sqlx::types::Json(v)) = cached
-                        && let Ok(pay_result) = serde_json::from_value::<PaymentPayResult>(v)
+                        && let Ok(mut pay_result) = serde_json::from_value::<PaymentPayResult>(v)
+                        && pay_result
+                            .payable_cents
+                            .is_none_or(|amount| amount == payable)
                     {
+                        // Pre-field cache entries still have a validated attempt total.
+                        pay_result.payable_cents = Some(payable);
                         return Ok(CheckoutPrepareResult::CachedGateway { pay_result });
                     }
                     // Stale/mismatched: release the key from the old
@@ -2738,9 +2656,15 @@ impl OrderStore for PgOrderStore {
         &self,
         trade_no: String,
         idempotency_key: Option<String>,
+        checkout_attempt_id: Option<i64>,
         pay_result: PaymentPayResult,
     ) -> BoxFuture<'_, AppResult<()>> {
         Box::pin(async move {
+            // A browser key may already belong to a different checkout by the time the
+            // gateway replies. Never locate the response target through that mutable key alone.
+            let Some(attempt_id) = checkout_attempt_id else {
+                return Ok(());
+            };
             let Some(key) = idempotency_key
                 .as_deref()
                 .map(str::trim)
@@ -2757,11 +2681,13 @@ impl OrderStore for PgOrderStore {
                 FROM v2_order o
                 WHERE o.id = a.order_id AND o.trade_no = $2
                   AND a.idempotency_key = $3 AND a.pay_result IS NULL
+                  AND a.id = $4
                 "#,
             )
             .bind(sqlx::types::Json(encoded))
             .bind(&trade_no)
             .bind(&key)
+            .bind(attempt_id)
             .execute(&self.db)
             .await?;
             Ok(())
@@ -2776,7 +2702,42 @@ impl OrderStore for PgOrderStore {
         amount_cents: i64,
         reason: String,
     ) -> BoxFuture<'_, AppResult<Option<(i64, String, bool)>>> {
+        self.record_gateway_event(GatewayReconciliation {
+            trade_no,
+            payment_id,
+            callback_no,
+            amount_cents,
+            reason,
+            detail: None,
+        })
+    }
+
+    fn record_gateway_event(
+        &self,
+        event: GatewayReconciliation,
+    ) -> BoxFuture<'_, AppResult<Option<(i64, String, bool)>>> {
         Box::pin(async move {
+            let GatewayReconciliation {
+                trade_no,
+                payment_id,
+                callback_no,
+                amount_cents,
+                reason,
+                detail,
+            } = event;
+            // Only Stripe's individual refund events use this composite key.
+            // Extract before length normalization. Keep the full key for dedup.
+            let intent = (reason == "gateway_refund")
+                .then(|| callback_no.trim().split_once(":refund:"))
+                .flatten()
+                .filter(|(pi, rid)| {
+                    pi.starts_with("pi_")
+                        && pi.len() > 3
+                        && rid.starts_with("re_")
+                        && rid.len() > 3
+                        && !rid.contains(':')
+                })
+                .map(|(pi, _)| normalize_callback_no(pi));
             let callback_no = normalize_callback_no(&callback_no);
             let mut tx = self.db.begin().await?;
             // Round-22 A22-P2-1 (`round22_money_graph_lock`):
@@ -2789,24 +2750,27 @@ impl OrderStore for PgOrderStore {
             } else {
                 None
             };
-            let order = match order {
-                Some(o) => Some(o),
-                None if !callback_no.trim().is_empty() => sqlx::query_as(
-                    "SELECT * FROM v2_order WHERE payment_id = $1 AND callback_no = $2 FOR UPDATE",
-                )
-                .bind(payment_id)
-                .bind(callback_no.trim())
-                .fetch_optional(&mut *tx)
-                .await?,
-                None => None,
-            };
+            let order =
+                match order {
+                    Some(o) => Some(o),
+                    None if !callback_no.trim().is_empty() => sqlx::query_as(
+                        "SELECT * FROM v2_order WHERE payment_id = $1 AND callback_no IN ($2, $3)
+                     ORDER BY (callback_no = $2) DESC LIMIT 1 FOR UPDATE",
+                    )
+                    .bind(payment_id)
+                    .bind(callback_no.trim())
+                    .bind(intent)
+                    .fetch_optional(&mut *tx)
+                    .await?,
+                    None => None,
+                };
             let Some(order) = order else {
                 tx.rollback().await?;
                 tracing::warn!(
                     payment_id,
                     callback_no = %callback_no,
                     reason = %reason,
-                    "gateway dispute/refund event matched no order; alert only"
+                    "gateway reconciliation event matched no order"
                 );
                 return Ok(None);
             };
@@ -2850,9 +2814,7 @@ impl OrderStore for PgOrderStore {
                     recon_cb = format!("longcb{hash:016x}:{tail}");
                 }
             }
-            let expected = order
-                .total_amount
-                .saturating_add(order.handling_amount.unwrap_or(0));
+            let expected = order.amount_with_handling();
             // Round-10 A10-P2-4: a gateway refund/dispute row that
             // arrives AFTER clawback is already handled money --
             // record it refunded (noted with the clawback id) and
@@ -2873,7 +2835,11 @@ impl OrderStore for PgOrderStore {
                 amount_cents.max(0),
                 expected,
                 &reason,
-                "; gateway dispute/refund event — review at the gateway, then claw back entitlements/commission from the reconciliation page if money was returned",
+                detail.as_deref().unwrap_or(if clawback_recon_reason_eligible(&reason) {
+                    "; gateway dispute/refund event — review at the gateway, then claw back entitlements/commission from the reconciliation page if money was returned"
+                } else {
+                    "; verify the receipt at the gateway before registering the result"
+                }),
                 Utc::now(),
             )
             .await?;
@@ -2960,9 +2926,7 @@ impl OrderStore for PgOrderStore {
                     "; expected_user_id={}, callback_user_id={}",
                     order.user_id, uid
                 );
-                let expected_cents = order
-                    .total_amount
-                    .saturating_add(order.handling_amount.unwrap_or(0));
+                let expected_cents = order.amount_with_handling();
                 let paid_cents = paid_amount_cents.unwrap_or(0).max(0);
                 let (reconciliation_id, inserted) = insert_mismatch_reconciliation(
                     &mut tx,
@@ -3004,9 +2968,7 @@ impl OrderStore for PgOrderStore {
                 && callback_no.trim().is_empty()
             {
                 let paid_cents = paid_amount_cents.unwrap_or(0).max(0);
-                let expected_cents = order
-                    .total_amount
-                    .saturating_add(order.handling_amount.unwrap_or(0));
+                let expected_cents = order.amount_with_handling();
                 let recon_cb = empty_callback_recon_key(vpid, order.id, paid_cents);
                 let (reconciliation_id, inserted) = insert_mismatch_reconciliation(
                     &mut tx,
@@ -3049,53 +3011,94 @@ impl OrderStore for PgOrderStore {
             if let Some(verified_pid) = verified_payment_id
                 && attempt_validation_applies(order.status)
             {
-                // L12: bounded fetch (newest 50 attempts on this channel
-                // is far beyond any real checkout history).
+                let paid_cents = paid_amount_cents
+                    .filter(|amount| *amount > 0)
+                    .ok_or_else(|| AppError::business(400, 400, "Invalid payment amount"))?;
+                // Return at most two candidates: the latest diagnostic snapshot and the
+                // best exact, unexpired match from the channel's entire checkout history.
+                // Limiting history before matching can reject a still-valid older page.
                 let attempts: Vec<CheckoutAttemptSnapshot> = sqlx::query_as(
                     r#"
+                    WITH latest_attempt AS (
+                        SELECT handling_amount, payable_amount, currency, expires_at, 0 AS candidate_order
+                        FROM v2_order_payment_attempt
+                        WHERE order_id = $1 AND payment_id = $2
+                        ORDER BY created_at DESC, id DESC
+                        LIMIT 1
+                    ), matched_attempt AS (
+                        SELECT handling_amount, payable_amount, currency, expires_at, 1 AS candidate_order
+                        FROM v2_order_payment_attempt
+                        WHERE order_id = $1 AND payment_id = $2
+                          AND payable_amount = $3
+                          AND total_amount = $7
+                          AND payable_amount - total_amount = COALESCE(handling_amount, 0)
+                          AND (expires_at IS NULL OR expires_at > $4)
+                        ORDER BY CASE WHEN currency IS NULL OR $5::text IS NULL
+                            OR translate(btrim(currency, $6), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
+                               = translate(btrim($5, $6), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
+                            THEN 0 ELSE 1 END,
+                            created_at DESC, id DESC
+                        LIMIT 1
+                    )
                     SELECT handling_amount, payable_amount, currency, expires_at
-                    FROM v2_order_payment_attempt
-                    WHERE order_id = $1 AND payment_id = $2
-                    ORDER BY created_at DESC, id DESC
-                    LIMIT 50
+                    FROM (
+                        SELECT * FROM latest_attempt
+                        UNION ALL
+                        SELECT * FROM matched_attempt
+                    ) candidates
+                    ORDER BY candidate_order
                     "#,
                 )
                 .bind(order.id)
                 .bind(verified_pid)
+                .bind(paid_cents)
+                .bind(now)
+                .bind(verified_currency.as_deref())
+                .bind(CURRENCY_TRIM_WHITESPACE)
+                .bind(order.total_amount)
                 .fetch_all(&mut *tx)
                 .await?;
 
-                if !attempts.is_empty() {
-                    if let Some(paid_cents) = paid_amount_cents {
-                        // M05: settlement recognises ANY unexpired
-                        // attempt by exact amount (KK decision); overpay
-                        // still never settles, expired attempts never
-                        // settle, and exactly-once opening is enforced
-                        // by the status CAS below.
-                        let matched = match_any_unexpired_attempt_exact_currency(
-                            &attempts,
-                            paid_cents,
-                            verified_currency.as_deref(),
-                            now,
-                        );
-                        let Some((
-                            attempt_handling,
-                            attempt_payable,
-                            attempt_currency,
-                            _attempt_expires_at,
-                        )) = matched
-                        else {
-                            // Audit pass 2 H-1 / pass 3 P-1: record the mismatch
-                            // durably instead of rolling back with nothing to show
-                            // for money the gateway already took.
-                            let expected_cents = attempts[0].1;
-                            let trimmed = callback_no.trim();
-                            let recon_cb = if trimmed.is_empty() {
-                                format!("mismatch-{verified_pid}-{}-{paid_cents}", order.id)
+                if let Some((latest, eligible)) = attempts.split_first() {
+                    // M05: settlement recognises ANY unexpired
+                    // attempt by exact amount (KK decision); overpay
+                    // still never settles, expired attempts never
+                    // settle, and exactly-once opening is enforced
+                    // by the status CAS below.
+                    // Row zero is diagnostic only. It may be expired or have
+                    // an inconsistent historical principal/fee breakdown.
+                    // A valid latest attempt is also returned by UNION ALL.
+                    let matched = match_any_unexpired_attempt_exact_currency(
+                        eligible,
+                        paid_cents,
+                        verified_currency.as_deref(),
+                        now,
+                    );
+                    let Some((
+                        attempt_handling,
+                        attempt_payable,
+                        attempt_currency,
+                        _attempt_expires_at,
+                    )) = matched
+                    else {
+                        // Audit pass 2 H-1 / pass 3 P-1: record the mismatch
+                        // durably instead of rolling back with nothing to show
+                        // for money the gateway already took.
+                        let expected_cents =
+                            if order.total_amount.checked_add(latest.0.unwrap_or(0))
+                                == Some(latest.1)
+                            {
+                                latest.1
                             } else {
-                                trimmed.to_string()
+                                order.amount_with_handling()
                             };
-                            let (reconciliation_id, inserted) = insert_mismatch_reconciliation(
+                        let trimmed = callback_no.trim();
+                        let recon_cb = if trimmed.is_empty() {
+                            format!("mismatch-{verified_pid}-{}-{paid_cents}", order.id)
+                        } else {
+                            trimmed.to_string()
+                        };
+                        let (reconciliation_id, inserted) = insert_mismatch_reconciliation(
                                 &mut tx,
                                 &order,
                                 verified_pid,
@@ -3103,84 +3106,79 @@ impl OrderStore for PgOrderStore {
                                 paid_cents,
                                 expected_cents,
                                 "amount_mismatch",
-                                "",
+                                "; no unexpired attempt matched the order principal and exact fee total",
                                 now,
                             )
                             .await?;
-                            crate::services::admin_ops::close_open_failed_if_terminal_round16(
-                                &mut tx,
-                                order.id,
-                                order.status,
-                                "terminal order (early callback)",
-                            )
-                            .await?;
-                            tx.commit().await?;
-                            return Ok(PaidOutcome::AmountMismatchRecorded {
-                                order_id: order.id,
-                                trade_no: order.trade_no,
-                                reconciliation_id,
-                                paid_amount_cents: paid_cents,
-                                expected_amount_cents: expected_cents,
-                                reason: "amount_mismatch".to_string(),
-                                inserted,
-                            });
+                        crate::services::admin_ops::close_open_failed_if_terminal_round16(
+                            &mut tx,
+                            order.id,
+                            order.status,
+                            "terminal order (early callback)",
+                        )
+                        .await?;
+                        tx.commit().await?;
+                        return Ok(PaidOutcome::AmountMismatchRecorded {
+                            order_id: order.id,
+                            trade_no: order.trade_no,
+                            reconciliation_id,
+                            paid_amount_cents: paid_cents,
+                            expected_amount_cents: expected_cents,
+                            reason: "amount_mismatch".to_string(),
+                            inserted,
+                        });
+                    };
+                    // B-L-1: the callback currency must match the currency
+                    // snapshotted at checkout time for the matched attempt.
+                    // A missing currency on either side skips the check
+                    // (that gateway declares none); see `currency_matches`.
+                    if !currency_matches(attempt_currency.as_deref(), verified_currency.as_deref())
+                    {
+                        // Audit pass 2 H-1: same durable record as an amount
+                        // mismatch — the gateway took money in a currency that
+                        // can never settle this order.
+                        let expected_cents = *attempt_payable;
+                        let trimmed = callback_no.trim();
+                        let recon_cb = if trimmed.is_empty() {
+                            format!("mismatch-{verified_pid}-{}-{paid_cents}", order.id)
+                        } else {
+                            trimmed.to_string()
                         };
-                        // B-L-1: the callback currency must match the currency
-                        // snapshotted at checkout time for the matched attempt.
-                        // A missing currency on either side skips the check
-                        // (that gateway declares none); see `currency_matches`.
-                        if !currency_matches(
-                            attempt_currency.as_deref(),
-                            verified_currency.as_deref(),
-                        ) {
-                            // Audit pass 2 H-1: same durable record as an amount
-                            // mismatch — the gateway took money in a currency that
-                            // can never settle this order.
-                            let expected_cents = *attempt_payable;
-                            let trimmed = callback_no.trim();
-                            let recon_cb = if trimmed.is_empty() {
-                                format!("mismatch-{verified_pid}-{}-{paid_cents}", order.id)
-                            } else {
-                                trimmed.to_string()
-                            };
-                            let detail = format!(
-                                "; expected_currency={:?}, callback_currency={:?}",
-                                attempt_currency, verified_currency
-                            );
-                            let (reconciliation_id, inserted) = insert_mismatch_reconciliation(
-                                &mut tx,
-                                &order,
-                                verified_pid,
-                                &recon_cb,
-                                paid_cents,
-                                expected_cents,
-                                "currency_mismatch",
-                                &detail,
-                                now,
-                            )
-                            .await?;
-                            crate::services::admin_ops::close_open_failed_if_terminal_round16(
-                                &mut tx,
-                                order.id,
-                                order.status,
-                                "terminal order (early callback)",
-                            )
-                            .await?;
-                            tx.commit().await?;
-                            return Ok(PaidOutcome::AmountMismatchRecorded {
-                                order_id: order.id,
-                                trade_no: order.trade_no,
-                                reconciliation_id,
-                                paid_amount_cents: paid_cents,
-                                expected_amount_cents: expected_cents,
-                                reason: "currency_mismatch".to_string(),
-                                inserted,
-                            });
-                        }
-                        settled_handling_amount = Some(*attempt_handling);
-                    } else {
-                        settled_handling_amount = Some(attempts[0].0);
+                        let detail = format!(
+                            "; expected_currency={:?}, callback_currency={:?}",
+                            attempt_currency, verified_currency
+                        );
+                        let (reconciliation_id, inserted) = insert_mismatch_reconciliation(
+                            &mut tx,
+                            &order,
+                            verified_pid,
+                            &recon_cb,
+                            paid_cents,
+                            expected_cents,
+                            "currency_mismatch",
+                            &detail,
+                            now,
+                        )
+                        .await?;
+                        crate::services::admin_ops::close_open_failed_if_terminal_round16(
+                            &mut tx,
+                            order.id,
+                            order.status,
+                            "terminal order (early callback)",
+                        )
+                        .await?;
+                        tx.commit().await?;
+                        return Ok(PaidOutcome::AmountMismatchRecorded {
+                            order_id: order.id,
+                            trade_no: order.trade_no,
+                            reconciliation_id,
+                            paid_amount_cents: paid_cents,
+                            expected_amount_cents: expected_cents,
+                            reason: "currency_mismatch".to_string(),
+                            inserted,
+                        });
                     }
+                    settled_handling_amount = Some(*attempt_handling);
                 } else {
                     // No attempt snapshot exists: pre-migration in-flight order
                     // only (the migration backfills snapshots for pending /
@@ -3190,21 +3188,22 @@ impl OrderStore for PgOrderStore {
                     // comparison is possible on this path.
                     match order.payment_id {
                         Some(bound_pid) if bound_pid == verified_pid => {
-                            if let Some(paid_cents) = paid_amount_cents {
-                                let expected = order
-                                    .total_amount
-                                    .saturating_add(order.handling_amount.unwrap_or(0));
-                                // Pass 3 P-5: exact equality, same as the snapshot
-                                // path — the old `<` check let over-payments settle
-                                // here while the snapshot path rejected them.
-                                if paid_cents != expected {
-                                    let trimmed = callback_no.trim();
-                                    let recon_cb = if trimmed.is_empty() {
-                                        format!("mismatch-{verified_pid}-{}-{paid_cents}", order.id)
-                                    } else {
-                                        trimmed.to_string()
-                                    };
-                                    let (reconciliation_id, inserted) = insert_mismatch_reconciliation(
+                            let expected = order.amount_with_handling();
+                            // Pass 3 P-5: exact equality, same as the snapshot
+                            // path — the old `<` check let over-payments settle
+                            // here while the snapshot path rejected them.
+                            if order
+                                .total_amount
+                                .checked_add(order.handling_amount.unwrap_or(0))
+                                != Some(paid_cents)
+                            {
+                                let trimmed = callback_no.trim();
+                                let recon_cb = if trimmed.is_empty() {
+                                    format!("mismatch-{verified_pid}-{}-{paid_cents}", order.id)
+                                } else {
+                                    trimmed.to_string()
+                                };
+                                let (reconciliation_id, inserted) = insert_mismatch_reconciliation(
                                         &mut tx,
                                         &order,
                                         verified_pid,
@@ -3212,25 +3211,28 @@ impl OrderStore for PgOrderStore {
                                         paid_cents,
                                         expected,
                                         "amount_mismatch",
-                                        "; no checkout attempt snapshot (pre-migration in-flight order)",
+                                        &format!("; no checkout attempt snapshot (pre-migration in-flight order); exact total={}",
+                                            i128::from(order.total_amount) + i128::from(order.handling_amount.unwrap_or(0))),
                                         now,
                                     )
                                     .await?;
-                                    crate::services::admin_ops::close_open_failed_if_terminal_round16(
-                                        &mut tx, order.id, order.status,
-                                        "terminal order (early callback)",
-                                    ).await?;
-                                    tx.commit().await?;
-                                    return Ok(PaidOutcome::AmountMismatchRecorded {
-                                        order_id: order.id,
-                                        trade_no: order.trade_no,
-                                        reconciliation_id,
-                                        paid_amount_cents: paid_cents,
-                                        expected_amount_cents: expected,
-                                        reason: "amount_mismatch".to_string(),
-                                        inserted,
-                                    });
-                                }
+                                crate::services::admin_ops::close_open_failed_if_terminal_round16(
+                                    &mut tx,
+                                    order.id,
+                                    order.status,
+                                    "terminal order (early callback)",
+                                )
+                                .await?;
+                                tx.commit().await?;
+                                return Ok(PaidOutcome::AmountMismatchRecorded {
+                                    order_id: order.id,
+                                    trade_no: order.trade_no,
+                                    reconciliation_id,
+                                    paid_amount_cents: paid_cents,
+                                    expected_amount_cents: expected,
+                                    reason: "amount_mismatch".to_string(),
+                                    inserted,
+                                });
                             }
                             settled_handling_amount = Some(order.handling_amount);
                         }
@@ -3251,11 +3253,13 @@ impl OrderStore for PgOrderStore {
             } else if let Some(paid_cents) = paid_amount_cents
                 && attempt_validation_applies(order.status)
             {
-                let expected = order
-                    .total_amount
-                    .saturating_add(order.handling_amount.unwrap_or(0));
+                let expected = order.amount_with_handling();
                 // Pass 3 P-5: exact equality, same as the snapshot path.
-                if paid_cents != expected {
+                if order
+                    .total_amount
+                    .checked_add(order.handling_amount.unwrap_or(0))
+                    != Some(paid_cents)
+                {
                     // Record the mismatch when the order has a bound payment
                     // channel to attribute it to; without one the
                     // reconciliation row cannot be written (payment_id is NOT
@@ -3275,7 +3279,11 @@ impl OrderStore for PgOrderStore {
                             paid_cents,
                             expected,
                             "amount_mismatch",
-                            "; no verified payment channel on this settlement",
+                            &format!(
+                                "; no verified payment channel on this settlement; exact total={}",
+                                i128::from(order.total_amount)
+                                    + i128::from(order.handling_amount.unwrap_or(0))
+                            ),
                             now,
                         )
                         .await?;
@@ -3300,6 +3308,10 @@ impl OrderStore for PgOrderStore {
                     tx.rollback().await?;
                     return Err(AppError::business(400, 400, "Payment amount mismatch"));
                 }
+            } else if order.status == Order::STATUS_PENDING && order.total_amount != 0 {
+                // Only a free order can first settle without a receipt.
+                // Recovery of a paid PROCESSING order needs no new payment.
+                return Err(AppError::business(400, 400, "Missing payment amount"));
             }
 
             // M2: Normalize `callback_no` once and check cross-order replay against the actual
@@ -3329,9 +3341,7 @@ impl OrderStore for PgOrderStore {
                     // The unique index still prevents double-open.
                     if let Some(vpid) = effective_payment_id {
                         let paid_cents = paid_amount_cents.unwrap_or(0).max(0);
-                        let expected = order
-                            .total_amount
-                            .saturating_add(order.handling_amount.unwrap_or(0));
+                        let expected = order.amount_with_handling();
                         let (reconciliation_id, inserted) = insert_mismatch_reconciliation(
                             &mut tx,
                             &order,
@@ -3406,9 +3416,7 @@ impl OrderStore for PgOrderStore {
                                 } else {
                                     "duplicate_payment_after_complete"
                                 };
-                            let expected = order
-                                .total_amount
-                                .saturating_add(order.handling_amount.unwrap_or(0));
+                            let expected = order.amount_with_handling();
                             let (reconciliation_id, inserted) = insert_mismatch_reconciliation(
                                 &mut tx,
                                 &order,
@@ -3482,9 +3490,7 @@ impl OrderStore for PgOrderStore {
                             trimmed_cb.clone()
                         };
                         let reason = "late_payment_after_cancel";
-                        let expected = order
-                            .total_amount
-                            .saturating_add(order.handling_amount.unwrap_or(0));
+                        let expected = order.amount_with_handling();
                         let (reconciliation_id, inserted) = insert_mismatch_reconciliation(
                             &mut tx,
                             &order,
@@ -3583,9 +3589,7 @@ impl OrderStore for PgOrderStore {
                                 trimmed_cb.clone()
                             };
                             let reason = "duplicate_payment_after_complete";
-                            let expected = order
-                                .total_amount
-                                .saturating_add(order.handling_amount.unwrap_or(0));
+                            let expected = order.amount_with_handling();
                             let detail = format!(
                                 "; distinct verified gateway payment for already-completed order (settled payment_id={:?}, callback_no={:?})",
                                 order.payment_id, order.callback_no
@@ -3630,9 +3634,7 @@ impl OrderStore for PgOrderStore {
                         // after this transaction commits.
                         if same_channel && stored_trade_no_fallback {
                             let paid_cents = paid_amount_cents.unwrap_or(0).max(0);
-                            let expected_cents = order
-                                .total_amount
-                                .saturating_add(order.handling_amount.unwrap_or(0));
+                            let expected_cents = order.amount_with_handling();
                             let detail = format!(
                                 "; matched only via the stored trade_no fallback (stored callback_no == trade_no, settled payment_id={:?}); this may be the same payment's payment_intent event or a genuinely distinct second payment — review in the gateway dashboard: refund if distinct, confirm if the same payment",
                                 order.payment_id
@@ -3776,9 +3778,7 @@ impl OrderStore for PgOrderStore {
                 if let Some(reason_detail) = precheck_error {
                     if let Some(vpid) = verified_payment_id {
                         let paid_cents = paid_amount_cents.unwrap_or(0).max(0);
-                        let expected_cents = order
-                            .total_amount
-                            .saturating_add(order.handling_amount.unwrap_or(0));
+                        let expected_cents = order.amount_with_handling();
                         let detail = format!("; open precheck failed: {reason_detail}");
                         let (reconciliation_id, inserted) = insert_mismatch_reconciliation(
                             &mut tx,
@@ -4486,6 +4486,7 @@ impl OrderService {
             CheckoutPrepareResult::RequiresGateway {
                 order,
                 payable_total_amount,
+                checkout_attempt_id,
             } => {
                 let pay_cfg = payment.ok_or_else(|| {
                     AppError::business(400, 400, "Payment method is not available")
@@ -4506,6 +4507,7 @@ impl OrderService {
                     .record_checkout_pay_result(
                         order.trade_no.clone(),
                         req.idempotency_key.clone(),
+                        checkout_attempt_id,
                         pay_result.clone(),
                     )
                     .await
@@ -4590,6 +4592,13 @@ impl OrderService {
                 Utc::now(),
             )
             .await
+    }
+
+    pub async fn record_gateway_event(
+        &self,
+        event: GatewayReconciliation,
+    ) -> AppResult<Option<(i64, String, bool)>> {
+        self.store.record_gateway_event(event).await
     }
 
     /// M03: record a gateway dispute/refund event for reconciliation.
@@ -5063,11 +5072,20 @@ mod tests {
     // --- R2: debt-offset credits / clawback gates -------------------------
     #[test]
     fn credit_balance_math_repays_debt_first() {
-        assert_eq!(credit_balance_math(100, 500, 300), (100, 200));
-        assert_eq!(credit_balance_math(100, 500, 800), (400, 0));
-        assert_eq!(credit_balance_math(100, 0, 50), (150, 0));
-        assert_eq!(credit_balance_math(100, 500, 0), (100, 500));
-        assert_eq!(credit_balance_math(100, 500, -10), (100, 500));
+        assert_eq!(credit_balance_math(100, 500, 300).unwrap(), (100, 200));
+        assert_eq!(credit_balance_math(100, 500, 800).unwrap(), (400, 0));
+        assert_eq!(credit_balance_math(100, 0, 50).unwrap(), (150, 0));
+        assert_eq!(credit_balance_math(100, 500, 0).unwrap(), (100, 500));
+        assert_eq!(credit_balance_math(100, 500, -10).unwrap(), (100, 500));
+        assert!(credit_balance_math(i64::MAX, 299, 300).is_err());
+        assert_eq!(
+            credit_balance_math(i64::MAX, 300, 300).unwrap(),
+            (i64::MAX, 0)
+        );
+        assert_eq!(
+            credit_balance_math(i64::MAX - 1, 299, 300).unwrap(),
+            (i64::MAX, 0)
+        );
     }
 
     #[test]

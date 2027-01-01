@@ -10,12 +10,12 @@ use xboard_core::models::{GiftCardCode, GiftCardTemplate};
 use xboard_core::services::admin::dto::{
     AdminCouponDto, AdminCouponQuery, AdminOrderDetailDto, AdminOrderItemDto, AdminOrderQuery,
     AdminPaymentDto, AdminPlanDto, CouponGenerateOutcome, CouponGenerateRequest,
-    CouponUpdateRequest, GiftCardCodeDto, GiftCardCodeQuery, GiftCardExportCodesQuery,
-    GiftCardGenerateCodesOutcome, GiftCardGenerateCodesRequest, GiftCardStatisticsDto,
-    GiftCardStatisticsQuery, GiftCardTemplateCreateRequest, GiftCardTemplateDto,
-    GiftCardTemplateQuery, GiftCardTemplateUpdateRequest, GiftCardToggleCodeRequest,
-    GiftCardUpdateCodeRequest, GiftCardUsageDto, GiftCardUsageQuery, IdRequest,
-    OrderClawbackRequest, OrderClawbackResultDto, OrderTradeNoRequest,
+    CouponUpdateRequest, GiftCardBatchGeneratedDto, GiftCardCodeDto, GiftCardCodeQuery,
+    GiftCardExportCodesQuery, GiftCardGenerateCodesOutcome, GiftCardGenerateCodesRequest,
+    GiftCardStatisticsDto, GiftCardStatisticsQuery, GiftCardTemplateCreateRequest,
+    GiftCardTemplateDto, GiftCardTemplateQuery, GiftCardTemplateUpdateRequest,
+    GiftCardToggleCodeRequest, GiftCardUpdateCodeRequest, GiftCardUsageDto, GiftCardUsageQuery,
+    IdRequest, OrderClawbackRequest, OrderClawbackResultDto, OrderTradeNoRequest,
     OrderUpdateCommissionRequest, PaginatedData, PaymentFormFieldDto, PaymentFormRequest,
     PaymentReconciliationDto, PaymentReconciliationQuery, PaymentReconciliationUpdateRequest,
     PaymentSaveRequest, PlanQuickUpdateRequest, PlanSaveRequest,
@@ -466,7 +466,7 @@ pub async fn coupon_fetch_post(
     params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
     request_body = CouponGenerateRequest,
     responses(
-        (status = 200, description = "Single coupon saved (JSON) or batch coupons CSV download", body = ApiEnvelope<bool>)
+        (status = 200, description = "Single coupon saved (JSON) or batch coupons CSV attachment", content((ApiEnvelope<bool> = "application/json"), (String = "text/csv")))
     )
 )]
 pub async fn coupon_generate(
@@ -669,7 +669,7 @@ pub async fn gift_card_delete_template(
     params(("secure_path" = String, Path, description = "Dynamic admin secure path")),
     request_body = GiftCardGenerateCodesRequest,
     responses(
-        (status = 200, description = "Generated gift card batch metadata (JSON) or CSV download", body = ApiEnvelope<Value>)
+        (status = 200, description = "Generated gift card batch metadata (JSON) or CSV attachment", content((ApiEnvelope<GiftCardBatchGeneratedDto> = "application/json"), (String = "text/csv")))
     )
 )]
 pub async fn gift_card_generate_codes(

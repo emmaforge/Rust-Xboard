@@ -30,71 +30,186 @@ done
 # bundle sources. Build outputs (*/dist, target/, staging/, generated
 # tarballs/notes) are not repo paths and are excluded.
 python3 - <<'PYEOF' || fail=1
-import pathlib, re, sys
+import glob, json, os, pathlib, re, shlex, sys
 bad = []
-REPO_PREFIX = r"(?:deploy|tools|crates|migrations|rules|\.github|web-admin|web-user)"
+REPO_PREFIX = r"(?:deploy|tools|crates|migrations|rules|docs|\.github|web-admin|web-user|web-shared)"
 REPO_FILE = r"(?:Cargo\.toml|Cargo\.lock|README\.md|LICENSE|deny\.toml|rust-toolchain\.toml|\.nvmrc|pnpm-lock\.yaml|package\.json)"
-PATH_RE = re.compile(r"(?<![.\w/-])(?:\./)?(" + REPO_PREFIX + r"/[A-Za-z0-9_./-]+|" + REPO_FILE + r")(?![\w.-])")
+PATH_RE = re.compile(r"(?<![.\w/$-])((?:\.\.?/)*(?:" + REPO_PREFIX
+                     + r"/[\w./*?-]+|" + REPO_FILE + r"))(?![\w./*?$\[-])")
+KEY_RE = re.compile(r"""(?:([\w.-]+)|"([^"]+)"|'([^']+)'):\s*(.*)""")
+QUOTED_RE = re.compile(r"""("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')\s*(?:#.*)?$""")
+SHELL_BREAK_RE = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\.|([;&|]+)|(?<!\S)(#)""")
+
+
+def indent(line):
+    return len(line) - len(line.lstrip(" "))
+
+
+def fields(lines):
+    """Read direct keys of the block mappings used by the workflows."""
+    width = min((indent(s) for s in lines if s.strip() and not s.lstrip().startswith("#")), default=0)
+    starts = [(i, m) for i, s in enumerate(lines) if indent(s) == width
+              and (m := KEY_RE.fullmatch(s[width:]))]
+    children = {}
+    for (i, match), (end, _) in zip(starts, starts[1:] + [(len(lines), None)]):
+        key = next(key for key in match.groups()[:3] if key is not None)
+        body = [s for s in lines[i+1:end] if indent(s) > width or not s.lstrip().startswith("#")]
+        children[key] = match[4], body
+    return children
+
+
+def steps(lines):
+    width = min((indent(s) for s in lines if s.strip() and not s.lstrip().startswith("#")), default=0)
+    starts = [i for i, s in enumerate(lines) if indent(s) == width and re.match(r"-(?:\s|$)", s[width:])]
+    for i, end in zip(starts, starts[1:] + [len(lines)]):
+        # Re-indent the first field as if it started on the next line.
+        first = " " * (width + 1) + lines[i][width + 1:]
+        yield fields([first, *lines[i+1:end]])
+
+
+ABSENT = ("", [])
+
+
+def scalar(value):
+    value = value.strip()
+    if m := QUOTED_RE.fullmatch(value):
+        quoted = m[1]
+        if quoted.startswith("'"):
+            return quoted[1:-1].replace("''", "'")
+        try:
+            return json.loads(quoted)
+        except ValueError:
+            return value
+    return re.split(r"\s+#", value, maxsplit=1)[0].rstrip()
+
+
+def default_dir(mapping, fallback):
+    run = fields(fields(mapping.get("defaults", ABSENT)[1]).get("run", ABSENT)[1])
+    return scalar(run["working-directory"][0]) if "working-directory" in run else fallback
+
+
+def block_lines(raw, lines):
+    header = scalar(raw)
+    if not re.fullmatch(r"[|>][+-]?[1-9]?[+-]?", header):
+        return [scalar(raw)] if header else []
+    width = min((indent(s) for s in lines if s.strip()), default=0)
+    body = [s[width:] for s in lines]
+    if header.startswith("|"):
+        return body
+    # Adjacent nonblank lines with the base indentation are folded in YAML.
+    folded = []
+    for line in body:
+        if folded and folded[-1] and line and not line.startswith(" ") and not folded[-1].startswith(" "):
+            folded[-1] += " " + line
+        else:
+            folded.append(line)
+    return folded
+
+
+def logical_lines(lines):
+    prefix = ""
+    for line in lines:
+        if line.endswith("\\") and not line.lstrip().startswith("#"):
+            prefix += line[:-1]
+        else:
+            yield prefix + line
+            prefix = ""
+
+
+def commands(line):
+    """Split simple commands at unquoted shell control operators and comments."""
+    start = 0
+    for match in SHELL_BREAK_RE.finditer(line):
+        if match[1] or match[2]:
+            yield line[start:match.start()]
+            start = match.end()
+            if match[2]:
+                return
+    yield line[start:]
+
+
+def path_parts(path):
+    return tuple(p for p in pathlib.PurePosixPath(path).parts if p != "..")
+
+
+def generated(path):
+    parts = path_parts(path)
+    return bool(parts and ("dist" in parts or parts[0] in
+                          {"target", "staging", "release-out", "dist-release", "frontend-dist",
+                           "frontend-dist.tar.gz"}))
+
+
+def check_path(wf, wd, path, kind="referenced path"):
+    if not path or path.startswith(("/", "~", "-")) or any(c in path for c in "${}\x60") or generated(path):
+        return
+    # A prior step creates build/artifact directories on the runner. Resolve
+    # a parent-relative repo input even when that working directory is absent.
+    target = pathlib.Path(wd, path)
+    pattern = str(pathlib.Path(glob.escape(wd), path))
+    if generated(wd) and not pathlib.Path(wd).is_dir():
+        target, pattern = pathlib.Path(os.path.normpath(target)), os.path.normpath(pattern)
+    wildcard = glob.has_magic(path)
+    if not (glob.glob(pattern) if wildcard else target.exists()):
+        why = "matches nothing" if wildcard else "does not exist"
+        bad.append(f"{wf}: working-directory={wd}: {kind} {path} {why}")
+
+
+def check_command(wf, wd, command):
+    # These commands also take literal paths without known repo prefixes.
+    simple = re.sub(r"^(?:\s*(?:\(|\{|!|if\b|then\b|do\b)\s+)+", "", command).lstrip()
+    if re.match(r"(?:shellcheck\s|bash\s+-n(?:\s|$)|cp\s)", simple):
+        try:
+            args = shlex.split(simple)
+        except ValueError:
+            args = []
+        if args and args[0] == "cp":
+            args = [arg for arg in args[1:] if not arg.startswith("-")]
+            if args and path_parts(args[-1])[:1] == ("staging",):
+                for src in args[:-1]:
+                    check_path(wf, wd, src, "bundle cp source")
+                return
+        elif args:
+            for arg in args[1:]:
+                if arg.endswith(".sh"):
+                    check_path(wf, wd, arg, "shellcheck/bash -n path")
+            return
+    for match in PATH_RE.finditer(command):
+        check_path(wf, wd, match[1].rstrip("."))
+
+
+def check_run(wf, wd, script):
+    # Expressions and absolute runner directories cannot be resolved in a checkout.
+    if any(c in wd for c in "${}\x60") or wd.startswith(("/", "~")):
+        return
+    for line in logical_lines(script):
+        for command in commands(line):
+            check_command(wf, wd or ".", command)
+
+
+def check_action(wf, mapping):
+    action = scalar(mapping.get("uses", ABSENT)[0])
+    if action.startswith("./"):
+        check_path(wf, ".", action, "local action or workflow")
+    for value in fields(mapping.get("with", ABSENT)[1]).values():
+        for line in block_lines(*value):
+            if not line.lstrip().startswith("#"):
+                for match in PATH_RE.finditer(line):
+                    check_path(wf, ".", match[1].rstrip("."))
+
+
 for wf in sorted(list(pathlib.Path(".github/workflows").glob("*.yml"))
                  + list(pathlib.Path(".github/workflows").glob("*.yaml"))):  # F12-P2-1: .yaml must not escape
-    text = wf.read_text()
-    lines = text.splitlines()
-    # defaults.run.working-directory applies to every run step.
-    default_wd = None
-    m_def = re.search(r"(?m)^\s*defaults:\s*\n\s*run:\s*\n\s*working-directory:\s*(\S+)", text)
-    if m_def:
-        default_wd = m_def.group(1).strip("\"'")
-    # Split into steps (round-7 F7-P2-3: working-directory may come
-    # AFTER run in the same step; a line-state machine missed it).
-    steps, cur = [], []
-    for line in lines:
-        if re.match(r"\s*-\s+(name|uses|run):", line) and cur:
-            steps.append(cur); cur = [line]
-        else:
-            cur.append(line)
-    if cur:
-        steps.append(cur)
-    for step in steps:
-        wd = default_wd
-        for line in step:
-            m_wd = re.match(r"\s*working-directory:\s*(\S+)", line)
-            if m_wd:
-                wd = m_wd.group(1).strip("\"'")
-        for line in step:
-            if wd and wd not in (".", "./") and "$" not in wd:
-                for m in PATH_RE.finditer(line):
-                    if "working-directory:" in line:
-                        continue
-                    bad.append(f"{wf}: step working-directory={wd} references repo-root path {m.group(1)} without ../")
-                for m in re.finditer(r"\.\./(" + REPO_PREFIX + r"/[A-Za-z0-9_./-]+)", line):
-                    if not pathlib.Path(m.group(1).rstrip(".")).exists():
-                        bad.append(f"{wf}: ../{m.group(1)} does not resolve from {wd}")
-            if "shellcheck" in line or "bash -n" in line:
-                for tok in line.split():
-                    if tok.endswith(".sh") and not tok.startswith("-"):
-                        if not pathlib.Path(tok).exists():
-                            bad.append(f"{wf}: shellcheck/bash -n path {tok} does not exist")
-            for m in re.finditer(REPO_PREFIX + r"/[A-Za-z0-9_./-]+", line):
-                path = m.group(0).rstrip(".")
-                # Round-11 F11-P2-1: build outputs are not repo
-                # paths; a clean checkout has no dist/ (gitignored)
-                # and must not fail this gate.
-                if "/dist/" in path or path.endswith("/dist"):
-                    continue
-                if not pathlib.Path(path).exists():
-                    bad.append(f"{wf}: referenced path {path} does not exist")
-            m = re.match(r"\s*cp\s+(?:-r\s+)?(\S+)\s+\S*staging/", line)
-            if m:
-                src = m.group(1)
-                if "$" not in src and not src.startswith(("target/", "frontend-dist")) \
-                        and "/dist/" not in src and not src.endswith("/dist"):
-                    # Round-14 F14-P2-9: allowlist glob sources
-                    # (migrations/*.sql) must match non-empty.
-                    if "*" in src:
-                        if not list(pathlib.Path(".").glob(src)):
-                            bad.append(f"{wf}: bundle cp source glob {src} matches nothing")
-                    elif not pathlib.Path(src).exists():
-                        bad.append(f"{wf}: bundle cp source {src} does not exist")
+    workflow = fields(wf.read_text(encoding="utf-8").splitlines())
+    workflow_dir = default_dir(workflow, ".")
+    for _, job_body in fields(workflow.get("jobs", ABSENT)[1]).values():
+        job = fields(job_body)
+        job_dir = default_dir(job, workflow_dir)
+        check_action(wf, job)
+        for step in steps(job.get("steps", ABSENT)[1]):
+            check_action(wf, step)
+            if "run" in step:
+                wd = scalar(step["working-directory"][0]) if "working-directory" in step else job_dir
+                check_run(wf, wd, block_lines(*step["run"]))
 # Round-7 F7-P1-3: deployment completeness gate. A bundle/source
 # missing the migrate unit used to pass CI and brick the install
 # (xboard-api Requires it). Assert every deploy/host file install.sh
@@ -115,7 +230,7 @@ required = [
     "tools/check-deploy-consistency.sh", "openapi.json",
     # Round-10 F10-P2-4: generated schemas are required, not
     # checked only when present.
-    "web-admin/src/api/schema.d.ts", "web-user/src/api/schema.d.ts",
+    "web-shared/schema.d.ts", "web-admin/src/api/schema.d.ts", "web-user/src/api/schema.d.ts",
 ]
 for path in required:
     pp = pathlib.Path(path)
@@ -864,14 +979,18 @@ else:
     if not _shape_ok:
         bad.append("deploy completeness: polkit helper shape broken (round24 pin full-set: comment-stripped unique definitions / live-body pins / no rebinding or vacuum forms / unconditional fixture call / polkit_grants whitelist-first / no cfg gating required)")
 # OpenAPI drift gate (R2): DTO fields must exist in openapi.json
-# and both generated schema.d.ts files.
-for field in ("migration_unknown_accepted", "migration_unknown_legacy_dropin",
-              "multi_instance_detected", "multi_instance_status",
-              "polkit_rule_stale", "payment_id"):
-    for path in ("openapi.json", "web-admin/src/api/schema.d.ts",
-                 "web-user/src/api/schema.d.ts"):
-        p = pathlib.Path(path)
-        if not p.exists() or field not in p.read_text():
+# and the shared schema with both app entry points.
+for app in ("web-admin", "web-user"):
+    entry = pathlib.Path(app, "src/api/schema.d.ts")
+    if not entry.is_file() or entry.read_text().strip() != "export type * from '../../../web-shared/schema';":
+        bad.append(f"openapi drift: {entry} must re-export web-shared/schema")
+for path in ("openapi.json", "web-shared/schema.d.ts"):
+    p = pathlib.Path(path)
+    schema = p.read_text() if p.is_file() else ""
+    for field in ("migration_unknown_accepted", "migration_unknown_legacy_dropin",
+                  "multi_instance_detected", "multi_instance_status",
+                  "polkit_rule_stale", "payment_id"):
+        if field not in schema:
             bad.append(f"openapi drift: {field} missing from {path} (regenerate)")
 # Round-9 F9-P2-1: every advisory ignore needs a review-by date
 # in the future, mirrored between deny.toml and .cargo/audit.toml.
@@ -926,7 +1045,7 @@ fi
 # Secrets hygiene: generated credential files must be gitignored and
 # the tracked seed.sql must not contain live seed credentials.
 for pat in 'migration.env' 'credentials.txt' 'tools/seed-staging/seed.sql'; do
-  grep -qx "$pat" .gitignore || err ".gitignore missing $pat"
+  grep -Fxq "$pat" .gitignore || err ".gitignore missing $pat"
 done
 if [ -f tools/seed-staging/seed.sql ] && grep -Eq "'[0-9a-f]{32}'" tools/seed-staging/seed.sql; then
   err "tools/seed-staging/seed.sql contains 32-hex credential material (generate at run time, do not commit)"

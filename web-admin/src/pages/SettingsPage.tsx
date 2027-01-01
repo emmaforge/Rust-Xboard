@@ -1,7 +1,7 @@
 import { pollingInterval } from '@/lib/polling';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, Database, Eye, EyeOff, Mail, RefreshCw, RotateCcw, Save, Send } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   ApiRequestError,
   adminPathParams,
@@ -11,8 +11,8 @@ import {
   unwrapEnvelope,
 } from '@/api/client';
 import { Button } from '@/components/ui/button';
-import { PageHero } from '@/components/layout/PageHero';
 import { TwoFactorSection } from '@/components/TwoFactorSection';
+import { LoadError } from '@/components/LoadError';
 import {
   Dialog,
   DialogContent,
@@ -20,13 +20,14 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
-import { Switch, Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
+import { Tabs, Switch, TabsContent, TabsList, TabsTrigger } from '@/components/ui/controls';
 import { Input, Select, Textarea } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { useToast } from '@/providers/toast';
 import { t } from '@/i18n';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import { useActionMutex, useMutexPendingList } from '@/lib/use-action-mutex';
+import { useWriteLock } from '@/lib/use-write-lock';
 
 type ConfigRecord = Record<string, unknown>;
 type StepUpCreds = { password: string; code?: string };
@@ -256,6 +257,9 @@ function settingsDirtyConfig(
 export function SettingsPage() {
   const toast = useToast();
   const queryClient = useQueryClient();
+  const fieldId = useId();
+  const { writing: configWriting, runWrite: runConfigWrite } = useWriteLock();
+  const { writing: mailWriting, runWrite: runMailWrite } = useWriteLock();
 
   const [formState, setFormState] = useState<Record<string, unknown>>({});
   // R3 C-M4: keys the operator has edited since the last fetch.
@@ -298,6 +302,7 @@ export function SettingsPage() {
   const [stepUpAction, setStepUpAction] = useState<
     ((creds: StepUpCreds) => Promise<void>) | null
   >(null);
+  const stepUpActionRef = useRef<((creds: StepUpCreds) => Promise<void>) | null>(null);
   const [stepUpPassword, setStepUpPassword] = useState('');
   const [stepUpCode, setStepUpCode] = useState('');
   const [stepUpPending, setStepUpPending] = useState(false);
@@ -741,31 +746,39 @@ export function SettingsPage() {
   });
 
   const requestStepUp = (action: (creds: StepUpCreds) => Promise<void>) => {
+    if (configWriting.current || stepUpActionRef.current || nodeAuthPendingRef.current) return;
+    stepUpActionRef.current = action;
     setStepUpPassword('');
     setStepUpCode('');
     setStepUpAction(() => action);
   };
-  const confirmStepUp = async () => {
-    if (!stepUpAction || !stepUpPassword || stepUpPending) return;
+  const closeStepUp = () => {
+    stepUpActionRef.current = null;
+    setStepUpAction(null);
+    setStepUpPassword('');
+    setStepUpCode('');
+  };
+  const confirmStepUp = () => runConfigWrite(async () => {
+    const action = stepUpActionRef.current;
+    if (!action || !stepUpPassword) return;
     setStepUpPending(true);
     try {
-      await stepUpAction({
+      await action({
         password: stepUpPassword,
         code: stepUpCode.trim() || undefined,
       });
-      setStepUpAction(null);
-      setStepUpPassword('');
-      setStepUpCode('');
+      closeStepUp();
     } catch {
       // The underlying mutation already toasted; keep the dialog
       // open so a wrong password/code can be corrected.
     } finally {
       setStepUpPending(false);
     }
-  };
+  });
   // Save wrapper: prompt step-up only when a sensitive key was
   // actually edited (dirty), mirroring the backend change check.
   const saveConfig = async (keys: string[], preset?: StepUpCreds) => {
+    if (!preset && (configWriting.current || stepUpActionRef.current || nodeAuthPendingRef.current)) return;
     // Round-6 V5 (C-M2): never save before config loaded --
     // formState would send null/empty/false over real values.
     if (!configQuery.isSuccess) {
@@ -777,7 +790,8 @@ export function SettingsPage() {
       keys.some((k) => SENSITIVE_CONFIG_KEYS.has(k) && dirtyKeysRef.current.has(k));
     if (!needsStepUp) {
       try {
-        await saveConfigMutation.mutateAsync({ keys, stepUp: preset });
+        if (preset) await saveConfigMutation.mutateAsync({ keys, stepUp: preset });
+        else await runConfigWrite(() => saveConfigMutation.mutateAsync({ keys }));
       } catch (err) {
         // Fire-and-forget tab saves already toasted via onError;
         // preset-credential callers (node-auth flow) need the
@@ -890,6 +904,10 @@ export function SettingsPage() {
     saveMailTplMutation.isPending,
     resetMailTplMutation.isPending,
   ]);
+  const settingsPending = saveConfigMutation.isPending || testMailMutation.isPending ||
+    toggleRedisCacheMutation.isPending || revealTokenMutation.isPending ||
+    rotateTokenMutation.isPending || webhookMutation.isPending ||
+    nodeAuthRequireMachineTokenMutation.isPending || nodeAuthPending || stepUpPending;
 
   const nodeAuthRequireMachineToken = asBool(formState.node_auth_require_machine_token);
   const nodeAuthRequireMachineTokenChanged =
@@ -909,6 +927,7 @@ export function SettingsPage() {
   };
 
   const handleSaveServerConfig = () => {
+    if (configWriting.current || stepUpActionRef.current || nodeAuthPendingRef.current) return;
     if (nodeAuthRequireMachineTokenChanged) {
       setNodeAuthPassword('');
       setNodeAuthDialogOpen(true);
@@ -918,7 +937,7 @@ export function SettingsPage() {
   };
 
   const confirmNodeAuthRequireMachineToken = async () => {
-    if (nodeAuthPendingRef.current || !nodeAuthPassword) return;
+    if (nodeAuthPendingRef.current || configWriting.current || !nodeAuthPassword) return;
     nodeAuthPendingRef.current = true;
     setNodeAuthPending(true);
     try {
@@ -928,11 +947,13 @@ export function SettingsPage() {
         password: nodeAuthPassword,
         code: nodeAuthCode.trim() || undefined,
       };
-      await saveServerConfig(creds);
-      await nodeAuthRequireMachineTokenMutation.mutateAsync({
-        enabled: nodeAuthRequireMachineToken,
-        password: creds.password,
-        code: creds.code,
+      await runConfigWrite(async () => {
+        await saveServerConfig(creds);
+        await nodeAuthRequireMachineTokenMutation.mutateAsync({
+          enabled: nodeAuthRequireMachineToken,
+          password: creds.password,
+          code: creds.code,
+        });
       });
     } catch {
       // Both mutations surface their own error toast; keep the dialog
@@ -983,15 +1004,20 @@ export function SettingsPage() {
   })();
 
   return (
-    <div className="space-y-6">
-      <PageHero title={t('settings.k010')} description={t('settings.k096')} />
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-xl font-semibold text-foreground">{t('settings.k010')}</h1>
+        <p className="text-xs text-secondary">
+          {t('settings.k096')}
+        </p>
+      </div>
       {dirtyConfigList.length > 0 && (
         <p className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm text-amber-700 dark:text-amber-300">
           {t('settings.k236', { v0: dirtyConfigList.join(', ') })}
         </p>
       )}
       {!configQuery.isSuccess ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface p-4">
           <p className="text-sm text-secondary">
             {configQuery.isError ? t('common.loadFailed') : t('common.loading')}
           </p>
@@ -1003,112 +1029,111 @@ export function SettingsPage() {
         </div>
       ) : null}
 
-      {/* Redis console band: both live toggles in one ink panel */}
-      <section className="xb-hero-stat overflow-hidden rounded-[1.25rem]">
-        <div className="grid lg:grid-cols-2 lg:divide-x lg:divide-white/10">
-      <div className="flex flex-wrap items-center justify-between gap-4 p-6 sm:p-7">
+      {redisCacheQuery.isError && <LoadError query={redisCacheQuery} compact />}
+
+      {/* Optional Redis Cache Live Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-surface px-5 py-4">
         <div className="flex items-start gap-3">
-          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-white/10 text-ink-fg">
+          <div className="mt-0.5 rounded-lg bg-brand-soft p-2 text-brand">
             <Database className="h-4 w-4" />
           </div>
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-base font-bold">{t('settings.k011')}</span>
+              <span className="text-sm font-semibold text-foreground">{t('settings.k011')}</span>
               <span
                 className={
                   redisCacheQuery.data?.state === 'active'
-                    ? 'inline-flex items-center rounded-full bg-success/20 px-2.5 py-1 text-sm font-semibold text-brand-bright'
+                    ? 'inline-flex items-center rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400'
                     : redisCacheQuery.data?.state === 'fallback'
-                      ? 'inline-flex items-center rounded-full bg-warning/20 px-2.5 py-1 text-sm font-semibold text-warning-bright'
-                      : 'inline-flex items-center rounded-full bg-white/10 px-2.5 py-1 text-sm font-semibold'
+                      ? 'inline-flex items-center rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-medium text-amber-600 dark:text-amber-400'
+                      : 'inline-flex items-center rounded-full bg-subtle px-2.5 py-0.5 text-xs font-medium text-secondary'
                 }
               >
                 {toggleRedisCacheMutation.isPending
                   ? t('settings.k012')
-                  : (redisCacheQuery.data?.message ?? t('settings.k013'))}
+                  : (redisCacheQuery.data?.message ?? (redisCacheQuery.isError ? t('common.loadFailed') : t('settings.k013')))}
               </span>
             </div>
-            <p className="xb-hero-stat-label text-sm leading-relaxed">
-              {redisCacheQuery.data?.state === 'fallback' && redisCacheQuery.data.last_error
+            {redisCacheQuery.data && <p className="text-xs text-secondary">
+              {redisCacheQuery.data.state === 'fallback' && redisCacheQuery.data.last_error
                 ? t('settings.k093', { v0: redisCacheQuery.data.last_error })
                 : t('settings.k094', { v0: redisCacheQuery.data?.cluster ? 'REDIS_NODES' : 'REDIS_URL' })}
-            </p>
+            </p>}
           </div>
         </div>
         <Switch
+          aria-label={t('settings.k011')}
           checked={Boolean(redisCacheQuery.data?.enabled)}
-          disabled={toggleRedisCacheMutation.isPending || !redisCacheQuery.isSuccess}
-          onCheckedChange={(checked) => toggleRedisCacheMutation.mutate({ enabled: checked })}
+          disabled={settingsPending || !redisCacheQuery.isSuccess}
+          onCheckedChange={(checked) => void runConfigWrite(() => toggleRedisCacheMutation.mutateAsync({ enabled: checked }))}
         />
       </div>
 
       {/* Standalone vs Redis Cluster live switch */}
-      <div className="flex flex-wrap items-center justify-between gap-4 border-t border-white/10 p-6 sm:p-7 lg:border-t-0">
+      <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-border bg-surface px-5 py-4">
         <div className="flex items-start gap-3">
-          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-white/10 text-ink-fg">
+          <div className="mt-0.5 rounded-lg bg-brand-soft p-2 text-brand">
             <Database className="h-4 w-4" />
           </div>
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-base font-bold">{t('settings.k014')}</span>
-              <span className="inline-flex items-center rounded-full bg-white/10 px-2.5 py-1 text-sm font-semibold">
-                {redisCacheQuery.data?.cluster ? t('settings.k015') : t('settings.k016')}
+              <span className="text-sm font-semibold text-foreground">{t('settings.k014')}</span>
+              <span className="inline-flex items-center rounded-full bg-subtle px-2.5 py-0.5 text-xs font-medium text-secondary">
+                {redisCacheQuery.data
+                  ? (redisCacheQuery.data.cluster ? t('settings.k015') : t('settings.k016'))
+                  : (redisCacheQuery.isError ? t('common.loadFailed') : t('common.loading'))}
               </span>
             </div>
-            <p className="xb-hero-stat-label text-sm leading-relaxed">
+            {redisCacheQuery.data && <p className="text-xs text-secondary">
               {redisCacheQuery.data?.cluster_configured
                 ? t('settings.k017')
                 : t('settings.k018')}
-            </p>
+            </p>}
           </div>
         </div>
         <Switch
+          aria-label={t('settings.k014')}
           checked={Boolean(redisCacheQuery.data?.cluster)}
           disabled={
-            toggleRedisCacheMutation.isPending ||
+            settingsPending ||
             !redisCacheQuery.isSuccess ||
             !redisCacheQuery.data?.cluster_configured
           }
-          onCheckedChange={(checked) =>
-            toggleRedisCacheMutation.mutate({
+          onCheckedChange={(checked) => void runConfigWrite(() =>
+            toggleRedisCacheMutation.mutateAsync({
               enabled: Boolean(redisCacheQuery.data?.enabled),
               cluster: checked,
-            })
-          }
+            }))}
         />
       </div>
-        </div>
-      </section>
 
-      {/* macOS-Settings layout: left subnav rail, right pane */}
       <Tabs
         defaultValue="site"
-        className="grid items-start gap-5 lg:grid-cols-[264px_minmax(0,1fr)]"
+        className="space-y-5"
       >
-        <TabsList className="w-full gap-1 rounded-[1.25rem] p-2 max-lg:[flex-wrap:nowrap_!important] max-lg:[overflow-x:auto] lg:sticky lg:top-24 lg:[display:flex_!important] lg:[flex-direction:column_!important] lg:[align-items:stretch_!important]">
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="site">{t('settings.k019')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="safe">{t('settings.k020')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="email">{t('settings.k021')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="subscribe">{t('settings.k022')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="server">{t('settings.k023')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="invite">{t('orders.k019')}</TabsTrigger>
-          <TabsTrigger className="min-h-11 shrink-0 justify-start px-4 text-left text-[0.9375rem] lg:w-full" value="telegram">{t('settings.k024')}</TabsTrigger>
+        <TabsList>
+          <TabsTrigger value="site">{t('settings.k019')}</TabsTrigger>
+          <TabsTrigger value="safe">{t('settings.k020')}</TabsTrigger>
+          <TabsTrigger value="email">{t('settings.k021')}</TabsTrigger>
+          <TabsTrigger value="subscribe">{t('settings.k022')}</TabsTrigger>
+          <TabsTrigger value="server">{t('settings.k023')}</TabsTrigger>
+          <TabsTrigger value="invite">{t('orders.k019')}</TabsTrigger>
+          <TabsTrigger value="telegram">{t('settings.k024')}</TabsTrigger>
         </TabsList>
 
         {/* 1. Site */}
-        <TabsContent value="site" className="min-w-0 space-y-6 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-8">
-          <div className="xb-section-rule"><h2 className="text-[1.375rem] font-bold tracking-[-0.02em]">{t('settings.k019')}</h2></div>
+        <TabsContent value="site" className="rounded-xl border border-border bg-surface p-6 space-y-5">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <Label>{t('settings.k025')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-app_name`}>{t('settings.k025')}</Label>
+              <Input id={`${fieldId}-app_name`}
                 value={asStr(formState.app_name)}
                 onChange={(e) => setField('app_name', e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k026')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-app_url`}>{t('settings.k026')}</Label>
+              <Input id={`${fieldId}-app_url`}
                 placeholder="https://panel.example.com"
                 value={asStr(formState.app_url)}
                 onChange={(e) => setField('app_url', e.target.value)}
@@ -1123,80 +1148,80 @@ export function SettingsPage() {
                   while the form is still empty. */}
               {configQuery.data != null &&
                 asStr(formState.app_url).trim() === '' && (
-                  <p className="text-sm font-medium text-warning">
+                  <p className="text-xs font-medium text-amber-600 dark:text-amber-400">
                     {t('settings.k147')}
                   </p>
                 )}
-              <p className="text-sm leading-relaxed text-secondary">{t('settings.k186')}</p>
+              <p className="text-xs text-muted-foreground">{t('settings.k186')}</p>
             </div>
             <div className="space-y-1.5 sm:col-span-2">
-              <Label>{t('settings.k027')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-app_description`}>{t('settings.k027')}</Label>
+              <Input id={`${fieldId}-app_description`}
                 value={asStr(formState.app_description)}
                 onChange={(e) => setField('app_description', e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k109')}</Label>
+              <Label htmlFor={`${fieldId}-frontend_background_url`}>{t('settings.k109')}</Label>
               {/* Login-page background (PC): a plain image link (admin's
                   own image host). Empty = fall back to the mobile URL;
                   both empty = no photo, only the gradient. Saved with
                   the site tab like any other URL field. */}
-              <Input
+              <Input id={`${fieldId}-frontend_background_url`}
                 placeholder="https://example.com/background.jpg"
                 value={asStr(formState.frontend_background_url)}
                 onChange={(e) => setField('frontend_background_url', e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k150')}</Label>
+              <Label htmlFor={`${fieldId}-frontend_background_url_mobile`}>{t('settings.k150')}</Label>
               {/* Login-page background (mobile): same rule as the PC
                   one. Empty = fall back to the PC URL. The login page
                   auto-detects the device (900px breakpoint) and applies
                   the matching photo. */}
-              <Input
+              <Input id={`${fieldId}-frontend_background_url_mobile`}
                 placeholder="https://example.com/background-mobile.jpg"
                 value={asStr(formState.frontend_background_url_mobile)}
                 onChange={(e) => setField('frontend_background_url_mobile', e.target.value)}
               />
             </div>
             <div className="space-y-1.5 sm:col-span-2">
-              <Label>{t('settings.k134')}</Label>
+              <Label htmlFor={`${fieldId}-logo`}>{t('settings.k134')}</Label>
               {/* Site logo: a plain image link (admin's own image host).
                   Shown on the user login page and the admin sidebar brand.
                   Empty = no logo anywhere, only the site name text. */}
-              <Input
+              <Input id={`${fieldId}-logo`}
                 placeholder="https://example.com/logo.png"
                 value={asStr(formState.logo)}
                 onChange={(e) => setField('logo', e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k028')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-subscribe_url`}>{t('settings.k028')}</Label>
+              <Input id={`${fieldId}-subscribe_url`}
                 placeholder="https://sub.example.com"
                 value={asStr(formState.subscribe_url)}
                 onChange={(e) => setField('subscribe_url', e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k029')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-tos_url`}>{t('settings.k029')}</Label>
+              <Input id={`${fieldId}-tos_url`}
                 value={asStr(formState.tos_url)}
                 onChange={(e) => setField('tos_url', e.target.value)}
               />
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>{t('settings.k030')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-currency`}>{t('settings.k030')}</Label>
+                <Input id={`${fieldId}-currency`}
                   value={asStr(formState.currency, 'CNY')}
                   onChange={(e) => setField('currency', e.target.value)}
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('settings.k031')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-currency_symbol`}>{t('settings.k031')}</Label>
+                <Input id={`${fieldId}-currency_symbol`}
                   value={asStr(formState.currency_symbol, '¥')}
                   onChange={(e) => setField('currency_symbol', e.target.value)}
                 />
@@ -1204,8 +1229,8 @@ export function SettingsPage() {
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>{t('settings.k032')}</Label>
-                <Select
+                <Label htmlFor={`${fieldId}-try_out_plan_id`}>{t('settings.k032')}</Label>
+                <Select id={`${fieldId}-try_out_plan_id`}
                   value={asStr(formState.try_out_plan_id, '0')}
                   onChange={(e) => setField('try_out_plan_id', Number(e.target.value))}
                 >
@@ -1218,8 +1243,8 @@ export function SettingsPage() {
                 </Select>
               </div>
               <div className="space-y-1.5">
-                <Label>{t('settings.k034')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-try_out_hour`}>{t('settings.k034')}</Label>
+                <Input id={`${fieldId}-try_out_hour`}
                   type="number"
                   value={asStr(formState.try_out_hour, '1')}
                   onChange={(e) => setField('try_out_hour', e.target.value)}
@@ -1228,8 +1253,8 @@ export function SettingsPage() {
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>{t('settings.k110')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-ticket_image_retention_days`}>{t('settings.k110')}</Label>
+                <Input id={`${fieldId}-ticket_image_retention_days`}
                   type="number"
                   min={0}
                   max={3650}
@@ -1240,29 +1265,29 @@ export function SettingsPage() {
             </div>
           </div>
 
-          <div className="grid gap-3 border-t border-border pt-5 sm:grid-cols-2">
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+          <div className="flex flex-wrap gap-6 border-t border-border pt-4">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.stop_register)}
                 onCheckedChange={(v) => setField('stop_register', v ? 1 : 0)}
               />
               <span>{t('settings.k035')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.force_https)}
                 onCheckedChange={(v) => setField('force_https', v ? 1 : 0)}
               />
               <span>{t('settings.k036')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.ticket_must_wait_reply)}
                 onCheckedChange={(v) => setField('ticket_must_wait_reply', v)}
               />
               <span>{t('settings.k037')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.ticket_image_upload_enable, true)}
                 onCheckedChange={(v) => setField('ticket_image_upload_enable', v)}
@@ -1271,10 +1296,10 @@ export function SettingsPage() {
             </label>
           </div>
 
-          <div className="sticky bottom-4 flex justify-end rounded-[1.25rem] border border-border bg-surface p-3">
+          <div className="flex justify-end">
             <Button
               type="button"
-              disabled={saveConfigMutation.isPending}
+              disabled={settingsPending}
               onClick={() => {
                 // R3-L9: refuse to save a malformed site URL in place.
                 if (!isValidAppUrl(formState.app_url)) {
@@ -1309,12 +1334,11 @@ export function SettingsPage() {
         </TabsContent>
 
         {/* 2. Security & Captcha */}
-        <TabsContent value="safe" className="min-w-0 space-y-6 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-8">
-          <div className="xb-section-rule"><h2 className="text-[1.375rem] font-bold tracking-[-0.02em]">{t('settings.k020')}</h2></div>
+        <TabsContent value="safe" className="rounded-xl border border-border bg-surface p-6 space-y-5">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <Label>{t('settings.k039')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-secure_path`}>{t('settings.k039')}</Label>
+              <Input id={`${fieldId}-secure_path`}
                 className="font-mono"
                 value={asStr(formState.secure_path, 'admin')}
                 onChange={(e) => setField('secure_path', e.target.value)}
@@ -1322,22 +1346,22 @@ export function SettingsPage() {
             </div>
 
             <div className="space-y-1.5">
-              <Label>{t('settings.k224')}</Label>
-              <Input type="number" min={1} max={168}
+              <Label htmlFor={`${fieldId}-admin_session_ttl_hours`}>{t('settings.k224')}</Label>
+              <Input id={`${fieldId}-admin_session_ttl_hours`} type="number" min={1} max={168}
                 value={asStr(formState.admin_session_ttl_hours, '24')}
                 onChange={(e) => setField('admin_session_ttl_hours', e.target.value)} />
-              <p className="text-sm leading-relaxed text-secondary">{t('settings.k225')}</p>
+              <p className="text-xs text-muted">{t('settings.k225')}</p>
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k226')}</Label>
-              <Input type="number" min={5} max={1440}
+              <Label htmlFor={`${fieldId}-admin_session_idle_minutes`}>{t('settings.k226')}</Label>
+              <Input id={`${fieldId}-admin_session_idle_minutes`} type="number" min={5} max={1440}
                 value={asStr(formState.admin_session_idle_minutes, '120')}
                 onChange={(e) => setField('admin_session_idle_minutes', e.target.value)} />
-              <p className="text-sm leading-relaxed text-secondary">{t('settings.k227')}</p>
+              <p className="text-xs text-muted">{t('settings.k227')}</p>
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k040')}</Label>
-              <Select
+              <Label htmlFor={`${fieldId}-captcha_type`}>{t('settings.k040')}</Label>
+              <Select id={`${fieldId}-captcha_type`}
                 value={asStr(formState.captcha_type, 'turnstile')}
                 onChange={(e) => setField('captcha_type', e.target.value)}
               >
@@ -1348,66 +1372,66 @@ export function SettingsPage() {
             </div>
 
             <div className="space-y-1.5 sm:col-span-2">
-              <Label>{t('settings.k041')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-email_whitelist_suffix_text`}>{t('settings.k041')}</Label>
+              <Input id={`${fieldId}-email_whitelist_suffix_text`}
                 value={asStr(formState.email_whitelist_suffix_text)}
                 onChange={(e) => setField('email_whitelist_suffix_text', e.target.value)}
               />
             </div>
 
             <div className="space-y-1.5">
-              <Label>Turnstile Site Key</Label>
-              <Input
-                className="font-mono text-sm"
+              <Label htmlFor={`${fieldId}-turnstile_site_key`}>Turnstile Site Key</Label>
+              <Input id={`${fieldId}-turnstile_site_key`}
+                className="font-mono text-xs"
                 value={asStr(formState.turnstile_site_key)}
                 onChange={(e) => setField('turnstile_site_key', e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label>Turnstile Secret Key</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-turnstile_secret_key`}>Turnstile Secret Key</Label>
+              <Input id={`${fieldId}-turnstile_secret_key`}
                 type="password"
-                className="font-mono text-sm"
+                className="font-mono text-xs"
                 value={asStr(formState.turnstile_secret_key)}
                 onChange={(e) => setField('turnstile_secret_key', e.target.value)}
               />
             </div>
 
             <div className="space-y-1.5">
-              <Label>reCAPTCHA Site Key</Label>
-              <Input
-                className="font-mono text-sm"
+              <Label htmlFor={`${fieldId}-recaptcha_site_key`}>reCAPTCHA Site Key</Label>
+              <Input id={`${fieldId}-recaptcha_site_key`}
+                className="font-mono text-xs"
                 value={asStr(formState.recaptcha_site_key)}
                 onChange={(e) => setField('recaptcha_site_key', e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label>reCAPTCHA Secret Key</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-recaptcha_key`}>reCAPTCHA Secret Key</Label>
+              <Input id={`${fieldId}-recaptcha_key`}
                 type="password"
-                className="font-mono text-sm"
+                className="font-mono text-xs"
                 value={asStr(formState.recaptcha_key)}
                 onChange={(e) => setField('recaptcha_key', e.target.value)}
               />
             </div>
           </div>
 
-          <div className="grid gap-3 border-t border-border pt-5 sm:grid-cols-2">
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+          <div className="flex flex-wrap gap-6 border-t border-border pt-4">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.email_verify)}
                 onCheckedChange={(v) => setField('email_verify', v)}
               />
               <span>{t('settings.k042')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.login_with_mail_link_enable)}
                 onCheckedChange={(v) => setField('login_with_mail_link_enable', v)}
               />
               <span>{t('settings.k175')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.safe_mode_enable)}
                 onCheckedChange={(v) => setField('safe_mode_enable', v)}
@@ -1415,23 +1439,23 @@ export function SettingsPage() {
               <span>{t('settings.k228')}</span>
             </label>
             {asBool(formState.safe_mode_enable) && asStr(formState.app_url).trim() === '' && (
-              <p className="text-sm font-medium text-warning sm:col-span-2">{t('settings.k229')}</p>
+              <p className="text-xs font-medium text-amber-600 dark:text-amber-400 sm:col-span-2">{t('settings.k229')}</p>
             )}
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.email_whitelist_enable)}
                 onCheckedChange={(v) => setField('email_whitelist_enable', v)}
               />
               <span>{t('settings.k043')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.captcha_enable)}
                 onCheckedChange={(v) => setField('captcha_enable', v)}
               />
               <span>{t('settings.k044')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.admin_captcha_enable)}
                 onCheckedChange={(v) => {
@@ -1446,7 +1470,7 @@ export function SettingsPage() {
               />
               <span>{t('settings.k149')}</span>
               {!asBool(formState.admin_captcha_enable_explicit, false) && (
-                <span className="text-secondary">({t('settings.k151')})</span>
+                <span className="text-muted">({t('settings.k151')})</span>
               )}
             </label>
           </div>
@@ -1455,32 +1479,33 @@ export function SettingsPage() {
           <div className="space-y-3 border-t border-border pt-4">
             <div className="space-y-1">
               <h3 className="text-sm font-semibold">{t('settings.k152')}</h3>
-              <p className="text-sm leading-relaxed text-secondary">{t('settings.k153')}</p>
+              <p className="text-xs text-muted">{t('settings.k153')}</p>
             </div>
             <Switch
+              aria-label={t('settings.k152')}
               checked={asBool(formState.register_limit_by_ip_enable, true)}
               onCheckedChange={(v) => setField('register_limit_by_ip_enable', v)}
             />
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <Label>{t('settings.k154')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-register_limit_count`}>{t('settings.k154')}</Label>
+                <Input id={`${fieldId}-register_limit_count`}
                   type="number"
                   min={1}
                   value={asStr(formState.register_limit_count, '3')}
                   onChange={(e) => setField('register_limit_count', e.target.value)}
                 />
-                <p className="text-sm leading-relaxed text-secondary">{t('settings.k155')}</p>
+                <p className="text-xs text-muted">{t('settings.k155')}</p>
               </div>
               <div className="space-y-1.5">
-                <Label>{t('settings.k156')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-register_limit_expire`}>{t('settings.k156')}</Label>
+                <Input id={`${fieldId}-register_limit_expire`}
                   type="number"
                   min={1}
                   value={asStr(formState.register_limit_expire, '60')}
                   onChange={(e) => setField('register_limit_expire', e.target.value)}
                 />
-                <p className="text-sm leading-relaxed text-secondary">{t('settings.k157')}</p>
+                <p className="text-xs text-muted">{t('settings.k157')}</p>
               </div>
             </div>
           </div>
@@ -1489,42 +1514,43 @@ export function SettingsPage() {
           <div className="space-y-3 border-t border-border pt-4">
             <div className="space-y-1">
               <h3 className="text-sm font-semibold">{t('settings.k158')}</h3>
-              <p className="text-sm leading-relaxed text-secondary">{t('settings.k159')}</p>
+              <p className="text-xs text-muted">{t('settings.k159')}</p>
             </div>
             <Switch
+              aria-label={t('settings.k158')}
               checked={asBool(formState.password_limit_enable, true)}
               onCheckedChange={(v) => setField('password_limit_enable', v)}
             />
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div className="space-y-1.5">
-                <Label>{t('settings.k160')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-password_limit_count`}>{t('settings.k160')}</Label>
+                <Input id={`${fieldId}-password_limit_count`}
                   type="number"
                   min={1}
                   value={asStr(formState.password_limit_count, '5')}
                   onChange={(e) => setField('password_limit_count', e.target.value)}
                 />
-                <p className="text-sm leading-relaxed text-secondary">{t('settings.k161')}</p>
+                <p className="text-xs text-muted">{t('settings.k161')}</p>
               </div>
               <div className="space-y-1.5">
-                <Label>{t('settings.k162')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-password_limit_expire`}>{t('settings.k162')}</Label>
+                <Input id={`${fieldId}-password_limit_expire`}
                   type="number"
                   min={1}
                   value={asStr(formState.password_limit_expire, '60')}
                   onChange={(e) => setField('password_limit_expire', e.target.value)}
                 />
-                <p className="text-sm leading-relaxed text-secondary">{t('settings.k163')}</p>
+                <p className="text-xs text-muted">{t('settings.k163')}</p>
               </div>
             </div>
           </div>
 
           <TwoFactorSection />
 
-          <div className="sticky bottom-4 flex justify-end rounded-[1.25rem] border border-border bg-surface p-3">
+          <div className="flex justify-end">
             <Button
               type="button"
-              disabled={saveConfigMutation.isPending}
+              disabled={settingsPending}
               onClick={() =>
                 saveConfig([
                   'secure_path',
@@ -1562,29 +1588,28 @@ export function SettingsPage() {
         </TabsContent>
 
         {/* 3. Email & Templates */}
-        <TabsContent value="email" className="min-w-0 space-y-5">
-          <div className="xb-section-rule"><h2 className="text-[1.375rem] font-bold tracking-[-0.02em]">{t('settings.k021')}</h2></div>
-          <div className="min-w-0 space-y-6 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-8">
+        <TabsContent value="email" className="space-y-5">
+          <div className="rounded-xl border border-border bg-surface p-6 space-y-5">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div className="space-y-1.5">
-                <Label>{t('settings.k047')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-email_host`}>{t('settings.k047')}</Label>
+                <Input id={`${fieldId}-email_host`}
                   placeholder="smtp.resend.com"
                   value={asStr(formState.email_host)}
                   onChange={(e) => setField('email_host', e.target.value)}
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('settings.k048')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-email_port`}>{t('settings.k048')}</Label>
+                <Input id={`${fieldId}-email_port`}
                   placeholder="465 / 587"
                   value={asStr(formState.email_port)}
                   onChange={(e) => setField('email_port', e.target.value)}
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('settings.k049')}</Label>
-                <Select
+                <Label htmlFor={`${fieldId}-email_encryption`}>{t('settings.k049')}</Label>
+                <Select id={`${fieldId}-email_encryption`}
                   value={asStr(formState.email_encryption, 'tls')}
                   onChange={(e) => setField('email_encryption', e.target.value)}
                 >
@@ -1594,23 +1619,23 @@ export function SettingsPage() {
                 </Select>
               </div>
               <div className="space-y-1.5">
-                <Label>{t('settings.k051')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-email_username`}>{t('settings.k051')}</Label>
+                <Input id={`${fieldId}-email_username`}
                   value={asStr(formState.email_username)}
                   onChange={(e) => setField('email_username', e.target.value)}
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('settings.k052')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-email_password`}>{t('settings.k052')}</Label>
+                <Input id={`${fieldId}-email_password`}
                   type="password"
                   value={asStr(formState.email_password)}
                   onChange={(e) => setField('email_password', e.target.value)}
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('settings.k053')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-email_from_address`}>{t('settings.k053')}</Label>
+                <Input id={`${fieldId}-email_from_address`}
                   placeholder="noreply@example.com"
                   value={asStr(formState.email_from_address)}
                   onChange={(e) => setField('email_from_address', e.target.value)}
@@ -1619,7 +1644,7 @@ export function SettingsPage() {
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
-              <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+              <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
                 <Switch
                   checked={asBool(formState.remind_mail_enable)}
                   onCheckedChange={(v) => setField('remind_mail_enable', v)}
@@ -1627,19 +1652,19 @@ export function SettingsPage() {
                 <span>{t('settings.k054')}</span>
               </label>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   type="button"
                   variant="outline"
-                  disabled={testMailMutation.isPending}
-                  onClick={() => testMailMutation.mutate()}
+                  disabled={settingsPending}
+                  onClick={() => void runConfigWrite(() => testMailMutation.mutateAsync())}
                 >
                   <Mail className="h-4 w-4" />
                   <span>{t('settings.k055')}</span>
                 </Button>
                 <Button
                   type="button"
-                  disabled={saveConfigMutation.isPending}
+                  disabled={settingsPending}
                   onClick={() =>
                     saveConfig([
                       'email_host',
@@ -1660,20 +1685,21 @@ export function SettingsPage() {
           </div>
 
           {/* Mail Template Editor */}
-          <div className="space-y-4 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-8">
+          <div className="rounded-xl border border-border bg-surface p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h3 className="text-sm font-semibold text-foreground">{t('settings.k057')}</h3>
-                <p className="text-sm text-secondary">
+                <p className="text-xs text-secondary">
                   {t('settings.k095')}
                 </p>
               </div>
               <Select
                 className="w-48"
+                aria-label={t('settings.k057')}
                 value={selectedMailTpl}
-                disabled={mailTplPending}
+                disabled={mailTplPending || !mailTemplatesQuery.isSuccess}
                 onChange={(e) => {
-                  if (mailTplMutex.pendingRef.current) return;
+                  if (mailWriting.current || mailTplMutex.pendingRef.current) return;
                   // Round-6 V5 (C-M5): clear synchronously so the
                   // previous template's content can never be saved
                   // over the newly selected one.
@@ -1683,6 +1709,9 @@ export function SettingsPage() {
                   setSelectedMailTpl(e.target.value);
                 }}
               >
+                {!mailTemplatesQuery.data?.some((tpl) => tpl.name === selectedMailTpl) && (
+                  <option value={selectedMailTpl}>{selectedMailTpl}</option>
+                )}
                 {(mailTemplatesQuery.data ?? []).map((tpl) => (
                   <option key={tpl.name} value={tpl.name}>
                     {tpl.label} ({tpl.name})
@@ -1691,25 +1720,32 @@ export function SettingsPage() {
               </Select>
             </div>
 
+            {mailTemplatesQuery.isError && <LoadError query={mailTemplatesQuery} compact />}
+            {mailTemplatesQuery.isPending && <p className="text-xs text-muted">{t('common.loading')}</p>}
+            {mailTemplatesQuery.isSuccess && mailTemplatesQuery.data.length === 0 && (
+              <p className="text-xs text-muted">{t('common.noRecords')}</p>
+            )}
+
             {mailTemplateDetailQuery.isError ? (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-[1.25rem] border border-border bg-surface p-4">
-                <p className="text-sm text-secondary">{t('common.loadFailed')}</p>
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface p-4">
+                <p className="text-xs text-muted">{t('common.loadFailed')}</p>
                 <Button type="button" onClick={() => void mailTemplateDetailQuery.refetch()}>
                   {t('common.refresh')}
                 </Button>
               </div>
             ) : null}
             <div className="space-y-1.5">
-              <Label>{t('settings.k058')}</Label>
-              <Input value={mailSubject} disabled={mailTplPending} onChange={(e) => { mailTplDirtyRef.current = true; setMailSubject(e.target.value); }} />
+              <Label htmlFor={`${fieldId}-subject`}>{t('settings.k058')}</Label>
+              <Input id={`${fieldId}-subject`} value={mailSubject} disabled={mailTplPending || !mailTemplateDetailQuery.isSuccess} onChange={(e) => { mailTplDirtyRef.current = true; setMailSubject(e.target.value); }} />
             </div>
 
             <div className="space-y-1.5">
-              <Label>{t('settings.k059')}</Label>
+              <Label htmlFor={`${fieldId}-body`}>{t('settings.k059')}</Label>
               <Textarea
+                id={`${fieldId}-body`}
                 rows={6}
-                className="font-mono text-sm"
-                disabled={mailTplPending}
+                className="font-mono text-xs"
+                disabled={mailTplPending || !mailTemplateDetailQuery.isSuccess}
                 value={mailContent}
                 onChange={(e) => { mailTplDirtyRef.current = true; setMailContent(e.target.value); }}
               />
@@ -1720,7 +1756,8 @@ export function SettingsPage() {
                 type="button"
                 variant="outline"
                 disabled={mailTplPending || !mailTemplateDetailQuery.isSuccess}
-                onClick={() => { if (!mailTplPending) resetMailTplMutation.mutate({ ...mailTplRef.current }); }}
+                size="sm"
+                onClick={() => void runMailWrite(() => resetMailTplMutation.mutateAsync({ ...mailTplRef.current }))}
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 <span>{t('settings.k060')}</span>
@@ -1728,7 +1765,8 @@ export function SettingsPage() {
               <Button
                 type="button"
                 disabled={mailTplPending || !mailTemplateDetailQuery.isSuccess}
-                onClick={() => { if (!mailTplPending) saveMailTplMutation.mutate(); }}
+                size="sm"
+                onClick={() => void runMailWrite(() => saveMailTplMutation.mutateAsync())}
               >
                 <Save className="h-3.5 w-3.5" />
                 <span>{t('settings.k061')}</span>
@@ -1740,13 +1778,12 @@ export function SettingsPage() {
         {/* 4. Subscribe & Templates */}
         <TabsContent
           value="subscribe"
-          className="min-w-0 space-y-6 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-8"
+          className="rounded-xl border border-border bg-surface p-6 space-y-5"
         >
-          <div className="xb-section-rule"><h2 className="text-[1.375rem] font-bold tracking-[-0.02em]">{t('settings.k022')}</h2></div>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <Label>{t('settings.k062')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-subscribe_path`}>{t('settings.k062')}</Label>
+              <Input id={`${fieldId}-subscribe_path`}
                 className="font-mono"
                 value={asStr(formState.subscribe_path, 's')}
                 onChange={(e) => setField('subscribe_path', e.target.value)}
@@ -1754,8 +1791,8 @@ export function SettingsPage() {
             </div>
 
             <div className="space-y-1.5">
-              <Label>{t('settings.k063')}</Label>
-              <Select
+              <Label htmlFor={`${fieldId}-reset_traffic_method`}>{t('settings.k063')}</Label>
+              <Select id={`${fieldId}-reset_traffic_method`}
                 value={asStr(formState.reset_traffic_method, '0')}
                 onChange={(e) => setField('reset_traffic_method', Number(e.target.value))}
               >
@@ -1769,29 +1806,29 @@ export function SettingsPage() {
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+          <div className="flex flex-wrap gap-6">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.plan_change_enable, true)}
                 onCheckedChange={(v) => setField('plan_change_enable', v)}
               />
               <span>{t('settings.k067')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.surplus_enable, true)}
                 onCheckedChange={(v) => setField('surplus_enable', v)}
               />
               <span>{t('settings.k068')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.show_info_to_server_enable)}
                 onCheckedChange={(v) => setField('show_info_to_server_enable', v)}
               />
               <span>{t('settings.k069')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.show_protocol_to_server_enable)}
                 onCheckedChange={(v) => setField('show_protocol_to_server_enable', v)}
@@ -1802,29 +1839,29 @@ export function SettingsPage() {
 
           <div className="grid grid-cols-1 gap-4 border-t border-border pt-4 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <Label>{t('settings.k071')}</Label>
-              <Textarea
+              <Label htmlFor={`${fieldId}-subscribe_template_clashmeta`}>{t('settings.k071')}</Label>
+              <Textarea id={`${fieldId}-subscribe_template_clashmeta`}
                 rows={6}
-                className="font-mono text-sm"
+                className="font-mono text-xs"
                 value={asStr(formState.subscribe_template_clashmeta)}
                 onChange={(e) => setField('subscribe_template_clashmeta', e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k072')}</Label>
-              <Textarea
+              <Label htmlFor={`${fieldId}-subscribe_template_singbox`}>{t('settings.k072')}</Label>
+              <Textarea id={`${fieldId}-subscribe_template_singbox`}
                 rows={6}
-                className="font-mono text-sm"
+                className="font-mono text-xs"
                 value={asStr(formState.subscribe_template_singbox)}
                 onChange={(e) => setField('subscribe_template_singbox', e.target.value)}
               />
             </div>
           </div>
 
-          <div className="sticky bottom-4 flex justify-end rounded-[1.25rem] border border-border bg-surface p-3">
+          <div className="flex justify-end">
             <Button
               type="button"
-              disabled={saveConfigMutation.isPending}
+              disabled={settingsPending}
               onClick={() =>
                 saveConfig([
                   'subscribe_path',
@@ -1847,14 +1884,13 @@ export function SettingsPage() {
         {/* 5. Server Node Sync */}
         <TabsContent
           value="server"
-          className="min-w-0 space-y-6 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-8"
+          className="rounded-xl border border-border bg-surface p-6 space-y-5"
         >
-          <div className="xb-section-rule"><h2 className="text-[1.375rem] font-bold tracking-[-0.02em]">{t('settings.k023')}</h2></div>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5 sm:col-span-2">
-              <Label>{t('settings.k074')}</Label>
+              <Label htmlFor={`${fieldId}-server_token`}>{t('settings.k074')}</Label>
               <div className="flex gap-2">
-                <Input
+                <Input id={`${fieldId}-server_token`}
                   type={tokenVisible ? 'text' : 'password'}
                   className="font-mono flex-1"
                   value={tokenVisible && revealedToken ? revealedToken : asStr(formState.server_token)}
@@ -1869,7 +1905,7 @@ export function SettingsPage() {
                   size="icon"
                   title={tokenVisible ? t('settings.k099') : t('settings.k098')}
                   aria-label={tokenVisible ? t('settings.k099') : t('settings.k098')}
-                  disabled={revealTokenMutation.isPending}
+                  disabled={settingsPending}
                   onClick={() => {
                     if (tokenVisible) {
                       setTokenVisible(false);
@@ -1900,12 +1936,12 @@ export function SettingsPage() {
                 </Button>
               </div>
               {newToken && (
-                <div className="rounded-lg border border-warning/50 bg-warning/10 p-3 space-y-2">
-                  <p className="text-sm font-medium text-warning">
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-2">
+                  <p className="text-xs font-medium text-amber-600 dark:text-amber-400">
                     {t('settings.k106')}
                   </p>
                   <div className="flex gap-2">
-                    <Input readOnly className="font-mono flex-1" value={newToken} />
+                    <Input aria-label={t('settings.k074')} readOnly className="font-mono flex-1" value={newToken} />
                     <Button
                       type="button"
                       variant="outline"
@@ -1921,24 +1957,24 @@ export function SettingsPage() {
               )}
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k075')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-server_pull_interval`}>{t('settings.k075')}</Label>
+              <Input id={`${fieldId}-server_pull_interval`}
                 type="number"
                 value={asStr(formState.server_pull_interval, '60')}
                 onChange={(e) => setField('server_pull_interval', e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k076')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-server_push_interval`}>{t('settings.k076')}</Label>
+              <Input id={`${fieldId}-server_push_interval`}
                 type="number"
                 value={asStr(formState.server_push_interval, '60')}
                 onChange={(e) => setField('server_push_interval', e.target.value)}
               />
             </div>
             <div className="space-y-1.5 sm:col-span-2">
-              <Label>{t('settings.k077')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-server_ws_url`}>{t('settings.k077')}</Label>
+              <Input id={`${fieldId}-server_ws_url`}
                 placeholder="wss://panel.example.com/ws"
                 className="font-mono"
                 value={asStr(formState.server_ws_url)}
@@ -1949,21 +1985,21 @@ export function SettingsPage() {
 
           <div className="flex items-center justify-between border-t border-border pt-4">
             <div className="flex flex-col gap-2">
-              <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+              <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
                 <Switch
                   checked={asBool(formState.server_ws_enable, true)}
                   onCheckedChange={(v) => setField('server_ws_enable', v)}
                 />
                 <span>{t('settings.k078')}</span>
               </label>
-              <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+              <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
                 <Switch
                   checked={asBool(formState.fast_cutoff_enable, true)}
                   onCheckedChange={(v) => setField('fast_cutoff_enable', v)}
                 />
                 <span>{t('settings.k176')}</span>
               </label>
-              <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+              <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
                 <Switch
                   checked={asBool(formState.real_ip_resolve_enable, true)}
                   onCheckedChange={(v) => setField('real_ip_resolve_enable', v)}
@@ -1971,7 +2007,7 @@ export function SettingsPage() {
                 <span>{t('settings.k177')}</span>
               </label>
               <div className="space-y-1">
-                <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+                <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
                   <Switch
                     checked={nodeAuthRequireMachineToken}
                     onCheckedChange={(v) =>
@@ -1980,7 +2016,7 @@ export function SettingsPage() {
                   />
                   <span>{t('settings.k178')}</span>
                 </label>
-                <p className="max-w-xl text-sm font-medium text-warning">
+                <p className="max-w-xl text-xs font-medium text-amber-600 dark:text-amber-400">
                   {t('settings.k179')}
                 </p>
               </div>
@@ -1989,8 +2025,7 @@ export function SettingsPage() {
             <Button
               type="button"
               disabled={
-                saveConfigMutation.isPending ||
-                nodeAuthRequireMachineTokenMutation.isPending
+                settingsPending
               }
               onClick={handleSaveServerConfig}
             >
@@ -2011,7 +2046,7 @@ export function SettingsPage() {
                 </Button>
                 <Button
                   type="button"
-                  disabled={rotateTokenMutation.isPending}
+                  disabled={settingsPending}
                   onClick={() => {
                     setRotateDialogOpen(false);
                     requestStepUp(async (creds) => {
@@ -2042,10 +2077,11 @@ export function SettingsPage() {
                 <DialogDescription>{t('settings.k181')}</DialogDescription>
               </DialogHeader>
               <div className="space-y-1.5">
-                <Label>{t('settings.k182')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-nodeAuthPassword`}>{t('settings.k182')}</Label>
+                <Input id={`${fieldId}-nodeAuthPassword`}
                   type="password"
                   autoComplete="current-password"
+                  disabled={nodeAuthPending}
                   value={nodeAuthPassword}
                   onChange={(e) => setNodeAuthPassword(e.target.value)}
                   onKeyDown={(e) => {
@@ -2056,9 +2092,10 @@ export function SettingsPage() {
                 />
               </div>
               <div className="space-y-1.5">
-                <Label>{t('settings.k233')}</Label>
-                <Input
+                <Label htmlFor={`${fieldId}-nodeAuthCode`}>{t('settings.k233')}</Label>
+                <Input id={`${fieldId}-nodeAuthCode`}
                   autoComplete="one-time-code"
+                  disabled={nodeAuthPending}
                   value={nodeAuthCode}
                   onChange={(e) => setNodeAuthCode(e.target.value)}
                   onKeyDown={(e) => {
@@ -2073,7 +2110,7 @@ export function SettingsPage() {
                   type="button"
                   variant="outline"
                   disabled={nodeAuthPending}
-                  onClick={() => setNodeAuthDialogOpen(false)}
+                  onClick={() => { if (!nodeAuthPendingRef.current) setNodeAuthDialogOpen(false); }}
                 >
                   {t('settings.k107')}
                 </Button>
@@ -2081,9 +2118,7 @@ export function SettingsPage() {
                   type="button"
                   disabled={
                     !nodeAuthPassword ||
-                    nodeAuthPending ||
-                    saveConfigMutation.isPending ||
-                    nodeAuthRequireMachineTokenMutation.isPending
+                    settingsPending
                   }
                   onClick={() => void confirmNodeAuthRequireMachineToken()}
                 >
@@ -2097,66 +2132,65 @@ export function SettingsPage() {
         {/* 6. Invite & Commission */}
         <TabsContent
           value="invite"
-          className="min-w-0 space-y-6 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-8"
+          className="rounded-xl border border-border bg-surface p-6 space-y-5"
         >
-          <div className="xb-section-rule"><h2 className="text-[1.375rem] font-bold tracking-[-0.02em]">{t('orders.k019')}</h2></div>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div className="space-y-1.5">
-              <Label>{t('settings.k080')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-invite_commission`}>{t('settings.k080')}</Label>
+              <Input id={`${fieldId}-invite_commission`}
                 type="number"
                 value={asStr(formState.invite_commission, '10')}
                 onChange={(e) => setField('invite_commission', e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k081')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-invite_gen_limit`}>{t('settings.k081')}</Label>
+              <Input id={`${fieldId}-invite_gen_limit`}
                 type="number"
                 value={asStr(formState.invite_gen_limit, '5')}
                 onChange={(e) => setField('invite_gen_limit', e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k082')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-commission_withdraw_limit`}>{t('settings.k082')}</Label>
+              <Input id={`${fieldId}-commission_withdraw_limit`}
                 type="number"
                 value={asStr(formState.commission_withdraw_limit, '100')}
                 onChange={(e) => setField('commission_withdraw_limit', e.target.value)}
               />
             </div>
             <div className="space-y-1.5 sm:col-span-3">
-              <Label>{t('settings.k083')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-commission_withdraw_method_text`}>{t('settings.k083')}</Label>
+              <Input id={`${fieldId}-commission_withdraw_method_text`}
                 value={asStr(formState.commission_withdraw_method_text)}
                 onChange={(e) => setField('commission_withdraw_method_text', e.target.value)}
               />
             </div>
           </div>
 
-          <div className="grid gap-3 border-t border-border pt-5 sm:grid-cols-2">
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+          <div className="flex flex-wrap gap-6 border-t border-border pt-4">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.invite_force)}
                 onCheckedChange={(v) => setField('invite_force', v)}
               />
               <span>{t('settings.k084')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.commission_first_time_enable, true)}
                 onCheckedChange={(v) => setField('commission_first_time_enable', v)}
               />
               <span>{t('settings.k085')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.commission_auto_check_enable, true)}
                 onCheckedChange={(v) => setField('commission_auto_check_enable', v)}
               />
               <span>{t('settings.k086')}</span>
             </label>
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.withdraw_close_enable)}
                 onCheckedChange={(v) => setField('withdraw_close_enable', v)}
@@ -2165,10 +2199,10 @@ export function SettingsPage() {
             </label>
           </div>
 
-          <div className="sticky bottom-4 flex justify-end rounded-[1.25rem] border border-border bg-surface p-3">
+          <div className="flex justify-end">
             <Button
               type="button"
-              disabled={saveConfigMutation.isPending}
+              disabled={settingsPending}
               onClick={() =>
                 saveConfig([
                   'invite_force',
@@ -2191,40 +2225,39 @@ export function SettingsPage() {
         {/* 7. Telegram Bot */}
         <TabsContent
           value="telegram"
-          className="min-w-0 space-y-6 rounded-[1.25rem] border border-border bg-surface p-6 sm:p-8"
+          className="rounded-xl border border-border bg-surface p-6 space-y-5"
         >
-          <div className="xb-section-rule"><h2 className="text-[1.375rem] font-bold tracking-[-0.02em]">{t('settings.k024')}</h2></div>
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
-              <Label>Telegram Bot Token</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-telegram_bot_token`}>Telegram Bot Token</Label>
+              <Input id={`${fieldId}-telegram_bot_token`}
                 placeholder="123456789:ABCdefGHIjklMNO..."
-                className="font-mono text-sm"
+                className="font-mono text-xs"
                 value={asStr(formState.telegram_bot_token)}
                 onChange={(e) => setField('telegram_bot_token', e.target.value)}
               />
             </div>
             <div className="space-y-1.5">
-              <Label>{t('settings.k089')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-telegram_discuss_link`}>{t('settings.k089')}</Label>
+              <Input id={`${fieldId}-telegram_discuss_link`}
                 placeholder="https://t.me/your_group"
                 value={asStr(formState.telegram_discuss_link)}
                 onChange={(e) => setField('telegram_discuss_link', e.target.value)}
               />
             </div>
             <div className="space-y-1.5 sm:col-span-2">
-              <Label>{t('settings.k184')}</Label>
-              <Input
+              <Label htmlFor={`${fieldId}-telegram_webhook_url`}>{t('settings.k184')}</Label>
+              <Input id={`${fieldId}-telegram_webhook_url`}
                 placeholder="https://hook.example.com"
                 value={asStr(formState.telegram_webhook_url)}
                 onChange={(e) => setField('telegram_webhook_url', e.target.value)}
               />
-              <p className="text-sm leading-relaxed text-secondary">{t('settings.k185')}</p>
+              <p className="text-xs text-muted-foreground">{t('settings.k185')}</p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
-            <label className="flex min-h-11 items-center gap-3 rounded-xl border border-border bg-subtle/40 px-4 py-2 text-sm font-semibold cursor-pointer">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
               <Switch
                 checked={asBool(formState.telegram_bot_enable)}
                 onCheckedChange={(v) => setField('telegram_bot_enable', v)}
@@ -2232,11 +2265,11 @@ export function SettingsPage() {
               <span>{t('settings.k090')}</span>
             </label>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 type="button"
                 variant="outline"
-                disabled={webhookMutation.isPending || !configQuery.isSuccess}
+                disabled={settingsPending || !configQuery.isSuccess}
                 onClick={() =>
                   requestStepUp(async (creds) => {
                     await webhookMutation.mutateAsync(creds);
@@ -2248,7 +2281,7 @@ export function SettingsPage() {
               </Button>
               <Button
                 type="button"
-                disabled={saveConfigMutation.isPending}
+                disabled={settingsPending}
                 onClick={() =>
                   saveConfig([
                     'telegram_bot_enable',
@@ -2269,11 +2302,7 @@ export function SettingsPage() {
       <Dialog
         open={stepUpAction !== null}
         onOpenChange={(open) => {
-          if (!open && !stepUpPending) {
-            setStepUpAction(null);
-            setStepUpPassword('');
-            setStepUpCode('');
-          }
+          if (!open && !configWriting.current) closeStepUp();
         }}
       >
         <DialogContent>
@@ -2282,10 +2311,11 @@ export function SettingsPage() {
             <DialogDescription>{t('settings.k231')}</DialogDescription>
           </DialogHeader>
           <div className="space-y-1.5">
-            <Label>{t('settings.k232')}</Label>
-            <Input
+            <Label htmlFor={`${fieldId}-stepUpPassword`}>{t('settings.k232')}</Label>
+            <Input id={`${fieldId}-stepUpPassword`}
               type="password"
               autoComplete="current-password"
+              disabled={stepUpPending}
               value={stepUpPassword}
               onChange={(e) => setStepUpPassword(e.target.value)}
               onKeyDown={(e) => {
@@ -2294,9 +2324,10 @@ export function SettingsPage() {
             />
           </div>
           <div className="space-y-1.5">
-            <Label>{t('settings.k233')}</Label>
-            <Input
+            <Label htmlFor={`${fieldId}-stepUpCode`}>{t('settings.k233')}</Label>
+            <Input id={`${fieldId}-stepUpCode`}
               autoComplete="one-time-code"
+              disabled={stepUpPending}
               value={stepUpCode}
               onChange={(e) => setStepUpCode(e.target.value)}
               onKeyDown={(e) => {
@@ -2309,7 +2340,7 @@ export function SettingsPage() {
               type="button"
               variant="outline"
               disabled={stepUpPending}
-              onClick={() => setStepUpAction(null)}
+              onClick={() => { if (!configWriting.current) closeStepUp(); }}
             >
               {t('settings.k107')}
             </Button>

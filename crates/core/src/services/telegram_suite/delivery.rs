@@ -109,7 +109,9 @@ pub async fn drain_batch(
     let mut failed = 0i64;
     let mut skipped = 0i64;
     for row in rows {
-        let payload_raw = store::kv_get(pool, &format!("delivery:payload:{}", row.id)).await?;
+        let Some(payload_raw) = store::claimed_payload(pool, row.id, row.attempts).await? else {
+            continue;
+        };
         let payload: Value = payload_raw
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
@@ -175,36 +177,20 @@ pub async fn drain_batch(
                 // R7/E-H5: a failed mark leaves the row 'sending' for
                 // stale reclaim (possible one duplicate send) — it
                 // must not abort the rest of the batch.
-                if let Err(e) = store::delivery_mark(pool, row.id, "sent", None, row.attempts).await
-                {
-                    warn!(delivery_id = row.id, error = %e, "Suite delivery sent but mark failed; stale reclaim will retry");
-                } else {
-                    let _ = store::kv_del(pool, &format!("delivery:payload:{}", row.id)).await;
-                }
+                finish_delivery(pool, &row, "sent", None).await;
                 let _ =
                     store::kv_set(pool, "heartbeat:queue", &store::now_unix().to_string()).await;
                 sent += 1;
             }
             Err(e) => {
                 if payload_empty || row.attempts >= MAX_DELIVERY_ATTEMPTS {
-                    if let Err(me) = store::delivery_mark(
-                        pool,
-                        row.id,
-                        "failed",
-                        Some(&store::short_error(&e)),
-                        row.attempts,
-                    )
-                    .await
-                    {
-                        warn!(delivery_id = row.id, error = %me, "Suite delivery failed-mark failed; stale reclaim will retry");
-                    }
-                    let _ = store::kv_del(pool, &format!("delivery:payload:{}", row.id)).await;
+                    finish_delivery(pool, &row, "failed", Some(&store::short_error(&e))).await;
                     // Per-item failure line, like the original's per-user
                     // log rows: the DB row already carries the short
                     // error, the journal gets the full underlying cause.
                     // The recipient is deliberately NOT logged — on the
                     // email channel it is a private email address.
-                    warn!(delivery_id = row.id, channel = row.channel.as_str(), error = %e, detail = %e.log_detail(), "Suite delivery exhausted all attempts; marked failed");
+                    warn!(delivery_id = row.id, channel = row.channel.as_str(), error = %e, detail = %e.log_detail(), "Suite delivery failed");
                     failed += 1;
                 } else {
                     // Back to queued for the next pass (attempts already
@@ -226,4 +212,23 @@ pub async fn drain_batch(
         }
     }
     Ok((sent, failed, skipped))
+}
+
+async fn finish_delivery(
+    pool: &PgPool,
+    row: &store::DeliveryRow,
+    status: &str,
+    reason: Option<&str>,
+) {
+    match store::delivery_mark(pool, row.id, status, reason, row.attempts).await {
+        Ok(1) => {
+            if let Err(error) = store::kv_del(pool, &format!("delivery:payload:{}", row.id)).await {
+                warn!(delivery_id = row.id, %error, "Suite delivery payload cleanup failed");
+            }
+        }
+        Ok(_) => warn!(delivery_id = row.id, status, "Suite delivery claim expired"),
+        Err(error) => {
+            warn!(delivery_id = row.id, status, %error, "Suite delivery mark failed; stale reclaim will retry")
+        }
+    }
 }

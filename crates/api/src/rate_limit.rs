@@ -111,6 +111,10 @@ pub async fn api_rate_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
+    shared_rate_limit(State(Arc::new(state)), req, next).await
+}
+
+pub(crate) fn extract_client_ip(req: &Request, state: &AppState, enabled: bool) -> Option<String> {
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
@@ -125,16 +129,25 @@ pub async fn api_rate_limit_middleware(
         .and_then(|v| v.to_str().ok());
     let x_real_ip = req.headers().get("x-real-ip").and_then(|v| v.to_str().ok());
 
-    let ip_key = resolve_real_client_ip(
+    resolve_real_client_ip(
         peer_ip,
         cf_ip,
         xff,
         x_real_ip,
         &state.trusted_proxies,
         &state.cloudflare_proxies,
-        state.real_ip_resolve_enabled().await,
+        enabled,
     )
-    .unwrap_or_else(|| "local-inproc".to_string());
+}
+
+pub(crate) async fn shared_rate_limit(
+    State(state): State<Arc<AppState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let enabled = state.real_ip_resolve_enabled().await;
+    let ip_key =
+        extract_client_ip(&req, &state, enabled).unwrap_or_else(|| "local-inproc".to_string());
 
     let path = req.uri().path().to_string();
 

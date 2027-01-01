@@ -2,7 +2,7 @@ import { zodResolver } from '@hookform/resolvers/zod';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { ArrowRight, Eye, EyeOff, LockKeyhole, Mail } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useForm } from 'react-hook-form';
 import { z } from 'zod';
 import {
@@ -20,18 +20,19 @@ import { LanguageSwitcher } from '@/components/LanguageSwitcher';
 import { ThemeToggle } from '@/components/ThemeToggle';
 import { captchaRequestFields, resolveAdminCaptchaConfig } from '@/lib/captcha';
 import { isSafeImageUrl } from '@/lib/safeUrl';
+import { useWriteLock } from '@/lib/use-write-lock';
 import { useAdminAuth } from '@/providers/auth';
 import { useToast } from '@/providers/toast';
 import { t, useLocale } from '@/i18n';
 import './LoginPage.css';
 
-const loginSchema = z.object({
+const createLoginSchema = () => z.object({
   email: z.string().trim().email(t('login.k001')),
   password: z.string().min(6, t('login.k002')),
   securePath: z.string().trim().min(1, t('login.k003')),
 });
 
-type LoginFormValues = z.infer<typeof loginSchema>;
+type LoginFormValues = z.infer<ReturnType<typeof createLoginSchema>>;
 
 export function LoginPage() {
   const { setAdminAuth } = useAdminAuth();
@@ -65,7 +66,9 @@ export function LoginPage() {
   // Subscribe to locale changes so the page re-renders when the
   // language is switched from the header (the static `t()` reads the
   // current locale at render time).
-  useLocale();
+  const { locale } = useLocale();
+  const loginSchema = useMemo(createLoginSchema, [locale]);
+  const { runWrite } = useWriteLock();
 
   const [showPassword, setShowPassword] = useState(false);
 
@@ -84,6 +87,9 @@ export function LoginPage() {
       securePath: getSecurePath(),
     },
   });
+  useEffect(() => {
+    if (form.formState.isSubmitted) void form.trigger();
+  }, [locale, form]);
 
   const loginMutation = useMutation({
     mutationFn: async (values: LoginFormValues) => {
@@ -91,8 +97,8 @@ export function LoginPage() {
       // switch is unknown — submitting now would send no token and
       // fail with a bare captcha error. Block until the config loads
       // (retry in the banner below).
-      if (siteNameQuery.isError) {
-        throw new ApiRequestError(t('login.k032'), 400);
+      if (!siteNameQuery.isSuccess) {
+        throw new ApiRequestError(t(siteNameQuery.isError ? 'login.k032' : 'common.loading'), 400);
       }
       // Round-8 C8-P2-10: persist the typed secure path only
       // after a successful admin login (a typo must not overwrite
@@ -183,7 +189,7 @@ export function LoginPage() {
     onError: (err) => {
       if (
         err instanceof ApiRequestError &&
-        ((err as { code?: number }).code === 400004 || err.status === 429)
+        (err.code === 400004 || err.status === 429)
       ) {
         // Challenge expired or too many guesses: back to the password step.
         setTwoFactor(null);
@@ -249,7 +255,7 @@ export function LoginPage() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                if (!twoFactorMutation.isPending) twoFactorMutation.mutate(twoFactorCode);
+                void runWrite(() => twoFactorMutation.mutateAsync(twoFactorCode));
               }}
               className="mt-7 space-y-4"
             >
@@ -260,6 +266,7 @@ export function LoginPage() {
                   autoComplete="one-time-code"
                   placeholder="123456"
                   maxLength={9}
+                  disabled={twoFactorMutation.isPending}
                   value={twoFactorCode}
                   onChange={(e) =>
                     setTwoFactorCode(e.target.value.replace(/[^A-Za-z0-9-]/g, '').slice(0, 9))
@@ -280,6 +287,7 @@ export function LoginPage() {
                 variant="ghost"
                 size="sm"
                 className="w-full"
+                disabled={twoFactorMutation.isPending}
                 onClick={() => {
                   setTwoFactor(null);
                   setTwoFactorCode('');
@@ -290,7 +298,7 @@ export function LoginPage() {
             </form>
           ) : (
             <form
-              onSubmit={form.handleSubmit((vals) => { if (!loginMutation.isPending) loginMutation.mutate(vals); })}
+              onSubmit={form.handleSubmit((vals) => runWrite(() => loginMutation.mutateAsync(vals)))}
               className="mt-7 space-y-4"
             >
               <div className="space-y-1.5">
@@ -353,8 +361,8 @@ export function LoginPage() {
 
               <CaptchaWidget ref={captchaRef} config={captchaConfig} v3Action="login" />
 
-              <Button type="submit" size="lg" className="w-full mt-2" disabled={loginMutation.isPending || siteNameQuery.isError}>
-                {loginMutation.isPending ? t('login.k012') : t('login.k013')}
+              <Button type="submit" size="lg" className="w-full mt-2" disabled={loginMutation.isPending || !siteNameQuery.isSuccess}>
+                {loginMutation.isPending ? t('login.k012') : siteNameQuery.isPending ? t('common.loading') : t('login.k013')}
                 {!loginMutation.isPending && <ArrowRight className="h-4 w-4" aria-hidden="true" />}
               </Button>
             </form>

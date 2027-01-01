@@ -843,8 +843,9 @@ pub struct TwoFactorStatus {
     pub unused_recovery_codes: i64,
 }
 
-/// Setup response: QR code (SVG) + manual-entry secret + otpauth URL.
-/// The secret is shown exactly here — the server never returns it again.
+/// Setup or rebind response with an otpauth URL, SVG QR code, and manual-entry secret.
+/// Setup can return an existing binding after password and current-code verification.
+/// Rebind returns a new pending secret.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TwoFactorSetupResponse {
     pub otpauth_url: String,

@@ -1240,15 +1240,7 @@ async fn handle_node_socket(
             refresh_removed_cleanup_round21(&srv_svc, &pending_cleanup).await;
         }
         drop(tx);
-        if tokio::time::timeout(
-            Duration::from_secs(WS_WRITER_CLEANUP_TIMEOUT_SECS),
-            &mut writer_task,
-        )
-        .await
-        .is_err()
-        {
-            writer_task.abort();
-        }
+        finish_writer(writer_task).await;
         return;
     }
     // Periodic 55s server `ping` task (respecting the shared pending byte cap)
@@ -1934,17 +1926,7 @@ async fn handle_node_socket(
         ),
     };
     drop(tx);
-    // R6 P1-9: never await the writer unboundedly — a stalled
-    // socket must not leak the session task and its slot.
-    if tokio::time::timeout(
-        Duration::from_secs(WS_WRITER_CLEANUP_TIMEOUT_SECS),
-        &mut writer_task,
-    )
-    .await
-    .is_err()
-    {
-        writer_task.abort();
-    }
+    finish_writer(writer_task).await;
 
     match identity {
         WsSessionIdentity::SingleNode { node_id, .. } => {
@@ -2279,9 +2261,48 @@ async fn dispatch_ws_node_event(
     }
 }
 
+async fn finish_writer(mut writer_task: tokio::task::JoinHandle<()>) {
+    // The session select may already have consumed the writer's result.
+    if writer_task.is_finished() {
+        return;
+    }
+    if tokio::time::timeout(
+        Duration::from_secs(WS_WRITER_CLEANUP_TIMEOUT_SECS),
+        &mut writer_task,
+    )
+    .await
+    .is_err()
+    {
+        writer_task.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ws_cleanup_after_writer_won_select() {
+        let mut writer = tokio::spawn(async {});
+        (&mut writer).await.unwrap();
+        finish_writer(writer).await;
+    }
+
+    #[tokio::test]
+    async fn ws_cleanup_drains_or_aborts_writer() {
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        finish_writer(tokio::spawn(async move { tx.send(()).unwrap() })).await;
+        rx.try_recv().unwrap();
+
+        let (mut tx, rx) = tokio::sync::oneshot::channel::<()>();
+        finish_writer(tokio::spawn(async move {
+            let _ = rx.await;
+        }))
+        .await;
+        tokio::time::timeout(Duration::from_secs(1), tx.closed())
+            .await
+            .unwrap();
+    }
 
     /// F-19: the burst is consumed, then further messages are refused.
     #[test]

@@ -1,3 +1,4 @@
+import { useCommConfig } from '@/api/queries';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { ArrowLeft, Lock, Send } from 'lucide-react';
@@ -28,11 +29,7 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
   const [lightbox, setLightbox] = useState<{ urls: string[]; index: number } | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
-  const commConfigQuery = useQuery({
-    queryKey: ['user', 'comm', 'config'],
-    queryFn: async () => unwrapEnvelope(await apiClient.GET('/api/v1/user/comm/config')),
-    staleTime: 120_000,
-  });
+  const commConfigQuery = useCommConfig();
   const imageUploadEnabled = commConfigQuery.data?.ticket_image_upload_enable ?? false;
 
   const ticketQuery = useQuery({
@@ -43,10 +40,9 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
           params: { query: { id: ticketId } },
         }),
       );
-      if (Array.isArray(res)) {
-        return res.find((item) => item.id === ticketId) ?? null;
-      }
-      return res;
+      const item = Array.isArray(res) ? res.find(ticket => ticket.id === ticketId) : res;
+      if (!item || item.id !== ticketId) throw new ApiRequestError(t('common.loadFailed'));
+      return item;
     },
     refetchInterval: (query) => (query.state.data?.status === 0 ? 5000 : false),
   });
@@ -111,7 +107,7 @@ export function TicketDetailPage({ ticketId }: { ticketId: number }) {
 
   const handleReply = (e: FormEvent) => {
     e.preventDefault();
-    if (ticketPending || !replyText.trim()) return;
+    if (ticketPending || imagesUploading || !replyText.trim()) return;
     replyMutation.mutate({ message: replyText.trim(), images: replyImages });
   };
 

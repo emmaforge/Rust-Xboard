@@ -29,6 +29,12 @@ use crate::services::admin::dto::{
 };
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// UUID and node group replaced by a committed subscription credential reset.
+pub type ReplacedUserCredentials = (Uuid, Option<i64>);
+
+/// Enabled servers in list order, each paired with all its permission groups.
+pub type EnabledServerGroups = Vec<(i64, Vec<i64>)>;
+
 /// Per-node runtime state reported by the node (`v2_server_runtime_state`):
 /// last check/push timestamps, online user count, load status and metrics.
 /// Mirrors the original panel's `Server` appends (`last_check_at`,
@@ -467,6 +473,27 @@ pub trait AdminStore: Send + Sync {
 
     // --- Servers ---
     fn list_servers(&self) -> BoxFuture<'_, AppResult<Vec<Server>>>;
+    fn enabled_server_groups(&self) -> BoxFuture<'_, AppResult<EnabledServerGroups>> {
+        Box::pin(async move {
+            Ok(self
+                .list_servers()
+                .await?
+                .iter()
+                .filter(|s| s.enabled.unwrap_or(true))
+                .map(|s| (s.id, crate::services::server::extract_server_group_ids(s)))
+                .collect())
+        })
+    }
+
+    /// Same order and membership as filtering list_servers by a set of IDs.
+    fn servers_by_ids(&self, ids: &[i64]) -> BoxFuture<'_, AppResult<Vec<Server>>> {
+        let ids: std::collections::HashSet<_> = ids.iter().copied().collect();
+        Box::pin(async move {
+            let mut servers = self.list_servers().await?;
+            servers.retain(|s| ids.contains(&s.id));
+            Ok(servers)
+        })
+    }
     /// Servers ordered by the given sort clauses (node list column sorting).
     /// Unknown clause ids are ignored; with no valid clause the manual
     /// `sort` order (`sort ASC NULLS LAST, id ASC`) is used, so drag-sort
@@ -674,12 +701,14 @@ pub trait AdminStore: Send + Sync {
     ) -> BoxFuture<'_, AppResult<Vec<crate::services::server::CutoffUser>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// Rotates both credentials and returns the replaced UUID and its group.
+    /// Returns `None` when the user does not exist.
     fn reset_user_secret(
         &self,
         id: i64,
         new_token: &str,
         new_uuid: Uuid,
-    ) -> BoxFuture<'_, AppResult<bool>>;
+    ) -> BoxFuture<'_, AppResult<Option<ReplacedUserCredentials>>>;
     fn set_user_invite(
         &self,
         id: i64,
@@ -700,6 +729,11 @@ pub trait AdminStore: Send + Sync {
     fn drop_coupon(&self, id: i64) -> BoxFuture<'_, AppResult<bool>>;
 
     // --- Gift Cards ---
+    /// True only when both create and update check all referenced plans
+    /// inside their write transaction. Other stores keep service validation.
+    fn checks_gift_plans_on_write(&self) -> bool {
+        false
+    }
     fn query_gift_templates(
         &self,
         query: &GiftCardTemplateQuery,
