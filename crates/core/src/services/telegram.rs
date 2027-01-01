@@ -115,6 +115,62 @@ pub trait TelegramTicketReplier: Send + Sync {
     ) -> BoxFuture<'a, AppResult<()>> {
         Box::pin(async { Err(AppError::validation("工单回复未配置")) })
     }
+
+    /// Admin reply carrying stored ticket-image URLs (`images` column).
+    /// Default keeps the image reachable via markdown in the body so
+    /// repliers without image-column support still render it.
+    fn reply_ticket_with_images<'a>(
+        &'a self,
+        ticket_id: i64,
+        message: &'a str,
+        images: Vec<String>,
+        admin_user_id: i64,
+    ) -> BoxFuture<'a, AppResult<()>> {
+        Box::pin(async move {
+            let body = append_image_markdown(message, &images);
+            self.reply_ticket(ticket_id, &body, admin_user_id).await
+        })
+    }
+
+    /// User reply carrying stored ticket-image URLs. Default as above.
+    fn reply_ticket_as_user_with_images<'a>(
+        &'a self,
+        ticket_id: i64,
+        message: &'a str,
+        images: Vec<String>,
+        user_id: i64,
+    ) -> BoxFuture<'a, AppResult<()>> {
+        Box::pin(async move {
+            let body = append_image_markdown(message, &images);
+            self.reply_ticket_as_user(ticket_id, &body, user_id).await
+        })
+    }
+}
+
+/// Body plus `![image](url)` lines for stored ticket images.
+pub fn append_image_markdown(message: &str, images: &[String]) -> String {
+    let mut body = message.trim().to_string();
+    for url in images {
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(&format!("![image]({url})"));
+    }
+    body
+}
+
+/// Strict shape for a Bot API `file_path` (`photos/file_123.jpg`):
+/// relative, no traversal, no scheme/host smuggling into the file URL.
+pub fn valid_telegram_file_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && !path.starts_with('/')
+        && !path.contains("..")
+        && !path.contains('\\')
+        && !path.contains("://")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
 }
 
 /// Escapes legacy Telegram Markdown special characters (`Helper::escapeMarkdown`).
@@ -330,6 +386,20 @@ pub trait TelegramTransport: Send + Sync {
     ) -> BoxFuture<'a, AppResult<i64>> {
         let _ = (bot_token, chat_id, file_name, content, caption);
         Box::pin(async { Err(AppError::validation("Telegram 文件发送未配置")) })
+    }
+
+    /// Downloads a Bot API file (`getFile` + file endpoint) with a
+    /// hard byte cap. Default reports "not configured"; the
+    /// production transport overrides it. Implementations must never
+    /// put the bot token in errors or logs (the file URL embeds it).
+    fn download_file<'a>(
+        &'a self,
+        bot_token: &'a str,
+        file_id: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, AppResult<Vec<u8>>> {
+        let _ = (bot_token, file_id, max_bytes);
+        Box::pin(async { Err(AppError::validation("Telegram 文件下载未配置")) })
     }
 
     fn approve_chat_join_request<'a>(
@@ -560,6 +630,63 @@ impl TelegramTransport for ReqwestTelegramTransport {
                 .pointer("/result/message_id")
                 .and_then(Value::as_i64)
                 .unwrap_or(0))
+        })
+    }
+
+    fn download_file<'a>(
+        &'a self,
+        bot_token: &'a str,
+        file_id: &'a str,
+        max_bytes: usize,
+    ) -> BoxFuture<'a, AppResult<Vec<u8>>> {
+        Box::pin(async move {
+            let data = self
+                .call_api(bot_token, "getFile", json!({ "file_id": file_id }))
+                .await?;
+            let file_path = data
+                .pointer("/result/file_path")
+                .and_then(Value::as_str)
+                .filter(|p| valid_telegram_file_path(p))
+                .ok_or_else(|| AppError::business(502, 502, "Telegram 文件下载失败"))?;
+            if let Some(size) = data.pointer("/result/file_size").and_then(Value::as_u64)
+                && size > max_bytes as u64
+            {
+                return Err(AppError::validation("图片过大，请压缩后重试"));
+            }
+            // The URL embeds the bot token: never log it or put it in
+            // an error (reqwest::Error embeds the URL, same rule as
+            // call_api above).
+            let url = format!(
+                "https://api.telegram.org/file/bot{}/{}",
+                bot_token.trim(),
+                file_path
+            );
+            let mut resp = self
+                .client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|_| AppError::business(502, 502, "Telegram 文件下载失败"))?;
+            if !resp.status().is_success() {
+                return Err(AppError::business(502, 502, "Telegram 文件下载失败"));
+            }
+            if let Some(len) = resp.content_length()
+                && len > max_bytes as u64
+            {
+                return Err(AppError::validation("图片过大，请压缩后重试"));
+            }
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|_| AppError::business(502, 502, "Telegram 文件下载失败"))?
+            {
+                if bytes.len() + chunk.len() > max_bytes {
+                    return Err(AppError::validation("图片过大，请压缩后重试"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes)
         })
     }
 
@@ -1921,6 +2048,19 @@ mod tests {
             None
         );
         assert_eq!(parse_legacy_ticket_reply_id(""), None);
+    }
+
+    #[test]
+    fn telegram_file_path_shape_and_image_markdown() {
+        assert!(valid_telegram_file_path("photos/file_123.jpg"));
+        assert!(!valid_telegram_file_path("../secret"));
+        assert!(!valid_telegram_file_path("/photos/file_1.jpg"));
+        assert!(!valid_telegram_file_path("https://evil.example/x.jpg"));
+        assert!(!valid_telegram_file_path("photos\\file_1.jpg"));
+        assert_eq!(
+            append_image_markdown("[图片]", &["/uploads/ticket/abc.jpg".to_string()]),
+            "[图片]\n![image](/uploads/ticket/abc.jpg)"
+        );
     }
 
     #[test]

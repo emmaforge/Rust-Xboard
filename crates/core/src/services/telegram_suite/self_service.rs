@@ -7,7 +7,7 @@
 //!
 //! Ticket replies by message reply use the markers
 //! `TS-TICKET#id` (admin) / `TS-YOUR-TICKET#id` (user); photos in a
-//! ticket reply become `[Telegram图片:<file_id>]`.
+//! ticket reply are downloaded and stored as ticket images.
 
 use std::sync::Arc;
 
@@ -869,7 +869,7 @@ async fn cmd_ticket(
     }
     if args.len() > 1 {
         let body = args[1..].join(" ");
-        reply_to_ticket_as_user(svc, chat_id, user, ticket_id, &body).await?;
+        reply_to_ticket_as_user(svc, chat_id, user, ticket_id, &body, Vec::new()).await?;
         return Ok(());
     }
     send_user_ticket_detail(svc, chat_id, user, ticket_id).await?;
@@ -924,6 +924,7 @@ pub async fn reply_to_ticket_as_user(
     user: &User,
     ticket_id: i64,
     body: &str,
+    images: Vec<String>,
 ) -> AppResult<()> {
     let Some(ticket) = store::find_ticket(&svc.pool, ticket_id).await? else {
         svc.reply(chat_id, &templates::ticket_not_found()).await?;
@@ -942,7 +943,10 @@ pub async fn reply_to_ticket_as_user(
         svc.reply(chat_id, &templates::generic_failure()).await?;
         return Ok(());
     };
-    match replier.reply_ticket_as_user(ticket_id, body, user.id).await {
+    match replier
+        .reply_ticket_as_user_with_images(ticket_id, body, images, user.id)
+        .await
+    {
         Ok(()) => {
             svc.reply(chat_id, &templates::ticket_reply_ok(ticket_id))
                 .await?;
@@ -1375,10 +1379,6 @@ pub fn valid_photo_file_id(file_id: &str) -> bool {
         && file_id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-pub fn photo_placeholder(file_id: &str) -> String {
-    format!("[Telegram图片:{file_id}]")
 }
 
 /// Whether an image URL is allowed inside a ticket body: HTTPS, port

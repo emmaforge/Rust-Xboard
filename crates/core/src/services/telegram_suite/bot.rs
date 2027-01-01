@@ -151,6 +151,20 @@ impl SuiteBot {
         Ok(result.get("message_id").and_then(Value::as_i64))
     }
 
+    /// Downloads a photo by file_id, capped at the ticket-image
+    /// upload limit so the bytes can go straight into
+    /// `store_ticket_image_owned` validation/compression.
+    pub async fn download_photo(&self, file_id: &str) -> AppResult<Vec<u8>> {
+        let token = self.bot_token().await?;
+        self.transport
+            .download_file(
+                &token,
+                file_id,
+                crate::services::ticket_image::TICKET_IMAGE_MAX_BYTES,
+            )
+            .await
+    }
+
     /// `banChatMember` (group verification kick). The caller unbans
     /// immediately afterwards so the user can rejoin after fixing the
     /// reason; a ban on its own would block rejoining.

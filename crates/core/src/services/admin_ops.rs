@@ -2939,6 +2939,25 @@ impl TelegramTicketReplier for AdminOpsService {
             Ok(())
         })
     }
+
+    fn reply_ticket_with_images<'a>(
+        &'a self,
+        ticket_id: i64,
+        message: &'a str,
+        images: Vec<String>,
+        admin_user_id: i64,
+    ) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            let body = if message.trim().is_empty() {
+                "[图片]"
+            } else {
+                message
+            };
+            self.reply_ticket_by_admin(ticket_id, body, images, admin_user_id)
+                .await?;
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]

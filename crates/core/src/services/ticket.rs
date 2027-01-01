@@ -211,6 +211,18 @@ pub trait TicketStore: Send + Sync {
         message: String,
         admin_user_id: i64,
     ) -> BoxFuture<'_, AppResult<TicketMessage>>;
+    /// Admin reply with stored ticket-image URLs. Default drops the
+    /// images column (test fakes); the Pg store overrides it.
+    fn reply_admin_ticket_images_tx(
+        &self,
+        ticket_id: i64,
+        message: String,
+        images: Vec<String>,
+        admin_user_id: i64,
+    ) -> BoxFuture<'_, AppResult<TicketMessage>> {
+        let _ = images;
+        self.reply_admin_ticket_tx(ticket_id, message, admin_user_id)
+    }
     fn close_user_ticket(&self, user_id: i64, ticket_id: i64) -> BoxFuture<'_, AppResult<bool>>;
     fn close_ticket_any(&self, ticket_id: i64) -> BoxFuture<'_, AppResult<bool>>;
     fn find_user_by_id(&self, user_id: i64) -> BoxFuture<'_, AppResult<Option<User>>>;
@@ -577,6 +589,16 @@ impl TicketStore for PgTicketStore {
         message: String,
         admin_user_id: i64,
     ) -> BoxFuture<'_, AppResult<TicketMessage>> {
+        self.reply_admin_ticket_images_tx(ticket_id, message, Vec::new(), admin_user_id)
+    }
+
+    fn reply_admin_ticket_images_tx(
+        &self,
+        ticket_id: i64,
+        message: String,
+        images: Vec<String>,
+        admin_user_id: i64,
+    ) -> BoxFuture<'_, AppResult<TicketMessage>> {
         Box::pin(async move {
             let mut tx = self.db.begin().await?;
             // Round-23 A23-P2-1 (`round23_money_graph_all_write_paths`):
@@ -609,14 +631,15 @@ impl TicketStore for PgTicketStore {
             let now = Utc::now();
             let ticket_msg: TicketMessage = sqlx::query_as(
                 r#"
-                INSERT INTO v2_ticket_message (user_id, ticket_id, message, is_admin, created_at, updated_at)
-                VALUES ($1, $2, $3, TRUE, $4, $4)
+                INSERT INTO v2_ticket_message (user_id, ticket_id, message, images, is_admin, created_at, updated_at)
+                VALUES ($1, $2, $3, $4, TRUE, $5, $5)
                 RETURNING *
                 "#,
             )
             .bind(admin_user_id)
             .bind(ticket.id)
             .bind(&message)
+            .bind(sqlx::types::Json(images))
             .bind(now)
             .fetch_one(&mut *tx)
             .await?;
@@ -893,6 +916,38 @@ impl TicketService {
             .await
     }
 
+    /// Admin reply with stored ticket images (Telegram photo replies).
+    pub async fn reply_by_admin_with_images(
+        &self,
+        ticket_id: i64,
+        message: &str,
+        images: Vec<String>,
+        admin_user_id: i64,
+    ) -> AppResult<TicketMessage> {
+        let trimmed = message.trim();
+        if trimmed.is_empty() && images.is_empty() {
+            return Err(AppError::business(400, 400, "Message cannot be empty"));
+        }
+        if trimmed.chars().count() > 10_000 {
+            return Err(AppError::validation("Message is too long"));
+        }
+        crate::services::ticket_image::validate_attached_urls_owned(
+            &images,
+            &self.uploads_dir,
+            Some(admin_user_id),
+            true,
+        )
+        .await?;
+        let body = if trimmed.is_empty() {
+            "[图片]"
+        } else {
+            trimmed
+        };
+        self.store
+            .reply_admin_ticket_images_tx(ticket_id, body.to_string(), images, admin_user_id)
+            .await
+    }
+
     /// Implements `V1\User\TicketController@close`.
     pub async fn close_by_user(&self, user_id: i64, req: &TicketCloseRequest) -> AppResult<bool> {
         if req.id <= 0 {
@@ -1016,17 +1071,53 @@ impl crate::services::telegram::TelegramTicketReplier for TicketService {
         message: &'a str,
         user_id: i64,
     ) -> BoxFuture<'a, AppResult<()>> {
+        self.reply_ticket_as_user_with_images(ticket_id, message, Vec::new(), user_id)
+    }
+
+    fn reply_ticket_with_images<'a>(
+        &'a self,
+        ticket_id: i64,
+        message: &'a str,
+        images: Vec<String>,
+        admin_user_id: i64,
+    ) -> BoxFuture<'a, AppResult<()>> {
+        Box::pin(async move {
+            self.reply_by_admin_with_images(ticket_id, message, images, admin_user_id)
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn reply_ticket_as_user_with_images<'a>(
+        &'a self,
+        ticket_id: i64,
+        message: &'a str,
+        images: Vec<String>,
+        user_id: i64,
+    ) -> BoxFuture<'a, AppResult<()>> {
         let message = message.trim().to_string();
         Box::pin(async move {
-            if message.is_empty() {
+            if message.is_empty() && images.is_empty() {
                 return Err(AppError::validation("回复内容不能为空"));
             }
+            crate::services::ticket_image::validate_attached_urls_owned(
+                &images,
+                &self.uploads_dir,
+                Some(user_id),
+                false,
+            )
+            .await?;
+            let body = if message.is_empty() {
+                "[图片]".to_string()
+            } else {
+                message
+            };
             let must_wait = self
                 .settings
                 .get_bool("ticket_must_wait_reply", false)
                 .await?;
             self.store
-                .reply_user_ticket_tx(user_id, ticket_id, message, Vec::new(), must_wait)
+                .reply_user_ticket_tx(user_id, ticket_id, body, images, must_wait)
                 .await
         })
     }

@@ -113,6 +113,58 @@ fn ticket_marker(text: &str) -> Option<(bool, i64)> {
     None
 }
 
+/// Downloads a Telegram photo and stores it as a ticket image.
+/// Returns `(body, images)`: on success the caption (or `[图片]`)
+/// plus the stored `/uploads/ticket/...` URL for the `images`
+/// column; on any failure a vague notice — the raw `file_id` must
+/// never reach the ticket body (it rendered as a long placeholder
+/// string in the panel).
+async fn resolve_ticket_photo(
+    svc: &TelegramSuiteService,
+    file_id: &str,
+    caption: &str,
+    owner_id: i64,
+) -> (String, Vec<String>) {
+    let caption = caption.trim();
+    let fallback = if caption.is_empty() {
+        "[图片发送失败，请稍后重试]".to_string()
+    } else {
+        format!("{caption}\n[图片发送失败，请稍后重试]")
+    };
+    if !self_service::valid_photo_file_id(file_id) {
+        return (fallback, Vec::new());
+    }
+    let bytes = match svc.bot.download_photo(file_id).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("telegram ticket photo download failed: {e}");
+            return (fallback, Vec::new());
+        }
+    };
+    let uploads_dir = std::env::var("TICKET_UPLOADS_DIR")
+        .unwrap_or_else(|_| crate::services::ticket_image::DEFAULT_TICKET_UPLOADS_DIR.to_string());
+    match crate::services::ticket_image::store_ticket_image_owned(
+        std::path::Path::new(&uploads_dir),
+        &bytes,
+        Some(owner_id),
+    )
+    .await
+    {
+        Ok((url, _)) => {
+            let body = if caption.is_empty() {
+                "[图片]".to_string()
+            } else {
+                caption.to_string()
+            };
+            (body, vec![url])
+        }
+        Err(e) => {
+            tracing::warn!("telegram ticket photo store failed: {e}");
+            (fallback, Vec::new())
+        }
+    }
+}
+
 /// Handles one incoming `message` update. Returns `true` when the
 /// suite handled it (legacy handlers must then skip it).
 pub async fn dispatch_suite_message(
@@ -181,6 +233,7 @@ pub async fn dispatch_suite_message(
                 bound.as_ref(),
                 ticket_id,
                 &text,
+                Vec::new(),
                 None,
                 message_id.unwrap_or(0),
             )
@@ -197,15 +250,8 @@ pub async fn dispatch_suite_message(
         && let Some(file_id) = &photo_id
     {
         store::kv_del(&svc.pool, &format!("pending_ticket_reply:{sender_id}")).await?;
-        let body = format!(
-            "{}{}",
-            self_service::photo_placeholder(file_id),
-            if caption.is_empty() {
-                String::new()
-            } else {
-                format!("\n{caption}")
-            }
-        );
+        let owner_id = bound.as_ref().map(|u| u.id).unwrap_or(0);
+        let (body, images) = resolve_ticket_photo(svc, file_id, &caption, owner_id).await;
         reply_as_admin(
             svc,
             chat_id,
@@ -213,6 +259,7 @@ pub async fn dispatch_suite_message(
             bound.as_ref(),
             ticket_id,
             &body,
+            images,
             Some((file_id.clone(), chat_id, message_id.unwrap_or(0))),
             message_id.unwrap_or(0),
         )
@@ -236,21 +283,16 @@ pub async fn dispatch_suite_message(
             && sender_matches
             && let Some((admin_marker, ticket_id)) = ticket_marker(quoted)
         {
-            let body = if has_photo {
+            let (body, images) = if has_photo {
                 match &photo_id {
-                    Some(file_id) => format!(
-                        "{}{}",
-                        self_service::photo_placeholder(file_id),
-                        if caption.is_empty() {
-                            String::new()
-                        } else {
-                            format!("\n{caption}")
-                        }
-                    ),
-                    None => text.clone(),
+                    Some(file_id) => {
+                        let owner_id = bound.as_ref().map(|u| u.id).unwrap_or(0);
+                        resolve_ticket_photo(svc, file_id, &caption, owner_id).await
+                    }
+                    None => (text.clone(), Vec::new()),
                 }
             } else {
-                text.clone()
+                (text.clone(), Vec::new())
             };
             if body.is_empty() && !has_photo {
                 return Ok(false);
@@ -272,6 +314,7 @@ pub async fn dispatch_suite_message(
                         bound.as_ref(),
                         ticket_id,
                         &body,
+                        images,
                         photo_ctx,
                         message_id.unwrap_or(0),
                     )
@@ -289,7 +332,8 @@ pub async fn dispatch_suite_message(
                 return Ok(true);
             }
             if let Some(user) = &bound {
-                self_service::reply_to_ticket_as_user(svc, chat_id, user, ticket_id, &body).await?;
+                self_service::reply_to_ticket_as_user(svc, chat_id, user, ticket_id, &body, images)
+                    .await?;
                 if let Some(file_id) = &photo_id {
                     preview_user_photo_to_admins(svc, ticket_id, file_id, message_id.unwrap_or(0))
                         .await;
@@ -562,6 +606,7 @@ async fn reply_as_admin(
     bound: Option<&User>,
     ticket_id: i64,
     body: &str,
+    images: Vec<String>,
     photo: Option<(String, i64, i64)>,
     incoming_message_id: i64,
 ) -> AppResult<()> {
@@ -582,7 +627,10 @@ async fn reply_as_admin(
         svc.reply(chat_id, &templates::generic_failure()).await?;
         return Ok(());
     };
-    match replier.reply_ticket(ticket_id, body, admin.id).await {
+    match replier
+        .reply_ticket_with_images(ticket_id, body, images, admin.id)
+        .await
+    {
         Ok(()) => {
             svc.reply(chat_id, &templates::ticket_reply_ok(ticket_id))
                 .await?;
