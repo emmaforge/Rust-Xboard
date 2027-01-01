@@ -20,13 +20,6 @@ on:
 permissions:
   contents: read
 
-# F-M3: one release run per tag at a time; two runs for the same tag
-# must not race to overwrite each other's signed assets.
-concurrency:
-  # Same group for tag-push and dispatch of the same version.
-  group: release-${{ trim(inputs.tag) || github.ref_name }}
-  cancel-in-progress: false
-
 env:
   CARGO_TERM_COLOR: always
 
@@ -56,7 +49,8 @@ jobs:
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             tag="${GITHUB_REF_NAME}"
           else
-            tag="$(echo "${INPUT_TAG}" | xargs)"
+            tag="${INPUT_TAG#"${INPUT_TAG%%[![:space:]]*}"}"
+            tag="${tag%"${tag##*[![:space:]]}"}"
           fi
 
           if [ -z "${tag}" ]; then
@@ -87,7 +81,7 @@ jobs:
             exit 1
           fi
           if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-            tag_sha="$(git rev-list -n 1 "${tag}")"
+            tag_sha="$(git rev-parse --verify "refs/tags/${tag}^{commit}")"
             if [ "$tag_sha" != "$GITHUB_SHA" ]; then
               echo "::error::Tag ${tag} already exists at ${tag_sha}, not ${GITHUB_SHA}; refusing to re-release different code under the same version"
               exit 1
@@ -125,6 +119,14 @@ jobs:
             sudo apt-get install -y --no-install-recommends cmake pkg-config
           fi
 
+      - name: Ensure PostgreSQL and Redis test tools
+        run: |
+          if ! pg_bin="$(pg_config --bindir)" || [ ! -x "$pg_bin/initdb" ] || [ ! -x "$pg_bin/pg_ctl" ] || [ ! -x "$pg_bin/psql" ] ||
+             ! command -v redis-server >/dev/null || ! command -v redis-cli >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libpq-dev postgresql postgresql-client redis-server redis-tools
+          fi
+
       - name: Setup Rust toolchain (pinned, rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -144,7 +146,7 @@ jobs:
           python3 tools/check-polkit-rule.py
           python3 tools/check-polkit-rule.py --self-test
           python3 tools/check-shell-functions.py
-          shellcheck -S warning deploy/host/install.sh deploy/host/xboard-backup.sh tools/seed-staging/run-seed.sh tools/check-deploy-consistency.sh
+          shellcheck -S warning deploy/host/install.sh deploy/host/xboard-backup.sh tools/seed-staging/run-seed.sh tools/check-deploy-consistency.sh tools/run-rust-tests.sh
 
       # Round-10 F10-P2-5: same openapi drift gate as CI.
       - name: OpenAPI spec is up to date
@@ -158,8 +160,8 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Workspace tests
-        run: cargo test --workspace --locked
+      - name: Workspace tests with disposable PostgreSQL and Redis
+        run: bash tools/run-rust-tests.sh
 
       - name: Polkit fixture ran exactly once (round18)
         run: |
@@ -219,7 +221,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm audit --audit-level=high
           pnpm run gen:api
-          git diff --exit-code -- src/api/schema.d.ts
+          git diff --exit-code -- ../web-shared/schema.d.ts
           pnpm run typecheck
           pnpm test
           pnpm build
@@ -230,7 +232,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm audit --audit-level=high
           pnpm run gen:api
-          git diff --exit-code -- src/api/schema.d.ts
+          git diff --exit-code -- ../web-shared/schema.d.ts
           pnpm run typecheck
           pnpm build
 
@@ -248,6 +250,13 @@ jobs:
   build-backend:
     name: Build Release Archive (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    # Build on the oldest supported glibc. This official Debian 12 image
+    # index supplies native images for both matrix architectures.
+    container:
+      image: docker.io/library/debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
+    defaults:
+      run:
+        shell: bash
     needs:
       - prepare
       - test
@@ -261,17 +270,19 @@ jobs:
           - arch: linux-arm64
             runner: ubuntu-24.04-arm
     steps:
+      - name: Install Debian build and packaging tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            binutils ca-certificates cmake curl g++ gcc git libc6-dev make pkg-config python3
+          getconf GNU_LIBC_VERSION
+
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-
-      - name: Ensure native build tools
-        run: |
-          if ! command -v cmake >/dev/null 2>&1 || ! command -v pkg-config >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends cmake pkg-config
-          fi
 
       - name: Setup Rust toolchain (pinned, rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -281,7 +292,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
-          prefix-key: release-${{ matrix.arch }}
+          prefix-key: release-bookworm-${{ matrix.arch }}
 
       - name: Build release binaries
         run: cargo build --release --locked --package xboard-api --bin xboard-api --bin xboard-cli
@@ -539,12 +550,32 @@ jobs:
       - prepare
       - test
       - build-backend
+    # Use the validated tag for both dispatch and tag pushes. Check again
+    # after entering this group in case another run published during build.
+    concurrency:
+      group: release-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
+
+      - name: Recheck release before publishing
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh_out="$(gh release view "${RELEASE_TAG}" 2>&1)"; then
+            echo "::error::Release ${RELEASE_TAG} already exists; refusing to overwrite its assets"
+            exit 1
+          elif ! printf '%s' "$gh_out" | grep -qi 'release not found'; then
+            echo "::error::Could not verify whether release ${RELEASE_TAG} exists: ${gh_out}"
+            exit 1
+          fi
 
       - name: Download all release archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -693,37 +724,38 @@ jobs:
 
       - name: Generate release description
         shell: bash
-        env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           set -euo pipefail
-          repo_lower="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           cat <<'EOF' > release-notes.md
           ### 预编译压缩包内容
           每个归档包均包含 `xboard-api`、`xboard-cli`、已构建的 `web-user/dist` 与 `web-admin/dist`、`migrations/`、`rules/` 与 `deploy/`（宿主机部署文件）。本 fork 不提供 Docker 部署，宿主机源码部署见仓库 `docs/host-deployment.md`。
 
-          ```bash
-          # 校验下载完整性
-          sha256sum -c SHA256SUMS.txt
-          ```
-
-          `SHA256SUMS.txt.sig` 是对 `SHA256SUMS.txt` 原始字节的 Ed25519 签名（64 字节原始签名，非 base64/minisign 格式）；`UPDATE_SIGNING_PUBLIC_KEY` 为对应公钥的 32 字节 hex。面板自更新在下载后执行完全相同的校验（公钥来自配置/环境变量，而非本文件）。
+          `SHA256SUMS.txt.sig` 是对 `SHA256SUMS.txt` 原始字节的 Ed25519 签名，格式为 64 字节原始签名。先用部署时独立确认的签名公钥验证签名，再校验下载的架构包。随发布附带的 `UPDATE_SIGNING_PUBLIC_KEY` 可用于比对。面板自更新使用部署配置或编译内的公钥。
 
           ```bash
-          # 手动校验签名（需要 openssl + python3；等价于面板自更新的校验）
-          python3 - <<'PY'
-          raw = bytes.fromhex(open('UPDATE_SIGNING_PUBLIC_KEY').read().strip())
-          assert len(raw) == 32, "public key must be 32 bytes"
-          open('update-pubkey.der', 'wb').write(bytes.fromhex('302a300506032b6570032100') + raw)
+          (
+          set -euo pipefail
+          # 先将独立确认的 64 位十六进制公钥设为 TRUSTED_UPDATE_SIGNING_PUBLIC_KEY。
+          : "${TRUSTED_UPDATE_SIGNING_PUBLIC_KEY:?请先设置独立确认的签名公钥}"
+          archive='xboard-rust-vX.Y.Z-linux-amd64.tar.gz'  # 改为实际下载的文件名
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          python3 - "$TRUSTED_UPDATE_SIGNING_PUBLIC_KEY" "$work/update-pubkey.der" <<'PY'
+          import pathlib, sys
+          raw = bytes.fromhex(sys.argv[1])
+          if len(raw) != 32:
+              sys.exit('public key must be 32 bytes')
+          pathlib.Path(sys.argv[2]).write_bytes(bytes.fromhex('302a300506032b6570032100') + raw)
           PY
-          openssl pkey -pubin -inform DER -in update-pubkey.der -out update-pubkey.pem
-          openssl pkeyutl -verify -pubin -inkey update-pubkey.pem -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
-          # 输出 "Signature Verified Successfully" 即通过
+          openssl pkey -pubin -inform DER -in "$work/update-pubkey.der" -out "$work/update-pubkey.pem"
+          openssl pkeyutl -verify -pubin -inkey "$work/update-pubkey.pem" -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+          awk -v archive="$archive" '$2 == archive { print; found++ } END { if (found != 1) exit 1 }' SHA256SUMS.txt > "$work/archive.sha256"
+          sha256sum -c "$work/archive.sha256"
+          )
           ```
 
           ---
           EOF
-          sed -i "s|__REPO__|${repo_lower}|g; s|__TAG__|${RELEASE_TAG}|g" release-notes.md
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
