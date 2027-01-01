@@ -40,6 +40,14 @@ jobs:
             sudo apt-get install -y --no-install-recommends cmake pkg-config
           fi
 
+      - name: Ensure PostgreSQL and Redis test tools
+        run: |
+          if ! pg_bin="$(pg_config --bindir)" || [ ! -x "$pg_bin/initdb" ] || [ ! -x "$pg_bin/pg_ctl" ] || [ ! -x "$pg_bin/psql" ] ||
+             ! command -v redis-server >/dev/null || ! command -v redis-cli >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libpq-dev postgresql postgresql-client redis-server redis-tools
+          fi
+
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -62,8 +70,12 @@ jobs:
           # F-H1/F-M10: shellcheck cannot see calls to undefined
           # functions (that is how host install.sh shipped broken).
           python3 tools/check-shell-functions.py
-          shellcheck -S warning deploy/host/install.sh deploy/host/xboard-backup.sh tools/seed-staging/run-seed.sh tools/check-deploy-consistency.sh
-          bash -n deploy/host/install.sh deploy/host/xboard-backup.sh tools/seed-staging/run-seed.sh
+          shellcheck -S warning deploy/host/install.sh deploy/host/xboard-backup.sh tools/seed-staging/run-seed.sh tools/check-deploy-consistency.sh tools/run-rust-tests.sh
+          # bash -n parses only its first file. The rest would be arguments.
+          for script in deploy/host/*.sh tools/seed-staging/*.sh tools/check-deploy-consistency.sh tools/run-rust-tests.sh; do
+            bash -n "$script"
+          done
+          python3 tools/seed-staging/test_run_seed.py -v
 
       # Round-9 F9-P2-2: openapi.json must match the DTOs exactly
       # (the hardcoded-field gate in check-deploy is only a subset).
@@ -78,8 +90,8 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Run Workspace Tests
-        run: cargo test --workspace --locked
+      - name: Workspace tests with disposable PostgreSQL and Redis
+        run: bash tools/run-rust-tests.sh
 
       - name: Polkit fixture ran exactly once (round18)
         run: |
@@ -130,7 +142,7 @@ jobs:
       # regenerate-and-pass.
       - name: OpenAPI schema is up to date
         working-directory: ${{ matrix.app }}
-        run: git diff --exit-code -- src/api/schema.d.ts
+        run: git diff --exit-code -- ../web-shared/schema.d.ts
 
       - name: Typecheck
         working-directory: ${{ matrix.app }}
