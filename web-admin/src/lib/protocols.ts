@@ -1,21 +1,21 @@
 /**
  * Protocol colours: one fixed colour per protocol, shared by the node
- * list and the node form. Muted categorical set tuned to the admin
- * palette (pine / ochre / slate / brick family) instead of the original
- * saturated material rainbow, so badges sit quietly on paper and ink.
+ * list and the node form. Saturated, hue-separated set so dots stay
+ * distinguishable at small sizes; every colour clears 3:1 contrast
+ * against both the light surface (#ffffff) and dark surface (#1c1c1e).
  */
 export const PROTOCOL_COLORS: Record<string, string> = {
-  shadowsocks: '#3d7a5c',
-  vmess: '#8a5a44',
-  trojan: '#b98a2f',
-  hysteria: '#5b7a99',
-  vless: '#3a3a38',
-  tuic: '#4a8a99',
-  socks: '#6b7a8d',
-  naive: '#5f7263',
-  http: '#b4654a',
-  mieru: '#6a8a4f',
-  anytls: '#74665a',
+  shadowsocks: '#059669',
+  vmess: '#9333ea',
+  trojan: '#d97706',
+  hysteria: '#0891b2',
+  vless: '#2563eb',
+  tuic: '#db2777',
+  socks: '#6366f1',
+  naive: '#0d9488',
+  http: '#ea580c',
+  mieru: '#65a30d',
+  anytls: '#dc2626',
 };
 
 export const PROTOCOL_ORDER = [
@@ -33,7 +33,7 @@ export const PROTOCOL_ORDER = [
 ] as const;
 
 export function protocolColor(type: string): string {
-  return Object.hasOwn(PROTOCOL_COLORS, type) ? PROTOCOL_COLORS[type] : '#8a877e';
+  return Object.hasOwn(PROTOCOL_COLORS, type) ? PROTOCOL_COLORS[type] : '#6b7280';
 }
 
 /** Display labels in the original's order (rqt list in the admin bundle). */

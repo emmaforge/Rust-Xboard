@@ -247,8 +247,8 @@ const SortableNodeRow = memo(function SortableNodeRow({
         <Switch
           disabled={actionsDisabled}
           checked={node.show}
+          style={node.show ? { backgroundColor: protocolColor(node.type) } : undefined}
           onCheckedChange={(checked) => onQuickUpdate(node.id, { show: checked })}
-          style={{ backgroundColor: node.show ? protocolColor(node.type) : undefined }}
         />
       </td>
 
@@ -397,6 +397,7 @@ const SortableNodeRow = memo(function SortableNodeRow({
               <Switch
                 disabled={actionsDisabled}
                 checked={node.enabled}
+                style={node.enabled ? { backgroundColor: protocolColor(node.type) } : undefined}
                 onCheckedChange={(checked) => onQuickUpdate(node.id, { enabled: checked })}
               />
               <span>{t('nodes.k076')}</span>
